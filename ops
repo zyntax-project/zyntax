@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1795555768,"nonce":"VyIjVmJP5NBHKsFuyWjGzrVphOo=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1795557059,"nonce":"24H9rTsJqgaFH9z15ViLU156QWk=","message":"Also: format() and f-string specs of a BigInt do not reach BigInt.__format__ (36ee91c); 486604d8351139c43936a3adabb6be6b69157c14 left them out of the conformance case.","files":null}]}
