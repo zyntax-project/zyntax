@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1795533765,"nonce":"KNVoWDduInw71GnyoSO92gjDzpE=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1795535129,"nonce":"mllWhQOoJ4EUDVDMSczfP8NeiGI=","message":"Fixed in 9f5480e9: a builtin type held as a value is its name and zb_call_N builds it.","files":null}]}
