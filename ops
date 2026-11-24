@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1795503460,"nonce":"ro6P9d2sa3sAB5YkEl13B6KgwgM=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":2,"timestamp":1795503909,"nonce":"HKjayYSA/jjDjq4OiIdl9gjL4yw=","title":"Python: getattr, hasattr, setattr and delattr with a name that is not a literal","was":"Python: callable(), and getattr, hasattr, setattr with a name that is not a literal"}]}
