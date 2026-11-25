@@ -524,13 +524,25 @@ extern "C" fn host_bytes_hex(a: StringConstPtr) -> StringPtr {
     zrtl::string::string_from_bytes(out.as_bytes())
 }
 
+/// `b` alone when it starts at a root, else `b` after `a` with one `/`
+/// between them: the join of the bundled `os.path` module, which every
+/// host shares.
+fn join_paths(a: &str, b: &str) -> String {
+    if std::path::Path::new(b).has_root() {
+        return b.to_string();
+    }
+    if a.is_empty() || a.ends_with(std::path::is_separator) {
+        return format!("{a}{b}");
+    }
+    format!("{a}/{b}")
+}
+
 /// `os.path.join(a, b)`.
 extern "C" fn host_path_join(a: StringConstPtr, b: StringConstPtr) -> StringPtr {
     let (Some(a), Some(b)) = (path_of(a), path_of(b)) else {
         return std::ptr::null_mut();
     };
-    let joined = std::path::Path::new(&a).join(&b);
-    zrtl::string::string_from_bytes(joined.to_string_lossy().as_bytes())
+    zrtl::string::string_from_bytes(join_paths(&a, &b).as_bytes())
 }
 
 /// `os.path.dirname(p)`.
@@ -772,5 +784,19 @@ pub(crate) fn static_plugin() -> zrtl::StaticPlugin {
     zrtl::StaticPlugin {
         info: &INFO,
         symbols: &SYMBOLS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_paths;
+
+    #[test]
+    fn paths_join_with_a_forward_slash() {
+        assert_eq!(join_paths("/x", "y"), "/x/y");
+        assert_eq!(join_paths("a/", "b"), "a/b");
+        assert_eq!(join_paths("a", "/b"), "/b");
+        assert_eq!(join_paths("", "b"), "b");
+        assert_eq!(join_paths("a", ""), "a/");
     }
 }
