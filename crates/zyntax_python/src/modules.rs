@@ -169,6 +169,10 @@ impl Linker<'_> {
                             ours = true;
                             continue;
                         }
+                        if self.unread_library(module, std::iter::once(local)) {
+                            ours = true;
+                            continue;
+                        }
                         self.load(module, alias.range())?;
                         let local = alias
                             .asname
@@ -199,6 +203,15 @@ impl Linker<'_> {
                         continue;
                     };
                     if stdlib::is_known(&module) {
+                        continue;
+                    }
+                    let locals = f.names.iter().map(|a| {
+                        a.asname
+                            .as_ref()
+                            .map_or(a.name.id.as_str(), |n| n.id.as_str())
+                    });
+                    if self.unread_library(&module, locals) {
+                        *stmt = pass(stmt.range());
                         continue;
                     }
                     for alias in &f.names {
@@ -294,6 +307,17 @@ impl Linker<'_> {
             }
         }
         Ok(imports)
+    }
+
+    /// Whether `module` is a bundled library that the main file imports
+    /// under `locals` and reads through none of them. Such a module only
+    /// defines names, so linking it would compile it for nothing. A star
+    /// import binds names that are not listed, and is never unread.
+    fn unread_library<'a>(&self, module: &str, mut locals: impl Iterator<Item = &'a str>) -> bool {
+        self.in_progress.is_empty()
+            && matches!(module, "collections" | "decimal" | "itertools" | "re")
+            && (self.resolve)(module).is_none()
+            && locals.all(|local| local != "*" && !self.reads.contains(local))
     }
 
     fn note_host(&mut self, module: &str) {
