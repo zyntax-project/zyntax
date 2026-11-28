@@ -33,6 +33,25 @@ pub(crate) fn bundled(module: &str) -> Option<&'static str> {
     }
 }
 
+/// The classes a bundled library holds as dynamic values by its own
+/// code, each with the class and method that do. A reading starts with a
+/// class held where that method is kept, so the program is not read again
+/// to find it.
+pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 7] = {
+    const DICT: &str = "collections$_Dict";
+    const DEQUE: &str = "collections$deque";
+    const DECIMAL: &str = "decimal$Decimal";
+    [
+        (DICT, DICT, "__iter_all__"),
+        ("collections$Counter", DICT, "__iter_all__"),
+        ("collections$OrderedDict", DICT, "__iter_all__"),
+        ("collections$defaultdict", DICT, "__iter_all__"),
+        (DEQUE, DEQUE, "__iter_all__"),
+        (DECIMAL, DECIMAL, "_coerce"),
+        ("re$Match", "re$Pattern", "subn"),
+    ]
+};
+
 /// A module's source: the program's own file, or the bundled one.
 fn source_of(resolve: &Resolver<'_>, module: &str) -> Option<String> {
     resolve(module).or_else(|| bundled(module).map(str::to_string))

@@ -48,6 +48,7 @@ mod modules;
 mod namedtuple;
 mod patterns;
 mod prelude;
+mod prune;
 mod rebind;
 mod records;
 mod redirect;
@@ -553,7 +554,12 @@ fn parse_program_once(
         source.to_string(),
     )];
     let mut files: HashMap<String, u32> = HashMap::default();
+    // The bundled modules linked, as opposed to the program's own.
+    let mut libraries: HashSet<String> = HashSet::default();
     for (name, text) in linked.modules {
+        if modules::bundled(&name) == Some(text.as_str()) {
+            libraries.insert(name.clone());
+        }
         files.insert(name.clone(), source_files.len() as u32);
         source_files.push(zyntax_typed_ast::source::SourceFile::new(name, text));
     }
@@ -606,6 +612,12 @@ fn parse_program_once(
     rebind::rebound_defs(&mut statements, &mut origins);
     aliases::rewrite(&mut statements);
     rebind::rewrite(&mut statements);
+    // A host may call any method of a value the program hands it.
+    if matches!(uncaught, Uncaught::Report) && linked.hosts.is_empty() {
+        prune::libraries(&mut statements, &mut origins, &libraries, |origin| {
+            origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+        });
+    }
     module.body = statements.into_iter().collect();
     lap("parse+link");
     let located = |e: Error, module: Option<&str>| match module {
@@ -711,11 +723,23 @@ fn parse_program_once(
         hosts: linked.hosts,
         ..Default::default()
     };
+    let library_held: HashSet<&str> = modules::LIBRARY_HOLDS
+        .iter()
+        .filter(|(_, class, method)| {
+            let module = class.split('$').next().unwrap_or(class);
+            libraries.contains(module)
+                && inferred
+                    .class_index
+                    .get(*class)
+                    .is_some_and(|&k| inferred.classes[k].methods.iter().any(|m| m == method))
+        })
+        .map(|(held, ..)| *held)
+        .collect();
     inferred.held = inferred
         .classes
         .iter()
         .enumerate()
-        .filter(|(_, c)| held.contains(&c.name))
+        .filter(|(_, c)| held.contains(&c.name) || library_held.contains(c.name.as_str()))
         .map(|(k, _)| k)
         .collect();
     // A program that reads names by their text may make any class a
@@ -1997,4 +2021,49 @@ pub fn class_exports(source: &str, class: &str) -> Result<Option<Vec<String>>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod readings {
+    use super::*;
+
+    /// What a bundled library's own code holds as dynamic is known ahead,
+    /// so a program using one is read once.
+    #[test]
+    fn a_program_using_a_bundled_library_is_read_once() {
+        for source in [
+            "from collections import Counter, OrderedDict, defaultdict, deque\n\
+             print(Counter('ab'), OrderedDict(), defaultdict(int), deque([1]))\n",
+            "from collections import defaultdict\nd = defaultdict(int)\nd['a'] += 1\n",
+            "from collections import deque\nprint(deque([1]).popleft())\n",
+            "from decimal import Decimal\nprint(Decimal('1') + Decimal('2'))\n",
+            "import itertools\nprint(list(itertools.chain([1], [2])))\n",
+            "import re\nprint(re.search('a', 'a').group())\n",
+            "import re\nprint(re.sub('a', 'b', 'a'))\n",
+        ] {
+            let (demoted, held) = Default::default();
+            types::take_held();
+            let readings = Readings {
+                demoted: &demoted,
+                held: &held,
+            };
+            parse_program_once(
+                source,
+                "<test>",
+                &|_| None,
+                &|_| None,
+                readings,
+                &mut None,
+                Uncaught::Report,
+            )
+            .expect(source);
+            records::watch(false);
+            assert!(records::demoted().is_empty(), "{source}");
+            assert!(
+                !types::new_hold(),
+                "{source}: held {:?}",
+                types::take_held()
+            );
+        }
+    }
 }
