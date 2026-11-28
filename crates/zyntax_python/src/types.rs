@@ -1125,10 +1125,10 @@ pub(crate) fn tuple_of(elems: Vec<Ty>) -> Ty {
 }
 
 /// The generator type yielding `ty`: one of its own when a fiber step can
-/// carry `ty` as the address it is held by (a list's or tuple's header),
-/// else the generator of dynamic values.
+/// carry `ty` as the address it is held by (a list's or tuple's header,
+/// or an instance), else the generator of dynamic values.
 pub(crate) fn gen_of(ty: Ty) -> Ty {
-    if !matches!(ty, Ty::List(_) | Ty::TupleOf(_)) {
+    if !matches!(ty, Ty::List(_) | Ty::TupleOf(_) | Ty::Class(_)) {
         return Ty::Gen(0);
     }
     GEN_YIELDS.with(|t| {
@@ -8858,6 +8858,8 @@ fn held_classes(module: &Module, ty: Ty, seen: &mut HashSet<Ty>, each: &mut impl
             held_classes(module, value, seen, each);
         }
         Ty::Set(k) => held_classes(module, set_shape(k).0, seen, each),
+        // A generator held as a dynamic value yields dynamic values.
+        Ty::Gen(k) if k > 0 => held_classes(module, gen_yield(k), seen, each),
         _ => {}
     }
 }

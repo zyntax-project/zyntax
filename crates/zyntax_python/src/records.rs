@@ -456,6 +456,7 @@ fn reach(module: &types::Module, ty: Ty, seen: &mut HashSet<Ty>) {
             reach(module, value, seen);
         }
         Ty::Set(k) => reach(module, types::set_shape(k).0, seen),
+        Ty::Gen(k) if k > 0 => reach(module, types::gen_yield(k), seen),
         _ => {}
     }
 }

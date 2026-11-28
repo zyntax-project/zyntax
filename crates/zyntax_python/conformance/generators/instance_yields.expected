@@ -1,0 +1,29 @@
+4000000
+[P(0), P(1), P(2)]
+[P(1), Q(2)]
+P(1) 1
+Q(2) 2
+P(0) False
+None True
+P(2) False
+None True
+P(4) False
+[P(0), None, P(2), None]
+r 0
+r 1
+r 2
+[{'name': 'r', 'size': 0}, {'name': 'r', 'size': 1}]
+[P(0), P(1)]
+2
+1
+0
+[P(1), P(0)]
+0 1 [2, 3, 4]
+[P(3), P(2), P(1), P(0)]
+P(3)
+P(0)
+P(1)
+P(1)
+Q(2)
+4950
+None
