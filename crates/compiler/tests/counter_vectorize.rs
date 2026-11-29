@@ -322,10 +322,6 @@ fn lazy_counter_vectors_are_shared_by_every_tier() {
 fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
     let _guard = TIERED_TEST.lock().unwrap();
     use std::collections::HashSet;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     use zyntax_compiler::{
         osr,
         tiered_backend::{Tier2Backend, TieredBackend, TieredConfig},
@@ -351,28 +347,18 @@ fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
             .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
             .unwrap();
         let module = backend.interpreter_module(id).unwrap();
-        let (mut thunk, entry, bead_of) = backend.interpreter_bridge();
+        let (thunk, entry, bead_of) = backend.interpreter_bridge();
         let bead = bead_of(id).unwrap();
         assert_eq!(
             osr::published_entry(bead),
             0,
             "entry must start interpreted"
         );
-        let transfers = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&transfers);
         let mut interp = HirInterpreter::new();
         interp.register_tick_callback(id, backend.interpreter_tick_callback(id).unwrap());
         interp.set_body_source(backend.interpreter_body_source());
         interp.set_frame_exit_hook(backend.interpreter_frame_exit_hook());
-        interp.set_native_bridge(
-            Box::new(move |sig| {
-                // This fixture has no calls: only a frame transfer needs a thunk.
-                observed.fetch_add(1, Ordering::Relaxed);
-                thunk(sig)
-            }),
-            entry,
-            bead_of,
-        );
+        interp.set_native_bridge(thunk, entry, bead_of);
         let n = 1_000_003i64;
         let mask = 7i64;
         let expected = (0..n).map(|i| i ^ mask).sum::<i64>() ^ n;
@@ -388,7 +374,7 @@ fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
             "{result:?}"
         );
         assert!(
-            transfers.load(Ordering::Relaxed) > 0,
+            interp.frame_transfers() > 0,
             "loop must leave the interpreter mid-frame"
         );
     }

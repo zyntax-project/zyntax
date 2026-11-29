@@ -88,6 +88,7 @@ pub mod memory_pass;
 pub mod module_init;
 pub mod monomorphize;
 pub mod move_insert; // Owning parameters become `Move` the borrow check can see
+mod native_thunks; // The interpreter's built-in callers of native code
 pub mod object_header; // The word a reference object carries ahead of its fields
 #[doc(hidden)]
 pub mod opt_audit; // Per-function counts of optimiser runs, for tests

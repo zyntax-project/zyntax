@@ -188,6 +188,8 @@ fn word_of(v: &ZyntaxValue) -> u64 {
 fn value_from_word(ty: &HirType, w: u64) -> ZyntaxValue {
     match ty {
         HirType::Void => ZyntaxValue::Void,
+        // A result narrower than its register defines only its own bits.
+        HirType::Bool => ZyntaxValue::Bool(w as u8 != 0),
         HirType::F32 => ZyntaxValue::F32(f32::from_bits(w as u32)),
         HirType::F64 => ZyntaxValue::Float(f64::from_bits(w)),
         HirType::Struct(st) => match crate::abi::struct_carried_as_its_field(st) {
@@ -3161,6 +3163,9 @@ pub struct HirInterpreter {
     /// returns; see [`Self::set_frame_exit_hook`].
     #[allow(clippy::type_complexity)]
     frame_exit_hook: Option<Box<dyn FnMut(HirId) -> bool + Send>>,
+    /// Frames that left this interpreter for compiled code at a loop
+    /// header.
+    transfers: u64,
     /// Compiles, or finds, the thunk that calls native code of a given
     /// shape: `fn(target, words, out)`. Installed by a runtime with a
     /// native tier; without one, calls into native code use the fixed
@@ -3331,6 +3336,7 @@ impl HirInterpreter {
             body_source: None,
             source_bodies: IdMap::default(),
             frame_exit_hook: None,
+            transfers: 0,
             thunk_source: None,
             entry_source: None,
             bead_source: None,
@@ -3610,6 +3616,12 @@ impl HirInterpreter {
         self.address_source = Some(source);
     }
 
+    /// How many frames have left this interpreter for compiled code at a
+    /// loop header.
+    pub fn frame_transfers(&self) -> u64 {
+        self.transfers
+    }
+
     /// Leave an interpreted frame at a loop header for `helper`: the
     /// live-ins go into a frame laid out as the helper expects, and its
     /// result is the frame's result. A function returning through a
@@ -3656,6 +3668,7 @@ impl HirInterpreter {
             }
         }
         roots.release();
+        self.transfers += 1;
         let sig = NativeSig::of_site(
             vec![HirType::Ptr(std::sync::Arc::new(HirType::U8))],
             site.ret.clone(),
@@ -3777,11 +3790,14 @@ impl HirInterpreter {
                 "a call into native code with no native tier to make the call".to_string(),
             )
         })?;
-        let t = source(sig).ok_or_else(|| {
-            InterpError::UnsupportedInstruction(format!(
-                "a call into native code of a shape the native tier cannot make: {sig:?}"
-            ))
-        })?;
+        let t = match crate::native_thunks::caller(sig) {
+            Some(caller) => caller as *const u8,
+            None => source(sig).ok_or_else(|| {
+                InterpError::UnsupportedInstruction(format!(
+                    "a call into native code of a shape the native tier cannot make: {sig:?}"
+                ))
+            })?,
+        };
         self.thunks.insert(sig.clone(), t as usize);
         Ok(t)
     }
@@ -3930,7 +3946,7 @@ impl HirInterpreter {
         } else {
             out.as_mut_ptr()
         };
-        // SAFETY: the thunk was compiled for exactly this shape, `words`
+        // SAFETY: the thunk was made for exactly this shape, `words`
         // holds one word per parameter, and `out_ptr` has room for the
         // result the shape describes.
         let away = self.away();
