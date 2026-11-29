@@ -1,12 +1,13 @@
-//! The resident size of this process, as the operating system counts
-//! it: the resident set on Linux and macOS, the working set on Windows.
+//! The memory this process holds, as the operating system counts it: the
+//! resident set on Linux, the working set on Windows, and the physical
+//! footprint on macOS, which keeps counting a page the kernel compresses.
 //!
 //! A test that bounds memory growth includes this with `mod resident;`.
 //! A reading that cannot be taken panics rather than returning 0, since
 //! a bound on growth measured from 0 to 0 passes whatever the program
 //! did.
 
-/// Resident bytes of this process.
+/// Bytes this process holds.
 pub fn bytes() -> u64 {
     match read() {
         Ok(0) => panic!("this process's resident size read as 0 bytes"),
@@ -15,13 +16,13 @@ pub fn bytes() -> u64 {
     }
 }
 
-/// Resident size in KiB.
+/// The same in KiB.
 #[allow(dead_code)]
 pub fn kb() -> i64 {
     (bytes() / 1024) as i64
 }
 
-/// Resident size in MiB.
+/// The same in MiB.
 #[allow(dead_code)]
 pub fn mb() -> u64 {
     bytes() / (1024 * 1024)
@@ -46,41 +47,38 @@ fn read() -> Result<u64, String> {
 
 #[cfg(target_os = "macos")]
 fn read() -> Result<u64, String> {
-    /// `mach_task_basic_info`, which the kernel lays out 4-aligned.
-    #[repr(C, packed(4))]
-    struct MachTaskBasicInfo {
-        virtual_size: u64,
+    /// `rusage_info_v0`.
+    #[repr(C)]
+    struct RusageInfo {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
         resident_size: u64,
-        resident_size_max: u64,
-        user_time: [i32; 2],
-        system_time: [i32; 2],
-        policy: i32,
-        suspend_count: i32,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
     }
-    const MACH_TASK_BASIC_INFO: i32 = 20;
+    const RUSAGE_INFO_V0: i32 = 0;
     unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn task_info(task: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+        fn getpid() -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfo) -> i32;
     }
-    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
-    // Counted in 4-byte words.
-    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / 4) as u32;
-    // SAFETY: `info` has room for `count` words, and the task port is
+    let mut info = std::mem::MaybeUninit::<RusageInfo>::zeroed();
+    // SAFETY: `info` is the structure the flavor asks for, and the pid is
     // this process's own.
-    let kr = unsafe {
-        task_info(
-            mach_task_self_,
-            MACH_TASK_BASIC_INFO,
-            info.as_mut_ptr().cast(),
-            &mut count,
-        )
-    };
-    if kr != 0 {
-        return Err(format!("task_info returned {kr}"));
+    let failed = unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V0, info.as_mut_ptr()) };
+    if failed != 0 {
+        return Err(format!(
+            "proc_pid_rusage: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: filled by the successful call above.
-    let info = unsafe { info.assume_init() };
-    Ok(info.resident_size)
+    Ok(unsafe { info.assume_init() }.phys_footprint)
 }
 
 #[cfg(windows)]

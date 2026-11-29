@@ -99,68 +99,50 @@ fn kernels() -> Vec<PathBuf> {
     v
 }
 
-/// A second pass over the same kernels must not cost what the first
-/// did. Whatever the first pass paid for compilation and allocator
-/// arenas is already paid, so growth on the second is storage a program
-/// actually kept.
+/// Passes run after the first, over which growth is averaged.
+const LATER_PASSES: i64 = 3;
+
+/// A later pass over the same kernels must not cost what the first did.
+/// The first pays for compilation and allocator arenas, so growth after
+/// it is storage a program kept.
 ///
-/// Before the drop-site work, one pass grew 219 MB, nearly all of it
-/// programs that allocated per iteration and released nothing. The
-/// bound is not measuring the residue, it is there to fail loudly if a
-/// per-iteration leak comes back.
-///
-/// Stated as a fraction of what the first pass cost rather than as a
-/// number of megabytes. A leak makes the second pass cost what the
-/// first did, so the quantity being watched is a ratio; an absolute
-/// bound measures instead how much this particular set of kernels
-/// allocates, and moves whenever one is added.
-///
-/// The ratio also has to survive the difference between machines: the
-/// same tree grows 2% here and 34% on the Linux runner, so the bound is
-/// half rather than something tighter.
+/// The bound is a fraction of the first pass's growth: a program that
+/// allocates per iteration and releases nothing makes every pass cost
+/// what the first did, while an absolute bound would follow how much this
+/// set of kernels allocates. Averaging over later passes damps how a
+/// reading moves both ways between passes, which a leak does not.
 #[test]
-fn a_second_pass_does_not_cost_what_the_first_did() {
+fn a_later_pass_does_not_cost_what_the_first_did() {
     let files = kernels();
     let probe = Prober::new();
-    let before_first = resident::mb();
-    for f in &files {
-        probe.run(f);
+    let pass = |number: i64| {
+        for f in &files {
+            probe.run(f);
+        }
+        let after = resident::mb() as i64;
+        println!("  after pass {number}: {after} MB");
+        after
+    };
+    let before_first = resident::mb() as i64;
+    let after_first = pass(1);
+    let mut after_last = after_first;
+    for later in 0..LATER_PASSES {
+        after_last = pass(later + 2);
     }
-    let after_first = resident::mb();
-    for f in &files {
-        probe.run(f);
-    }
-    let after_second = resident::mb();
-    println!("\n  after pass 1: {after_first} MB");
-    println!("  after pass 2: {after_second} MB");
-    let growth = after_second as i64 - after_first as i64;
-    println!("  second-pass growth: {growth} MB");
-
-    // Judged against what the first pass cost, not against a fixed
-    // number of megabytes. A leak that returns makes the second pass
-    // cost what the first did, which is the thing being watched for and
-    // is a ratio; an absolute bound instead tracks how much the suite
-    // happens to allocate, so adding a kernel moves it. `binary_trees`
-    // allocates thirty million nodes on purpose and moved it enough to
-    // fail on CI at 60 MB against a 60 MB bound while passing locally
-    // at -7 MB.
-    // Half, not a smaller fraction: a returning leak makes the second
-    // pass cost essentially what the first did, so anything well under
-    // that catches it, and the headroom is what stops an environment
-    // difference from reading as one. This machine sees 2% and the
-    // Linux runner 34%, for the same tree.
-    let first_growth = (after_first as i64 - before_first as i64).max(1);
+    let growth = (after_last - after_first) / LATER_PASSES;
+    let first_growth = (after_first - before_first).max(1);
     println!("  first-pass growth: {first_growth} MB");
+    println!("  growth per later pass: {growth} MB");
     assert!(
         growth * 2 < first_growth,
-        "a second pass grew {growth} MB against the first pass's \
-         {first_growth} MB. A pass that costs anything like the one \
-         before it is the shape of a program allocating per iteration \
-         and releasing nothing."
+        "each later pass grew {growth} MB against the first pass's \
+         {first_growth} MB. A pass that costs anything like the first \
+         is the shape of a program allocating per iteration and \
+         releasing nothing."
     );
 
     // Attribute what is left, now that first-time costs are paid.
-    println!("\n  third pass, per kernel:");
+    println!("\n  one more pass, per kernel:");
     let mut prev = resident::mb();
     for f in &files {
         let name = f.file_stem().unwrap().to_string_lossy().to_string();
@@ -174,7 +156,10 @@ fn a_second_pass_does_not_cost_what_the_first_did() {
     }
 }
 
+/// Prints what each kernel adds. It has no bound, and the reading covers
+/// the whole process, so it runs on request and not beside the test above.
 #[test]
+#[ignore = "a report: run with --ignored --nocapture"]
 fn report_memory_per_kernel() {
     let probe = Prober::new();
     let base = resident::mb();

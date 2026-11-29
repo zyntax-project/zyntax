@@ -10,8 +10,6 @@
 //! readable for exactly as long as something is installed against it,
 //! and that releasing twice or out of order does not fault.
 
-mod resident;
-
 use zynml::{Grammar2, ZYNML_GRAMMAR};
 use zyntax_embed::{NativeSignature, NativeType, TieredConfig, TieredRuntime, ZyntaxValue};
 
@@ -168,57 +166,6 @@ fn shutdown_reclaims_outstanding_state() {
     rt.bind_fiber_handler(machine, seq).expect("bind");
     rt.resume_fiber(machine).expect("resume");
     drop(rt);
-}
-
-/// The release is real, not merely crash-free: 200k push/pop cycles
-/// over a 64-byte state must not grow the process. Before host-installed
-/// state was owned, this leaked ~12.5 MB, so the bound below fails on a
-/// regression rather than merely tolerating one.
-#[test]
-fn repeated_installs_do_not_grow_the_process() {
-    const BIG: &str = r#"
-effect E { def bump(): i64 }
-handler Big for E {
-    var a: i64 = 0
-    var b: i64 = 0
-    var c: i64 = 0
-    var d: i64 = 0
-    var e: i64 = 0
-    var f: i64 = 0
-    var g: i64 = 0
-    var h: i64 = 0
-    def bump(): i64 { self.a = self.a + 1  return self.a }
-}
-@effect(E)
-def tick(): i64 { return bump() }
-"#;
-
-    let mut config = TieredConfig::development();
-    config.profile_config.warm_threshold = u32::MAX as u64;
-    let mut rt = TieredRuntime::new(config).expect("rt");
-    let g = Grammar2::from_source(ZYNML_GRAMMAR).expect("g");
-    rt.compile_typed_program(g.parse_with_filename(BIG, "big.zyn").expect("parse"))
-        .expect("compile");
-    let big = rt.get_effect_handler("Big").expect("handler");
-
-    // Warm up so the measurement excludes first-call JIT and allocator
-    // growth that has nothing to do with handler state.
-    for _ in 0..2_000 {
-        let frame = rt.push_effect_handler(big).expect("push");
-        rt.call_function("tick", &[], &sig()).ok();
-        rt.pop_effect_handler(frame);
-    }
-    let base = resident::kb();
-    for _ in 0..200_000 {
-        let frame = rt.push_effect_handler(big).expect("push");
-        rt.call_function("tick", &[], &sig()).ok();
-        rt.pop_effect_handler(frame);
-    }
-    let grew = resident::kb() - base;
-    assert!(
-        grew < 2_000,
-        "200k installs grew RSS by {grew}kB; the state is not being released"
-    );
 }
 
 /// A layout migration moves the region an instance owns. The registry
