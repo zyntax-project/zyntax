@@ -322,10 +322,16 @@ impl HirId {
     }
 
     fn relocate(raw: u32) -> Self {
+        Self::shifted(raw, RELOCATION.get())
+    }
+
+    /// The id written as `raw`, shifted up by `base` as
+    /// [`Self::relocated_by`] shifts one it reads.
+    pub(crate) fn shifted(raw: u32, base: u32) -> Self {
         if raw == 0 {
             return HirId(0);
         }
-        HirId(raw.saturating_add(RELOCATION.get()))
+        HirId(raw.saturating_add(base))
     }
 
     /// Construct a HirId from a raw u32. For deserialization /

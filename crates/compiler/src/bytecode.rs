@@ -20,7 +20,7 @@
 //! let module = deserialize_module(&bytecode, Format::Postcard)?;
 //! ```
 
-use crate::hir::{HirFunction, HirModule};
+use crate::hir::{HirFunction, HirGlobal, HirId, HirModule};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::OnceLock;
@@ -69,129 +69,66 @@ pub enum Format {
     Split,
 }
 
-/// A module whose functions stay encoded until asked for.
+/// A module whose functions and globals stay encoded until asked for.
 ///
 /// A program links against a library it reaches a little of; decoding
-/// every function up front was most of what loading the library cost.
-/// The image holds a directory of functions and, for each, a shell
-/// (id, name, signature and attributes, no blocks) and a body, each
-/// encoded on its own. Reading the image decodes the directory only;
-/// [`Self::signature`] and [`Self::by_name`] decode one shell,
-/// [`Self::function`] one body, and every id decoded is relocated by
-/// the same base.
+/// all of it up front was most of what loading the library cost. The
+/// image holds tables of fixed-width rows, read in place, giving each
+/// function and global its id, its name and where its encodings lie: a
+/// function has a shell (id, name, signature and attributes, no blocks)
+/// and a body, a global one encoding. Reading the image decodes none of
+/// them. [`Self::signature`] and [`Self::by_name`] decode one shell,
+/// [`Self::function`] one body, [`Self::global`] one global, and every id
+/// read is relocated by the same base.
 pub struct LazyModule {
     /// The image the extents address: borrowed from an image embedded
     /// in the executable, owned when it was read from anywhere else.
     bytes: Cow<'static, [u8]>,
     /// Where the bytes the extents address start in `bytes`.
     blob_at: usize,
-    /// The module without its functions.
-    stripped_at: Extent,
-    /// Every function, in the module's order.
-    directory: Vec<FnEntry>,
-    /// Directory positions ordered by function id.
-    by_id: Vec<u32>,
-    /// Directory positions ordered by function name, ties in module order.
-    by_name: Vec<u32>,
+    /// Where each part lies; all empty for a module built in memory.
+    image: SplitPayload,
     /// Each function's shell, decoded when first asked for; boxed, so
     /// an empty slot costs a pointer.
     shells: Box<[OnceLock<Option<Box<HirFunction>>>]>,
-    /// The module without its functions, decoded when first asked for.
-    stripped: OnceLock<HirModule>,
-    /// The module with a shell for each function, assembled when first
-    /// asked for; set from the start for a module built in memory.
+    /// Each global, decoded when first asked for.
+    globals: Box<[OnceLock<Option<Box<HirGlobal>>>]>,
+    /// The module without its functions and globals, decoded when first
+    /// asked for.
+    outline: OnceLock<HirModule>,
+    /// The module with every global and a shell for each function,
+    /// assembled when first asked for; set from the start for a module
+    /// built in memory.
     whole: OnceLock<HirModule>,
+    /// The names of a module built in memory, indexed on first use.
+    names: OnceLock<Names>,
     /// Whether the module was built in memory rather than read.
     in_memory: bool,
     /// What every id in the image is shifted by on decode.
     base: u32,
-    /// Made on first use; see [`Self::link_index`].
-    index: std::sync::OnceLock<std::sync::Arc<LinkIndex>>,
     /// The module's functions as machine code for this target, one
     /// variant per way of compiling them, when the image came with it;
     /// see [`crate::portable_code`].
     portable: OnceLock<Vec<crate::portable_code::PortableImage>>,
 }
 
-/// What a program linking a lowered module finds its functions and
-/// globals by.
-#[derive(Debug, Default)]
-pub struct LinkIndex {
-    /// Every function's id, by name.
-    pub functions: std::collections::HashMap<zyntax_typed_ast::InternedString, crate::hir::HirId>,
-    /// The names of the functions with a body.
-    pub bodies: std::collections::HashSet<zyntax_typed_ast::InternedString>,
-    /// Every global's id, by name.
-    pub globals: std::collections::HashMap<zyntax_typed_ast::InternedString, crate::hir::HirId>,
-    /// The boxed-constant initializers: called by the host rather than
-    /// any body, and adopted with the first function a program reaches,
-    /// since their boxes are what the bodies load.
-    pub inits: Vec<crate::hir::HirId>,
-}
-
-impl LinkIndex {
-    /// Read from the module's directory and its function-less part;
-    /// no function of a module that was read is decoded.
-    fn of(module: &LazyModule) -> Self {
-        let mut index = Self::default();
-        index
-            .inits
-            .extend(module.stripped().initializers.iter().copied());
-        if module.in_memory {
-            let module = module.shell();
-            for f in module.functions.values() {
-                index.functions.insert(f.name, f.id);
-                if !f.is_external {
-                    index.bodies.insert(f.name);
-                }
-                if f.name
-                    .resolve_global()
-                    .is_some_and(|n| crate::const_boxes::is_init_function(&n))
-                {
-                    index.inits.push(f.id);
-                }
-            }
-            for g in module.globals.values() {
-                index.globals.insert(g.name, g.id);
-            }
-            return index;
-        }
-        module.for_each_function(|name, id, has_body| {
-            let interned = zyntax_typed_ast::InternedString::new_global(name);
-            index.functions.insert(interned, id);
-            if has_body {
-                index.bodies.insert(interned);
-            }
-            if crate::const_boxes::is_init_function(name) {
-                index.inits.push(id);
-            }
-        });
-        for g in module.stripped().globals.values() {
-            index.globals.insert(g.name, g.id);
-        }
-        index
-    }
-
-    /// Several modules' indexes as one; a later module's name wins.
-    pub fn merged<'a>(indexes: impl IntoIterator<Item = &'a LinkIndex>) -> Self {
-        let mut all = Self::default();
-        for index in indexes {
-            all.functions
-                .extend(index.functions.iter().map(|(k, v)| (*k, *v)));
-            all.bodies.extend(index.bodies.iter().copied());
-            all.globals
-                .extend(index.globals.iter().map(|(k, v)| (*k, *v)));
-            all.inits.extend(index.inits.iter().copied());
-        }
-        all
-    }
+/// A module's functions and globals by name. Of several sharing a name,
+/// the last in the module's order is the one a name finds.
+#[derive(Default)]
+struct Names {
+    /// The function a name finds, and whether any of that name has a body.
+    functions: std::collections::HashMap<String, (HirId, bool)>,
+    globals: std::collections::HashMap<String, HirId>,
+    /// The boxed-constant initializers among the functions.
+    box_inits: Vec<HirId>,
 }
 
 impl std::fmt::Debug for LazyModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LazyModule")
             .field("image_len", &self.bytes.len())
-            .field("functions", &self.directory.len())
+            .field("functions", &self.image.functions.rows)
+            .field("globals", &self.image.globals.rows)
             .field("in_memory", &self.in_memory)
             .field("base", &self.base)
             .finish()
@@ -199,43 +136,154 @@ impl std::fmt::Debug for LazyModule {
 }
 
 /// Where something sits among the bytes after a [`SplitPayload`].
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
 struct Extent {
     at: u32,
     len: u32,
 }
 
+/// Rows of little-endian words among the bytes after a [`SplitPayload`].
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
+struct Table {
+    at: u32,
+    rows: u32,
+}
+
 /// One function of a [`Format::Split`] image.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-struct FnEntry {
-    id: crate::hir::HirId,
+#[derive(Clone, Copy)]
+struct FunctionRow {
+    id: u32,
     /// The function's name, UTF-8.
     name: Extent,
     /// The function without blocks, values or locals; an external
     /// function whole.
     shell: Extent,
-    /// The whole function; absent for an external one.
-    body: Option<Extent>,
-    /// Functions this body names directly. Kept in the directory so a
-    /// linker can follow reachability without decoding the body.
-    callees: Vec<crate::hir::HirId>,
+    /// The whole function; empty for an external one.
+    body: Extent,
+    /// The ids of the functions the body names directly, so a linker can
+    /// follow reachability without decoding the body.
+    callees: Table,
     /// The body's instruction count, so a reader can judge the body by
     /// its size without decoding it; 0 for an external function.
     insts: u32,
 }
 
+impl FunctionRow {
+    const WORDS: usize = 10;
+
+    fn to_words(self) -> [u32; Self::WORDS] {
+        [
+            self.id,
+            self.name.at,
+            self.name.len,
+            self.shell.at,
+            self.shell.len,
+            self.body.at,
+            self.body.len,
+            self.callees.at,
+            self.callees.rows,
+            self.insts,
+        ]
+    }
+
+    fn from_words(w: [u32; Self::WORDS]) -> Self {
+        let extent = |at, len| Extent { at, len };
+        Self {
+            id: w[0],
+            name: extent(w[1], w[2]),
+            shell: extent(w[3], w[4]),
+            body: extent(w[5], w[6]),
+            callees: Table {
+                at: w[7],
+                rows: w[8],
+            },
+            insts: w[9],
+        }
+    }
+}
+
+/// One global of a [`Format::Split`] image.
+#[derive(Clone, Copy)]
+struct GlobalRow {
+    id: u32,
+    /// The global's name, UTF-8.
+    name: Extent,
+    encoding: Extent,
+    /// [`GlobalRow::PRIVATE_LITERAL`] or zero.
+    flags: u32,
+}
+
+impl GlobalRow {
+    const WORDS: usize = 6;
+    /// The global is a constant string private to the module.
+    const PRIVATE_LITERAL: u32 = 1;
+
+    fn to_words(self) -> [u32; Self::WORDS] {
+        [
+            self.id,
+            self.name.at,
+            self.name.len,
+            self.encoding.at,
+            self.encoding.len,
+            self.flags,
+        ]
+    }
+
+    fn from_words(w: [u32; Self::WORDS]) -> Self {
+        let extent = |at, len| Extent { at, len };
+        Self {
+            id: w[0],
+            name: extent(w[1], w[2]),
+            encoding: extent(w[3], w[4]),
+            flags: w[5],
+        }
+    }
+}
+
+fn is_private_literal(global: &HirGlobal) -> bool {
+    global.linkage == crate::hir::Linkage::Private
+        && global.is_const
+        && matches!(global.initializer, Some(crate::hir::HirConstant::String(_)))
+}
+
 /// The wire shape of [`Format::Split`]: this, then `blob_len` bytes
-/// that its extents address.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// that its extents and tables address.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 struct SplitPayload {
-    /// The module with no functions.
-    stripped: Extent,
-    directory: Vec<FnEntry>,
-    by_id: Vec<u32>,
-    by_name: Vec<u32>,
+    /// The module with no functions or globals.
+    outline: Extent,
+    /// [`FunctionRow`]s in the module's order.
+    functions: Table,
+    /// Function row numbers ordered by id.
+    by_id: Table,
+    /// Function row numbers ordered by name, ties in module order.
+    by_name: Table,
+    /// [`GlobalRow`]s in the module's order.
+    globals: Table,
+    /// Global row numbers ordered by id.
+    globals_by_id: Table,
+    /// Global row numbers ordered by name, ties in module order.
+    globals_by_name: Table,
+    /// The boxed-constant initializers among the functions.
+    box_inits: Vec<HirId>,
     blob_len: u32,
     /// The largest id anywhere in the module, before relocation.
     max_id: u32,
+}
+
+/// The first of `0..len` for which `before` is false; `before` holds for
+/// a prefix of them.
+fn partition_rows(len: usize, before: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, len);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if before(mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 impl LazyModule {
@@ -244,16 +292,14 @@ impl LazyModule {
         Self {
             bytes: Cow::Borrowed(&[]),
             blob_at: 0,
-            stripped_at: Extent { at: 0, len: 0 },
-            directory: Vec::new(),
-            by_id: Vec::new(),
-            by_name: Vec::new(),
+            image: SplitPayload::default(),
             shells: Box::new([]),
-            stripped: OnceLock::new(),
+            globals: Box::new([]),
+            outline: OnceLock::new(),
             whole: OnceLock::from(module),
+            names: OnceLock::new(),
             in_memory: true,
             base: 0,
-            index: std::sync::OnceLock::new(),
             portable: OnceLock::new(),
         }
     }
@@ -274,14 +320,6 @@ impl LazyModule {
         self.portable.get().map_or(&[], Vec::as_slice)
     }
 
-    /// The module's functions and globals by name, made once.
-    pub fn link_index(&self) -> std::sync::Arc<LinkIndex> {
-        std::sync::Arc::clone(
-            self.index
-                .get_or_init(|| std::sync::Arc::new(LinkIndex::of(self))),
-        )
-    }
-
     fn blob(&self, extent: Extent) -> Option<&[u8]> {
         let at = self.blob_at.checked_add(extent.at as usize)?;
         self.bytes.get(at..at.checked_add(extent.len as usize)?)
@@ -289,66 +327,276 @@ impl LazyModule {
 
     fn decode<T: serde::de::DeserializeOwned>(&self, extent: Extent) -> Option<T> {
         let bytes = self.blob(extent)?;
-        crate::hir::HirId::relocated_by(self.base, || postcard::from_bytes(bytes).ok())
+        HirId::relocated_by(self.base, || postcard::from_bytes(bytes).ok())
     }
 
-    /// The directory position of function `id`.
-    fn position(&self, id: crate::hir::HirId) -> Option<usize> {
-        let at = self
-            .by_id
-            .binary_search_by_key(&id.as_u32(), |&i| {
-                self.directory
-                    .get(i as usize)
-                    .map_or(u32::MAX, |e| e.id.as_u32())
-            })
-            .ok()?;
-        Some(self.by_id[at] as usize)
+    /// Row `row` of a table of `N`-word rows.
+    fn words<const N: usize>(&self, table: Table, row: usize) -> Option<[u32; N]> {
+        if row >= table.rows as usize {
+            return None;
+        }
+        let at = self.blob_at + table.at as usize + row * N * 4;
+        let bytes = self.bytes.get(at..at + N * 4)?;
+        Some(std::array::from_fn(|i| {
+            let mut word = [0; 4];
+            word.copy_from_slice(&bytes[i * 4..i * 4 + 4]);
+            u32::from_le_bytes(word)
+        }))
     }
 
-    fn name_at(&self, i: usize) -> &[u8] {
-        self.directory
-            .get(i)
-            .and_then(|e| self.blob(e.name))
+    /// The row number at position `at` of an ordering.
+    fn ordered(&self, order: Table, at: usize) -> Option<usize> {
+        self.words::<1>(order, at).map(|[row]| row as usize)
+    }
+
+    fn function_row(&self, row: usize) -> Option<FunctionRow> {
+        self.words(self.image.functions, row)
+            .map(FunctionRow::from_words)
+    }
+
+    fn global_row(&self, row: usize) -> Option<GlobalRow> {
+        self.words(self.image.globals, row)
+            .map(GlobalRow::from_words)
+    }
+
+    /// An id as the image holds it, shifted as a decoded one is.
+    fn relocated(&self, raw: u32) -> HirId {
+        HirId::shifted(raw, self.base)
+    }
+
+    /// The row of `order`, row numbers sorted by id, whose id is `id`.
+    fn row_of_id(
+        &self,
+        order: Table,
+        id: HirId,
+        id_of: impl Fn(usize) -> Option<u32>,
+    ) -> Option<usize> {
+        let raw = id.as_u32().checked_sub(self.base)?;
+        let id_at = |at| self.ordered(order, at).and_then(&id_of);
+        let at = partition_rows(order.rows as usize, |at| {
+            id_at(at).is_some_and(|other| other < raw)
+        });
+        (id_at(at) == Some(raw)).then(|| self.ordered(order, at))?
+    }
+
+    /// The positions in `order`, row numbers sorted by name, of the rows
+    /// named `name`.
+    fn rows_named<'a>(
+        &'a self,
+        order: Table,
+        name: &str,
+        name_of: impl Fn(usize) -> &'a [u8],
+    ) -> std::ops::Range<usize> {
+        let name = name.as_bytes();
+        let name_at = |at| self.ordered(order, at).map_or(&[][..], &name_of);
+        let rows = order.rows as usize;
+        partition_rows(rows, |at| name_at(at) < name)..partition_rows(rows, |at| {
+            name_at(at) <= name
+        })
+    }
+
+    /// The row of function `id`.
+    fn position(&self, id: HirId) -> Option<usize> {
+        self.row_of_id(self.image.by_id, id, |row| {
+            self.function_row(row).map(|r| r.id)
+        })
+    }
+
+    /// The row of global `id`.
+    fn global_position(&self, id: HirId) -> Option<usize> {
+        self.row_of_id(self.image.globals_by_id, id, |row| {
+            self.global_row(row).map(|r| r.id)
+        })
+    }
+
+    fn function_name(&self, row: usize) -> &[u8] {
+        self.function_row(row)
+            .and_then(|r| self.blob(r.name))
             .unwrap_or_default()
     }
 
-    fn shell_at(&self, i: usize) -> Option<&HirFunction> {
-        self.shells[i]
-            .get_or_init(|| self.decode(self.directory[i].shell))
+    fn global_name(&self, row: usize) -> &[u8] {
+        self.global_row(row)
+            .and_then(|r| self.blob(r.name))
+            .unwrap_or_default()
+    }
+
+    fn functions_named(&self, name: &str) -> std::ops::Range<usize> {
+        self.rows_named(self.image.by_name, name, |row| self.function_name(row))
+    }
+
+    fn names(&self) -> &Names {
+        self.names.get_or_init(|| {
+            let mut names = Names::default();
+            let module = self.shell();
+            for f in module.functions.values() {
+                let name = f.name.resolve_global().unwrap_or_default();
+                if crate::const_boxes::is_init_function(&name) {
+                    names.box_inits.push(f.id);
+                }
+                let entry = names.functions.entry(name).or_insert((f.id, false));
+                entry.0 = f.id;
+                entry.1 |= !f.is_external;
+            }
+            for g in module.globals.values() {
+                let name = g.name.resolve_global().unwrap_or_default();
+                names.globals.insert(name, g.id);
+            }
+            names
+        })
+    }
+
+    /// The id of the function named `name`; the last in the module's
+    /// order when several share it. Decodes nothing.
+    pub fn function_id(&self, name: &str) -> Option<HirId> {
+        if self.in_memory {
+            return self.names().functions.get(name).map(|(id, _)| *id);
+        }
+        let named = self.functions_named(name);
+        if named.is_empty() {
+            return None;
+        }
+        let row = self.ordered(self.image.by_name, named.end - 1)?;
+        Some(self.relocated(self.function_row(row)?.id))
+    }
+
+    /// Whether a function named `name` has a body here.
+    pub fn has_body_named(&self, name: &str) -> bool {
+        if self.in_memory {
+            return self.names().functions.get(name).is_some_and(|f| f.1);
+        }
+        self.functions_named(name).any(|at| {
+            self.ordered(self.image.by_name, at)
+                .and_then(|row| self.function_row(row))
+                .is_some_and(|row| row.body.len != 0)
+        })
+    }
+
+    /// The id of the global named `name`; the last in the module's order
+    /// when several share it. Decodes nothing.
+    pub fn global_id(&self, name: &str) -> Option<HirId> {
+        if self.in_memory {
+            return self.names().globals.get(name).copied();
+        }
+        let order = self.image.globals_by_name;
+        let named = self.rows_named(order, name, |row| self.global_name(row));
+        if named.is_empty() {
+            return None;
+        }
+        let row = self.ordered(order, named.end - 1)?;
+        Some(self.relocated(self.global_row(row)?.id))
+    }
+
+    fn global_at(&self, row: usize) -> Option<&HirGlobal> {
+        self.globals
+            .get(row)?
+            .get_or_init(|| self.decode(self.global_row(row)?.encoding).map(Box::new))
             .as_deref()
     }
 
-    fn function_at(&self, i: usize) -> Option<HirFunction> {
-        #[cfg(feature = "allocation-audit")]
-        let _allocations =
-            crate::allocation_audit::Scope::enter(crate::allocation_audit::Phase::Decode);
-        match self.directory[i].body {
-            Some(body) => self.decode(body),
-            None => self.shell_at(i).cloned(),
+    /// The global `id`, decoded when first asked for.
+    pub fn global(&self, id: HirId) -> Option<&HirGlobal> {
+        if self.in_memory {
+            return self.shell().globals.get(&id);
+        }
+        self.global_at(self.global_position(id)?)
+    }
+
+    /// Every global, in the module's order, each decoded.
+    pub fn globals(&self) -> Box<dyn Iterator<Item = (HirId, &HirGlobal)> + '_> {
+        if self.in_memory {
+            return Box::new(self.shell().globals.iter().map(|(id, g)| (*id, g)));
+        }
+        Box::new(
+            (0..self.globals.len()).filter_map(move |row| self.global_at(row).map(|g| (g.id, g))),
+        )
+    }
+
+    /// Call `each` with every global's id, in the module's order, and
+    /// whether it is a constant string private to the module. Decodes no
+    /// global of a module that was read.
+    pub fn for_each_global(&self, mut each: impl FnMut(HirId, bool)) {
+        if self.in_memory {
+            for (id, global) in &self.shell().globals {
+                each(*id, is_private_literal(global));
+            }
+            return;
+        }
+        for row in 0..self.globals.len() {
+            if let Some(row) = self.global_row(row) {
+                let literal = row.flags & GlobalRow::PRIVATE_LITERAL != 0;
+                each(self.relocated(row.id), literal);
+            }
         }
     }
 
-    /// The module without its functions: globals, types, effects.
-    /// A module built in memory answers with itself.
-    pub fn stripped(&self) -> &HirModule {
+    /// How many globals the module holds.
+    pub fn global_count(&self) -> usize {
+        if self.in_memory {
+            return self.shell().globals.len();
+        }
+        self.globals.len()
+    }
+
+    /// The functions entered from outside any body: the module's
+    /// initializers, then the boxed-constant initializers, which a linker
+    /// adopts with the first function a program reaches since their boxes
+    /// are what the bodies load.
+    pub fn host_entered(&self) -> impl Iterator<Item = HirId> + '_ {
+        let box_inits = if self.in_memory {
+            &self.names().box_inits
+        } else {
+            &self.image.box_inits
+        };
+        self.outline().initializers.iter().chain(box_inits).copied()
+    }
+
+    fn shell_at(&self, row: usize) -> Option<&HirFunction> {
+        self.shells
+            .get(row)?
+            .get_or_init(|| self.decode(self.function_row(row)?.shell).map(Box::new))
+            .as_deref()
+    }
+
+    fn function_at(&self, row: usize) -> Option<HirFunction> {
+        #[cfg(feature = "allocation-audit")]
+        let _allocations =
+            crate::allocation_audit::Scope::enter(crate::allocation_audit::Phase::Decode);
+        let body = self.function_row(row)?.body;
+        if body.len != 0 {
+            self.decode(body)
+        } else {
+            self.shell_at(row).cloned()
+        }
+    }
+
+    /// The module's parts other than its functions and globals: types,
+    /// effects, initializers and the rest. A module built in memory
+    /// answers with itself, so its functions and globals are read through
+    /// the other methods.
+    pub fn outline(&self) -> &HirModule {
         if let Some(whole) = self.in_memory.then(|| self.whole.get()).flatten() {
             return whole;
         }
-        self.stripped.get_or_init(|| {
-            self.decode(self.stripped_at)
+        self.outline.get_or_init(|| {
+            self.decode(self.image.outline)
                 .expect("a split module image decodes: its checksum or its build vouched for it")
         })
     }
 
     /// The module with a shell for each function: globals, types,
     /// externs, and for each function with a body its id, name,
-    /// signature and attributes and no blocks. Decodes every shell;
-    /// [`Self::signature`] and [`Self::by_name`] decode one.
+    /// signature and attributes and no blocks. Decodes every global and
+    /// shell; [`Self::global`], [`Self::signature`] and [`Self::by_name`]
+    /// decode one.
     pub fn shell(&self) -> &HirModule {
         self.whole.get_or_init(|| {
-            let mut module = self.stripped().clone();
-            for i in 0..self.directory.len() {
-                let shell = self.shell_at(i).expect(
+            let mut module = self.outline().clone();
+            for (id, global) in self.globals() {
+                module.globals.insert(id, global.clone());
+            }
+            for row in 0..self.shells.len() {
+                let shell = self.shell_at(row).expect(
                     "a split module image decodes: its checksum or its build vouched for it",
                 );
                 module.functions.insert(shell.id, shell.clone());
@@ -360,7 +608,7 @@ impl LazyModule {
     /// Call `each` with every function's name and id, in the module's
     /// order, and whether the function has a body here. Decodes no
     /// function of a module that was read.
-    pub fn for_each_function(&self, mut each: impl FnMut(&str, crate::hir::HirId, bool)) {
+    pub fn for_each_function(&self, mut each: impl FnMut(&str, HirId, bool)) {
         if self.in_memory {
             for function in self.shell().functions.values() {
                 let name = function.name.resolve_global().unwrap_or_default();
@@ -368,9 +616,11 @@ impl LazyModule {
             }
             return;
         }
-        for (i, entry) in self.directory.iter().enumerate() {
-            let name = std::str::from_utf8(self.name_at(i)).unwrap_or_default();
-            each(name, entry.id, entry.body.is_some());
+        for row in 0..self.shells.len() {
+            if let Some(function) = self.function_row(row) {
+                let name = std::str::from_utf8(self.function_name(row)).unwrap_or_default();
+                each(name, self.relocated(function.id), function.body.len != 0);
+            }
         }
     }
 
@@ -379,11 +629,11 @@ impl LazyModule {
         if self.in_memory {
             return self.shell().functions.len();
         }
-        self.directory.len()
+        self.shells.len()
     }
 
     /// Whether `id` names a function of this module.
-    pub fn has_function(&self, id: crate::hir::HirId) -> bool {
+    pub fn has_function(&self, id: HirId) -> bool {
         if self.in_memory {
             return self.shell().functions.contains_key(&id);
         }
@@ -392,7 +642,7 @@ impl LazyModule {
 
     /// Function `id` without its body: signature and attributes. For a
     /// module built in memory, the function itself.
-    pub fn signature(&self, id: crate::hir::HirId) -> Option<&HirFunction> {
+    pub fn signature(&self, id: HirId) -> Option<&HirFunction> {
         if self.in_memory {
             return self.shell().functions.get(&id);
         }
@@ -409,17 +659,15 @@ impl LazyModule {
                 .values()
                 .find(|f| f.name.resolve_global().as_deref() == Some(name));
         }
-        let first = self
-            .by_name
-            .partition_point(|&i| self.name_at(i as usize) < name.as_bytes());
-        let &i = self.by_name.get(first)?;
-        (self.name_at(i as usize) == name.as_bytes())
-            .then(|| self.shell_at(i as usize))
-            .flatten()
+        let named = self.functions_named(name);
+        if named.is_empty() {
+            return None;
+        }
+        self.shell_at(self.ordered(self.image.by_name, named.start)?)
     }
 
     /// The function `id`, its body decoded.
-    pub fn function(&self, id: crate::hir::HirId) -> Option<HirFunction> {
+    pub fn function(&self, id: HirId) -> Option<HirFunction> {
         if self.in_memory {
             return self.shell().functions.get(&id).cloned();
         }
@@ -428,11 +676,7 @@ impl LazyModule {
 
     /// Read a body in place when it is already in memory, or decode it
     /// for the duration of `read` when it came from a split image.
-    pub fn with_function<R>(
-        &self,
-        id: crate::hir::HirId,
-        read: impl FnOnce(&HirFunction) -> R,
-    ) -> Option<R> {
+    pub fn with_function<R>(&self, id: HirId, read: impl FnOnce(&HirFunction) -> R) -> Option<R> {
         if self.in_memory {
             return self.shell().functions.get(&id).map(read);
         }
@@ -441,24 +685,30 @@ impl LazyModule {
 
     /// Functions `id` names directly, without decoding its body when
     /// this module came from a split image.
-    pub fn direct_callees(&self, id: crate::hir::HirId) -> Option<Vec<crate::hir::HirId>> {
+    pub fn direct_callees(&self, id: HirId) -> Option<Vec<HirId>> {
         if self.in_memory {
             return self.shell().functions.get(&id).map(function_callees);
         }
-        Some(self.directory.get(self.position(id)?)?.callees.clone())
+        let callees = self.function_row(self.position(id)?)?.callees;
+        Some(
+            (0..callees.rows as usize)
+                .filter_map(|at| self.words::<1>(callees, at))
+                .map(|[raw]| self.relocated(raw))
+                .collect(),
+        )
     }
 
     /// How many instructions `id`'s body holds, without decoding it when
     /// this module came from a split image; 0 for an external function.
-    pub fn body_insts(&self, id: crate::hir::HirId) -> Option<usize> {
+    pub fn body_insts(&self, id: HirId) -> Option<usize> {
         if self.in_memory {
             return self.shell().functions.get(&id).map(function_insts);
         }
-        Some(self.directory.get(self.position(id)?)?.insts as usize)
+        Some(self.function_row(self.position(id)?)?.insts as usize)
     }
 
     /// Every function, decoded, in the module's order.
-    pub fn functions(&self) -> Box<dyn Iterator<Item = (crate::hir::HirId, HirFunction)> + '_> {
+    pub fn functions(&self) -> Box<dyn Iterator<Item = (HirId, HirFunction)> + '_> {
         if self.in_memory {
             return Box::new(
                 self.shell()
@@ -468,8 +718,7 @@ impl LazyModule {
             );
         }
         Box::new(
-            (0..self.directory.len())
-                .filter_map(move |i| self.function_at(i).map(|f| (self.directory[i].id, f))),
+            (0..self.shells.len()).filter_map(move |row| self.function_at(row).map(|f| (f.id, f))),
         )
     }
 
@@ -481,10 +730,13 @@ impl LazyModule {
                 .take()
                 .expect("a module built in memory is whole from the start");
         }
-        let mut module = self.stripped().clone();
-        for i in 0..self.directory.len() {
-            if let Some(function) = self.function_at(i) {
-                module.functions.insert(self.directory[i].id, function);
+        let mut module = self.outline().clone();
+        for (id, global) in self.globals() {
+            module.globals.insert(id, global.clone());
+        }
+        for row in 0..self.shells.len() {
+            if let Some(function) = self.function_at(row) {
+                module.functions.insert(function.id, function);
             }
         }
         module
@@ -496,7 +748,7 @@ fn function_insts(function: &HirFunction) -> usize {
     function.blocks.values().map(|b| b.instructions.len()).sum()
 }
 
-fn function_callees(function: &HirFunction) -> Vec<crate::hir::HirId> {
+fn function_callees(function: &HirFunction) -> Vec<HirId> {
     use crate::hir::{HirCallable, HirInstruction, HirTerminator};
 
     let mut callees = Vec::new();
@@ -524,24 +776,56 @@ fn function_callees(function: &HirFunction) -> Vec<crate::hir::HirId> {
     callees
 }
 
+/// The bytes a [`SplitPayload`] addresses, as they are written.
+#[derive(Default)]
+struct Blob(Vec<u8>);
+
+impl Blob {
+    fn offset(&self) -> Result<u32> {
+        u32::try_from(self.0.len()).map_err(|e| BytecodeError::SerializationError(e.to_string()))
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<Extent> {
+        let at = self.offset()?;
+        self.0.extend_from_slice(bytes);
+        self.offset()?;
+        Ok(Extent {
+            at,
+            len: bytes.len() as u32,
+        })
+    }
+
+    fn table<const N: usize>(&mut self, rows: impl IntoIterator<Item = [u32; N]>) -> Result<Table> {
+        let at = self.offset()?;
+        let mut count = 0;
+        for row in rows {
+            for word in row {
+                self.0.extend_from_slice(&word.to_le_bytes());
+            }
+            count += 1;
+        }
+        self.offset()?;
+        Ok(Table { at, rows: count })
+    }
+
+    /// The row numbers `0..keys.len()` ordered by their keys, ties as
+    /// they were.
+    fn order<K: Ord>(&mut self, keys: &[K]) -> Result<Table> {
+        let mut rows: Vec<u32> = (0..keys.len() as u32).collect();
+        rows.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+        self.table(rows.into_iter().map(|row| [row]))
+    }
+}
+
 /// Serialize a module as [`Format::Split`].
 pub fn serialize_module_split(module: &HirModule) -> Result<Vec<u8>> {
-    let mut blob: Vec<u8> = Vec::new();
-    let mut put = |bytes: &[u8]| -> Result<Extent> {
-        let extent = Extent {
-            at: u32::try_from(blob.len())
-                .map_err(|e| BytecodeError::SerializationError(e.to_string()))?,
-            len: u32::try_from(bytes.len())
-                .map_err(|e| BytecodeError::SerializationError(e.to_string()))?,
-        };
-        blob.extend_from_slice(bytes);
-        Ok(extent)
-    };
+    let mut blob = Blob::default();
+    let mut outline = module.without_functions();
+    outline.globals = Default::default();
+    let outline = blob.put(&to_postcard(&outline)?)?;
 
-    let stripped = put(&to_postcard(&module.without_functions())?)?;
-
-    // Names, then shells, then bodies: a reader that indexes the names
-    // or reads signatures touches only the front of the image.
+    // Names, then shells, then bodies: a reader that looks names up or
+    // reads signatures touches only the front of the image.
     let names: Vec<String> = module
         .functions
         .values()
@@ -549,51 +833,102 @@ pub fn serialize_module_split(module: &HirModule) -> Result<Vec<u8>> {
         .collect();
     let mut name_extents = Vec::with_capacity(names.len());
     for name in &names {
-        name_extents.push(put(name.as_bytes())?);
+        name_extents.push(blob.put(name.as_bytes())?);
+    }
+    let global_names: Vec<String> = module
+        .globals
+        .values()
+        .map(|g| g.name.resolve_global().unwrap_or_default())
+        .collect();
+    let mut global_name_extents = Vec::with_capacity(global_names.len());
+    for name in &global_names {
+        global_name_extents.push(blob.put(name.as_bytes())?);
     }
     let mut shells = Vec::with_capacity(names.len());
     for function in module.functions.values() {
         shells.push(if function.is_external {
-            put(&to_postcard(function)?)?
+            blob.put(&to_postcard(function)?)?
         } else {
             let mut shell = function.shell();
             shell.attributes.shell_refs = crate::hir::ShellRefs::of(function);
-            put(&to_postcard(&shell)?)?
+            blob.put(&to_postcard(&shell)?)?
         });
     }
-    let mut directory = Vec::with_capacity(names.len());
-    for (((id, function), name), shell) in module.functions.iter().zip(name_extents).zip(shells) {
-        let body = if function.is_external {
-            None
+    let mut global_rows = Vec::with_capacity(global_names.len());
+    for ((id, global), name) in module.globals.iter().zip(global_name_extents) {
+        global_rows.push(GlobalRow {
+            id: id.as_u32(),
+            name,
+            encoding: blob.put(&to_postcard(global)?)?,
+            flags: if is_private_literal(global) {
+                GlobalRow::PRIVATE_LITERAL
+            } else {
+                0
+            },
+        });
+    }
+    let mut bodies = Vec::with_capacity(names.len());
+    for function in module.functions.values() {
+        bodies.push(if function.is_external {
+            Extent::default()
         } else {
-            Some(put(&to_postcard(function)?)?)
-        };
-        directory.push(FnEntry {
-            id: *id,
+            blob.put(&to_postcard(function)?)?
+        });
+    }
+    // The tables follow the encodings, together, so that a reader walking
+    // them touches few pages.
+    let mut rows = Vec::with_capacity(names.len());
+    for (((id, function), name), (shell, body)) in module
+        .functions
+        .iter()
+        .zip(name_extents)
+        .zip(shells.into_iter().zip(bodies))
+    {
+        let callees = blob.table(
+            function_callees(function)
+                .into_iter()
+                .map(|callee| [callee.as_u32()]),
+        )?;
+        rows.push(FunctionRow {
+            id: id.as_u32(),
             name,
             shell,
             body,
-            callees: function_callees(function),
+            callees,
             insts: function_insts(function) as u32,
         });
     }
-    let positions = 0..directory.len() as u32;
-    let mut by_id: Vec<u32> = positions.clone().collect();
-    by_id.sort_by_key(|&i| directory[i as usize].id.as_u32());
-    let mut by_name: Vec<u32> = positions.collect();
-    by_name.sort_by(|&a, &b| names[a as usize].cmp(&names[b as usize]));
+
+    let ids: Vec<u32> = rows.iter().map(|row| row.id).collect();
+    let global_ids: Vec<u32> = global_rows.iter().map(|row| row.id).collect();
+    let box_inits = module
+        .functions
+        .iter()
+        .zip(&names)
+        .filter(|(_, name)| crate::const_boxes::is_init_function(name))
+        .map(|((id, _), _)| *id)
+        .collect();
+    let functions = blob.table(rows.into_iter().map(FunctionRow::to_words))?;
+    let by_id = blob.order(&ids)?;
+    let by_name = blob.order(&names)?;
+    let globals = blob.table(global_rows.into_iter().map(GlobalRow::to_words))?;
+    let globals_by_id = blob.order(&global_ids)?;
+    let globals_by_name = blob.order(&global_names)?;
 
     let payload = SplitPayload {
-        stripped,
-        directory,
+        outline,
+        functions,
         by_id,
         by_name,
-        blob_len: u32::try_from(blob.len())
-            .map_err(|e| BytecodeError::SerializationError(e.to_string()))?,
+        globals,
+        globals_by_id,
+        globals_by_name,
+        box_inits,
+        blob_len: blob.offset()?,
         max_id: max_hir_id(module),
     };
     let mut bytes = to_postcard(&payload)?;
-    bytes.extend_from_slice(&blob);
+    bytes.extend_from_slice(&blob.0);
     Ok(with_header(module, Format::Split, bytes))
 }
 
@@ -634,34 +969,40 @@ fn lazy_module(bytes: Cow<'static, [u8]>, checked: bool, relocate: bool) -> Resu
     if Format::from_u8(header.format)? != Format::Split {
         return deserialize_module(&bytes).map(LazyModule::eager);
     }
-    let base = if relocate {
-        crate::hir::HirId::next_unminted()
-    } else {
-        0
-    };
-    let (split, blob): (SplitPayload, &[u8]) = crate::hir::HirId::relocated_by(base, || {
+    let base = if relocate { HirId::next_unminted() } else { 0 };
+    let (image, blob): (SplitPayload, &[u8]) = HirId::relocated_by(base, || {
         postcard::take_from_bytes(payload)
             .map_err(|e| BytecodeError::DeserializationError(e.to_string()))
     })?;
-    let n = split.directory.len();
-    if blob.len() != split.blob_len as usize || split.by_id.len() != n || split.by_name.len() != n {
+    let fits = |table: Table, words: usize| {
+        u64::from(table.at) + u64::from(table.rows) * words as u64 * 4 <= blob.len() as u64
+    };
+    let ordering = |order: Table, of: Table| order.rows == of.rows && fits(order, 1);
+    let functions = image.functions;
+    let globals = image.globals;
+    if blob.len() != image.blob_len as usize
+        || !fits(functions, FunctionRow::WORDS)
+        || !ordering(image.by_id, functions)
+        || !ordering(image.by_name, functions)
+        || !fits(globals, GlobalRow::WORDS)
+        || !ordering(image.globals_by_id, globals)
+        || !ordering(image.globals_by_name, globals)
+    {
         return Err(BytecodeError::InvalidFormat);
     }
     let blob_at = bytes.len() - blob.len();
-    crate::hir::HirId::ensure_counter_above(base.saturating_add(split.max_id));
+    HirId::ensure_counter_above(base.saturating_add(image.max_id));
     Ok(LazyModule {
         bytes,
         blob_at,
-        stripped_at: split.stripped,
-        shells: (0..n).map(|_| OnceLock::new()).collect(),
-        directory: split.directory,
-        by_id: split.by_id,
-        by_name: split.by_name,
-        stripped: OnceLock::new(),
+        shells: (0..functions.rows).map(|_| OnceLock::new()).collect(),
+        globals: (0..globals.rows).map(|_| OnceLock::new()).collect(),
+        image,
+        outline: OnceLock::new(),
         whole: OnceLock::new(),
+        names: OnceLock::new(),
         in_memory: false,
         base,
-        index: std::sync::OnceLock::new(),
         portable: OnceLock::new(),
     })
 }
@@ -698,7 +1039,7 @@ impl BytecodeHeader {
     // Moves with any change to a payload's layout, so a payload in an
     // older layout is refused with VersionMismatch and a cache loader
     // recompiles rather than misreading it.
-    const CURRENT_MAJOR: u16 = 12;
+    const CURRENT_MAJOR: u16 = 13;
     const CURRENT_MINOR: u16 = 0;
 
     /// Create a new header for the given module and format
@@ -1338,6 +1679,82 @@ mod tests {
         assert_eq!(whole.functions.len(), 3);
         let names: Vec<String> = whole.functions.values().map(name_of).collect();
         assert_eq!(names, ["zeta", "alpha", "puts"]);
+    }
+
+    #[test]
+    fn a_split_module_finds_ids_by_name_without_decoding() {
+        let mut module = split_test_module();
+        let mut arena = zyntax_typed_ast::AstArena::new();
+        // Two of each name: a name finds the last in module order.
+        let mut globals = Vec::new();
+        for (name, linkage) in [
+            ("state", Linkage::External),
+            ("literal", Linkage::Private),
+            ("state", Linkage::External),
+        ] {
+            let id = HirId::new();
+            module.globals.insert(
+                id,
+                HirGlobal {
+                    id,
+                    name: arena.intern_string(name),
+                    ty: HirType::I64,
+                    initializer: (linkage == Linkage::Private)
+                        .then(|| HirConstant::String(arena.intern_string("text"))),
+                    is_const: linkage == Linkage::Private,
+                    is_thread_local: false,
+                    linkage,
+                    visibility: Visibility::Default,
+                    error_flag: false,
+                },
+            );
+            globals.push(id);
+        }
+        let mut second = HirFunction::new(arena.intern_string("puts"), empty_signature());
+        second.blocks.clear();
+        second.is_external = true;
+        let second_id = second.id;
+        module.functions.insert(second.id, second);
+        let init = HirFunction::new(
+            arena.intern_string(&format!("{}$lib", crate::const_boxes::INIT_FUNCTION)),
+            empty_signature(),
+        );
+        let init_id = init.id;
+        module.functions.insert(init.id, init);
+        module.initializers.push(init_id);
+
+        let eager = LazyModule::eager(module.clone());
+        let bytes = serialize_module(&module, Format::Split).unwrap();
+        let lazy = deserialize_module_lazy(bytes).unwrap();
+        // The ids of a read image are the written ones shifted by its base.
+        for (source, base) in [(&eager, 0), (&lazy, lazy.id_base())] {
+            let at = |id: HirId| HirId::from_raw(id.as_u32() + base);
+            assert_eq!(source.function_id("puts"), Some(at(second_id)));
+            assert_eq!(source.function_id("beta"), None);
+            assert!(source.has_body_named("alpha") && !source.has_body_named("puts"));
+            assert_eq!(source.global_id("state"), Some(at(globals[2])));
+            assert_eq!(source.global_id("sta"), None);
+            let mut seen = Vec::new();
+            source.for_each_global(|id, literal| seen.push((id, literal)));
+            assert_eq!(
+                seen,
+                vec![
+                    (at(globals[0]), false),
+                    (at(globals[1]), true),
+                    (at(globals[2]), false)
+                ]
+            );
+            assert_eq!(source.global_count(), 3);
+            for &id in &globals {
+                assert_eq!(source.global(at(id)).map(|g| g.id), Some(at(id)));
+                assert!(source.signature(at(id)).is_none());
+            }
+            assert!(source.global(at(second_id)).is_none());
+            assert_eq!(source.globals().count(), 3);
+            assert!(source.host_entered().any(|id| id == at(init_id)));
+        }
+        assert!(lazy.outline().globals.is_empty() && lazy.outline().functions.is_empty());
+        assert_eq!(lazy.into_module().globals.len(), 3);
     }
 
     #[test]

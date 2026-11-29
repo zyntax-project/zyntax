@@ -1,8 +1,8 @@
 # Zyntax Bytecode Format Specification
 
-**Version**: 12.0
+**Version**: 13.0
 **Status**: Stable
-**Last Updated**: 2026-11-06
+**Last Updated**: 2026-11-29
 
 ---
 
@@ -27,7 +27,7 @@ on values.
 | CLI loader | `crates/zyntax_cli/src/formats/hir_bytecode.rs` |
 
 The payload layout is defined by the codec applied to the declarations in
-those files. Section 5 transcribes them for format 12.0; where the two
+those files. Section 5 transcribes them for format 13.0; where the two
 disagree, the source is authoritative.
 
 ### Where the format is used
@@ -60,7 +60,7 @@ All multi-byte fields are little-endian.
 | Offset | Size | Field | Written as | Checked on read |
 |--------|------|-------|------------|-----------------|
 | 0x00 | 4 | `magic` | u32 `0x5A424300`, bytes `00 43 42 5A` | must match |
-| 0x04 | 2 | `major_version` | u16 `12` | must equal 12 |
+| 0x04 | 2 | `major_version` | u16 `13` | must equal 13 |
 | 0x06 | 2 | `minor_version` | u16 `0` | not checked |
 | 0x08 | 1 | `format` | u8 payload encoding, section 3 | must be 0 to 3 |
 | 0x09 | 3 | padding | zero | not checked |
@@ -93,7 +93,7 @@ over bytes 76 to the end of the file. The header is not covered.
 
 1. At least the eight-byte magic/version prefix is present, else `InvalidFormat`.
 2. `magic` matches, else `InvalidFormat`.
-3. `major_version` is 12, else `VersionMismatch`. The minor version is not
+3. `major_version` is 13, else `VersionMismatch`. The minor version is not
    compared. Older headers are refused before reading new fields.
 4. The complete 76-byte header is present, else `InvalidFormat`.
 5. `build_id` matches the running compiler, else `CompilerMismatch`.
@@ -114,7 +114,7 @@ target pointer size. Missing fingerprint inputs fail the build.
 
 | Entry point | Difference |
 |-------------|------------|
-| `deserialize_module_lazy` | A Split image stays encoded and decodes one function at a time; any other format decodes whole. |
+| `deserialize_module_lazy` | A Split image stays encoded and decodes one function or global at a time. Any other format decodes whole. |
 | `deserialize_module_lazy_trusted` | Skips the checksum for a Split image, while still checking version and compiler identity. For images the running build embedded in its own executable. |
 | `bytecode_stats` | Checks the header, compiler identity and format; no checksum or payload decode. |
 
@@ -129,7 +129,7 @@ The reader does not check that the decoded HIR is well formed (section 5.4).
 | 0 | Postcard | `postcard` 1.x, `to_allocvec` / `from_bytes` | ZPack archives, the ZynML benchmark HIR cache |
 | 1 | JSON | `serde_json`, `to_vec_pretty` / `from_slice` | API only |
 | 2 | Bincode | `bincode` 1.3 crate-root `serialize` / `deserialize` | API only |
-| 3 | Split | Postcard, each function encoded on its own (section 6) | language snapshots |
+| 3 | Split | Postcard, each function and global encoded on its own (section 6) | language snapshots |
 
 All four encode the same data model (section 5). Formats 0 and 2 ignore
 bytes after the encoded module, format 3 refuses them (section 6.2), and
@@ -202,7 +202,7 @@ An empty module with id 1 named `m`, in the Postcard encoding (92 bytes).
 `zyntax_compiler::BUILD_ID_BYTES`:
 
 ```
-0000  00 43 42 5a 0c 00 00 00 00 00 00 00 00 00 00 00
+0000  00 43 42 5a 0d 00 00 00 00 00 00 00 00 00 00 00
 0010  01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 0020  10 00 00 00 00 00 00 00 5e fe 0f c0
 002c  B (32 bytes)
@@ -212,7 +212,7 @@ An empty module with id 1 named `m`, in the Postcard encoding (92 bytes).
 | Bytes | Meaning |
 |-------|---------|
 | `00 43 42 5a` | magic |
-| `0c 00` `00 00` | version 12.0 |
+| `0d 00` `00 00` | version 13.0 |
 | `00` `00 00 00` | format 0 (Postcard), padding |
 | `00 00 00 00` | flags |
 | `01 00 00 00` + 12 zero bytes | module_id: module id 1 |
@@ -242,7 +242,7 @@ An empty module with id 1 named `m`, in the Postcard encoding (92 bytes).
 
 ## 5. Payload Data Model
 
-This is the format 12.0 schema. Types are written in Rust notation; every
+This is the format 13.0 schema. Types are written in Rust notation; every
 struct field is present, in the order shown. A `Box<T>` or `Arc<T>` in the
 source is shown as `T`, which encodes identically.
 
@@ -258,7 +258,7 @@ file:
 - After decoding, the reader moves its id counter past the largest id in the
   module. For formats 0 to 2 it computes that id from the module id and the
   function, block, value, local, parameter, global, effect and handler ids.
-  For format 3 it uses `base + max_id` from the Split directory.
+  For format 3 it uses `base + max_id` from the Split payload.
 
 A producer therefore needs only ids that are non-zero and unique within the
 module. Small ids counted from 1 keep clear of the saturation.
@@ -606,9 +606,9 @@ them:
 
 ## 6. Split Images (format 3)
 
-A Split image encodes each function's shell and body on its own, so a reader
-can open the image by decoding only its directory, then decode one function
-when it is asked for.
+A Split image encodes each global on its own, and each function's shell and body
+on their own. A reader opens the image without decoding any of them. It decodes
+one when a caller asks for it.
 
 ### 6.1 Layout
 
@@ -617,32 +617,46 @@ The payload is a Postcard `SplitPayload` followed immediately by a blob of
 
 ```rust
 SplitPayload {
-    stripped: Extent,        // the module, with an empty `functions` map
-    directory: Vec<FnEntry>, // one entry per function, in module order
-    by_id: Vec<u32>,         // directory positions, ascending by FnEntry.id
-    by_name: Vec<u32>,       // directory positions, ascending by name bytes; ties in directory order
+    outline: Extent,         // the module, with empty `functions` and `globals`
+    functions: Table,        // function rows, in module order
+    by_id: Table,            // function row numbers, ascending by id
+    by_name: Table,          // function row numbers, ascending by name bytes
+    globals: Table,          // global rows, in module order
+    globals_by_id: Table,    // global row numbers, ascending by id
+    globals_by_name: Table,  // global row numbers, ascending by name bytes
+    box_inits: Vec<HirId>,   // the boxed-constant initializers
     blob_len: u32,           // length of the blob
     max_id: u32,             // largest HirId anywhere in the module, as written
 }
 
-FnEntry {
-    id: HirId,
-    name: Extent,            // the function's name, raw UTF-8, no length prefix
-    shell: Extent,           // Postcard HirFunction with empty blocks, locals and values,
-                             // and shell_refs set; an external function whole
-    body: Option<Extent>,    // Postcard HirFunction, whole; None for an external function
-    callees: Vec<HirId>,     // what the body calls directly or takes the address of
-    insts: u32,              // instructions in the body's blocks; 0 for an external function
-}
-
-Extent { at: u32, len: u32 } // a byte range of the blob, `at` counted from the blob's start
+Extent { at: u32, len: u32 }  // a byte range of the blob, `at` from its start
+Table { at: u32, rows: u32 }  // fixed-width rows of the blob, from `at`
 ```
 
-Each extent addresses a separately encoded Postcard value (or, for `name`,
-raw bytes). The writer lays the blob out as the stripped module, then for
-each function its name, shell and body; readers go only by the extents. A
-shell and a body carry the same id, name, signature and attributes, except
-`shell_refs`, which only the shell sets.
+A row is a sequence of little-endian u32 words. A table of row numbers has one
+word in each row. The two orderings by name keep module order among equal names.
+
+| Function row word | Content |
+|-------------------|---------|
+| 0 | id |
+| 1, 2 | name extent: raw UTF-8, no length prefix |
+| 3, 4 | shell extent: Postcard `HirFunction` with empty blocks, locals and values |
+| 5, 6 | body extent: Postcard `HirFunction`, whole. The length is 0 for an external function. |
+| 7, 8 | callee table: one id word for each function the body names directly |
+| 9 | instructions in the body's blocks, 0 for an external function |
+
+| Global row word | Content |
+|-----------------|---------|
+| 0 | id |
+| 1, 2 | name extent: raw UTF-8, no length prefix |
+| 3, 4 | encoding extent: Postcard `HirGlobal` |
+| 5 | flags: bit 0 marks a constant string private to the module |
+
+Each extent addresses a separately encoded value, or raw bytes for a name. The
+writer lays out the outline, the names, the shells, the globals and the bodies,
+and then the tables. Readers go only by the extents and tables. A shell sets
+`shell_refs`, and an external function is its own shell. Otherwise a shell and a
+body carry the same id, name, signature and attributes.
 
 ### 6.2 What a reader checks
 
@@ -650,29 +664,31 @@ On open, beyond section 2.1:
 
 - The bytes after `SplitPayload` number exactly `blob_len`, else
   `InvalidFormat`.
-- `by_id` and `by_name` each have one entry per directory entry, else
+- Each table lies within the blob, else `InvalidFormat`.
+- Each table of row numbers has one row for each row it orders, else
   `InvalidFormat`.
 
-Extents, positions and sort order are not checked on open. An extent that
-falls outside the blob, or a shell or body that does not decode, leaves that
-function unavailable. The stripped module must decode.
+The reader does not check extents, row numbers or sort order on open. If an
+extent falls outside the blob, or a value does not decode, that function or
+global is unavailable. The outline must decode.
 
 ### 6.3 Decoding
 
-All parts of one image (the directory, the stripped module, every shell and
-every body) are relocated by the same base, taken when the image is opened.
-The reader then moves its id counter past `base + max_id` without scanning
-the module, so `max_id` must be at least every id in it.
+All parts of one image are relocated by the same base, taken when the image is
+opened. That includes the ids in the tables. The reader then moves its id counter
+past `base + max_id` without scanning the module. For that reason `max_id` must
+be at least every id in the module.
 
 Lookups:
 
-- By id: binary search of `by_id`, comparing directory ids.
-- By name: binary search of `by_name`, comparing name bytes; the first match
-  in module order wins.
+- By id: binary search of the ordering by id, comparing the ids of the rows.
+- By name: binary search of the ordering by name, comparing name bytes. A link
+  takes the last of several that share a name. `LazyModule::by_name` returns the
+  first.
 
-`deserialize_module` on a Split image returns the whole module: the stripped
-module plus, for each directory entry in order, its body (or its shell when
-it has no body), keyed by the entry's id.
+`deserialize_module` on a Split image returns the whole module. It holds the
+outline, every global, and each function's body. A function with no body appears
+as its shell.
 
 ---
 
@@ -681,9 +697,9 @@ it has no body), keyed by the entry's id.
 1. Build the `HirModule` (section 5), with non-zero ids unique within the
    module.
 2. Encode it with the chosen codec (section 3). For Split, lay out the blob
-   and directory as in section 6.1.
+   and tables as in section 6.1.
 3. Compute the CRC-32 of the encoded payload.
-4. Write the 76-byte header (section 2) with version 12.0, the format byte,
+4. Write the 76-byte header (section 2) with version 13.0, the format byte,
    flags 0, the module id, the payload length and the checksum; then the
    payload; then nothing else.
 
@@ -698,7 +714,7 @@ The Rust entry points are `serialize_module(&module, Format)`,
 ## 8. Versioning
 
 A reader accepts a file only when its major version equals the reader's own,
-12, and its compiler fingerprint matches. The minor version is written as 0
+13, and its compiler fingerprint matches. The minor version is written as 0
 and not compared. A file of any other
 major version is refused with `VersionMismatch`; a compiler mismatch produces
 `CompilerMismatch`. There is no reading of older or newer majors. The HIR
@@ -732,3 +748,4 @@ recorded by a different build or for a different width.
 | 10.0 | 2026-10-20 | Header grows to 76 bytes with the shared compiler/source fingerprint, checked before any payload decoding. |
 | 11.0 | 2026-10-24 | `HirModule.object_struct_types` records the struct types whose pointers never address list element storage, and `FunctionAttributes.returns_nonnull` records a function that never returns zero or null. |
 | 12.0 | 2026-11-04 | `ParamAttributes.allocation_backed` records pointers into allocated storage. The parameter schema also carries the `release_symbol` cleanup metadata. |
+| 13.0 | 2026-11-29 | The Split payload holds fixed-width tables of functions and globals, read in place. Each global is encoded on its own, and the payload lists the boxed-constant initializers. |

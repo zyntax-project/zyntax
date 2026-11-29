@@ -259,11 +259,6 @@ pub struct LoweringContext {
     /// Functions an import brought in, by name. Everything else in the
     /// module is the program's own and a host may call it.
     imported: std::collections::HashSet<InternedString>,
-    /// Functions and globals a prelowered module already holds, by name,
-    /// so a declaration of one takes that id. A body is lowered for it
-    /// only when the module holds a declaration without one: the module
-    /// then calls whatever the program defines under the name.
-    prelowered: Arc<crate::bytecode::LinkIndex>,
     /// The module's functions and globals whose call targets an
     /// adoption round has followed; a later round follows only what
     /// arrived since.
@@ -612,15 +607,6 @@ impl LoweringContext {
             entered: false,
             entered_names: None,
             imported: std::collections::HashSet::new(),
-            prelowered: match config.prelowered.as_slice() {
-                [one] => one.link_index(),
-                many => {
-                    let indexes: Vec<_> = many.iter().map(|m| m.link_index()).collect();
-                    Arc::new(crate::bytecode::LinkIndex::merged(
-                        indexes.iter().map(|i| &**i),
-                    ))
-                }
-            },
             adopt_followed: std::collections::HashSet::new(),
             adopted: (0, 0.0),
             deferred_prelowered: std::collections::HashMap::new(),
@@ -743,11 +729,44 @@ impl LoweringContext {
     /// The id a function declared under `name` lowers to: the one a
     /// prelowered module already gave it, or a fresh one.
     fn function_id_for(&self, name: InternedString) -> crate::hir::HirId {
-        self.prelowered
-            .functions
-            .get(&name)
-            .copied()
+        self.prelowered_function_id(name)
             .unwrap_or_else(crate::hir::HirId::new)
+    }
+
+    /// The function a prelowered module holds under `name`, so a
+    /// declaration of it takes that id; a later module's wins.
+    fn prelowered_function_id(&self, name: InternedString) -> Option<crate::hir::HirId> {
+        if self.config.prelowered.is_empty() {
+            return None;
+        }
+        let name = name.resolve_global()?;
+        self.config
+            .prelowered
+            .iter()
+            .rev()
+            .find_map(|m| m.function_id(&name))
+    }
+
+    /// The global a prelowered module holds under `name`; a later
+    /// module's wins.
+    fn prelowered_global_id(&self, name: InternedString) -> Option<crate::hir::HirId> {
+        if self.config.prelowered.is_empty() {
+            return None;
+        }
+        let name = name.resolve_global()?;
+        self.config
+            .prelowered
+            .iter()
+            .rev()
+            .find_map(|m| m.global_id(&name))
+    }
+
+    /// The global `id` of a prelowered module, decoded.
+    fn prelowered_global<'a>(
+        prelowered: &'a [Arc<crate::bytecode::LazyModule>],
+        id: crate::hir::HirId,
+    ) -> Option<&'a crate::hir::HirGlobal> {
+        prelowered.iter().find_map(|m| m.global(id))
     }
 
     /// Put each exact or object struct type's HIR spelling in
@@ -795,9 +814,18 @@ impl LoweringContext {
         }
     }
 
-    /// Whether a prelowered module already holds this function's body.
+    /// Whether a prelowered module already holds this function's body. A
+    /// body is lowered for such a name only when the module holds a
+    /// declaration without one: the module then calls whatever the
+    /// program defines under the name.
     fn is_prelowered(&self, name: InternedString) -> bool {
-        self.prelowered.bodies.contains(&name)
+        !self.config.prelowered.is_empty()
+            && name.resolve_global().is_some_and(|name| {
+                self.config
+                    .prelowered
+                    .iter()
+                    .any(|m| m.has_body_named(&name))
+            })
     }
 
     /// Bring prelowered state and types into the module. Private string
@@ -807,23 +835,22 @@ impl LoweringContext {
     /// [`Self::adopt_all_prelowered`].
     fn adopt_prelowered(&mut self) {
         for prelowered in &self.config.prelowered {
-            let prelowered = prelowered.stripped();
-            for (id, global) in &prelowered.globals {
-                if self.config.linked.contains(id) {
-                    continue;
+            let follow_literals = self.wanted.is_some();
+            let mut globals = Vec::new();
+            prelowered.for_each_global(|id, private_literal| {
+                if !(self.config.linked.contains(&id) || follow_literals && private_literal) {
+                    globals.push(id);
                 }
-                if self.wanted.is_some()
-                    && global.linkage == crate::hir::Linkage::Private
-                    && global.is_const
-                    && matches!(global.initializer, Some(crate::hir::HirConstant::String(_)))
-                {
+            });
+            for id in globals {
+                let Some(global) = prelowered.global(id) else {
                     continue;
-                }
+                };
                 let mut global = global.clone();
                 global.error_flag |= self.config.error_flag_global == Some(global.name);
-                self.module.globals.insert(*id, global);
+                self.module.globals.insert(id, global);
             }
-            for (id, ty) in &prelowered.types {
+            for (id, ty) in &prelowered.outline().types {
                 self.module.types.entry(*id).or_insert_with(|| ty.clone());
             }
         }
@@ -833,12 +860,12 @@ impl LoweringContext {
     /// a host may call any of them.
     fn adopt_all_prelowered(&mut self) {
         for prelowered in &self.config.prelowered {
-            for (id, global) in &prelowered.stripped().globals {
-                if !self.config.linked.contains(id) {
+            for (id, global) in prelowered.globals() {
+                if !self.config.linked.contains(&id) {
                     let global = self
                         .module
                         .globals
-                        .entry(*id)
+                        .entry(id)
                         .or_insert_with(|| global.clone());
                     global.error_flag |= self.config.error_flag_global == Some(global.name);
                 }
@@ -917,8 +944,7 @@ impl LoweringContext {
             pending.extend(
                 wanted
                     .iter()
-                    .filter_map(|name| self.prelowered.functions.get(name))
-                    .copied(),
+                    .filter_map(|name| self.prelowered_function_id(*name)),
             );
         }
         for (id, function) in &self.module.functions {
@@ -934,11 +960,11 @@ impl LoweringContext {
             }
         }
         pending.extend(
-            self.prelowered
-                .inits
+            self.config
+                .prelowered
                 .iter()
-                .filter(|id| !self.config.linked.contains(id))
-                .copied(),
+                .flat_map(|m| m.host_entered())
+                .filter(|id| !self.config.linked.contains(id)),
         );
         for (id, global) in &self.module.globals {
             if self.adopt_followed.insert(*id)
@@ -955,12 +981,7 @@ impl LoweringContext {
             if self.module.globals.contains_key(&target) {
                 continue;
             }
-            if let Some(global) = self
-                .config
-                .prelowered
-                .iter()
-                .find_map(|m| m.stripped().globals.get(&target))
-            {
+            if let Some(global) = Self::prelowered_global(&self.config.prelowered, target) {
                 self.module.globals.insert(target, global.clone());
                 adopted = true;
                 continue;
@@ -1229,7 +1250,7 @@ impl AstLowering for LoweringContext {
             self.config
                 .entry_names
                 .extend(self.config.prelowered.iter().flat_map(|m| {
-                    m.stripped()
+                    m.outline()
                         .initializers
                         .iter()
                         .filter_map(|id| m.signature(*id).and_then(|f| f.name.resolve_global()))
@@ -1276,7 +1297,7 @@ impl AstLowering for LoweringContext {
         let mut seen_initializers: crate::hir::IdHashSet<_> =
             self.module.initializers.iter().copied().collect();
         for source in &self.config.prelowered {
-            for id in &source.stripped().initializers {
+            for id in &source.outline().initializers {
                 let named = source
                     .signature(*id)
                     .is_some_and(|f| named_initializers.contains(&f.name));
@@ -3265,7 +3286,7 @@ impl LoweringContext {
         }
         let declared = roots
             .iter()
-            .any(|name| self.prelowered.functions.contains_key(name))
+            .any(|name| self.prelowered_function_id(*name).is_some())
             || program.declarations.iter().any(|d| match &d.node {
                 TypedDeclaration::Function(f) => roots.contains(&f.name),
                 _ => false,
@@ -5321,12 +5342,10 @@ impl LoweringContext {
                     .iter()
                     .filter_map(|(name, id)| {
                         // A linked global is where the module is going, not in it.
-                        let global = self.module.globals.get(id).or_else(|| {
-                            self.config
-                                .prelowered
-                                .iter()
-                                .find_map(|m| m.stripped().globals.get(id))
-                        })?;
+                        let global =
+                            self.module.globals.get(id).or_else(|| {
+                                Self::prelowered_global(&self.config.prelowered, *id)
+                            })?;
                         Some((*name, (*id, global.ty.clone())))
                     })
                     .collect(),
@@ -5340,14 +5359,10 @@ impl LoweringContext {
     ) -> CompilerResult<()> {
         self.ssa_globals = None;
         // A declaration explicitly exposes a prelowered global by name.
-        if let Some(id) = self.prelowered.globals.get(&var.name).copied() {
+        if let Some(id) = self.prelowered_global_id(var.name) {
             self.symbols.globals.insert(var.name, id);
             if !self.config.linked.contains(&id)
-                && let Some(global) = self
-                    .config
-                    .prelowered
-                    .iter()
-                    .find_map(|m| m.stripped().globals.get(&id))
+                && let Some(global) = Self::prelowered_global(&self.config.prelowered, id)
             {
                 let global = self
                     .module

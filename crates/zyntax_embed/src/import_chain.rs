@@ -275,7 +275,7 @@ fn process_imports_inner(
             let lowered = compiled_import.hir().is_some();
             let mut initializer_references = Vec::new();
             if let Some(hir) = compiled_import.hir() {
-                for id in &hir.stripped().initializers {
+                for id in &hir.outline().initializers {
                     let signature = hir.signature(*id).ok_or_else(|| {
                         RuntimeError::Execution("imported module initializer is missing".into())
                     })?;
@@ -289,12 +289,12 @@ fn process_imports_inner(
                 }
                 if std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some() {
                     let started = web_time::Instant::now();
-                    let stripped = hir.stripped();
+                    let outline = hir.outline();
                     eprintln!(
-                        "[IMPORT-LINK] {module_name} arrives lowered ({} functions; {} globals and {} types decoded in {:.2} ms)",
+                        "[IMPORT-LINK] {module_name} arrives lowered ({} functions and {} globals; {} types decoded in {:.2} ms)",
                         hir.function_count(),
-                        stripped.globals.len(),
-                        stripped.types.len(),
+                        hir.global_count(),
+                        outline.types.len(),
                         started.elapsed().as_secs_f64() * 1000.0
                     );
                 }

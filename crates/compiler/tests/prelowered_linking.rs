@@ -499,14 +499,7 @@ fn private_library_literals_follow_reached_bodies() {
         "private_state",
     ]
     .iter()
-    .map(|name| {
-        lib.stripped()
-            .globals
-            .values()
-            .find(|g| g.name.resolve_global().as_deref() == Some(name))
-            .unwrap()
-            .id
-    })
+    .map(|name| lib.global_id(name).unwrap())
     .collect();
     for (has_entry, deferred) in [(true, false), (false, false), (true, true)] {
         let module = lower(
@@ -640,13 +633,7 @@ fn repeated_global_reads_keep_linked_types_and_local_shadowing() {
     let bytes = serialize_module(&source, Format::Split).unwrap();
     let source = Arc::new(deserialize_module_lazy(bytes).unwrap());
     // Split images relocate globals along with their functions.
-    let id = source
-        .stripped()
-        .globals
-        .values()
-        .find(|g| g.name == state)
-        .unwrap()
-        .id;
+    let id = source.global_id(&state.resolve_global().unwrap()).unwrap();
     for linked in [false, true] {
         let read = |name: &str, shadow| {
             function(
