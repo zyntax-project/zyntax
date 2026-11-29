@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1795984465,"nonce":"7zILojracjkB4NIX+EngBV8J/B0=","message":"Fixed in 75b06991e6143bfee7d2a671ad33e063077899e2: the symbol name holds the site key. The resume point test installs the exits of two bodies at one loop.","files":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1795984465,"nonce":"TUQfUHyJQTn+VPpQ+p5AkqiLYxs=","status":2}]}
