@@ -90,7 +90,8 @@ wasmtime-internal-jit-icache-coherence = { git = "https://github.com/bytecodeall
 inkwell = { version = "0.7.1", default-features = false, features = ["llvm21-1"], optional = true }  # LLVM bindings
 # Not built: llvm-sys's C target wrappers, which link every LLVM target;
 # `llvm_targets.rs` defines them for the host target alone.
-llvm-sys = { version = "211.0.0", features = ["disable-alltargets-init"], optional = true }
+# Capped below 211.1.2, which drops bindings inkwell 0.7 imports.
+llvm-sys = { version = ">=211.0.0, <211.1.2", features = ["disable-alltargets-init"], optional = true }
 
 # Wasm encoder for the hot-function tier-1 JIT (Phase E). Optional
 # so non-wasm-target builds don't pay the dep cost.
