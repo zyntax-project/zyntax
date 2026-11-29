@@ -2851,13 +2851,15 @@ impl CraneliftBackend {
             sig.returns.push(AbiParam::new(ret_clir));
         }
 
-        // Generation-suffixed like entry symbols: a recompile — promotion
-        // or reload — declares fresh helpers rather than colliding with
-        // the previous generation's definitions.
+        // The site names the body and the loop, so each body of a function
+        // has helpers of its own; the generation keeps those of a recompile
+        // apart from the previous one's.
         let generation = self.compile_generation.get(&id).copied().unwrap_or(0);
         let helper_name = format!(
-            "__zyntax_osr_{}_{}_g{}",
-            self.compile_bead_id, layout.loop_ordinal, generation
+            "__zyntax_osr_{}_{:x}_g{}",
+            self.compile_bead_id,
+            layout.site_key(),
+            generation
         );
         let func_id = self
             .module
@@ -13009,6 +13011,53 @@ mod tests {
         assert!(
             !code.is_null(),
             "finalized helper code pointer must be non-null"
+        );
+
+        // Another body of the function, as a frame running a different
+        // version of it asks with: its resume point at the same loop is a
+        // helper of its own.
+        let mut other = function.clone();
+        let doubled = HirId::new();
+        other.values.insert(
+            doubled,
+            HirValue {
+                id: doubled,
+                ty: i32_ty.clone(),
+                kind: HirValueKind::Instruction,
+                span: None,
+            },
+        );
+        other
+            .blocks
+            .get_mut(&body_id)
+            .unwrap()
+            .instructions
+            .push(HirInstruction::Binary {
+                op: BinaryOp::Add,
+                result: doubled,
+                ty: i32_ty,
+                left: phi_i,
+                right: phi_i,
+            });
+        let module = std::sync::Arc::new(HirModule::new(InternedString::new_global("bodies")));
+        let (mut helper, other_site) = backend
+            .translate_resume_point(func_id, &other, &module, header_id)
+            .expect("translate the other body's resume point")
+            .expect("the loop has a layout");
+        assert_ne!(other_site, site);
+        helper.compile(&*backend.isa()).expect("compile it");
+        backend
+            .install_resume_point(helper, other_site)
+            .expect("install the other body's resume point");
+        backend
+            .module
+            .finalize_definitions()
+            .expect("finalize the other body's resume point");
+        let helpers = backend.take_pending_osr_helpers();
+        assert!(
+            helpers
+                .iter()
+                .any(|(s, code)| *s == other_site && !code.is_null())
         );
     }
 }
