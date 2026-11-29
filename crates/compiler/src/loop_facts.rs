@@ -234,6 +234,41 @@ pub fn hot_static_loops(func: &HirFunction) -> Vec<(HirId, u64)> {
     hot
 }
 
+/// The header a frame interpreting `func` first asks for a resume point
+/// at in the first nest it reaches that is hot before the first call (see
+/// [`hot_static_loops`]): the innermost loop it enters first there, or the
+/// loop around that one when the inner loop leaves its ask to it.
+pub fn first_hot_ask(func: &HirFunction) -> Option<HirId> {
+    let hot: Vec<HirId> = hot_static_loops(func)
+        .into_iter()
+        .filter(|(_, runs)| *runs >= STATIC_HOT_TRIPS)
+        .map(|(header, _)| header)
+        .collect();
+    if hot.is_empty() {
+        return None;
+    }
+    let dt = DominatorTree::of(func);
+    let forest = LoopForest::detect(func, &dt);
+    let loops = forest.loops();
+    let first_of = |parent: Option<usize>, wanted: &dyn Fn(usize) -> bool| {
+        (0..loops.len())
+            .filter(|&i| forest.parent_of(i) == parent && wanted(i))
+            .min_by_key(|&i| dt.rpo_position(loops[i].header))
+    };
+    let mut at = first_of(None, &|i| hot.iter().any(|h| loops[i].body.contains(h)))?;
+    while let Some(inner) = first_of(Some(at), &|_| true) {
+        at = inner;
+    }
+    if let Some(around) = forest.parent_of(at) {
+        let dominators = crate::osr::Dominators::compute(func);
+        let layout = crate::osr::osr_layout_with(func, loops[at].header, &dominators);
+        if layout.is_ok_and(|layout| layout.reads_joins()) {
+            at = around;
+        }
+    }
+    Some(loops[at].header)
+}
+
 /// Whether some block could head a counted loop: it has phis and
 /// branches on an ordered compare it makes. Spares the loop analysis
 /// of a function that has none.

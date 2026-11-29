@@ -389,6 +389,12 @@ fn kept_for_inlining(body: &HirFunction) -> bool {
 /// such a body is mostly run once, and costs more kept than made again.
 const RUN_ONCE_INSTRUCTIONS: usize = 512;
 
+/// A function at least this many instructions long as lowered has the
+/// resume point of its first hot loop made ahead of its first call. A
+/// smaller one compiles whole about as soon as the loop could, and the two
+/// compiles would only wait on each other.
+const EARLY_RESUME_INSTRUCTIONS: usize = 128;
+
 /// What the interpreter was given of one lazy function.
 #[derive(Default)]
 struct FrameBodies {
@@ -775,6 +781,29 @@ impl Facts {
         );
         Arc::clone(self.caches.lock().unwrap().entry(key).or_insert(cache))
     }
+}
+
+/// The resume point of one loop of one body: made once, by whichever
+/// request gets there first, and held by it meanwhile, so a request made
+/// during that waits for it.
+#[derive(Default)]
+enum LoopRegion {
+    #[default]
+    Unmade,
+    /// Made. A region made before any frame asked is held here for the
+    /// tier above, which the first request a frame makes at the loop
+    /// hands it to.
+    Made(Option<(HirId, Arc<HirFunction>)>),
+}
+
+/// The loop resume points of a module, by (bead, body tag, loop ordinal).
+type LoopRegions = Mutex<HashMap<(u64, u16, u64), Arc<Mutex<LoopRegion>>>>;
+
+/// The entry of `regions` for the loop `site` names.
+fn loop_region(regions: &LoopRegions, bead_id: u64, site: u64) -> Arc<Mutex<LoopRegion>> {
+    let (body_tag, ordinal, _) = osr::decode_osr_site(site);
+    let mut regions = regions.lock().unwrap();
+    Arc::clone(regions.entry((bead_id, body_tag, ordinal)).or_default())
 }
 
 /// What the tier above answered a bead's promotion request with, kept
@@ -1368,6 +1397,8 @@ pub struct TieredBackend {
     /// found by a frame running it for as long as it runs: the sites the
     /// frame asks at are this body's.
     interp_bodies: Arc<InterpBodies>,
+    /// The current promotion requester's loop resume points.
+    loop_regions: Arc<LoopRegions>,
     /// The current lazy compiler's scratch modules.
     scratches: Arc<Scratches>,
     /// Makes an entry of `interp_bodies` for a bead. Installed with the
@@ -1536,6 +1567,7 @@ impl TieredBackend {
             portable_ids: Arc::new(std::sync::OnceLock::new()),
             optimize_extra: None,
             interp_bodies: Arc::new(Mutex::new(HashMap::new())),
+            loop_regions: Arc::default(),
             scratches: Arc::new(Scratches::default()),
             make_interp_body: None,
             current_module: None,
@@ -1856,13 +1888,14 @@ impl TieredBackend {
                 .collect();
             let _ = self.portable_ids.set(ids);
         }
+        let mut early_resume = None;
         let placed = self.cranelift.with_lock(|be| {
             if !joining {
                 let compiled_later: HashSet<HirId> = match &portable {
                     Some((_, _, eligible)) => lazy.difference(eligible).copied().collect(),
                     None => lazy.clone(),
                 };
-                self.precompile_static_hot(&compiled_later);
+                early_resume = self.precompile_static_hot(&compiled_later);
             }
             if let Some((code, base, eligible)) = portable {
                 be.set_portable_code(code, base, eligible);
@@ -1877,8 +1910,10 @@ impl TieredBackend {
                     .filter_map(|id| be.get_function_ptr(id).map(|entry| (id, entry)))
                     .collect::<Vec<_>>()
             })
-        })?;
-        for (id, entry) in placed {
+        });
+        // Joined with the workers, whether the module compiled or not.
+        self.warm_up.extend(early_resume);
+        for (id, entry) in placed? {
             if let Some(function) = self.functions.get(&id) {
                 function.bound.bead().eager_install(entry as *mut ());
                 osr::set_published_entry(function.bead_id, entry as usize);
@@ -4510,22 +4545,110 @@ impl TieredBackend {
     /// loop hot before its first call and has no code yet, so the code
     /// is there, or on its way, when the call comes. After the promotion
     /// requester, which the compile asks for the optimizing tier. The
-    /// first call interprets while compilation is pending.
-    fn precompile_static_hot(&self, lazy: &HashSet<HirId>) {
-        let Some(queue) = &self.compile_queue else {
-            return;
-        };
+    /// first call interprets while compilation is pending, so the thread
+    /// returned makes the resume point that call is going to want.
+    fn precompile_static_hot(&self, lazy: &HashSet<HirId>) -> Option<std::thread::JoinHandle<()>> {
+        let queue = self.compile_queue.as_ref()?;
+        let mut pending: Vec<(HirId, TieredBound, u64)> = Vec::new();
         for id in lazy {
             if self.static_hot.get(id) == Some(&true)
                 && let Some(entry) = self.functions.get(id)
                 && entry.bound.bead().compiled().is_none()
             {
                 queue.request_compile(entry.bead_id, None);
+                let large = entry
+                    .module
+                    .functions
+                    .get(id)
+                    .is_some_and(|f| instruction_count(f) >= EARLY_RESUME_INSTRUCTIONS);
+                if large {
+                    pending.push((*id, entry.bound.clone(), entry.bead_id));
+                }
             }
         }
+        // In the module's order, which is not the set's.
+        pending.sort_by_key(|(_, _, bead)| *bead);
+        self.make_first_resume_points(pending)
     }
 
-    fn install_promotion_requester(&self) {
+    /// For each of `functions` in turn, on a thread of its own, makes
+    /// the resume point at the loop its first call's interpreted frame is
+    /// going to ask at, ahead of that call: the loop is worth leaving the
+    /// interpreter for as soon as its code can be there. The tier above
+    /// hears of it when a frame asks.
+    /// `ZYNTAX_DISABLE_EARLY_RESUME=1` leaves it to the frame; safe to
+    /// run with.
+    fn make_first_resume_points(
+        &self,
+        functions: Vec<(HirId, TieredBound, u64)>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if functions.is_empty()
+            || !self.config.enable_osr
+            || std::env::var_os("ZYNTAX_DISABLE_EARLY_RESUME").is_some()
+        {
+            return None;
+        }
+        let optimize = Arc::clone(self.optimize_extra.as_ref()?);
+        let functions: Vec<_> = functions
+            .into_iter()
+            .filter_map(|(id, bound, bead)| {
+                let module = Arc::clone(&self.functions.get(&id)?.module);
+                Some((id, module, bound, bead))
+            })
+            .collect();
+        let interp_bodies = Arc::clone(&self.interp_bodies);
+        let make_interp_body = self.make_interp_body.clone();
+        let loop_regions = Arc::clone(&self.loop_regions);
+        let cranelift = Arc::clone(&self.cranelift);
+        let stop = Arc::clone(&self.warm_up_stop);
+        std::thread::Builder::new()
+            .name("zyntax-early-resume".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let _heap = crate::host_heap::ThreadGuard::enter();
+                for (id, module, bound, bead) in functions {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if bound.bead().compiled().is_some() {
+                        continue;
+                    }
+                    let Some(body) =
+                        interp_body(&interp_bodies, id, bead, make_interp_body.as_ref())
+                    else {
+                        continue;
+                    };
+                    let Some(site) = first_resume_site(&body) else {
+                        continue;
+                    };
+                    let made = loop_region(&loop_regions, bead, site);
+                    let mut made = made.lock().unwrap();
+                    if matches!(*made, LoopRegion::Unmade) {
+                        let def = ZyntaxFunctionDef {
+                            id,
+                            function: body,
+                            module,
+                            tier: OptimizationTier::Baseline.index(),
+                            bead_id: bead,
+                        };
+                        let (_, ordinal, _) = osr::decode_osr_site(site);
+                        let region = outline_resume_point(
+                            &cranelift,
+                            &def,
+                            ordinal,
+                            &|f| optimize(bead, f, false),
+                            None,
+                        );
+                        if let Some(region) = region {
+                            *made = LoopRegion::Made(Some(region));
+                        }
+                    }
+                }
+            })
+            .ok()
+    }
+
+    fn install_promotion_requester(&mut self) {
         // The request aims at the optimizing tier. A build without one
         // has nothing above the baseline to compile; its interpreted
         // frames still get the baseline's resume points below.
@@ -4603,10 +4726,9 @@ impl TieredBackend {
             .filter(|(id, _)| self.finished.contains(id))
             .map(|(_, e)| e.bead_id)
             .collect();
-        // The loops a region was outlined at, by (bead, body tag, loop
-        // ordinal): each is outlined, and optimised, once.
-        let outlined_at: Arc<Mutex<HashSet<(u64, u16, u64)>>> =
-            Arc::new(Mutex::new(HashSet::new()));
+        // Each loop is outlined, and optimised, once.
+        self.loop_regions = Arc::default();
+        let loop_regions = Arc::clone(&self.loop_regions);
 
         // After every install at the optimizing tier, whichever path
         // made it, the sites frames asked at meanwhile get its resume
@@ -4819,27 +4941,36 @@ impl TieredBackend {
                     // A frame on a body other than the tier body leaves
                     // into the region optimised on its own: the body
                     // itself need not be for this call. A loop another
-                    // request outlined already has its resume point, or
-                    // is getting it.
+                    // request outlined already has its resume point.
                     (Some((body, optimized)), Some(optimize)) => {
-                        let key = (bead_id, body_tag, ordinal);
-                        if outlined_at.lock().unwrap().insert(key) {
-                            let optimize = Arc::clone(optimize);
-                            let attempted = publish_outlined_resume_point(
-                                &cranelift,
-                                func_id,
-                                bead_id,
-                                &body,
-                                &module_arc,
-                                ordinal,
-                                &|f| optimize(bead_id, f, optimized),
-                                // Kept for the tier above, when there
-                                // is one.
-                                optimizing.then_some(&*outlined_regions),
-                            );
-                            if !attempted {
-                                outlined_at.lock().unwrap().remove(&key);
+                        let made = loop_region(&loop_regions, bead_id, site);
+                        let mut made = made.lock().unwrap();
+                        match &mut *made {
+                            LoopRegion::Unmade => {
+                                let optimize = Arc::clone(optimize);
+                                let attempted = publish_outlined_resume_point(
+                                    &cranelift,
+                                    func_id,
+                                    bead_id,
+                                    &body,
+                                    &module_arc,
+                                    ordinal,
+                                    &|f| optimize(bead_id, f, optimized),
+                                    // Kept for the tier above, when there
+                                    // is one.
+                                    optimizing.then_some(&*outlined_regions),
+                                );
+                                if attempted {
+                                    *made = LoopRegion::Made(None);
+                                }
                             }
+                            LoopRegion::Made(held) if optimizing => {
+                                if let Some(region) = held.take() {
+                                    let mut regions = outlined_regions.lock().unwrap();
+                                    regions.entry(bead_id).or_default().push(region);
+                                }
+                            }
+                            LoopRegion::Made(_) => {}
                         }
                     }
                     (Some((body, _)), None) => {
@@ -5707,6 +5838,35 @@ fn publish_outlined_resume_point(
         }
         return false;
     }
+    if outline_resume_point(cranelift, &def, asked_at, optimize, regions).is_none() {
+        if osr::osr_trace_enabled() {
+            eprintln!(
+                "[osr] {}: region not outlined, resume point from the body",
+                func_arc.name.resolve_global().unwrap_or_default()
+            );
+        }
+        publish_baseline_resume_points(cranelift, func_id, bead_id, func_arc, module_arc, asked_at);
+    }
+    true
+}
+
+/// The region of `def` from the loop header with ordinal `ordinal`,
+/// outlined, optimised with `optimize`, compiled and published at the
+/// header's site. It goes into `regions`, when given, under the bead
+/// before the site is published. `None` when there was no such loop or the
+/// region cannot stand alone.
+#[allow(clippy::type_complexity)]
+fn outline_resume_point(
+    cranelift: &Arc<ZyntaxCraneliftBackend>,
+    def: &ZyntaxFunctionDef,
+    ordinal: u64,
+    optimize: &(dyn Fn(HirFunction) -> HirFunction + Send + Sync),
+    regions: Option<&Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>>,
+) -> Option<(HirId, Arc<HirFunction>)> {
+    let bead_id = def.bead_id;
+    let header = osr::find_loop_headers(&def.function)
+        .get(ordinal as usize)
+        .copied()?;
     let outlined = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("zyntax-resume-points".into())
@@ -5714,7 +5874,7 @@ fn publish_outlined_resume_point(
             .spawn_scoped(scope, || {
                 let _heap = crate::host_heap::ThreadGuard::enter();
                 cranelift
-                    .outlined_resume_point_at(&def, header, optimize)
+                    .outlined_resume_point_at(def, header, optimize)
                     .map(|out| {
                         let sites: Vec<(u64, usize)> = out
                             .sites
@@ -5727,23 +5887,11 @@ fn publish_outlined_resume_point(
             .map(|h| h.join().unwrap_or_default())
             .unwrap_or_default()
     });
-    let Some((sites, region_id, region)) = outlined else {
-        if osr::osr_trace_enabled() {
-            eprintln!(
-                "[osr] {}: region not outlined, resume point from the body",
-                func_arc.name.resolve_global().unwrap_or_default()
-            );
-        }
-        publish_baseline_resume_points(cranelift, func_id, bead_id, func_arc, module_arc, asked_at);
-        return true;
-    };
+    let (sites, region_id, region) = outlined?;
+    let region = (region_id, Arc::new(region));
     if let Some(regions) = regions {
-        regions
-            .lock()
-            .unwrap()
-            .entry(bead_id)
-            .or_default()
-            .push((region_id, Arc::new(region)));
+        let mut regions = regions.lock().unwrap();
+        regions.entry(bead_id).or_default().push(region.clone());
     }
     for (site, code) in sites {
         let code = code as *mut ();
@@ -5751,13 +5899,13 @@ fn publish_outlined_resume_point(
             if osr::osr_trace_enabled() {
                 eprintln!(
                     "[osr] {} site=0x{site:x}: outlined resume point",
-                    func_arc.name.resolve_global().unwrap_or_default()
+                    def.function.name.resolve_global().unwrap_or_default()
                 );
             }
             osr::publish_helper(bead_id, site, code);
         }
     }
-    true
+    Some(region)
 }
 
 /// The optimizing tier's resume points for an outlined region: the
@@ -5878,6 +6026,13 @@ fn publish_baseline_resume_points(
             osr::publish_helper(bead_id, site, code);
         }
     }
+}
+
+/// The site a frame running `body` first asks at in a loop hot before the
+/// first call, as the interpreter names it.
+fn first_resume_site(body: &HirFunction) -> Option<u64> {
+    let header = crate::loop_facts::first_hot_ask(body)?;
+    Some(osr::osr_layout(body, header).ok()?.site_key())
 }
 
 /// Asks the optimizing tier for the function of `bead_id`, just compiled
