@@ -1,5 +1,5 @@
-//! For build scripts: native executable exports, startup text placement
-//! and deferred static initialisers.
+//! For build scripts: native executable exports, startup text placement,
+//! the C++ runtime linked in and deferred static initialisers.
 //!
 //! An executable exports nothing a library opened later can bind to
 //! unless it is told to. These write the list in the form each linker
@@ -9,7 +9,7 @@
 use std::io;
 use std::path::Path;
 
-/// Emit startup placement for a Cargo binary build. Setting
+/// Lay out a Cargo binary build for a short launch. Setting
 /// `ZYNTAX_KEEP_LINKER_LAYOUT` retains a custom linker's original layout.
 pub fn emit_startup_layout(dir: &Path) -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=ZYNTAX_KEEP_LINKER_LAYOUT");
@@ -21,7 +21,45 @@ pub fn emit_startup_layout(dir: &Path) -> io::Result<()> {
     for arg in startup_link_args(&os, dir)? {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
+    let var = |name| std::env::var(name).unwrap_or_default();
+    // The compiler asked for the archive is the host's.
+    if os == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" && var("TARGET") == var("HOST") {
+        println!("cargo:rerun-if-env-changed=CC");
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        if let Some(search) = static_cxx_runtime(&cc, dir)? {
+            println!("cargo:rustc-link-search=native={}", search.display());
+        }
+    }
     Ok(())
+}
+
+/// A library search directory under `dir` in which `-lstdc++` finds the
+/// static C++ runtime of the C compiler `cc`, so that a binary naming the
+/// library links it in and the loader neither maps it nor relocates it at
+/// launch. `None` where the compiler has no static archive.
+pub fn static_cxx_runtime(
+    cc: &std::ffi::OsStr,
+    dir: &Path,
+) -> io::Result<Option<std::path::PathBuf>> {
+    let Ok(found) = std::process::Command::new(cc)
+        .arg("-print-file-name=libstdc++.a")
+        .output()
+    else {
+        return Ok(None);
+    };
+    // A compiler without the archive answers with its bare name.
+    let archive = std::path::PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
+    if !found.status.success() || !archive.is_absolute() || !archive.is_file() {
+        return Ok(None);
+    }
+    let search = dir.join("static-cxx");
+    std::fs::create_dir_all(&search)?;
+    // A linker script standing where the shared library is looked for.
+    std::fs::write(
+        search.join("libstdc++.so"),
+        format!("INPUT(\"{}\")\n", archive.display()),
+    )?;
+    Ok(Some(search))
 }
 
 /// Link the package's executables so that the loader runs none of LLVM's
