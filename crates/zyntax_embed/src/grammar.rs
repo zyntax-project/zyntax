@@ -96,9 +96,9 @@ pub struct LanguageGrammar {
     /// Cached pest VM for parsing (wrapped in Option for lazy initialization)
     /// Only used as fallback when grammar2 is None
     vm: Arc<Mutex<Option<PestVmCache>>>,
-    /// Process-unique identity used by parsed-import caches. Clones preserve
-    /// the identity because they describe the same compiled grammar.
-    cache_id: u64,
+    /// The imports parsed with this grammar, freed with it. Clones share
+    /// them because they describe the same compiled grammar.
+    parsed_imports: Arc<crate::import_chain::ParsedImports>,
     /// The name the host registered this under, which is the name a
     /// program written in it carries and the name its modules are
     /// keyed by. The grammar's own metadata name is for people; this
@@ -116,11 +116,6 @@ const COMPILED_GRAMMAR_MAGIC: &[u8; 4] = b"ZGRM";
 const COMPILED_GRAMMAR_SCHEMA: u32 = 2;
 const COMPILED_GRAMMAR_HEADER_LEN: usize =
     COMPILED_GRAMMAR_MAGIC.len() + std::mem::size_of::<u32>();
-
-fn next_grammar_cache_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Cache for the pest VM to avoid recompiling the grammar
 struct PestVmCache {
@@ -144,7 +139,7 @@ impl LanguageGrammar {
             module: Arc::new(module),
             grammar2: None, // No Grammar2 for pre-compiled modules
             vm: Arc::new(Mutex::new(None)),
-            cache_id: next_grammar_cache_id(),
+            parsed_imports: Default::default(),
             language: None,
             program: Arc::new(std::sync::OnceLock::new()),
         })
@@ -161,7 +156,7 @@ impl LanguageGrammar {
             module: Arc::new(module),
             grammar2: None, // No Grammar2 for pre-compiled modules
             vm: Arc::new(Mutex::new(None)),
-            cache_id: next_grammar_cache_id(),
+            parsed_imports: Default::default(),
             language: None,
             program: Arc::new(std::sync::OnceLock::new()),
         })
@@ -212,7 +207,7 @@ impl LanguageGrammar {
             module: Arc::new(module),
             grammar2: Some(Arc::new(grammar2)),
             vm: Arc::new(Mutex::new(None)),
-            cache_id: next_grammar_cache_id(),
+            parsed_imports: Default::default(),
             language: None,
             program: Arc::new(std::sync::OnceLock::new()),
         })
@@ -233,7 +228,7 @@ impl LanguageGrammar {
             module: Arc::new(module),
             grammar2: None, // No Grammar2 for pre-compiled modules
             vm: Arc::new(Mutex::new(None)),
-            cache_id: next_grammar_cache_id(),
+            parsed_imports: Default::default(),
             language: None,
             program: Arc::new(std::sync::OnceLock::new()),
         }
@@ -312,7 +307,7 @@ impl LanguageGrammar {
             module: Arc::new(module),
             grammar2: grammar2.map(Arc::new),
             vm: Arc::new(Mutex::new(None)),
-            cache_id: next_grammar_cache_id(),
+            parsed_imports: Default::default(),
             language: None,
             program: Arc::new(std::sync::OnceLock::new()),
         };
@@ -359,8 +354,8 @@ impl LanguageGrammar {
         })
     }
 
-    pub(crate) fn cache_id(&self) -> u64 {
-        self.cache_id
+    pub(crate) fn parsed_imports(&self) -> &crate::import_chain::ParsedImports {
+        &self.parsed_imports
     }
 
     /// Save the compiled grammar to a `.zpeg` file

@@ -92,25 +92,17 @@ fn resolve_compiled_import_with(
     Ok(None)
 }
 
-/// Parsed source imports, keyed by module, source, grammar, and native ABI.
+/// One grammar's parsed source imports, keyed by module, source and native
+/// ABI.
 ///
 /// The key carries the source's length and hash rather than the text so
-/// a hit costs no comparison of 30 KB, and so a module whose text
-/// changes between compiles misses rather than returning a stale tree. The
-/// grammar and plugin-signature fingerprints prevent reuse across parsers or
-/// builtin ABIs that would produce a different tree.
-type ParsedImportKey = (String, usize, u64, u64, u64);
-
-fn parsed_import_cache() -> &'static std::sync::Mutex<
-    std::collections::HashMap<ParsedImportKey, zyntax_typed_ast::TypedProgram>,
-> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<ParsedImportKey, zyntax_typed_ast::TypedProgram>,
-        >,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
+/// a hit costs no comparison of the whole module, and so a module whose
+/// text changes between compiles misses rather than returning a stale tree.
+/// The plugin-signature fingerprint prevents reuse across builtin ABIs that
+/// would produce a different tree.
+pub(crate) type ParsedImports = std::sync::Mutex<
+    std::collections::HashMap<(String, usize, u64, u64), zyntax_typed_ast::TypedProgram>,
+>;
 
 /// FNV-1a over the source, to tell one revision of a module from another.
 fn fnv1a(bytes: &str) -> u64 {
@@ -353,10 +345,10 @@ fn process_imports_inner(
                     module_name.clone(),
                     source.len(),
                     source_hash,
-                    grammar.cache_id(),
                     signatures_hash,
                 );
-                parsed_program = parsed_import_cache()
+                parsed_program = grammar
+                    .parsed_imports()
                     .lock()
                     .ok()
                     .and_then(|cache| cache.get(&cache_key).cloned());
@@ -381,7 +373,7 @@ fn process_imports_inner(
                             started.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    if let Ok(mut cache) = parsed_import_cache().lock() {
+                    if let Ok(mut cache) = grammar.parsed_imports().lock() {
                         cache.insert(cache_key, imported_program.clone());
                     }
                     parsed_program = Some(imported_program);
