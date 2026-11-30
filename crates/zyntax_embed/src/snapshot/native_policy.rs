@@ -6,6 +6,7 @@ pub(super) fn allows_key(key: &str) -> bool {
         || matches!(
             key,
             "ZYNTAX_COMPILE_WORKERS"
+                | "ZYNTAX_DISABLE_EARLY_RESUME"
                 | "ZYNTAX_DISABLE_WARM_UP"
                 | "ZYNTAX_OPTIMIZE_QUIET_MS"
                 | "ZYNTAX_PORTABLE_COMPILE_AT_LOAD"
@@ -23,6 +24,7 @@ mod tests {
         assert!(allows_key("ZYNTAX_GC_MANAGED_DROPS"));
         assert!(allows_key("ZYNTAX_TRACE_PORTABLE"));
         assert!(allows_key("ZYNTAX_COMPILE_WORKERS"));
+        assert!(allows_key("ZYNTAX_DISABLE_EARLY_RESUME"));
     }
 
     #[test]
