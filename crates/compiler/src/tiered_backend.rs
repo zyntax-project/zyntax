@@ -812,6 +812,10 @@ fn loop_region(regions: &LoopRegions, bead_id: u64, site: u64) -> Arc<Mutex<Loop
 enum PromotionOutcome {
     /// Queued at the tier, or already compiled there.
     Submitted,
+    /// The regions are compiled at the tier and the body is not. A call
+    /// count request asks for it, as does a frame running it.
+    #[cfg_attr(not(feature = "llvm-backend"), allow(dead_code))]
+    BodyDeferred,
     /// The tier does not take the body, for the reason given.
     #[cfg_attr(not(feature = "llvm-backend"), allow(dead_code))]
     Refused(&'static str),
@@ -821,6 +825,7 @@ impl std::fmt::Display for PromotionOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PromotionOutcome::Submitted => f.write_str("submitted"),
+            PromotionOutcome::BodyDeferred => f.write_str("body deferred"),
             PromotionOutcome::Refused(why) => write!(f, "refused: {why}"),
         }
     }
@@ -4757,7 +4762,7 @@ impl TieredBackend {
                     if osr::find_loop_headers(body).is_empty() && !kept_for_inlining(body) {
                         bodies.release(*func_id, body);
                     }
-                    let sites = late.lock().unwrap().installed(bead_id);
+                    let sites = late.lock().unwrap().installed(bead_id, |_| true);
                     if sites.is_empty() {
                         return;
                     }
@@ -4806,6 +4811,29 @@ impl TieredBackend {
                 }
                 _ => None,
             };
+            // A frame asking from a deferred body shows the body being
+            // run after all: the request goes on to compile it.
+            #[cfg(feature = "llvm-backend")]
+            let late_site = late_site.filter(|site| {
+                let mut outcomes = outcomes.lock().unwrap();
+                let key = (bead_id, tier_idx);
+                if !matches!(outcomes.get(&key), Some(PromotionOutcome::BodyDeferred)) {
+                    return true;
+                }
+                // A region's site and one with no layout carry other tags.
+                let (tag, _, _) = osr::decode_osr_site(*site);
+                let from_body = match swapped.clone().or_else(|| optimized_bodies.get(*func_id)) {
+                    Some(body) => osr::body_tag(&body) == tag,
+                    None => module_arc
+                        .functions
+                        .get(func_id)
+                        .is_some_and(|body| osr::body_tag(body) == tag),
+                };
+                if from_body {
+                    outcomes.remove(&key);
+                }
+                !from_body
+            });
             if let Some(site) = late_site {
                 #[cfg(feature = "llvm-backend")]
                 if let Some(llvm) = &llvm
@@ -5005,11 +5033,22 @@ impl TieredBackend {
                     }
                 }
             }
+            // A compiled caller's request raised by the call count.
+            let at_entry =
+                matches!(from, osr::Requester::Compiled { site } if site == osr::NO_SITE);
+            let answers = move |outcome: &PromotionOutcome| {
+                !(at_entry && matches!(outcome, PromotionOutcome::BodyDeferred))
+            };
             // A bead with its baseline, and with the tier above's answer
             // in, has nothing left to ask of its body, which may have
             // been let go.
             if bound.bead().compiled().is_some()
-                && (!optimizing || outcomes.lock().unwrap().contains_key(&(bead_id, tier_idx)))
+                && (!optimizing
+                    || outcomes
+                        .lock()
+                        .unwrap()
+                        .get(&(bead_id, tier_idx))
+                        .is_some_and(answers))
             {
                 return true;
             }
@@ -5041,7 +5080,7 @@ impl TieredBackend {
             let outcome_key = (bead_id, tier_idx);
             let outcomes_for_install = Arc::clone(&outcomes);
             let mut outcomes = outcomes.lock().unwrap();
-            if let Some(outcome) = outcomes.get(&outcome_key) {
+            if let Some(outcome) = outcomes.get(&outcome_key).filter(|o| answers(o)) {
                 if osr::osr_trace_enabled() {
                     eprintln!(
                         "[osr] {} tier={tier_idx}: answered before, {outcome}",
@@ -5100,8 +5139,6 @@ impl TieredBackend {
             // soon as the code lands, so its request is compiled at once;
             // one counted at a function's entry waits for the baseline to
             // go quiet.
-            let at_entry =
-                matches!(from, osr::Requester::Compiled { site } if site == osr::NO_SITE);
             let submitted = adapter.force_promote(bound, tier_idx, move |bead| {
                 if at_entry {
                     wait_for_baseline_quiet();
@@ -5139,6 +5176,43 @@ impl TieredBackend {
                 #[cfg(feature = "llvm-backend")]
                 if !promote_whole_body {
                     return bead.compiled().unwrap_or(ptr::null_mut());
+                }
+                // The frames of a function entered at most once, having
+                // left into the regions above, leave its body no call to
+                // serve. Its resume points are made as after an install:
+                // the regions get those asked at so far, and a frame that
+                // asks from here on gets one wherever it is. The body is
+                // compiled once it is run: called often, or by a frame
+                // asking from one of its loops.
+                #[cfg(feature = "llvm-backend")]
+                if let Some(llvm) = &llvm
+                    && !regions.is_empty()
+                    && entered_at_most_once(bead, bead_id)
+                {
+                    if osr::osr_trace_enabled() {
+                        eprintln!(
+                            "[osr] {}: body not compiled, its frames are in regions",
+                            func_arc.name.resolve_global().unwrap_or_default()
+                        );
+                    }
+                    let bodies = late_regions(bead_id, &promoted_regions, &outlined_regions);
+                    let sites = late_for_install.lock().unwrap().installed(bead_id, |site| {
+                        let (tag, _, _) = osr::decode_osr_site(site);
+                        bodies.iter().any(|(_, f)| osr::body_tag(f) == tag)
+                    });
+                    spawn_late_resume_points(
+                        llvm,
+                        bodies,
+                        &module_arc,
+                        bead_id,
+                        sites,
+                        &late_for_install,
+                    );
+                    outcomes_for_install
+                        .lock()
+                        .unwrap()
+                        .insert(outcome_key, PromotionOutcome::BodyDeferred);
+                    return ptr::null_mut();
                 }
                 let entry = compile_at_tier(
                     tier_idx,
@@ -5527,14 +5601,14 @@ impl LateResumePoints {
         self.installed.contains(&bead_id)
     }
 
-    /// The bead's optimizing tier is installed; the sites asked at
-    /// meanwhile that still have no resume point, claimed for the
-    /// caller.
-    fn installed(&mut self, bead_id: u64) -> Vec<u64> {
+    /// The bead's optimizing tier is installed; the `wanted` sites among
+    /// those asked at meanwhile that still have no resume point, claimed
+    /// for the caller.
+    fn installed(&mut self, bead_id: u64, wanted: impl Fn(u64) -> bool) -> Vec<u64> {
         self.installed.insert(bead_id);
         osr::sites_asked(bead_id)
             .into_iter()
-            .filter(|site| osr::helper_for(bead_id, *site).is_null())
+            .filter(|site| wanted(*site) && osr::helper_for(bead_id, *site).is_null())
             .filter(|site| self.claimed.insert((bead_id, *site)))
             .collect()
     }
@@ -5960,6 +6034,13 @@ fn promote_outlined_region(
             }
         }
     }
+}
+
+/// Whether the function of `bead` has been entered at most once, by the
+/// interpreter and by compiled code each.
+#[cfg(feature = "llvm-backend")]
+fn entered_at_most_once(bead: &Bead, bead_id: u64) -> bool {
+    bead.invocation_count() <= 1 && osr::entry_calls(bead_id) <= 1
 }
 
 /// Compile the baseline's resume point at the loop header with ordinal

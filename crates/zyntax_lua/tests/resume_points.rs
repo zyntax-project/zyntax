@@ -151,3 +151,71 @@ fn a_region_taking_a_number_aggregate_runs_on_llvm() {
     assert!(!stderr.contains("unsupported LLVM entry ABI"), "{stderr}");
     assert!(!stderr.contains("LLVM compile failed"), "{stderr}");
 }
+
+/// `zylua` with LLVM on `fixture`, the first call interpreted, and the
+/// trace of what was compiled.
+#[cfg(feature = "llvm-backend")]
+fn llvm_trace(fixture: &str, expected: &str) -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
+    let output = Command::new(env!("CARGO_BIN_EXE_zylua"))
+        .arg("run")
+        .arg(script)
+        .env("ZYLUA_LLVM", "1")
+        .env("ZYNTAX_DISABLE_WARM_UP", "1")
+        .env("ZYNTAX_OSR_TRACE", "1")
+        .output()
+        .expect("zylua starts");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    // lua5.4 prints the same.
+    assert_eq!(stdout.trim(), expected, "{stderr}");
+    stderr
+}
+
+/// A function called once whose frame left into a region has no call for
+/// its body to serve, so only the region is compiled for the optimizing
+/// tier.
+#[cfg(feature = "llvm-backend")]
+#[test]
+fn a_function_called_once_compiles_its_region_and_not_its_body() {
+    let stderr = llvm_trace("once_called_loops.lua", "239999993");
+    assert!(stderr.contains("lua$main$1: body not compiled"), "{stderr}");
+    assert!(
+        stderr.contains("(lua$main$1$resume0) at tier 1"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("(lua$main$1) at tier 1"), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.contains("FIRST TRANSFER") && l.ends_with("(llvm)")),
+        "no transfer into LLVM code:\n{stderr}"
+    );
+}
+
+/// A later call of such a function runs its body, whose loop asks for
+/// the body to be compiled after all.
+#[cfg(feature = "llvm-backend")]
+#[test]
+fn a_skipped_body_is_compiled_once_a_later_call_loops_in_it() {
+    let stderr = llvm_trace("called_again_loop.lua", "599999994");
+    let skipped = stderr
+        .find("lua$work$1: body not compiled")
+        .unwrap_or_else(|| panic!("the body was not skipped:\n{stderr}"));
+    let compiled = stderr
+        .find("(lua$work$1) at tier 1")
+        .unwrap_or_else(|| panic!("the body was never compiled:\n{stderr}"));
+    assert!(skipped < compiled, "{stderr}");
+}
+
+/// Calls that make such a function hot compile its body after all.
+#[cfg(feature = "llvm-backend")]
+#[test]
+fn a_skipped_body_is_compiled_once_its_calls_make_it_hot() {
+    let stderr = llvm_trace("called_often_after_loop.lua", "389399997");
+    assert!(stderr.contains("lua$work$1: body not compiled"), "{stderr}");
+    assert!(stderr.contains("(lua$work$1) at tier 1"), "{stderr}");
+}

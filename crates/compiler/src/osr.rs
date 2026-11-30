@@ -2281,7 +2281,38 @@ mod tests {
         osr_request_promotion(id, NO_SITE);
         osr_request_promotion(id, NO_SITE);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        requested().write().unwrap().remove(&(id, 0));
+        requested().write().unwrap().remove(&(id, NO_SITE));
+        set_promotion_requester(|_, _| false);
+    }
+
+    /// The entry count asks once whether or not a loop asked first.
+    #[test]
+    fn an_entry_request_follows_a_loop_request() {
+        use std::sync::Mutex;
+
+        let id = u64::MAX - 45;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        set_promotion_requester(move |bead, from| {
+            assert_eq!(bead, id);
+            log.lock().unwrap().push(from);
+            true
+        });
+        let site = encode_osr_site(7, 0, 2);
+        osr_request_promotion(id, site);
+        osr_request_promotion(id, NO_SITE);
+        osr_request_promotion(id, NO_SITE);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Requester::Compiled { site },
+                Requester::Compiled { site: NO_SITE },
+            ]
+        );
+        let mut requested = requested().write().unwrap();
+        requested.remove(&(id, 0));
+        requested.remove(&(id, NO_SITE));
+        drop(requested);
         set_promotion_requester(|_, _| false);
     }
 
@@ -2411,6 +2442,15 @@ pub fn entry_counter_addr(bead_id: u64) -> *const u8 {
         .entry(bead_id)
         .or_insert_with(|| Box::new(AtomicU64::new(0)));
     counter.as_ptr() as *const u8
+}
+
+/// How often compiled code has entered the function of `bead_id`.
+pub fn entry_calls(bead_id: u64) -> u64 {
+    entry_counters()
+        .read()
+        .unwrap()
+        .get(&bead_id)
+        .map_or(0, |counter| counter.load(Ordering::Relaxed))
 }
 
 /// Publish `helper` for `(bead_id, site_key)`, so back-edges start
@@ -3059,9 +3099,10 @@ pub fn set_promotion_requester(f: impl Fn(u64, Requester) -> bool + Send + Sync 
 }
 
 /// Requests already made, so a function called repeatedly does not queue
-/// the same compile over and over: one per bead from compiled code, one
-/// per site from the interpreter, whose frame asks from each header it
-/// warms at and leaves through whichever resume point comes.
+/// the same compile over and over: from compiled code one per bead from
+/// its loops and one from its entry count, and one per site from the
+/// interpreter, whose frame asks from each header it warms at and leaves
+/// through whichever resume point comes.
 fn requested() -> &'static RwLock<std::collections::HashSet<(u64, u64)>> {
     static S: OnceLock<RwLock<std::collections::HashSet<(u64, u64)>>> = OnceLock::new();
     S.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
@@ -3071,6 +3112,7 @@ impl Requester {
     /// What a request from here is deduplicated on.
     fn key(self, bead_id: u64) -> (u64, u64) {
         match self {
+            Requester::Compiled { site: NO_SITE } => (bead_id, NO_SITE),
             Requester::Compiled { .. } | Requester::Resume { .. } => (bead_id, 0),
             Requester::Interpreted { site } => (bead_id, site),
         }
