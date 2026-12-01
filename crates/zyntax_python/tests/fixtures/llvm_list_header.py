@@ -10,6 +10,10 @@ def grow(xs: list[int], n: int) -> int:
 def main() -> None:
     xs: list[int] = []
     alias = xs
+    # Called more than once before its loop gets hot, so its body is
+    # compiled for the optimizing tier.
+    grow(xs, 0)
+    grow(xs, 0)
     first = grow(xs, 5000)
     # Let the background LLVM promotion finish before entering grow again.
     until = time.time() + 1.0
