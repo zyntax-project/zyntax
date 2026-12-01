@@ -949,6 +949,8 @@ struct CompileQueue {
     promoting: Mutex<HashMap<u64, Vec<u64>>>,
     /// Each lazy function's call count as the interpreter ticks it.
     counts: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU32>>>,
+    /// Functions asked for ahead of their first call.
+    ahead: Mutex<HashSet<u64>>,
     ready: std::sync::Condvar,
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The workers draining the queue.
@@ -972,6 +974,7 @@ impl CompileQueue {
             queued: Mutex::new(HashSet::new()),
             promoting: Mutex::new(HashMap::new()),
             counts: Mutex::new(HashMap::new()),
+            ahead: Mutex::new(HashSet::new()),
             ready: std::sync::Condvar::new(),
             stop,
             workers: std::sync::atomic::AtomicUsize::new(workers),
@@ -1041,6 +1044,17 @@ impl CompileQueue {
                 .push_back((bead_id, count, web_time::Instant::now()));
             self.ready.notify_one();
         }
+    }
+
+    /// Ask for `bead_id`'s compile ahead of its first call, which waits
+    /// a moment for it.
+    fn request_ahead(&self, bead_id: u64) {
+        self.ahead.lock().unwrap().insert(bead_id);
+        self.request_compile(bead_id, None);
+    }
+
+    fn asked_ahead(&self, bead_id: u64) -> bool {
+        self.ahead.lock().unwrap().contains(&bead_id)
     }
 
     /// Ask for the compile that replaces `bead_id`'s quick baseline,
@@ -1210,6 +1224,28 @@ type FirstCompiles = (
     Mutex<HashMap<u64, Option<(usize, bool)>>>,
     std::sync::Condvar,
 );
+
+/// Waits while a first compile of `bead_id` is under way, up to `limit`.
+fn await_first_compile(first: &FirstCompiles, bead_id: u64, limit: std::time::Duration) {
+    let (table, published) = first;
+    let table = table.lock().unwrap();
+    drop(
+        published
+            .wait_timeout_while(table, limit, |t| matches!(t.get(&bead_id), Some(None)))
+            .unwrap(),
+    );
+}
+
+/// The longest a first call waits in [`await_first_compile`].
+/// `ZYNTAX_FIRST_CALL_WAIT_US` sets it in microseconds, 0 for no wait;
+/// safe to run with.
+fn first_call_wait() -> std::time::Duration {
+    let us = std::env::var("ZYNTAX_FIRST_CALL_WAIT_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    std::time::Duration::from_micros(us)
+}
 
 /// The first compile a stub makes of a loop-free program function: the
 /// body the interpreter runs (the module's as lowered, with its releases
@@ -3601,6 +3637,7 @@ impl TieredBackend {
             interp_bodies: Arc::clone(&self.interp_bodies),
             make_interp_body: self.make_interp_body.clone(),
             compile_queue: self.compile_queue.clone(),
+            first_compiles: Arc::clone(&self.first_compiles),
             reload_key: self.cranelift.with_lock(|be| be.reload_key()),
         }
     }
@@ -4550,8 +4587,9 @@ impl TieredBackend {
     /// loop hot before its first call and has no code yet, so the code
     /// is there, or on its way, when the call comes. After the promotion
     /// requester, which the compile asks for the optimizing tier. The
-    /// first call interprets while compilation is pending, so the thread
-    /// returned makes the resume point that call is going to want.
+    /// first call waits a moment for it and interprets if it is still
+    /// pending, so the thread returned makes the resume point that call is
+    /// going to want.
     fn precompile_static_hot(&self, lazy: &HashSet<HirId>) -> Option<std::thread::JoinHandle<()>> {
         let queue = self.compile_queue.as_ref()?;
         let mut pending: Vec<(HirId, TieredBound, u64)> = Vec::new();
@@ -4560,7 +4598,7 @@ impl TieredBackend {
                 && let Some(entry) = self.functions.get(id)
                 && entry.bound.bead().compiled().is_none()
             {
-                queue.request_compile(entry.bead_id, None);
+                queue.request_ahead(entry.bead_id);
                 let large = entry
                     .module
                     .functions
@@ -6202,6 +6240,7 @@ struct BindingParts {
     interp_bodies: Arc<InterpBodies>,
     make_interp_body: Option<Arc<dyn Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync>>,
     compile_queue: Option<Arc<CompileQueue>>,
+    first_compiles: Arc<FirstCompiles>,
     reload_key: u64,
 }
 
@@ -6259,6 +6298,7 @@ impl BindingParts {
         let optimized_bodies = Arc::clone(&self.optimized_bodies);
         let queue = self.compile_queue.clone();
         let counter = queue.as_ref().map(|q| q.count_of(entry.bead_id));
+        let first_compiles = Arc::clone(&self.first_compiles);
         drop(view);
         Some(Box::new(move || {
             if lazy && bound.bead().compiled().is_none() {
@@ -6269,25 +6309,33 @@ impl BindingParts {
                 if let Some(counter) = &counter {
                     counter.store(count, std::sync::atomic::Ordering::Relaxed);
                 }
-                if count >= threshold {
-                    if !queue
-                        .as_ref()
-                        .is_some_and(|queue| queue.request_hot_call(ctx.bead_id, count))
-                    {
-                        let code = osr::try_lazy_compile(ctx.bead_id);
-                        if !code.is_null() {
-                            return Some(code);
-                        }
-                    }
-                } else if count >= warm
-                    && let Some(queue) = &queue
-                {
-                    // Warm: asked of the worker now, whatever it is doing,
-                    // so the code is there by the time the threshold
-                    // comes; nobody waits on this one.
-                    queue.request_hot_call(ctx.bead_id, count);
+                // A loop hot before the first call: that call waits a
+                // moment for the compile under way, and interprets if the
+                // code does not land.
+                if count == 1 && queue.as_ref().is_some_and(|q| q.asked_ahead(ctx.bead_id)) {
+                    await_first_compile(&first_compiles, ctx.bead_id, first_call_wait());
                 }
-                return None;
+                if bound.bead().compiled().is_none() {
+                    if count >= threshold {
+                        if !queue
+                            .as_ref()
+                            .is_some_and(|queue| queue.request_hot_call(ctx.bead_id, count))
+                        {
+                            let code = osr::try_lazy_compile(ctx.bead_id);
+                            if !code.is_null() {
+                                return Some(code);
+                            }
+                        }
+                    } else if count >= warm
+                        && let Some(queue) = &queue
+                    {
+                        // Warm: asked of the worker now, whatever it is
+                        // doing, so the code is there by the time the
+                        // threshold comes; nobody waits on this one.
+                        queue.request_hot_call(ctx.bead_id, count);
+                    }
+                    return None;
+                }
             }
             let ctx = Arc::clone(&ctx);
             let optimized_bodies = Arc::clone(&optimized_bodies);
@@ -7145,5 +7193,32 @@ mod tests {
         record_profile_sample(&counter, &calls, 0);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_first_call_waits_only_while_its_compile_is_under_way() {
+        let first: std::sync::Arc<super::FirstCompiles> = Default::default();
+        let long = std::time::Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        // Nothing under way.
+        super::await_first_compile(&first, 1, long);
+        // Under way past the limit.
+        first.0.lock().unwrap().insert(1, None);
+        let short = std::time::Duration::from_millis(5);
+        super::await_first_compile(&first, 1, short);
+        assert!(started.elapsed() >= short);
+        // Published during the wait.
+        let publisher = std::thread::spawn({
+            let first = std::sync::Arc::clone(&first);
+            move || {
+                std::thread::sleep(short);
+                first.0.lock().unwrap().insert(1, Some((8, false)));
+                first.1.notify_all();
+            }
+        });
+        super::await_first_compile(&first, 1, long);
+        assert!(matches!(first.0.lock().unwrap().get(&1), Some(Some(_))));
+        publisher.join().unwrap();
+        assert!(started.elapsed() < long);
     }
 }

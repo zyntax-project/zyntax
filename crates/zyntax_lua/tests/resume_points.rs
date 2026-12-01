@@ -30,6 +30,31 @@ fn a_static_hot_chunk_starts_interpreted_and_transfers_its_running_frame() {
     assert!(entered < asked && asked < transferred, "{stderr}");
 }
 
+/// A first call waits for the compile under way, within the limit, and
+/// so runs compiled code rather than interpreting the loop. A call that
+/// arrives before a worker took the compile does not wait, so one of
+/// several runs has to show it.
+#[test]
+fn a_first_call_runs_the_code_that_lands_within_the_wait() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_hot_entry.lua");
+    let waited = (0..10).any(|_| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zylua"))
+            .arg("run")
+            .arg(&script)
+            .env_remove("ZYLUA_LLVM")
+            .env("ZYNTAX_FIRST_CALL_WAIT_US", "60000000")
+            .env("ZYNTAX_TRACE_INTERP", "1")
+            .output()
+            .expect("zylua starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stdout.trim(), "45", "{stderr}");
+        !stderr.contains("[interp] asks at site=")
+    });
+    assert!(waited, "every run interpreted the loop");
+}
+
 /// The function returns the table its loop fills. The frame leaves
 /// through a resume point that hands the table back, and the call after
 /// runs the compiled body.
