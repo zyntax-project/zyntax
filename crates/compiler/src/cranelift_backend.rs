@@ -429,6 +429,9 @@ pub struct CraneliftBackend {
     /// Portable code the next module compile places; see
     /// [`Self::set_portable_code`].
     placing: Option<Placing>,
+    /// Portable code whose stub templates a lazy function's stub is made
+    /// from, when there is one for its signature.
+    stub_code: Option<crate::portable_code::PortableImage>,
     /// Functions placed from portable code since [`Self::take_placed`].
     placed: Vec<HirId>,
     /// Current function builder
@@ -741,24 +744,29 @@ fn preserving_request_for(request: usize) -> Option<*const u8> {
     address.map(|address| address as *const u8)
 }
 
-fn compile_preserving_request(request: *const u8) -> CompilerResult<usize> {
-    let fail = |e: &dyn std::fmt::Display| {
-        CompilerError::Backend(format!("the preserving promotion request: {e}"))
-    };
-    let mut builder = JITBuilder::with_isa(host_isa(), cranelift_module::default_libcall_names());
-    builder.symbol(crate::osr::OSR_REQUEST_SYMBOL, request);
-    let mut module = JITModule::new(builder);
+/// The signature of the promotion request, and of the request that
+/// preserves every register.
+fn request_signatures(module: &JITModule) -> (Signature, Signature) {
     let mut request = module.make_signature();
     request.params.push(AbiParam::new(types::I64));
     request.params.push(AbiParam::new(types::I64));
-    let callee = module
-        .declare_function(crate::osr::OSR_REQUEST_SYMBOL, Linkage::Import, &request)
-        .map_err(|e| fail(&e))?;
     let mut preserving = request.clone();
     preserving.call_conv = cranelift_codegen::isa::CallConv::PreserveAll;
-    let id = module
-        .declare_anonymous_function(&preserving)
-        .map_err(|e| fail(&e))?;
+    (request, preserving)
+}
+
+fn preserving_error(e: &dyn std::fmt::Display) -> CompilerError {
+    CompilerError::Backend(format!("the preserving promotion request: {e}"))
+}
+
+/// The register-preserving promotion request for `module`: a function of
+/// Cranelift's `preserve_all` convention calling the module's import of
+/// [`crate::osr::OSR_REQUEST_SYMBOL`].
+fn build_preserving_request(module: &mut JITModule) -> CompilerResult<cranelift_codegen::Context> {
+    let (request, preserving) = request_signatures(module);
+    let callee = module
+        .declare_function(crate::osr::OSR_REQUEST_SYMBOL, Linkage::Import, &request)
+        .map_err(|e| preserving_error(&e))?;
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
     ctx.func.signature = preserving;
@@ -773,8 +781,35 @@ fn compile_preserving_request(request: *const u8) -> CompilerResult<usize> {
     body.ins().call(callee, &args);
     body.ins().return_(&[]);
     body.finalize(frontend_config);
-    module.define_function(id, &mut ctx).map_err(|e| fail(&e))?;
-    module.finalize_definitions().map_err(|e| fail(&e))?;
+    Ok(ctx)
+}
+
+/// Whether `module` holds a definition of the register-preserving request
+/// of its own, placed from portable code.
+fn defines_preserving_request(module: &JITModule) -> bool {
+    matches!(
+        module
+            .declarations()
+            .get_name(crate::osr::OSR_REQUEST_PRESERVING_SYMBOL),
+        Some(cranelift_module::FuncOrDataId::Func(id))
+            if module.declarations().get_function_decl(id).linkage == Linkage::Local
+    )
+}
+
+fn compile_preserving_request(request: *const u8) -> CompilerResult<usize> {
+    let mut builder = JITBuilder::with_isa(host_isa(), cranelift_module::default_libcall_names());
+    builder.symbol(crate::osr::OSR_REQUEST_SYMBOL, request);
+    let mut module = JITModule::new(builder);
+    let mut ctx = build_preserving_request(&mut module)?;
+    let id = module
+        .declare_anonymous_function(&ctx.func.signature)
+        .map_err(|e| preserving_error(&e))?;
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| preserving_error(&e))?;
+    module
+        .finalize_definitions()
+        .map_err(|e| preserving_error(&e))?;
     let address = module.get_finalized_function(id) as usize;
     // The code is called for the rest of the process.
     std::mem::forget(module);
@@ -971,8 +1006,10 @@ impl CraneliftBackend {
             }
             return;
         };
+        let code = variants.into_iter().nth(chosen).expect("a chosen variant");
+        self.stub_code = Some(code.clone());
         self.placing = Some(Placing {
-            code: variants.into_iter().nth(chosen).expect("a chosen variant"),
+            code,
             id_base,
             eligible,
         });
@@ -1162,6 +1199,12 @@ impl CraneliftBackend {
                 _ => None,
             })
             .collect();
+        // Loops of the placed code, and those compiled here after it,
+        // call the request the code carries.
+        let preserving = crate::osr::OSR_REQUEST_PRESERVING_SYMBOL;
+        if called.contains(preserving) {
+            self.place_preserving_request(&placing.code)?;
+        }
         let mut import_signatures: Vec<(&str, Option<cranelift_codegen::ir::Signature>)> =
             Vec::with_capacity(called.len());
         for name in called {
@@ -1197,6 +1240,9 @@ impl CraneliftBackend {
                         bead(*raw).map(|b| crate::osr::helper_slot_addr(b, *site) as usize)
                     }
                     CodeAnchor::Bead(raw) => bead(*raw).map(|b| b as usize),
+                    CodeAnchor::PublishedEntry(raw) => {
+                        bead(*raw).and_then(crate::osr::published_entry_slot)
+                    }
                     CodeAnchor::Symbol(name) => symbols
                         .get(*name)
                         .copied()
@@ -1243,7 +1289,8 @@ impl CraneliftBackend {
                         let Some(signature) = imports.get(*name).copied().flatten() else {
                             return decline(format!("{name} has no signature in the code"));
                         };
-                        if *name == crate::osr::OSR_REQUEST_PRESERVING_SYMBOL
+                        if *name == preserving
+                            && !defines_preserving_request(&self.module)
                             && preserving_request().is_none()
                         {
                             return decline(format!("{name} does not compile here"));
@@ -1345,6 +1392,126 @@ impl CraneliftBackend {
         Ok(placing_ids)
     }
 
+    /// Define the register-preserving promotion request `code` carries in
+    /// this module, unless the module already names one: loops then call
+    /// it without anything compiling it. It calls the module's promotion
+    /// request, the one this backend was given if it was given one.
+    fn place_preserving_request(
+        &mut self,
+        code: &crate::portable_code::PortableImage,
+    ) -> CompilerResult<()> {
+        use crate::portable_code::{CodeAnchorRef, PRESERVING_REQUEST_ID};
+        use cranelift_module::{ModuleReloc, ModuleRelocTarget};
+        let name = crate::osr::OSR_REQUEST_PRESERVING_SYMBOL;
+        if self.module.declarations().get_name(name).is_some() {
+            return Ok(());
+        }
+        let Some(Ok(function)) = code.function(PRESERVING_REQUEST_ID) else {
+            return Ok(());
+        };
+        let (_, signature) = request_signatures(&self.module);
+        if signature.to_string() != function.signature {
+            return Ok(());
+        }
+        let mut relocs = Vec::with_capacity(function.relocs.len());
+        for reloc in &function.relocs {
+            let CodeAnchorRef::Import(callee, None) = reloc.anchor else {
+                return Ok(());
+            };
+            let Some(Ok(import)) = code.import(callee) else {
+                return Ok(());
+            };
+            let Some(imported) = import.signature.signature() else {
+                return Ok(());
+            };
+            let func = self
+                .module
+                .declare_function(callee, Linkage::Import, &imported)
+                .map_err(|e| preserving_error(&e))?;
+            relocs.push(ModuleReloc {
+                offset: reloc.offset,
+                kind: reloc.kind.reloc(),
+                name: ModuleRelocTarget::user(0, func.as_u32()),
+                addend: reloc.addend,
+            });
+        }
+        let id = self
+            .module
+            .declare_function(name, Linkage::Local, &signature)
+            .map_err(|e| preserving_error(&e))?;
+        self.module
+            .define_function_bytes(id, function.alignment, function.code, &relocs)
+            .map_err(|e| preserving_error(&e))
+    }
+
+    /// Write the register-preserving promotion request into the portable
+    /// code, for the processes that place code with loop probes.
+    pub fn write_preserving_request(&mut self) -> CompilerResult<()> {
+        let mut ctx = build_preserving_request(&mut self.module)?;
+        self.write_portable_extra(crate::portable_code::PRESERVING_REQUEST_ID, &mut ctx)
+    }
+
+    /// Compile `ctx` into the portable code as `portable_id`, a function
+    /// standing for no snapshot function.
+    fn write_portable_extra(
+        &mut self,
+        portable_id: u32,
+        ctx: &mut cranelift_codegen::Context,
+    ) -> CompilerResult<()> {
+        let fail = |e: &dyn std::fmt::Display| {
+            CompilerError::Backend(format!("portable function {portable_id}: {e}"))
+        };
+        let signature = ctx.func.signature.clone();
+        let id = self
+            .module
+            .declare_anonymous_function(&signature)
+            .map_err(|e| fail(&e))?;
+        let compiled = crate::clif_schedule::compile(ctx, &*self.isa).map_err(|e| fail(&e))?;
+        let module_relocs: Vec<cranelift_module::ModuleReloc> = compiled
+            .buffer
+            .relocs()
+            .iter()
+            .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id))
+            .collect();
+        let relocs = module_relocs
+            .iter()
+            .map(|r| self.portable_reloc(r))
+            .collect::<CompilerResult<Vec<_>>>()?;
+        let imports: Vec<(String, crate::portable_code::PortableSignature)> = relocs
+            .iter()
+            .filter_map(|reloc| match &reloc.anchor {
+                crate::portable_code::CodeAnchor::Import(name, _) => {
+                    let Some(cranelift_module::FuncOrDataId::Func(func)) =
+                        self.module.declarations().get_name(name)
+                    else {
+                        return None;
+                    };
+                    let decl = self.module.declarations().get_function_decl(func);
+                    Some((
+                        name.clone(),
+                        crate::portable_code::PortableSignature::of(&decl.signature),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(portable) = self.portable.as_deref_mut() else {
+            return Err(fail(&"this backend writes no portable code"));
+        };
+        portable.imports.extend(imports);
+        portable
+            .functions
+            .push(crate::portable_code::PortableFunction {
+                id: portable_id,
+                signature: signature.to_string(),
+                alignment: u64::from(compiled.buffer.alignment),
+                code: compiled.code_buffer().to_vec(),
+                relocs,
+                symbols: Vec::new(),
+            });
+        Ok(())
+    }
+
     /// The code a backend from [`Self::portable_for_target`] has written,
     /// for the target it names.
     pub fn take_portable_code(
@@ -1415,6 +1582,7 @@ impl CraneliftBackend {
             isa: isa_shared,
             portable: None,
             placing: None,
+            stub_code: None,
             placed: Vec::new(),
             builder_context: FunctionBuilderContext::new(),
             codegen_context: codegen::Context::new(),
@@ -2444,42 +2612,9 @@ impl CraneliftBackend {
         self.get_function_ptr(id)
     }
 
-    fn compile_lazy_stub(&mut self, id: HirId) -> CompilerResult<()> {
-        self.compile_lazy_stub_as(id, false)
-    }
-
-    /// The stub as the function's own definition: data that holds the
-    /// function's address (a dispatch table, a vtable) is resolved
-    /// against its symbol when the module is finalised, so the symbol
-    /// has to have code. The body compiled later is the function's
-    /// next generation, as a hot reload's is.
-    fn compile_lazy_stub_in_place(&mut self, id: HirId) -> CompilerResult<()> {
-        self.compile_lazy_stub_as(id, true)
-    }
-
-    fn compile_lazy_stub_as(&mut self, id: HirId, in_place: bool) -> CompilerResult<()> {
-        let Some(&declared) = self.function_map.get(&id) else {
-            return Err(CompilerError::Backend(format!(
-                "lazy stub for an undeclared function {id:?}"
-            )));
-        };
-        let decl = self.module.declarations().get_function_decl(declared);
-        let sig = decl.signature.clone();
-        let base_name = decl.name.clone().unwrap_or_else(|| format!("{id:?}"));
-        self.stubbed.insert(id);
-        let stub_id = if in_place {
-            declared
-        } else {
-            self.module
-                .declare_function(&format!("{base_name}__{id:?}__lazy"), Linkage::Local, &sig)
-                .map_err(|e| CompilerError::Backend(format!("Failed to declare lazy stub: {e}")))?
-        };
-        let bead_id = self
-            .bead_ids
-            .get(&id)
-            .copied()
-            .unwrap_or(self.compile_bead_id);
-
+    /// The body of a lazy stub for `function`, of signature `sig` and bead
+    /// `bead_id`, into the codegen context.
+    fn build_stub(&mut self, sig: &Signature, function: HirId, bead_id: u64) -> CompilerResult<()> {
         let mut compile_sig = self.module.make_signature();
         compile_sig.params.push(AbiParam::new(types::I64));
         compile_sig.returns.push(AbiParam::new(types::I64));
@@ -2528,14 +2663,23 @@ impl CraneliftBackend {
         let args: Vec<cranelift_codegen::ir::Value> = builder.block_params(entry).to_vec();
         let compile_ref = self.module.declare_func_in_func(compile_fn, builder.func);
         let sig_ref = builder.import_signature(sig.clone());
-        let bead_v = builder.ins().iconst(types::I64, bead_id as i64);
         // Once the function has code the stub reads its entry from the
         // published table and calls it, with no call into the runtime: a
         // caller that kept the stub's address (a dispatch table, a value
         // made before the compile) calls through it for good.
-        if let Some(slot) = crate::osr::published_entry_slot(bead_id) {
+        // Portable code carries the read whatever bead places it, and a
+        // bead past the table is given no such code.
+        let slot = crate::osr::published_entry_slot(bead_id);
+        if slot.is_some() || self.portable.is_some() {
             let ptr_ty = frontend_config.pointer_type();
-            let slot_v = builder.ins().iconst(ptr_ty, slot as i64);
+            let slot_v = emit_anchor(
+                &mut builder,
+                &mut self.module,
+                self.portable.as_deref_mut(),
+                ptr_ty,
+                || Anchor::PublishedEntry(function),
+                || slot.unwrap_or_default(),
+            );
             let published = builder
                 .ins()
                 .atomic_load(ptr_ty, MemFlags::trusted(), slot_v);
@@ -2550,6 +2694,18 @@ impl CraneliftBackend {
             builder.switch_to_block(no_code);
             builder.seal_block(no_code);
         }
+        let bead_v = emit_anchor(
+            &mut builder,
+            &mut self.module,
+            self.portable.as_deref_mut(),
+            types::I64,
+            || Anchor::Bead(function),
+            || bead_id as usize,
+        );
+        // A value live across a call takes a register that every call of
+        // the stub saves and restores, so past the interpreter's call the
+        // number and the arguments are read back from the stack.
+        let mut kept = None;
         if let Some(interpret_fn) = interpret_fn {
             let ptr_ty = frontend_config.pointer_type();
             let words = builder.create_sized_stack_slot(StackSlotData::new(
@@ -2579,6 +2735,13 @@ impl CraneliftBackend {
             ));
             let out_addr = builder.ins().stack_addr(ptr_ty, out, 0);
             let count = builder.ins().iconst(types::I64, args.len() as i64);
+            let number = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            builder.ins().stack_store(ptr_ty, bead_v, number, 0);
+            kept = Some((words, number));
             let interpret_ref = self.module.declare_func_in_func(interpret_fn, builder.func);
             let ran = builder
                 .ins()
@@ -2602,17 +2765,190 @@ impl CraneliftBackend {
             builder.switch_to_block(compile);
             builder.seal_block(compile);
         }
-        let compiled = builder.ins().call(compile_ref, &[bead_v]);
+        let ptr_ty = frontend_config.pointer_type();
+        let number = match kept {
+            Some((_, number)) => builder.ins().stack_load(ptr_ty, types::I64, number, 0),
+            None => bead_v,
+        };
+        let compiled = builder.ins().call(compile_ref, &[number]);
         let target = builder.inst_results(compiled)[0];
+        let args = match kept {
+            Some((words, _)) => sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    builder
+                        .ins()
+                        .stack_load(ptr_ty, p.value_type, words, 8 * i as i32)
+                })
+                .collect(),
+            None => args,
+        };
         let call = builder.ins().call_indirect(sig_ref, target, &args);
         let results: Vec<cranelift_codegen::ir::Value> = builder.inst_results(call).to_vec();
         builder.ins().return_(&results);
         builder.finalize(frontend_config);
+        Ok(())
+    }
 
+    /// Define `stub_id` as the stub of bead `bead_id` from the portable
+    /// code's template for `signature`, without a compile. Whether there
+    /// was one.
+    fn place_stub(
+        &mut self,
+        stub_id: FuncId,
+        signature: &Signature,
+        bead_id: u64,
+    ) -> CompilerResult<bool> {
+        use crate::portable_code::{CodeAnchorRef, stub_template_id};
+        use cranelift_module::{ModuleReloc, ModuleRelocTarget};
+        let Some(code) = self.stub_code.clone() else {
+            return Ok(false);
+        };
+        let (params, returns) = (signature.params.len(), !signature.returns.is_empty());
+        let Some(Ok(template)) = stub_template_id(params, returns).and_then(|id| code.function(id))
+        else {
+            return Ok(false);
+        };
+        // The template is for words in and a word out alone.
+        if *signature != self.stub_template_signature(params, returns)
+            || signature.to_string() != template.signature
+        {
+            return Ok(false);
+        }
+        let Some(slot) = crate::osr::published_entry_slot(bead_id) else {
+            return Ok(false);
+        };
+        let mut bytes = template.code.to_vec();
+        let mut relocs = Vec::new();
+        for reloc in &template.relocs {
+            let value = match reloc.anchor {
+                CodeAnchorRef::Bead(_) => bead_id,
+                CodeAnchorRef::PublishedEntry(_) => slot as u64,
+                CodeAnchorRef::Import(name, None) => {
+                    let Some(func) = self.declare_portable_import(&code, name)? else {
+                        return Ok(false);
+                    };
+                    relocs.push(ModuleReloc {
+                        offset: reloc.offset,
+                        kind: reloc.kind.reloc(),
+                        name: ModuleRelocTarget::user(0, func.as_u32()),
+                        addend: reloc.addend,
+                    });
+                    continue;
+                }
+                _ => return Ok(false),
+            };
+            let at = reloc.offset as usize;
+            let value = value.wrapping_add(reloc.addend as u64);
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
         self.module
-            .define_function(stub_id, &mut self.codegen_context)
-            .map_err(|e| CompilerError::Backend(format!("Failed to define lazy stub: {e}")))?;
-        self.codegen_context.clear();
+            .define_function_bytes(stub_id, template.alignment, &bytes, &relocs)
+            .map_err(|e| CompilerError::Backend(format!("placing a lazy stub: {e}")))?;
+        if std::env::var_os("ZYNTAX_TRACE_PORTABLE").is_some() {
+            eprintln!("[portable] stub placed for {params} parameters");
+        }
+        Ok(true)
+    }
+
+    /// The import `name` as `code` declares it, declared here; `None` when
+    /// the code gives no signature for it.
+    fn declare_portable_import(
+        &mut self,
+        code: &crate::portable_code::PortableImage,
+        name: &str,
+    ) -> CompilerResult<Option<FuncId>> {
+        let Some(signature) = code
+            .import(name)
+            .and_then(Result::ok)
+            .and_then(|import| import.signature.signature())
+        else {
+            return Ok(None);
+        };
+        self.module
+            .declare_function(name, Linkage::Import, &signature)
+            .map(Some)
+            .map_err(|e| CompilerError::Backend(format!("declare {name}: {e}")))
+    }
+
+    /// The signature a stub template for `params` words, returning one when
+    /// `returns`, is compiled with.
+    fn stub_template_signature(&self, params: usize, returns: bool) -> Signature {
+        let mut signature = self.module.make_signature();
+        signature
+            .params
+            .extend((0..params).map(|_| AbiParam::new(types::I64)));
+        if returns {
+            signature.returns.push(AbiParam::new(types::I64));
+        }
+        signature
+    }
+
+    /// Write the stub templates into the portable code.
+    pub fn write_stub_templates(&mut self) -> CompilerResult<()> {
+        use crate::portable_code::{STUB_TEMPLATE_PARAMS, stub_template_id};
+        // The anchors name no function: the process placing a template
+        // binds them to the one it stubs.
+        let nobody = HirId::from_raw(self.portable.as_deref().map_or(0, |p| p.id_base));
+        for params in 0..=STUB_TEMPLATE_PARAMS {
+            for returns in [false, true] {
+                let signature = self.stub_template_signature(params, returns);
+                self.codegen_context.clear();
+                self.build_stub(&signature, nobody, 0)?;
+                let mut ctx =
+                    std::mem::replace(&mut self.codegen_context, self.module.make_context());
+                let id = stub_template_id(params, returns).expect("a shape with a template");
+                self.write_portable_extra(id, &mut ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_lazy_stub(&mut self, id: HirId) -> CompilerResult<()> {
+        self.compile_lazy_stub_as(id, false)
+    }
+
+    /// The stub as the function's own definition: data that holds the
+    /// function's address (a dispatch table, a vtable) is resolved
+    /// against its symbol when the module is finalised, so the symbol
+    /// has to have code. The body compiled later is the function's
+    /// next generation, as a hot reload's is.
+    fn compile_lazy_stub_in_place(&mut self, id: HirId) -> CompilerResult<()> {
+        self.compile_lazy_stub_as(id, true)
+    }
+
+    fn compile_lazy_stub_as(&mut self, id: HirId, in_place: bool) -> CompilerResult<()> {
+        let Some(&declared) = self.function_map.get(&id) else {
+            return Err(CompilerError::Backend(format!(
+                "lazy stub for an undeclared function {id:?}"
+            )));
+        };
+        let decl = self.module.declarations().get_function_decl(declared);
+        let sig = decl.signature.clone();
+        let base_name = decl.name.clone().unwrap_or_else(|| format!("{id:?}"));
+        self.stubbed.insert(id);
+        let stub_id = if in_place {
+            declared
+        } else {
+            self.module
+                .declare_function(&format!("{base_name}__{id:?}__lazy"), Linkage::Local, &sig)
+                .map_err(|e| CompilerError::Backend(format!("Failed to declare lazy stub: {e}")))?
+        };
+        let bead_id = self
+            .bead_ids
+            .get(&id)
+            .copied()
+            .unwrap_or(self.compile_bead_id);
+
+        if !self.place_stub(stub_id, &sig, bead_id)? {
+            self.build_stub(&sig, id, bead_id)?;
+            self.module
+                .define_function(stub_id, &mut self.codegen_context)
+                .map_err(|e| CompilerError::Backend(format!("Failed to define lazy stub: {e}")))?;
+            self.codegen_context.clear();
+        }
         if in_place {
             // Published like any compiled body: the cell and the pointer
             // table get the stub at finalisation, the real body replaces
@@ -8357,6 +8693,9 @@ impl CraneliftBackend {
                         CodeAnchor::HelperSlot(self.portable_id(*id), *site)
                     }
                     Some(Anchor::Bead(id)) => CodeAnchor::Bead(self.portable_id(*id)),
+                    Some(Anchor::PublishedEntry(id)) => {
+                        CodeAnchor::PublishedEntry(self.portable_id(*id))
+                    }
                     Some(Anchor::Symbol(name)) => CodeAnchor::Symbol(name.clone()),
                     None => match self.global_map.iter().find(|(_, d)| **d == data) {
                         Some((id, _)) => CodeAnchor::Global(self.portable_id(*id)),
@@ -11978,6 +12317,7 @@ enum Anchor {
     EntryCounter(HirId),
     HelperSlot(HirId, u64),
     Bead(HirId),
+    PublishedEntry(HirId),
     Symbol(String),
 }
 
@@ -12105,8 +12445,11 @@ fn emit_osr_request_after_backedges(
     sig.params.push(AbiParam::new(types::I64));
     sig.params.push(AbiParam::new(types::I64));
     // Portable code names the preserving request for the process that
-    // places it, which makes its own.
-    let symbol = if portable.is_some() || preserving_request().is_some() {
+    // places it, which defines or makes its own.
+    let symbol = if portable.is_some()
+        || defines_preserving_request(module)
+        || preserving_request().is_some()
+    {
         sig.call_conv = cranelift_codegen::isa::CallConv::PreserveAll;
         crate::osr::OSR_REQUEST_PRESERVING_SYMBOL
     } else {

@@ -27,8 +27,12 @@ fn collector_drop_policy_keeps_loading_native_snapshot_code() {
                 "{stderr}"
             );
             assert!(!stderr.contains("[portable] placed"), "{stderr}");
+            assert!(!stderr.contains("[portable] stub placed"), "{stderr}");
         } else {
             assert!(stderr.contains("[portable] placed"), "{stderr}");
+            // A program's lazy functions get their stubs from the
+            // snapshot's templates.
+            assert!(stderr.contains("[portable] stub placed"), "{stderr}");
             assert!(!stderr.contains("no machine code"), "{stderr}");
         }
     }

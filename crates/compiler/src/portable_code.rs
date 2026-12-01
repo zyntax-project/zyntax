@@ -38,6 +38,8 @@ pub enum CodeAnchor {
     Global(u32),
     /// A Cranelift libcall, by its name.
     LibCall(String),
+    /// Where the function's bead publishes its entry, as a value.
+    PublishedEntry(u32),
 }
 
 impl CodeAnchor {
@@ -51,6 +53,7 @@ impl CodeAnchor {
                 | Self::EntryCounter(_)
                 | Self::HelperSlot(..)
                 | Self::Bead(_)
+                | Self::PublishedEntry(_)
                 | Self::Symbol(_)
         )
     }
@@ -123,10 +126,27 @@ pub struct PortableReloc {
     pub addend: i64,
 }
 
+/// The id of the register-preserving promotion request (see
+/// [`crate::cranelift_backend::preserving_request`]) in code with loop
+/// probes: no snapshot function takes it.
+pub const PRESERVING_REQUEST_ID: u32 = u32::MAX;
+
+/// The most parameters a stub template takes.
+pub const STUB_TEMPLATE_PARAMS: usize = 8;
+
+/// The id of the stub template for a function of `params` pointer-sized
+/// integers, returning one when `returns`: the code a lazy function's
+/// stub is placed from. No snapshot function takes it.
+pub fn stub_template_id(params: usize, returns: bool) -> Option<u32> {
+    (params <= STUB_TEMPLATE_PARAMS)
+        .then(|| PRESERVING_REQUEST_ID - 1 - (params as u32 * 2 + u32::from(returns)))
+}
+
 /// One function's machine code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortableFunction {
-    /// The function's id in the snapshot.
+    /// The function's id in the snapshot, [`PRESERVING_REQUEST_ID`], or
+    /// one [`stub_template_id`] gives.
     pub id: u32,
     /// Its Cranelift signature as text, which the placing process's
     /// declaration of the function must match.
@@ -156,6 +176,7 @@ pub enum CodeAnchorRef<'a> {
     FunctionOffset(u32, u32),
     Global(u32),
     LibCall(&'a str),
+    PublishedEntry(u32),
 }
 
 impl CodeAnchorRef<'_> {
@@ -167,6 +188,7 @@ impl CodeAnchorRef<'_> {
                 | Self::EntryCounter(_)
                 | Self::HelperSlot(..)
                 | Self::Bead(_)
+                | Self::PublishedEntry(_)
                 | Self::Symbol(_)
         )
     }
@@ -641,6 +663,10 @@ pub fn compile_snapshot_module(
     backend.register_runtime_symbols(symbols.iter().map(|s| (s.name, s.ptr)));
     backend.register_symbol_signatures(symbols);
     backend.compile_module(&module)?;
+    backend.write_stub_templates()?;
+    if probes {
+        backend.write_preserving_request()?;
+    }
     let target = PortableTarget {
         triple: triple.to_string(),
         platform: backend.platform(),
@@ -684,12 +710,13 @@ mod tests {
             CodeAnchor::FunctionOffset(7, 8),
             CodeAnchor::Global(9),
             CodeAnchor::LibCall("FloorF64".into()),
+            CodeAnchor::PublishedEntry(10),
         ];
         PortableFunction {
             id,
             signature: "(i64) -> i64 system_v".into(),
             alignment: 16,
-            code: (0..40).collect(),
+            code: (0..48).collect(),
             relocs: anchors
                 .into_iter()
                 .enumerate()
@@ -744,7 +771,8 @@ mod tests {
                 | (CodeAnchorRef::EntryCounter(a), CodeAnchor::EntryCounter(b))
                 | (CodeAnchorRef::Bead(a), CodeAnchor::Bead(b))
                 | (CodeAnchorRef::Function(a), CodeAnchor::Function(b))
-                | (CodeAnchorRef::Global(a), CodeAnchor::Global(b)) => a == b,
+                | (CodeAnchorRef::Global(a), CodeAnchor::Global(b))
+                | (CodeAnchorRef::PublishedEntry(a), CodeAnchor::PublishedEntry(b)) => a == b,
                 (CodeAnchorRef::HelperSlot(a, s), CodeAnchor::HelperSlot(b, t)) => a == b && s == t,
                 (CodeAnchorRef::FunctionOffset(a, s), CodeAnchor::FunctionOffset(b, t)) => {
                     a == b && s == t

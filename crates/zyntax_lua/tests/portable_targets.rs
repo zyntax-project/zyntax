@@ -2,6 +2,8 @@
 //! carries that this build's Cranelift can compile for, whichever machine
 //! runs the test: a build compiles it only for the target it builds for.
 
+use zyntax_compiler::portable_code::{STUB_TEMPLATE_PARAMS, stub_template_id};
+
 const TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -35,6 +37,15 @@ fn the_library_compiles_for_every_target() {
                 )
                 .unwrap_or_else(|e| panic!("{} for {triple}: {e}", module.module_name()));
                 assert!(!code.functions.is_empty(), "{triple}: no functions");
+                for params in 0..=STUB_TEMPLATE_PARAMS {
+                    for returns in [false, true] {
+                        let id = stub_template_id(params, returns);
+                        assert!(
+                            code.functions.iter().any(|f| Some(f.id) == id),
+                            "{triple}: no stub for {params} parameters"
+                        );
+                    }
+                }
                 compiled += 1;
             }
         }
