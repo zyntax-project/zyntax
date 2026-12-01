@@ -935,6 +935,31 @@ impl SlabTable {
     }
 }
 
+/// Blocks the marker holds between asking memory for them and reading
+/// them.
+const READ_AHEAD: usize = 32;
+
+/// Asks memory for the line at `address` ahead of its read.
+#[inline(always)]
+fn prefetch(address: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch reads nothing and faults at no address.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{}]",
+            in(reg) address,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(address as *const i8);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
+}
+
 /// The word and mask of block `idx`'s bit.
 #[inline]
 fn bit(idx: usize) -> (usize, u64) {
@@ -1087,42 +1112,46 @@ impl<'a> Marker<'a> {
     }
 
     /// Take `a` for a pointer and mark what it lands in.
-    #[inline]
+    #[inline(always)]
     fn consider(&mut self, a: usize) {
         if a < self.lo || a >= self.hi || self.seen.contains(&a) {
             return;
         }
-        if crate::interned::is_shared_static(a) {
-            return;
-        }
         let slab = a & !(pool_alloc::SLAB_BYTES - 1);
         let seen_at = self.seen_at;
-        if let Some(bits) = self.slab_bits(slab) {
-            let Some(idx) = bits.block_at(a - slab) else {
-                return;
-            };
-            let (w, m) = bit(idx);
-            let reached = (bits.free[w] | bits.marks[w]) & m != 0;
-            bits.marks[w] |= m;
-            let len = bits.slot;
-            let base = slab + bits.base(idx);
-            let class = bits.class;
-            if reached {
-                self.seen[seen_at] = a;
-                self.seen_at = (seen_at + 1) % SEEN;
-            } else {
-                self.marked_bytes += len;
-                self.work.push((base, len));
-                if let Some(o) = self.origins.as_mut() {
-                    o.insert(base, self.reading);
-                }
-                if let Some(attr) = self.attribution.as_deref_mut() {
-                    attr.classes[class].0 += 1;
-                    attr.classes[class].1 += len;
-                }
-            }
+        let Some(bits) = self.slab_bits(slab) else {
+            // A static the collector does not follow is in no slab and
+            // is no large block.
+            return self.consider_large(a);
+        };
+        let Some(idx) = bits.block_at(a - slab) else {
             return;
+        };
+        let (w, m) = bit(idx);
+        let reached = (bits.free[w] | bits.marks[w]) & m != 0;
+        bits.marks[w] |= m;
+        let len = bits.slot;
+        let base = slab + bits.base(idx);
+        let class = bits.class;
+        if reached {
+            self.seen[seen_at] = a;
+            self.seen_at = (seen_at + 1) % SEEN;
+        } else {
+            self.marked_bytes += len;
+            self.work.push((base, len));
+            if let Some(o) = self.origins.as_mut() {
+                o.insert(base, self.reading);
+            }
+            if let Some(attr) = self.attribution.as_deref_mut() {
+                attr.classes[class].0 += 1;
+                attr.classes[class].1 += len;
+            }
         }
+    }
+
+    /// [`Self::consider`] of an address in no slab.
+    #[inline(never)]
+    fn consider_large(&mut self, a: usize) {
         if let Some((payload, len)) = self.large_block(a)
             && self.large_marked.insert(payload)
         {
@@ -1348,8 +1377,23 @@ impl<'a> Marker<'a> {
     /// Follow what was reached after the work list held `pending`
     /// entries, leaving those for the caller that queued them.
     fn drain_to(&mut self, pending: usize) {
-        while self.work.len() > pending {
-            let (base, len) = self.work.pop().expect("above the mark");
+        // Blocks are asked of memory as they join this queue and read as
+        // they leave it, so the loads of several overlap.
+        let mut ahead = [(0usize, 0usize); READ_AHEAD];
+        let (mut first, mut held) = (0usize, 0usize);
+        loop {
+            while held < READ_AHEAD && self.work.len() > pending {
+                let item = self.work.pop().expect("above the mark");
+                prefetch(item.0);
+                ahead[(first + held) % READ_AHEAD] = item;
+                held += 1;
+            }
+            if held == 0 {
+                break;
+            }
+            let (base, len) = ahead[first];
+            first = (first + 1) % READ_AHEAD;
+            held -= 1;
             if self.attribution.is_some() {
                 let class = pool_alloc::in_a_slab_at(base).then(|| {
                     // SAFETY: a registered slab is live.
@@ -1359,6 +1403,12 @@ impl<'a> Marker<'a> {
             } else {
                 self.scan(base, base + len);
             }
+        }
+        // Cleared so that no later frame laid over this one holds a block
+        // address a collection would take for a root.
+        for entry in &mut ahead {
+            // SAFETY: a write to a live local.
+            unsafe { std::ptr::write_volatile(entry, (0, 0)) };
         }
     }
 
