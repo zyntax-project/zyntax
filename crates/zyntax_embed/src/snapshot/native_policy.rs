@@ -10,7 +10,7 @@ pub(super) fn allows_key(key: &str) -> bool {
                 | "ZYNTAX_DISABLE_WARM_UP"
                 | "ZYNTAX_FIRST_CALL_WAIT_US"
                 | "ZYNTAX_GC_THREADS"
-                | "ZYNTAX_GC_WIDE_KB"
+                | "ZYNTAX_GC_WIDE_US"
                 | "ZYNTAX_OPTIMIZE_QUIET_MS"
                 | "ZYNTAX_PORTABLE_COMPILE_AT_LOAD"
                 // Only newly prepared runtime bodies defer releases.

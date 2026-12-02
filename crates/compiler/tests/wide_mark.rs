@@ -90,7 +90,7 @@ fn threads_reach_what_one_would() {
     // SAFETY: set before the collector or any other thread reads them.
     unsafe {
         std::env::set_var("ZYNTAX_GC_THREADS", "3");
-        std::env::set_var("ZYNTAX_GC_WIDE_KB", "0");
+        std::env::set_var("ZYNTAX_GC_WIDE_US", "0");
     }
     collector::enable();
     collector::set_automatic(false);

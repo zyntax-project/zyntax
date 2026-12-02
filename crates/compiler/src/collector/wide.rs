@@ -23,23 +23,35 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use super::{Marker, PageCache, READ_AHEAD, SEEN, SlabHasher, SlabTable, bit, mapped, prefetch};
 use crate::pool_alloc;
 
-/// The live set below which one thread marks faster than waking others.
-const MIN_LIVE: usize = 2 << 20;
+/// How long the collecting thread marks alone before helpers may join,
+/// so that a collection that is over soon never pays to wake them.
+const BUDGET: Duration = Duration::from_micros(100);
 
-/// `ZYNTAX_GC_WIDE_KB=n` sets the live set below which marking stays on
-/// one thread; 0 uses the helpers every time, which is how a test
-/// exercises them. Safe: it changes who does the work.
-pub(super) fn min_live() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
+/// Blocks waiting, past the budget, that are worth sharing.
+pub(super) const WAITING: usize = 32;
+
+/// Bytes newly reached while the collecting thread read alone, past
+/// which the structure is taken to go on.
+pub(super) const GROWTH: usize = 256 << 10;
+
+/// Blocks the collecting thread reads between looks at the clock.
+pub(super) const LOOK_EVERY: usize = 32;
+
+/// `ZYNTAX_GC_WIDE_US=n` sets the microseconds the collecting thread
+/// marks alone before helpers join; 0 has them from the start, which is
+/// how a test exercises them. Safe: it changes who does the work.
+pub(super) fn budget() -> Duration {
+    static N: OnceLock<Duration> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("ZYNTAX_GC_WIDE_KB")
+        std::env::var("ZYNTAX_GC_WIDE_US")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(MIN_LIVE, |kb| kb << 10)
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(BUDGET, Duration::from_micros)
     })
 }
 
@@ -59,7 +71,7 @@ const PIECE: usize = 32 << 10;
 /// Threads that help mark, besides the collecting one. `ZYNTAX_GC_THREADS=n`
 /// sets how many mark in all; 1 marks on one thread. Safe: it changes
 /// who does the work, not what is reached.
-fn helpers() -> usize {
+pub(super) fn helpers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         if cfg!(target_arch = "wasm32") {

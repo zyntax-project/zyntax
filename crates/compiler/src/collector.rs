@@ -1581,18 +1581,20 @@ impl<'a> Marker<'a> {
     }
 
     /// [`Self::drain`] for the drain that follows the roots, which is
-    /// most of a collection: on helper threads too when the last
-    /// collection reached enough for them to pay. The traces that name
-    /// the word that reached a block read in order, on one.
+    /// most of a collection. This thread reads the first blocks alone;
+    /// helper threads join only if much is still waiting then, so a small
+    /// live set never pays for waking them. The traces that name the word
+    /// that reached a block read in order, on one.
     fn drain_main(&mut self) {
-        if self.reg.live >= wide::min_live()
-            && self.attribution.is_none()
-            && self.origins.is_none()
-            && !self.work.is_empty()
-            && let Some(threads) = wide::drain(self)
-        {
-            self.wide_threads = threads;
-            return;
+        if self.attribution.is_none() && self.origins.is_none() && !self.work.is_empty() {
+            let budget = wide::budget();
+            if !budget.is_zero() && wide::helpers() > 0 && !self.drain_ahead(0, Some(budget)) {
+                return;
+            }
+            if let Some(threads) = wide::drain(self) {
+                self.wide_threads = threads;
+                return;
+            }
         }
         self.drain();
     }
@@ -1600,10 +1602,22 @@ impl<'a> Marker<'a> {
     /// Follow what was reached after the work list held `pending`
     /// entries, leaving those for the caller that queued them.
     fn drain_to(&mut self, pending: usize) {
+        self.drain_ahead(pending, None);
+    }
+
+    /// [`Self::drain_to`] that, given a `budget`, stops and leaves the
+    /// rest in the work list once it has run that long, many blocks still
+    /// wait, and reading has kept reaching new ones: the structure goes
+    /// on. Whether it stopped.
+    fn drain_ahead(&mut self, pending: usize, budget: Option<std::time::Duration>) -> bool {
         // Blocks are asked of memory as they join this queue and read as
         // they leave it, so the loads of several overlap.
         let mut ahead = [(0usize, 0usize); READ_AHEAD];
         let (mut first, mut held) = (0usize, 0usize);
+        let started = budget.map(|_| web_time::Instant::now());
+        let marked_at_start = self.marked_bytes;
+        let mut scanned = 0usize;
+        let mut stopped = false;
         loop {
             while held < READ_AHEAD && self.work.len() > pending {
                 let item = self.work.pop().expect("above the mark");
@@ -1614,9 +1628,23 @@ impl<'a> Marker<'a> {
             if held == 0 {
                 break;
             }
+            // The clock is read once in a while, not for every block.
+            if let (Some(budget), Some(started)) = (budget, started)
+                && scanned % wide::LOOK_EVERY == 0
+                && self.work.len() + held >= wide::WAITING
+                && self.marked_bytes - marked_at_start >= wide::GROWTH
+                && started.elapsed() >= budget
+            {
+                for k in 0..held {
+                    self.work.push(ahead[(first + k) % READ_AHEAD]);
+                }
+                stopped = true;
+                break;
+            }
             let (base, len) = ahead[first];
             first = (first + 1) % READ_AHEAD;
             held -= 1;
+            scanned += 1;
             if self.attribution.is_some() {
                 let class = pool_alloc::in_a_slab_at(base).then(|| {
                     // SAFETY: a registered slab is live.
@@ -1633,6 +1661,7 @@ impl<'a> Marker<'a> {
             // SAFETY: a write to a live local.
             unsafe { std::ptr::write_volatile(entry, (0, 0)) };
         }
+        stopped
     }
 
     /// The class of the pooled block at `block`, as a slot size, or
