@@ -120,6 +120,9 @@ fn a_suspended_fiber_on_another_thread_survives_a_collection() {
         std::env::set_var("ZYNTAX_HOST_HEAP", "immix");
         std::env::set_var("ZYNTAX_IMMIX_THREADS", "1");
         std::env::set_var("ZYNTAX_IMMIX_FLOOR_KB", "256");
+        // The worker polls every millisecond; a loaded runner can make it
+        // later than the default wait, which is not what this test checks.
+        std::env::set_var("ZYNTAX_IMMIX_STOP_WAIT_MS", "2000");
     }
     host_heap::install_from_env();
     assert!(immix_heap::active(), "the Immix heap was not installed");

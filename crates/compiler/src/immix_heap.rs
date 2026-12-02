@@ -139,6 +139,17 @@ enum Root {
 /// How long a collection waits for the other threads to stop. A thread
 /// that computes without allocating answers late, so the wait is short.
 const STOP_WAIT: Duration = Duration::from_millis(20);
+
+/// [`STOP_WAIT`], or `ZYNTAX_IMMIX_STOP_WAIT_MS=n` where the other threads
+/// run late, as on a loaded or emulated machine. Safe: a longer wait only
+/// delays a collection that a thread holds up.
+fn stop_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        env_usize("ZYNTAX_IMMIX_STOP_WAIT_MS")
+            .map_or(STOP_WAIT, |ms| Duration::from_millis(ms as u64))
+    })
+}
 /// The wait of a collection the program asked for.
 const EXPLICIT_WAIT: Duration = Duration::from_secs(1);
 /// A cancelled stop backs the next attempt off by one floor of
@@ -589,7 +600,7 @@ impl Heap {
         self.enter_slow_path();
         self.since_gc.fetch_add(old.cur - old.start, Relaxed);
         if self.due() {
-            self.collect_now(STOP_WAIT);
+            self.collect_now(stop_wait());
         }
         for attempt in 0..2 {
             if let Some(r) = self.take_region(lines) {
@@ -646,7 +657,7 @@ impl Heap {
             self.enter_slow_path();
             self.since_gc.fetch_add(size, Relaxed);
             if self.due() {
-                self.collect_now(STOP_WAIT);
+                self.collect_now(stop_wait());
             }
         }
         let Ok(layout) = Layout::from_size_align(size, 16) else {
