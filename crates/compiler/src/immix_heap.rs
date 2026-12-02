@@ -382,6 +382,7 @@ pub fn stats() -> crate::collector::Stats {
             // Regions are charged when they are retired; the calling
             // thread's open ones count as far as they are used.
             allocated: h.since_gc.load(Relaxed) + open_bytes(),
+            mark_threads: 1,
         },
         None => crate::collector::Stats::default(),
     }

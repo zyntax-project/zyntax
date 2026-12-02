@@ -9,6 +9,8 @@ pub(super) fn allows_key(key: &str) -> bool {
                 | "ZYNTAX_DISABLE_EARLY_RESUME"
                 | "ZYNTAX_DISABLE_WARM_UP"
                 | "ZYNTAX_FIRST_CALL_WAIT_US"
+                | "ZYNTAX_GC_THREADS"
+                | "ZYNTAX_GC_WIDE_KB"
                 | "ZYNTAX_OPTIMIZE_QUIET_MS"
                 | "ZYNTAX_PORTABLE_COMPILE_AT_LOAD"
                 // Only newly prepared runtime bodies defer releases.
@@ -25,6 +27,7 @@ mod tests {
         assert!(allows_key("ZYNTAX_GC_MANAGED_DROPS"));
         assert!(allows_key("ZYNTAX_TRACE_PORTABLE"));
         assert!(allows_key("ZYNTAX_COMPILE_WORKERS"));
+        assert!(allows_key("ZYNTAX_GC_THREADS"));
         assert!(allows_key("ZYNTAX_DISABLE_EARLY_RESUME"));
     }
 

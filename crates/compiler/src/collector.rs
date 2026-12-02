@@ -56,6 +56,12 @@
 //! live slabs rather than by every dead block, and storage freed in
 //! one size class serves another.
 //!
+//! Marking a large live set runs on helper threads as well: they only
+//! read heap blocks while the mutator waits, and never allocate from the
+//! pool or read a stack. `ZYNTAX_GC_THREADS=n` sets how many mark in
+//! all, counting the collecting one; safe, it only changes who does the
+//! work.
+//!
 //! `ZYNTAX_DISABLE_GC=1` keeps it off however it was enabled; safe, the
 //! program merely leaks what it would have collected. `ZYNTAX_TRACE_GC=1`
 //! reports each collection, `=2` what each root range reaches, `=3`
@@ -86,10 +92,12 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::pool_alloc;
+
+mod wide;
 
 /// Which collector a runtime runs behind the drop analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +161,8 @@ struct Registry {
     /// Bytes reached by the last collection.
     live: usize,
     collections: usize,
+    /// Threads the last collection marked on.
+    mark_threads: usize,
     /// How many times the live set the next budget is: [`MAX_GROWTH`]
     /// after a collection that found little to free in the slabs,
     /// [`growth_default`] after one that found plenty.
@@ -172,6 +182,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     roots: BTreeMap::new(),
     live: 0,
     collections: 0,
+    mark_threads: 1,
     growth: 1,
 });
 /// The thread the collector was enabled on, which is the only one it
@@ -524,6 +535,9 @@ pub struct Stats {
     /// the calling thread: fresh storage and reclaimed blocks handed
     /// out again.
     pub allocated: usize,
+    /// Threads the last collection marked on, counting the one that
+    /// collected.
+    pub mark_threads: usize,
 }
 
 pub fn stats() -> Stats {
@@ -537,6 +551,7 @@ pub fn stats() -> Stats {
         collections: r.collections,
         live: r.live,
         allocated,
+        mark_threads: r.mark_threads,
     }
 }
 
@@ -795,7 +810,15 @@ struct SlabBits {
     recip: u64,
     /// Blocks carved so far.
     count: usize,
-    marks: [u64; SLAB_WORDS],
+    /// A byte per block, which marking threads set for the blocks they
+    /// reach: a plain store does not hold up the thread making it, as an
+    /// atomic OR into `marks` would. Two threads that reach a block at
+    /// once may both read it, and none misses it. Made on first use and
+    /// folded into `marks` when the threads are done.
+    claims: AtomicPtr<AtomicU8>,
+    /// Atomic so one set of words serves marking on one thread, as plain
+    /// loads and stores, and the sweep.
+    marks: [AtomicU64; SLAB_WORDS],
     free: [u64; SLAB_WORDS],
 }
 
@@ -816,9 +839,71 @@ impl SlabBits {
             slot,
             recip: ((1u64 << 32) + slot as u64 - 1) / slot as u64,
             count,
-            marks: [0; SLAB_WORDS],
+            claims: AtomicPtr::new(std::ptr::null_mut()),
+            marks: [const { AtomicU64::new(0) }; SLAB_WORDS],
             free: [0; SLAB_WORDS],
         })
+    }
+
+    fn claim_layout(&self) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(self.count.next_multiple_of(8).max(8), 8)
+            .expect("a slab's blocks fit in a layout")
+    }
+
+    /// The byte that records block `idx` as reached by a marking thread.
+    #[inline(always)]
+    fn claim(&self, idx: usize) -> &AtomicU8 {
+        let mut p = self.claims.load(Ordering::Acquire);
+        if p.is_null() {
+            p = self.make_claims();
+        }
+        // SAFETY: the map holds a byte for each of `count` blocks and
+        // lives until `fold` or the drop.
+        unsafe { &*p.add(idx) }
+    }
+
+    #[cold]
+    fn make_claims(&self) -> *mut AtomicU8 {
+        let layout = self.claim_layout();
+        // SAFETY: a non-zero size.
+        let fresh = unsafe { std::alloc::alloc_zeroed(layout) } as *mut AtomicU8;
+        assert!(!fresh.is_null(), "out of memory for a mark map");
+        match self.claims.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(other) => {
+                // SAFETY: `fresh` was never shared.
+                unsafe { std::alloc::dealloc(fresh as *mut u8, layout) };
+                other
+            }
+        }
+    }
+
+    /// Records the blocks marking threads reached in `marks`, and drops
+    /// the map. No thread may be marking.
+    fn fold(&self) {
+        let p = self.claims.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if p.is_null() {
+            return;
+        }
+        for k in 0..self.count.div_ceil(8) {
+            // SAFETY: the map is padded to whole words, and nothing
+            // writes it now.
+            let mut v = u64::from_le(unsafe { (p as *const u64).add(k).read() });
+            while v != 0 {
+                let byte = v.trailing_zeros() as usize / 8;
+                v &= !(0xFFu64 << (byte * 8));
+                let (w, m) = bit(k * 8 + byte);
+                let word = self.marks[w].load(Ordering::Relaxed);
+                self.marks[w].store(word | m, Ordering::Relaxed);
+            }
+        }
+        // SAFETY: allocated with this layout, and now unreachable.
+        unsafe { std::alloc::dealloc(p as *mut u8, self.claim_layout()) };
     }
 
     /// The block at `offset` from the slab base, as its index, or none
@@ -864,32 +949,57 @@ type SlabMap<V> = HashMap<usize, V, BuildHasherDefault<SlabHasher>>;
 const PAGE_SLABS: usize = 1024;
 const PAGE_SPAN: usize = PAGE_SLABS * pool_alloc::SLAB_BYTES;
 
+/// One page of the table: the bits of a span of slabs, by slot.
+type Page = [AtomicPtr<SlabBits>; PAGE_SLABS];
+
 /// The bits of every slab touched by a collection, found by address:
 /// a page per span of [`PAGE_SLABS`] slabs, made on first touch, and
 /// a slot per slab in it. The page last used is kept to hand, so a
 /// heap that sits together costs a compare and a load per lookup.
 struct SlabTable {
-    pages: SlabMap<Box<[*mut SlabBits; PAGE_SLABS]>>,
+    pages: SlabMap<Box<Page>>,
     last_page: usize,
-    last: *mut [*mut SlabBits; PAGE_SLABS],
-    /// Owns the bits; a page holds their addresses.
-    owned: Vec<Box<SlabBits>>,
+    last: *const Page,
 }
+
+/// A thread's own record of the page it used last, for lookups that
+/// leave the table untouched.
+struct PageCache {
+    page: usize,
+    at: *const Page,
+}
+
+impl PageCache {
+    fn new() -> Self {
+        PageCache {
+            page: usize::MAX,
+            at: std::ptr::null(),
+        }
+    }
+}
+
+// SAFETY: once every page is made, lookups only read the map and the
+// slots, which are atomic, and the bits a slot names are never freed
+// while the table lives.
+unsafe impl Sync for SlabTable {}
 
 impl SlabTable {
     fn new(slabs: usize) -> Self {
         SlabTable {
             pages: SlabMap::with_capacity_and_hasher(slabs / PAGE_SLABS + 1, Default::default()),
             last_page: usize::MAX,
-            last: std::ptr::null_mut(),
-            owned: Vec::with_capacity(slabs),
+            last: std::ptr::null(),
         }
+    }
+
+    fn new_page() -> Box<Page> {
+        Box::new([const { AtomicPtr::new(std::ptr::null_mut()) }; PAGE_SLABS])
     }
 
     /// The slot of `slab` in its page, making the page if `make` and
     /// there is none.
     #[inline]
-    fn slot(&mut self, slab: usize, make: bool) -> Option<&mut *mut SlabBits> {
+    fn slot(&mut self, slab: usize, make: bool) -> Option<&AtomicPtr<SlabBits>> {
         let page = slab / PAGE_SPAN;
         if page != self.last_page {
             let entry = match self.pages.entry(page) {
@@ -898,20 +1008,20 @@ impl SlabTable {
                     if !make {
                         return None;
                     }
-                    v.insert(Box::new([std::ptr::null_mut(); PAGE_SLABS]))
+                    v.insert(Self::new_page())
                 }
             };
             self.last_page = page;
-            self.last = &mut **entry;
+            self.last = &**entry;
         }
         // SAFETY: a page is never removed while the table lives, and
         // is boxed, so it stays put while the map grows.
-        Some(unsafe { &mut (*self.last)[(slab % PAGE_SPAN) / pool_alloc::SLAB_BYTES] })
+        Some(unsafe { &(*self.last)[(slab % PAGE_SPAN) / pool_alloc::SLAB_BYTES] })
     }
 
     #[inline]
     fn get(&mut self, slab: usize) -> Option<&mut SlabBits> {
-        let p = *self.slot(slab, false)?;
+        let p = self.slot(slab, false)?.load(Ordering::Relaxed);
         // SAFETY: a non-null slot holds the address of bits this table
         // owns for as long as it lives.
         (!p.is_null()).then(|| unsafe { &mut *p })
@@ -920,18 +1030,91 @@ impl SlabTable {
     /// [`Self::get`] without moving the page kept to hand.
     fn peek(&self, slab: usize) -> Option<&SlabBits> {
         let page = self.pages.get(&(slab / PAGE_SPAN))?;
-        let p = page[(slab % PAGE_SPAN) / pool_alloc::SLAB_BYTES];
+        let p = page[(slab % PAGE_SPAN) / pool_alloc::SLAB_BYTES].load(Ordering::Relaxed);
         // SAFETY: as in `get`.
         (!p.is_null()).then(|| unsafe { &*p })
     }
 
     fn insert(&mut self, slab: usize, bits: Box<SlabBits>) -> &mut SlabBits {
-        let mut bits = bits;
-        let p: *mut SlabBits = &mut *bits;
-        self.owned.push(bits);
-        *self.slot(slab, true).expect("a page is made on demand") = p;
+        let p = Box::into_raw(bits);
+        self.slot(slab, true)
+            .expect("a page is made on demand")
+            .store(p, Ordering::Relaxed);
         // SAFETY: as in `get`.
         unsafe { &mut *p }
+    }
+
+    /// Makes the page of every slab in `slabs`, so that threads can look
+    /// slabs up without changing the map.
+    fn make_pages(&mut self, slabs: impl Iterator<Item = usize>) {
+        for slab in slabs {
+            let _ = self.slot(slab, true);
+        }
+    }
+
+    /// The bits of `slab` as many threads see them: made on first touch
+    /// by whichever thread gets there first. None for an address in no
+    /// slab. Every page must have been made.
+    #[inline]
+    fn shared(&self, cache: &mut PageCache, slab: usize) -> Option<&SlabBits> {
+        let page = slab / PAGE_SPAN;
+        if page != cache.page {
+            cache.at = &**self.pages.get(&page)?;
+            cache.page = page;
+        }
+        // SAFETY: the page lives as long as the table.
+        let slot = unsafe { &(*cache.at)[(slab % PAGE_SPAN) / pool_alloc::SLAB_BYTES] };
+        let p = slot.load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: as in `get`.
+            return Some(unsafe { &*p });
+        }
+        if !pool_alloc::in_a_slab_at(slab) {
+            return None;
+        }
+        // SAFETY: a registered slab is live for the life of the process.
+        let made = Box::into_raw(unsafe { SlabBits::read(slab) });
+        match slot.compare_exchange(
+            std::ptr::null_mut(),
+            made,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            // SAFETY: as in `get`.
+            Ok(_) => Some(unsafe { &*made }),
+            Err(other) => {
+                // Another thread made them first.
+                // SAFETY: `made` was never shared.
+                drop(unsafe { Box::from_raw(made) });
+                // SAFETY: as in `get`.
+                Some(unsafe { &*other })
+            }
+        }
+    }
+}
+
+impl Drop for SlabBits {
+    fn drop(&mut self) {
+        let p = *self.claims.get_mut();
+        if !p.is_null() {
+            // SAFETY: allocated with this layout and not freed since.
+            unsafe { std::alloc::dealloc(p as *mut u8, self.claim_layout()) };
+        }
+    }
+}
+
+impl Drop for SlabTable {
+    fn drop(&mut self) {
+        for page in self.pages.values() {
+            for slot in page.iter() {
+                let p = slot.load(Ordering::Relaxed);
+                if !p.is_null() {
+                    // SAFETY: each slot owns what it names, and the
+                    // table is dropped once.
+                    drop(unsafe { Box::from_raw(p) });
+                }
+            }
+        }
     }
 }
 
@@ -1019,7 +1202,9 @@ struct Marker<'a> {
     /// pointed to once does not push those out.
     seen: [usize; SEEN],
     seen_at: usize,
-    large_marked: HashSet<usize>,
+    /// Payloads of the large blocks reached. Behind a lock because marking
+    /// threads share it; large blocks are few.
+    large_marked: Mutex<HashSet<usize>>,
     /// Reached blocks whose words are still to be read: base and length.
     work: Vec<(usize, usize)>,
     marked_bytes: usize,
@@ -1033,6 +1218,8 @@ struct Marker<'a> {
     reading: usize,
     /// The stack range the roots are read from.
     stack: (usize, usize),
+    /// Threads the main drain ran on; none when it ran on one.
+    wide_threads: usize,
 }
 
 impl<'a> Marker<'a> {
@@ -1067,7 +1254,7 @@ impl<'a> Marker<'a> {
             large_spans,
             seen: [0; SEEN],
             seen_at: 0,
-            large_marked: HashSet::new(),
+            large_marked: Mutex::new(HashSet::new()),
             work: Vec::new(),
             marked_bytes: 0,
             attribution: trace_attribution().then(|| {
@@ -1079,6 +1266,7 @@ impl<'a> Marker<'a> {
             origins: explaining().then(HashMap::new),
             reading: 0,
             stack: (0, 0),
+            wide_threads: 0,
         }
     }
 
@@ -1128,8 +1316,9 @@ impl<'a> Marker<'a> {
             return;
         };
         let (w, m) = bit(idx);
-        let reached = (bits.free[w] | bits.marks[w]) & m != 0;
-        bits.marks[w] |= m;
+        let marks = bits.marks[w].load(Ordering::Relaxed);
+        let reached = (bits.free[w] | marks) & m != 0;
+        bits.marks[w].store(marks | m, Ordering::Relaxed);
         let len = bits.slot;
         let base = slab + bits.base(idx);
         let class = bits.class;
@@ -1153,7 +1342,7 @@ impl<'a> Marker<'a> {
     #[inline(never)]
     fn consider_large(&mut self, a: usize) {
         if let Some((payload, len)) = self.large_block(a)
-            && self.large_marked.insert(payload)
+            && self.mark_large(payload)
         {
             if !mapped(payload, payload + len) {
                 eprintln!(
@@ -1187,6 +1376,22 @@ impl<'a> Marker<'a> {
         (a < payload + len).then_some((payload, len))
     }
 
+    /// Records the large block at `payload` as reached; whether this was
+    /// the first to.
+    fn mark_large(&self, payload: usize) -> bool {
+        self.large_marked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(payload)
+    }
+
+    fn large_is_marked(&self, payload: usize) -> bool {
+        self.large_marked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&payload)
+    }
+
     /// Whether the block `a` lands in is reached: the lookup
     /// [`Self::consider`] makes, marking nothing. What the collector
     /// does not manage counts as reached, so it is never taken for
@@ -1205,10 +1410,10 @@ impl<'a> Marker<'a> {
                 return true;
             };
             let (w, m) = bit(idx);
-            return bits.marks[w] & m != 0;
+            return bits.marks[w].load(Ordering::Relaxed) & m != 0;
         }
         match self.large_block(a) {
-            Some((payload, _)) => self.large_marked.contains(&payload),
+            Some((payload, _)) => self.large_is_marked(payload),
             None => true,
         }
     }
@@ -1225,14 +1430,15 @@ impl<'a> Marker<'a> {
                 return;
             };
             let (w, m) = bit(idx);
-            if (bits.free[w] | bits.marks[w]) & m == 0 {
-                bits.marks[w] |= m;
+            let marks = bits.marks[w].load(Ordering::Relaxed);
+            if (bits.free[w] | marks) & m == 0 {
+                bits.marks[w].store(marks | m, Ordering::Relaxed);
                 self.marked_bytes += bits.slot;
             }
             return;
         }
         if let Some((payload, len)) = self.large_block(a)
-            && self.large_marked.insert(payload)
+            && self.mark_large(payload)
         {
             self.marked_bytes += len + pool_alloc::SLAB_HEADER;
         }
@@ -1372,6 +1578,23 @@ impl<'a> Marker<'a> {
     /// Follow what has been reached until nothing new is.
     fn drain(&mut self) {
         self.drain_to(0);
+    }
+
+    /// [`Self::drain`] for the drain that follows the roots, which is
+    /// most of a collection: on helper threads too when the last
+    /// collection reached enough for them to pay. The traces that name
+    /// the word that reached a block read in order, on one.
+    fn drain_main(&mut self) {
+        if self.reg.live >= wide::min_live()
+            && self.attribution.is_none()
+            && self.origins.is_none()
+            && !self.work.is_empty()
+            && let Some(threads) = wide::drain(self)
+        {
+            self.wide_threads = threads;
+            return;
+        }
+        self.drain();
     }
 
     /// Follow what was reached after the work list held `pending`
@@ -1520,7 +1743,7 @@ impl<'a> Marker<'a> {
             }
             // A slab with nothing reached is set aside whole rather
             // than threaded block by block, and can serve any class.
-            if bits.marks.iter().all(|w| *w == 0) {
+            if bits.marks.iter().all(|w| w.load(Ordering::Relaxed) == 0) {
                 for idx in 0..bits.count {
                     let (w, m) = bit(idx);
                     if bits.free[w] & m == 0 {
@@ -1538,7 +1761,7 @@ impl<'a> Marker<'a> {
             for idx in (0..bits.count).rev() {
                 let base = bits.base(idx);
                 let (w, m) = bit(idx);
-                if bits.marks[w] & m != 0 {
+                if bits.marks[w].load(Ordering::Relaxed) & m != 0 {
                     continue;
                 }
                 let block = slab + base;
@@ -1961,7 +2184,7 @@ fn collect_from(sp: usize) {
 
     let (hooks, sweepers) = weak_registry();
 
-    let (live, freed_blocks, freed_bytes, free_bytes, large_freed) = {
+    let (live, mark_threads, freed_blocks, freed_bytes, free_bytes, large_freed) = {
         let mut marker = Marker::new(&reg);
         marker.stack = (sp, host_top);
         let built_at = started.elapsed();
@@ -2021,7 +2244,7 @@ fn collect_from(sp: usize) {
         }
         let direct = marker.marked_bytes;
         let roots_at = started.elapsed();
-        marker.drain();
+        marker.drain_main();
         let drained_at = started.elapsed();
         if !hooks.is_empty() {
             settle_weak(&mut marker, &hooks);
@@ -2047,6 +2270,9 @@ fn collect_from(sp: usize) {
                 ms(drained_at - roots_at),
                 ms(started.elapsed() - marked_at)
             );
+            if marker.wide_threads > 0 {
+                eprintln!("[gc]   marked on {} threads", marker.wide_threads);
+            }
             if !hooks.is_empty() || !sweepers.is_empty() {
                 eprintln!(
                     "[gc]   {} weak hooks and {} sweepers: {:.2} ms",
@@ -2061,10 +2287,11 @@ fn collect_from(sp: usize) {
             .large
             .keys()
             .copied()
-            .filter(|p| !marker.large_marked.contains(p))
+            .filter(|p| !marker.large_is_marked(*p))
             .collect();
         (
             marker.marked_bytes,
+            marker.wide_threads.max(1),
             freed_blocks,
             freed_bytes,
             free_bytes,
@@ -2084,6 +2311,7 @@ fn collect_from(sp: usize) {
     }
     reg.live = live;
     reg.collections += 1;
+    reg.mark_threads = mark_threads;
     // A multiple of what is live before the next one, more while
     // collections find little: a program building up a table is marked
     // at each doubling of its size otherwise, and the work of that is
