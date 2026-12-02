@@ -365,8 +365,10 @@ jobs:
     # skipped aggregate skips the deploy, so one crashing kernel takes the
     # whole published page down with it rather than just its own row. Run
     # on the legs that did produce results; a kernel that failed simply has
-    # no partial to merge and does not appear.
-    if: ${{ always() && needs.benchmark.result != 'cancelled' }}
+    # no partial to merge and does not appear. A leg that never got a
+    # runner counts as cancelled, so the test is on the run, not the legs:
+    # a newer push still cancels the run and skips this job.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Download x86_64 per-kernel results
