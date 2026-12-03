@@ -146,12 +146,34 @@ jobs:
           sudo ./llvm.sh 21 all
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
 
+      - name: Install static archives of LLVM's system libraries (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+
       - name: Build zynml for selected backend lane
         run: cargo check -p zynml ${{ matrix.cargo_features }}
 
       - name: Run runtime-profile smoke test for selected backend lane
         run: |
           RUST_MIN_STACK=134217728 cargo test -p zynml ${{ matrix.cargo_features }} --test e2e_tests runtime::test_runtime_profile_tiered_development -- --nocapture
+
+      # The build falls back to shared libraries and unpacked relocations
+      # when an archive or linker support is missing, so a fallback passes
+      # every other check. The launch cost depends on neither being loaded.
+      - name: Check that zylua links its libraries in and packs relocations (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: |
+          cargo build -p zyntax_lua --features llvm-backend --bin zylua
+          dynamic=$(readelf -d target/debug/zylua)
+          echo "$dynamic" | grep -E 'NEEDED|RELR'
+          if echo "$dynamic" | grep -E 'NEEDED.*\[lib(ffi|z|zstd|stdc\+\+)\.so'; then
+            echo "::error::a library that the build links in is loaded at launch"
+            exit 1
+          fi
+          if ! echo "$dynamic" | grep -q '(RELR)'; then
+            echo "::error::relative relocations are not packed"
+            exit 1
+          fi
 
   parse-conformance:
     name: parse conformance
