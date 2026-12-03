@@ -42,6 +42,35 @@ pub const NOT_RUN: &[(&str, &str)] = &[
 pub const FILE_DEADLINE: Duration =
     Duration::from_secs(if cfg!(debug_assertions) { 480 } else { 120 });
 
+/// CPU seconds a child may use per second of its wall-clock deadline.
+/// Helper threads run beside the main thread, so CPU time passes faster
+/// than the wall clock.
+const CPU_SECONDS_PER_DEADLINE_SECOND: u64 = 8;
+
+/// Have the kernel end `cmd`'s child once it has used `seconds` of CPU
+/// time. The deadline of [`run_bounded`] is kept by the test process, so
+/// only this limit ends a child whose parent has died. A child that
+/// ignores the signal sent at the limit is killed five seconds later.
+#[cfg(unix)]
+pub fn cap_cpu_time(cmd: &mut Command, seconds: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setrlimit is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: seconds as libc::rlim_t,
+                rlim_max: seconds.saturating_add(5) as libc::rlim_t,
+            };
+            // A limit the process may not set leaves the child uncapped.
+            libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn cap_cpu_time(_: &mut Command, _: u64) {}
+
 pub mod c_modules;
 
 /// Build the C test libraries the complete configuration loads, or say
@@ -160,6 +189,12 @@ pub fn message_of(stderr: &str) -> String {
 /// closed at once: reads see end of file and a seek fails, as on a pipe
 /// or a terminal.
 pub fn run_bounded(mut cmd: Command, limit: Duration) -> Outcome {
+    cap_cpu_time(
+        &mut cmd,
+        limit
+            .as_secs()
+            .saturating_mul(CPU_SECONDS_PER_DEADLINE_SECOND),
+    );
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
