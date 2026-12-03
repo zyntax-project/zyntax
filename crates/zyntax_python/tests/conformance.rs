@@ -97,9 +97,44 @@ struct Outcome {
 /// How many lines of a failing case's stderr are shown.
 const STDERR_LINES: usize = 20;
 
+/// CPU seconds a child may use per second of its wall-clock deadline.
+/// Helper threads run beside the main thread, so CPU time passes faster
+/// than the wall clock.
+const CPU_SECONDS_PER_DEADLINE_SECOND: u64 = 8;
+
+/// Have the kernel end `cmd`'s child once it has used `seconds` of CPU
+/// time. The deadline of [`run_bounded`] is kept by the test process, so
+/// only this limit ends a child whose parent has died. A child that
+/// ignores the signal sent at the limit is killed five seconds later.
+#[cfg(unix)]
+fn cap_cpu_time(cmd: &mut Command, seconds: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setrlimit is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: seconds as libc::rlim_t,
+                rlim_max: seconds.saturating_add(5) as libc::rlim_t,
+            };
+            // A limit the process may not set leaves the child uncapped.
+            libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn cap_cpu_time(_: &mut Command, _: u64) {}
+
 /// Run a command with a deadline. A conformance case that hangs is a
 /// failure that must be reported, not a suite that never finishes.
 fn run_bounded(mut cmd: Command, limit: Duration) -> Outcome {
+    cap_cpu_time(
+        &mut cmd,
+        limit
+            .as_secs()
+            .saturating_mul(CPU_SECONDS_PER_DEADLINE_SECOND),
+    );
     // Only stdout is compared; stderr is kept for the report.
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -366,6 +401,44 @@ macro_rules! categories {
             )*
         }
     };
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spinning_child_ends_at_its_cpu_cap() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "while :; do :; done"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cap_cpu_time(&mut cmd, 1);
+    let mut child = cmd.spawn().unwrap();
+    // Nothing here ends the child but the cap, so a bound keeps a cap
+    // that failed from hanging the test.
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child outlived its CPU cap");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGXCPU));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bounded_run_caps_cpu_time_at_a_multiple_of_its_deadline() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -t"]);
+    let outcome = run_bounded(cmd, Duration::from_secs(5));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(outcome.stdout.trim(), "40");
 }
 
 categories! {
