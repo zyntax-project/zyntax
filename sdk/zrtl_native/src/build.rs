@@ -1,5 +1,6 @@
 //! For build scripts: native executable exports, startup text placement,
-//! the C++ runtime linked in and deferred static initialisers.
+//! the C++ runtime and system libraries linked in, packed relocations and
+//! deferred static initialisers.
 //!
 //! An executable exports nothing a library opened later can bind to
 //! unless it is told to. These write the list in the form each linker
@@ -8,6 +9,14 @@
 
 use std::io;
 use std::path::Path;
+
+/// The system libraries LLVM's archives name, each with one function its
+/// archive defines. Linked in, the loader neither maps nor binds them.
+const STATIC_SYSTEM_LIBRARIES: &[(&str, &str)] = &[
+    ("ffi", "ffi_prep_cif"),
+    ("z", "zlibVersion"),
+    ("zstd", "ZSTD_versionNumber"),
+];
 
 /// Lay out a Cargo binary build for a short launch. Setting
 /// `ZYNTAX_KEEP_LINKER_LAYOUT` retains a custom linker's original layout.
@@ -22,15 +31,44 @@ pub fn emit_startup_layout(dir: &Path) -> io::Result<()> {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
     let var = |name| std::env::var(name).unwrap_or_default();
-    // The compiler asked for the archive is the host's.
+    // The compiler asked for the archives is the host's.
     if os == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" && var("TARGET") == var("HOST") {
         println!("cargo:rerun-if-env-changed=CC");
+        println!("cargo:rerun-if-env-changed=LIBRARY_PATH");
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
         if let Some(search) = static_cxx_runtime(&cc, dir)? {
             println!("cargo:rustc-link-search=native={}", search.display());
         }
+        if let Some(search) = static_system_libraries(&cc, dir, STATIC_SYSTEM_LIBRARIES)? {
+            println!("cargo:rustc-link-search=native={}", search.display());
+        }
+        if packs_relative_relocations(&cc, dir)? {
+            println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+        }
     }
     Ok(())
+}
+
+/// The absolute path of the file `name` that the C compiler `cc` finds in
+/// its library directories, if it finds one.
+fn compiler_file(cc: &std::ffi::OsStr, name: &str) -> Option<std::path::PathBuf> {
+    let found = std::process::Command::new(cc)
+        .arg(format!("-print-file-name={name}"))
+        .output()
+        .ok()?;
+    // A compiler without the file answers with its bare name.
+    let path = std::path::PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
+    (found.status.success() && path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// Write a linker script standing where the shared library `lib<name>.so`
+/// is looked for, which names the static archive instead.
+fn write_archive_shim(search: &Path, name: &str, archive: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(search)?;
+    std::fs::write(
+        search.join(format!("lib{name}.so")),
+        format!("INPUT(\"{}\")\n", archive.display()),
+    )
 }
 
 /// A library search directory under `dir` in which `-lstdc++` finds the
@@ -41,25 +79,75 @@ pub fn static_cxx_runtime(
     cc: &std::ffi::OsStr,
     dir: &Path,
 ) -> io::Result<Option<std::path::PathBuf>> {
-    let Ok(found) = std::process::Command::new(cc)
-        .arg("-print-file-name=libstdc++.a")
-        .output()
-    else {
+    let Some(archive) = compiler_file(cc, "libstdc++.a") else {
         return Ok(None);
     };
-    // A compiler without the archive answers with its bare name.
-    let archive = std::path::PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
-    if !found.status.success() || !archive.is_absolute() || !archive.is_file() {
-        return Ok(None);
-    }
     let search = dir.join("static-cxx");
-    std::fs::create_dir_all(&search)?;
-    // A linker script standing where the shared library is looked for.
-    std::fs::write(
-        search.join("libstdc++.so"),
-        format!("INPUT(\"{}\")\n", archive.display()),
-    )?;
+    write_archive_shim(&search, "stdc++", &archive)?;
     Ok(Some(search))
+}
+
+/// A library search directory under `dir` in which `-l<name>` finds the
+/// static archive of each of `libraries` that the C compiler `cc` has, so
+/// that a binary naming the library links it in. Each entry pairs a name
+/// with a function its archive defines. An archive is passed over unless a
+/// position-independent executable that calls that function links against
+/// it. `None` where no archive qualifies.
+pub fn static_system_libraries(
+    cc: &std::ffi::OsStr,
+    dir: &Path,
+    libraries: &[(&str, &str)],
+) -> io::Result<Option<std::path::PathBuf>> {
+    let search = dir.join("static-libs");
+    let mut found = false;
+    for (name, function) in libraries {
+        let Some(archive) = compiler_file(cc, &format!("lib{name}.a")) else {
+            continue;
+        };
+        let source = dir.join(format!("probe_{name}.c"));
+        std::fs::write(
+            &source,
+            format!(
+                "extern void {function}(void);\nint main(void) {{ void (*volatile used)(void) = {function}; return used == 0; }}\n"
+            ),
+        )?;
+        let linked = std::process::Command::new(cc)
+            .args(["-fPIE", "-pie"])
+            .arg(&source)
+            .arg(&archive)
+            .arg("-o")
+            .arg(dir.join(format!("probe_{name}")))
+            .output();
+        if linked.is_ok_and(|output| output.status.success()) {
+            write_archive_shim(&search, name, &archive)?;
+            found = true;
+        }
+    }
+    Ok(found.then_some(search))
+}
+
+/// Whether the linker of the C compiler `cc` writes packed relative
+/// relocations and the loader of this host applies them. A binary linked
+/// so is refused by a loader older than glibc 2.36.
+pub fn packs_relative_relocations(cc: &std::ffi::OsStr, dir: &Path) -> io::Result<bool> {
+    let source = dir.join("probe_relr.c");
+    std::fs::write(
+        &source,
+        "int value = 5;\nint *pointer = &value;\nint main(void) { return *pointer != 5; }\n",
+    )?;
+    let binary = dir.join("probe_relr");
+    let linked = std::process::Command::new(cc)
+        .args(["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output();
+    if !linked.is_ok_and(|output| output.status.success()) {
+        return Ok(false);
+    }
+    Ok(std::process::Command::new(&binary)
+        .status()
+        .is_ok_and(|status| status.success()))
 }
 
 /// Link the package's executables so that the loader runs none of LLVM's
