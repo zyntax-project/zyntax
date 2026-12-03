@@ -1558,11 +1558,8 @@ impl TieredBackend {
         #[cfg(feature = "llvm-backend")]
         let llvm = if matches!(config.tier2_backend, Tier2Backend::LLVM) {
             // LLVM's static initialisers, when the link left them to the
-            // runtime, run on a thread of their own while the program
-            // loads; the backend makes its context at its first compile.
-            let _ = std::thread::Builder::new()
-                .name("zyntax-llvm-init".into())
-                .spawn(crate::llvm_targets::run_static_initializers);
+            // runtime, run at the backend's first compile, with its
+            // context: a program that never promotes does not pay for them.
             Some(Arc::new(
                 ZyntaxLlvmBackend::new(LLVMJitBackend::deferred()?),
             ))
