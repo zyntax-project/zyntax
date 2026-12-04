@@ -550,6 +550,10 @@ pub struct CraneliftBackend {
     /// On a ~100 M-iteration mandelbrot the unconditional probe stream
     /// costs ~100 ms of pure overhead.
     emit_osr_probes: bool,
+    /// Whether a loop that contains a call gets a probe. A loop that calls spends its time
+    /// in callees, which tier up on their own entry counts, so a probe there only costs
+    /// iterations. A frame that must move onto reloaded code needs the probe in every loop.
+    probe_calling_loops: bool,
     /// Per-function bead ids for whole-module compiles. `compile_module`
     /// emits every function in one pass, but helper slots are keyed by
     /// bead, so a single `compile_bead_id` would make every function probe
@@ -1615,6 +1619,7 @@ impl CraneliftBackend {
             deferred_cells: Vec::new(),
             current_compile_id: None,
             emit_osr_probes: true,
+            probe_calling_loops: true,
             compile_bead_id: 0,
             pending_osr_helpers: Vec::new(),
             compile_osr_layout: None,
@@ -1743,6 +1748,12 @@ impl CraneliftBackend {
     /// once a tier ≥ 1 compile has installed helpers for that bead.
     pub fn set_emit_osr_probes(&mut self, enabled: bool) {
         self.emit_osr_probes = enabled;
+    }
+
+    /// Choose whether loops that contain a call carry a probe. Takes effect when probes are
+    /// emitted at all; see [`Self::set_emit_osr_probes`].
+    pub fn set_probe_calling_loops(&mut self, enabled: bool) {
+        self.probe_calling_loops = enabled;
     }
 
     /// Restrict subsequent [`Self::compile_module`] calls to only emit
@@ -3610,9 +3621,13 @@ impl CraneliftBackend {
             let osr_loop_headers: HashSet<HirId> = match &osr_dominators {
                 Some(dominators) => {
                     let headers = crate::osr::find_loop_headers(function);
-                    crate::osr::headers_without_calls(function, &headers, dominators)
-                        .into_iter()
-                        .collect()
+                    if self.probe_calling_loops {
+                        headers.into_iter().collect()
+                    } else {
+                        crate::osr::headers_without_calls(function, &headers, dominators)
+                            .into_iter()
+                            .collect()
+                    }
                 }
                 None => HashSet::default(),
             };

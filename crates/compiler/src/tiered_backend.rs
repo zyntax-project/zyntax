@@ -5539,6 +5539,12 @@ impl TieredBackend {
         self.cranelift
             .with_lock(|be| be.set_emit_osr_probes(enabled));
     }
+
+    /// Choose whether tier-0 loops that contain a call carry a probe.
+    pub fn set_probe_calling_loops(&mut self, enabled: bool) {
+        self.cranelift
+            .with_lock(|be| be.set_probe_calling_loops(enabled));
+    }
 }
 
 impl Drop for TieredBackend {

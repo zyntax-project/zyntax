@@ -660,6 +660,7 @@ pub fn compile_snapshot_module(
     let mut backend =
         crate::cranelift_backend::CraneliftBackend::portable_for_target(triple, source.id_base())?;
     backend.set_emit_osr_probes(probes);
+    backend.set_probe_calling_loops(false);
     backend.register_runtime_symbols(symbols.iter().map(|s| (s.name, s.ptr)));
     backend.register_symbol_signatures(symbols);
     backend.compile_module(&module)?;

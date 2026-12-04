@@ -1,6 +1,7 @@
 #![cfg(feature = "cranelift-backend")]
 
-//! Which loops carry a baseline back-edge probe: those that make no call.
+//! Which loops carry a baseline back-edge probe: every loop by default, and only those that
+//! make no call once the backend is told to skip the calling ones.
 
 mod common;
 
@@ -9,8 +10,9 @@ use zyntax_compiler::cranelift_backend::CraneliftBackend;
 use zyntax_compiler::hir::{HirCallable, HirFunction, HirId, HirInstruction, Intrinsic};
 use zyntax_compiler::osr::{Dominators, find_loop_headers, headers_without_calls};
 
-fn probe_sites(function: &HirFunction) -> usize {
+fn probe_sites(function: &HirFunction, calling_loops: bool) -> usize {
     let mut backend = CraneliftBackend::new().expect("backend");
+    backend.set_probe_calling_loops(calling_loops);
     backend.set_compile_tier(0);
     backend.set_compile_bead_id(0xBEAD);
     backend
@@ -40,13 +42,19 @@ fn with_call_in_header(callee: HirCallable) -> HirFunction {
 #[test]
 fn a_loop_of_plain_arithmetic_is_probed() {
     let (function, _) = counted_loop();
-    assert!(probe_sites(&function) > 0);
+    assert!(probe_sites(&function, false) > 0);
 }
 
 #[test]
-fn a_loop_that_calls_a_function_is_not_probed() {
+fn a_loop_that_calls_a_function_is_not_probed_when_calling_loops_are_skipped() {
     let function = with_call_in_header(HirCallable::Symbol("callee_in_the_loop".into()));
-    assert_eq!(probe_sites(&function), 0);
+    assert_eq!(probe_sites(&function, false), 0);
+}
+
+#[test]
+fn a_loop_that_calls_a_function_is_probed_by_default() {
+    let function = with_call_in_header(HirCallable::Symbol("callee_in_the_loop".into()));
+    assert!(probe_sites(&function, true) > 0);
 }
 
 #[test]

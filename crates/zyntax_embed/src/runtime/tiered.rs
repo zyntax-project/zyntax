@@ -496,6 +496,7 @@ impl TieredRuntime {
         // consumers reaching the backend through other entry points get the
         // same setting.
         backend.set_emit_osr_probes(loop_probes(&config));
+        backend.set_probe_calling_loops(probes_in_calling_loops(&config));
 
         // The boxing runtime the upper tier calls into. The ground tier
         // builds dynamic boxes inline and never needs these; a tier that
@@ -3248,6 +3249,13 @@ fn loop_probes(config: &TieredConfig) -> bool {
     {
         false
     }
+}
+
+/// Whether loops that contain a call carry the probe too. Tier-up alone does not need it there,
+/// since the callees promote on their own counts. Hot reload does: a frame suspended in any loop
+/// must be able to move onto the edited body. `ZYNTAX_BASELINE_OSR_PROBES=1` probes every loop.
+fn probes_in_calling_loops(config: &TieredConfig) -> bool {
+    config.enable_hot_reload || std::env::var_os("ZYNTAX_BASELINE_OSR_PROBES").is_some()
 }
 
 impl Drop for TieredRuntime {
