@@ -305,20 +305,15 @@ pub fn find_loop_headers(function: &HirFunction) -> Vec<HirId> {
     headers
 }
 
-/// For each of `headers`, the nearest other of them whose natural loop
-/// holds it: the loop it sits directly in, among those given.
-pub fn enclosing_headers(
-    function: &HirFunction,
-    headers: &[HirId],
-    dominators: &Dominators,
-) -> crate::hir::IdHashMap<HirId, HirId> {
+/// The blocks of the natural loop of each of `headers`, in order.
+fn loop_bodies(function: &HirFunction, headers: &[HirId], dominators: &Dominators) -> Vec<IdSet> {
     let mut preds: crate::hir::IdHashMap<HirId, Vec<HirId>> = Default::default();
     for (id, block) in &function.blocks {
         for s in successors_of(&block.terminator) {
             preds.entry(s).or_default().push(*id);
         }
     }
-    let bodies: Vec<IdSet> = headers
+    headers
         .iter()
         .map(|&h| {
             let mut body = IdSet::default();
@@ -337,7 +332,56 @@ pub fn enclosing_headers(
             }
             body
         })
-        .collect();
+        .collect()
+}
+
+/// Whether `inst` calls a function: a callee runs for its own length, and
+/// an intrinsic is an instruction.
+fn is_call(inst: &crate::hir::HirInstruction) -> bool {
+    use crate::hir::{HirCallable, HirInstruction};
+    match inst {
+        HirInstruction::Call { callee, .. } => !matches!(callee, HirCallable::Intrinsic(_)),
+        HirInstruction::IndirectCall { .. }
+        | HirInstruction::TraitMethodCall { .. }
+        | HirInstruction::CallClosure { .. } => true,
+        _ => false,
+    }
+}
+
+/// The loops among `headers` that make no call. A loop that calls spends
+/// its iterations in its callees, which are promoted by their own entry
+/// counts, so a probe in it costs every iteration and leaves LLVM little
+/// to win; a loop of plain arithmetic is where a frame that stays in one
+/// loop gains from moving to the tier above.
+pub fn headers_without_calls(
+    function: &HirFunction,
+    headers: &[HirId],
+    dominators: &Dominators,
+) -> IdSet {
+    let bodies = loop_bodies(function, headers, dominators);
+    headers
+        .iter()
+        .zip(&bodies)
+        .filter(|(_, body)| {
+            !body.iter().any(|b| {
+                function
+                    .blocks
+                    .get(b)
+                    .is_some_and(|block| block.instructions.iter().any(is_call))
+            })
+        })
+        .map(|(h, _)| *h)
+        .collect()
+}
+
+/// For each of `headers`, the nearest other of them whose natural loop
+/// holds it: the loop it sits directly in, among those given.
+pub fn enclosing_headers(
+    function: &HirFunction,
+    headers: &[HirId],
+    dominators: &Dominators,
+) -> crate::hir::IdHashMap<HirId, HirId> {
+    let bodies = loop_bodies(function, headers, dominators);
     let mut enclosing = crate::hir::IdHashMap::default();
     for (i, &h) in headers.iter().enumerate() {
         let nearest = (0..headers.len())

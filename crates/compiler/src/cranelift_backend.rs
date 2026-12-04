@@ -3604,12 +3604,17 @@ impl CraneliftBackend {
             // that nothing will ever install a helper, so the probe stream
             // would be pure overhead.
             let phase_started = web_time::Instant::now();
-            let osr_loop_headers: HashSet<HirId> = if self.emit_osr_probes {
-                crate::osr::find_loop_headers(function)
-                    .into_iter()
-                    .collect()
-            } else {
-                HashSet::default()
+            let osr_dominators = self
+                .emit_osr_probes
+                .then(|| crate::osr::Dominators::compute(function));
+            let osr_loop_headers: HashSet<HirId> = match &osr_dominators {
+                Some(dominators) => {
+                    let headers = crate::osr::find_loop_headers(function);
+                    crate::osr::headers_without_calls(function, &headers, dominators)
+                        .into_iter()
+                        .collect()
+                }
+                None => HashSet::default(),
             };
             // Stable per-function block index (matches `osr::block_index_of`).
             let osr_block_index: HashMap<HirId, u64> = function
@@ -3653,8 +3658,7 @@ impl CraneliftBackend {
             // repaired differently.
             let own_layout = self.compile_osr_layout.clone();
             let osr_layouts: HashMap<HirId, crate::osr::OsrLayout> =
-                if self.emit_osr_probes && within_budget {
-                    let dominators = crate::osr::Dominators::compute(function);
+                if let (Some(dominators), true) = (&osr_dominators, within_budget) {
                     osr_loop_headers
                         .iter()
                         .filter_map(|h| {
@@ -3663,7 +3667,7 @@ impl CraneliftBackend {
                             {
                                 return Some((*h, own.clone()));
                             }
-                            match crate::osr::osr_probe_layout_with(function, *h, &dominators) {
+                            match crate::osr::osr_probe_layout_with(function, *h, dominators) {
                                 Ok(layout) => Some((*h, layout)),
                                 Err(reason) => {
                                     if crate::osr::osr_trace_enabled() {
