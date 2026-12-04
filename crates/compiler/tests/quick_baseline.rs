@@ -7,8 +7,6 @@
 
 #![cfg(feature = "cranelift-backend")]
 
-use std::collections::HashSet;
-
 use zyntax_compiler::hir::{
     BinaryOp, HirBlock, HirConstant, HirFunction, HirFunctionSignature, HirId, HirInstruction,
     HirModule, HirParam, HirTerminator, HirType, HirValue, HirValueKind,
@@ -90,7 +88,13 @@ fn a_quick_baseline_never_reaches_the_call_cell() {
     let mut backend = TieredBackend::new(TieredConfig::default()).expect("tiered backend");
     backend.set_emit_osr_probes(true);
     backend
-        .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+        .compile_module_lazily(
+            module,
+            None,
+            [id].into_iter().collect(),
+            Default::default(),
+            false,
+        )
         .expect("module compiles");
     let (_, entry, bead) = backend.interpreter_bridge();
     let stub = entry(id).expect("the stub is in the cell");

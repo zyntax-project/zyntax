@@ -1,7 +1,6 @@
 //! Symbol resolution follows registration changes without probing unused sites.
 mod common;
 
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use zyntax_compiler::hir::{
     HirCallable, HirFunction, HirFunctionSignature, HirInstruction, HirModule, HirParam,
@@ -84,7 +83,7 @@ fn shared(ptr: *const u8) -> Arc<SharedSymbols> {
         sig: None,
     };
     Arc::new(LazyLock::new(Box::new(move || {
-        HashMap::from([("probe_symbol_0".into(), entry)])
+        [("probe_symbol_0".into(), entry)].into_iter().collect()
     })))
 }
 
@@ -189,7 +188,7 @@ fn untaken_symbol_sites_do_not_initialize_the_shared_table() {
     let observed = Arc::clone(&initialized);
     let symbols: Arc<SharedSymbols> = Arc::new(LazyLock::new(Box::new(move || {
         observed.fetch_add(1, Ordering::Relaxed);
-        HashMap::new()
+        Default::default()
     })));
     let mut interp = HirInterpreter::new();
     interp.share_symbols(symbols);

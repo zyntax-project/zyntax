@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use zyntax_compiler::hir_interp::HirInterpreter;
@@ -52,7 +52,13 @@ fn backend_for(function: HirFunction, config: TieredConfig) -> (TieredBackend, H
     let mut backend = TieredBackend::new(config).expect("tiered backend");
     backend.set_emit_osr_probes(true);
     backend
-        .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+        .compile_module_lazily(
+            module,
+            None,
+            [id].into_iter().collect(),
+            Default::default(),
+            false,
+        )
         .expect("module compiles");
     (backend, id)
 }

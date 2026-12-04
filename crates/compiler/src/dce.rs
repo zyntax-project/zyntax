@@ -25,7 +25,7 @@ use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 
 /// The sets the public walks return: callers keep and combine them with
 /// their own std sets. The walks themselves use the id hasher.
-type ResultSet = std::collections::HashSet<HirId>;
+type ResultSet = crate::hir::IdHashSet<HirId>;
 
 /// Compute the set of function [`HirId`]s reachable from the given entry-point
 /// names. Always includes extern function declarations (those have

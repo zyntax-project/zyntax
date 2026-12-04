@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use zyntax_compiler::hir::{HirFunction, HirId, HirModule};
@@ -63,7 +62,13 @@ fn every_tier_compiles_the_one_optimised_body() {
     let mut backend = TieredBackend::new(config).expect("tiered backend");
     backend.set_emit_osr_probes(true);
     backend
-        .compile_module_lazily(module, None, HashSet::from([a, b]), HashSet::new(), false)
+        .compile_module_lazily(
+            module,
+            None,
+            [a, b].into_iter().collect(),
+            Default::default(),
+            false,
+        )
         .expect("module compiles");
 
     // Each is called through its stub, which optimises the body and

@@ -6,7 +6,6 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::sync::{Arc, Barrier};
 
 use zyntax_compiler::hir::{
@@ -53,7 +52,13 @@ fn racing_callers_share_one_run_of_the_pipeline() {
         };
         let mut backend = TieredBackend::new(config).expect("tiered backend");
         backend
-            .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+            .compile_module_lazily(
+                module,
+                None,
+                [id].into_iter().collect(),
+                Default::default(),
+                false,
+            )
             .expect("module compiles");
         let (_, _, bead) = backend.interpreter_bridge();
         let bead = bead(id).expect("a bead");

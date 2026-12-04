@@ -1912,7 +1912,7 @@ pub struct OptCache {
     error_flag: std::sync::OnceLock<error_flag::Summaries>,
     /// Encoded library bodies, by function, that a module optimised with
     /// this cache may hold as shells.
-    encoded: std::collections::HashMap<HirId, std::sync::Arc<bytecode::LazyModule>>,
+    encoded: hir::IdHashMap<HirId, std::sync::Arc<bytecode::LazyModule>>,
 }
 
 impl OptCache {
@@ -1941,7 +1941,7 @@ impl OptCache {
     /// replaced by the decoded body (see [`Self::decode_shells`]).
     pub fn with_encoded_bodies(
         mut self,
-        encoded: std::collections::HashMap<HirId, std::sync::Arc<bytecode::LazyModule>>,
+        encoded: hir::IdHashMap<HirId, std::sync::Arc<bytecode::LazyModule>>,
     ) -> Self {
         self.encoded = encoded;
         self

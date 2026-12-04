@@ -182,6 +182,14 @@ const SNAPSHOT: &[u8] = zyntax_embed::include_snapshot!("lua");
 /// by a check for the error.
 mod fallible {
     include!(concat!(env!("OUT_DIR"), "/fallible.rs"));
+
+    #[cfg(test)]
+    #[test]
+    fn the_name_tables_are_sorted_for_binary_search() {
+        for table in [FALLIBLE, REENTRANT] {
+            assert!(table.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
 }
 
 /// The snapshot, decoded once per process.

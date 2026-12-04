@@ -268,8 +268,7 @@ pub struct LoweringContext {
     adopted: (usize, f64),
     /// Bodies kept in their split images while only their shells are in
     /// the lowered module.
-    deferred_prelowered:
-        std::collections::HashMap<crate::hir::HirId, Arc<crate::bytecode::LazyModule>>,
+    deferred_prelowered: crate::hir::IdHashMap<crate::hir::HirId, Arc<crate::bytecode::LazyModule>>,
     trace_phases: bool,
     /// Functions dropped because their body failed analysis, keyed by
     /// the id a call site still carries, with the name and what the
@@ -609,7 +608,7 @@ impl LoweringContext {
             imported: std::collections::HashSet::new(),
             adopt_followed: std::collections::HashSet::new(),
             adopted: (0, 0.0),
-            deferred_prelowered: std::collections::HashMap::new(),
+            deferred_prelowered: Default::default(),
             trace_phases: std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some(),
             dropped_for: std::collections::HashMap::new(),
             type_descriptors: Vec::new(),
@@ -1174,7 +1173,7 @@ impl LoweringContext {
     /// the lowered module.
     pub fn deferred_prelowered(
         &self,
-    ) -> std::collections::HashMap<crate::hir::HirId, Arc<crate::bytecode::LazyModule>> {
+    ) -> crate::hir::IdHashMap<crate::hir::HirId, Arc<crate::bytecode::LazyModule>> {
         self.deferred_prelowered.clone()
     }
 

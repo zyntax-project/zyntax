@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -40,8 +39,12 @@ fn a_saved_stub_uses_the_promoted_entry() {
         .compile_module_lazily(
             module,
             None,
-            ids.iter().map(|(id, _)| *id).collect::<HashSet<_>>(),
-            ids.iter().map(|(id, _)| *id).collect::<HashSet<_>>(),
+            ids.iter()
+                .map(|(id, _)| *id)
+                .collect::<zyntax_compiler::hir::IdHashSet<_>>(),
+            ids.iter()
+                .map(|(id, _)| *id)
+                .collect::<zyntax_compiler::hir::IdHashSet<_>>(),
             false,
         )
         .expect("lazy module");

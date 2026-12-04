@@ -8,7 +8,7 @@ use super::*;
 pub(crate) fn static_plugin() -> zrtl::StaticPlugin {
     static ALL: OnceLock<&'static [zrtl::ZrtlSymbol]> = OnceLock::new();
     let symbols = ALL.get_or_init(|| {
-        let provided: std::collections::HashSet<&str> = SYMBOLS
+        let provided: zyntax_compiler::hir::IdHashSet<&str> = SYMBOLS
             .iter()
             .chain(crate::host_debug::SYMBOLS.iter())
             .chain(crate::host_gc::SYMBOLS.iter())

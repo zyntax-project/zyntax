@@ -7,7 +7,6 @@
 
 #![cfg(feature = "cranelift-backend")]
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use zyntax_compiler::hir::{
@@ -234,7 +233,13 @@ fn bodies_go_once_nothing_can_ask_for_them() {
     let mut backend = TieredBackend::new(TieredConfig::default()).expect("tiered backend");
     backend.set_emit_osr_probes(true);
     backend
-        .compile_module_lazily(module, None, HashSet::from([a, b]), HashSet::new(), false)
+        .compile_module_lazily(
+            module,
+            None,
+            [a, b].into_iter().collect(),
+            Default::default(),
+            false,
+        )
         .expect("module compiles");
     let (_, entry, bead) = backend.interpreter_bridge();
     let Some(bead_a) = bead(a) else {

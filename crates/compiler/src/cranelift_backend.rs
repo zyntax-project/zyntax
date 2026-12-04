@@ -319,7 +319,7 @@ impl CraneliftBackend {
     /// A caller running a tier ladder can compile exactly these with a
     /// backend that has the encoding, rather than re-compiling the
     /// module or leaving them to run interpreted.
-    pub fn declined_functions(&self) -> &std::collections::HashSet<HirId> {
+    pub fn declined_functions(&self) -> &HashSet<HirId> {
         &self.declined_functions
     }
 }
@@ -414,7 +414,7 @@ pub struct CraneliftBackend {
     /// Functions this backend had no encoding for. A caller with a
     /// backend that does can compile exactly these and leave the rest
     /// alone.
-    declined_functions: std::collections::HashSet<HirId>,
+    declined_functions: HashSet<HirId>,
     /// JIT module for code generation
     module: JITModule,
     /// Address space each JIT module this backend makes reserves for its
@@ -472,7 +472,7 @@ pub struct CraneliftBackend {
     /// Runtime symbols registered for external linking
     runtime_symbols: Vec<(String, *const u8)>,
     /// The names in `runtime_symbols`, for asking whether one is there.
-    runtime_symbol_names: std::collections::HashSet<String>,
+    runtime_symbol_names: HashSet<String>,
     /// The same symbols as the JIT module looks them up; see
     /// [`SymbolTable`].
     symbol_table: SymbolTable,
@@ -873,7 +873,7 @@ fn configured_isa(
 /// Every runtime symbol a backend was given, by name: the JIT module
 /// looks a name up here, so a symbol given after the module was made
 /// resolves without making another module.
-type SymbolTable = Arc<RwLock<std::collections::HashMap<String, usize>>>;
+type SymbolTable = Arc<RwLock<HashMap<String, usize>>>;
 
 /// A builder for a JIT module compiling for `isa`: it places its code
 /// and data in `reservation` bytes of address space of its own, and
@@ -980,7 +980,7 @@ impl CraneliftBackend {
         &mut self,
         variants: Vec<crate::portable_code::PortableImage>,
         id_base: u32,
-        eligible: std::collections::HashSet<HirId>,
+        eligible: HashSet<HirId>,
     ) {
         let platform = self.platform();
         let targets: Vec<Option<crate::portable_code::PortableTarget>> =
@@ -1033,10 +1033,7 @@ impl CraneliftBackend {
     /// declaration here that differs, or an anchor this process cannot
     /// bind, places nothing. `ZYNTAX_TRACE_PORTABLE=1` says what was
     /// placed or why nothing was; safe to run with.
-    fn place_portable_functions(
-        &mut self,
-        module: &HirModule,
-    ) -> CompilerResult<std::collections::HashSet<HirId>> {
+    fn place_portable_functions(&mut self, module: &HirModule) -> CompilerResult<HashSet<HirId>> {
         use crate::portable_code::CodeAnchorRef as CodeAnchor;
         use cranelift_module::{ModuleReloc, ModuleRelocTarget};
         let Some(placing) = self.placing.take() else {
@@ -1046,8 +1043,7 @@ impl CraneliftBackend {
         let here = |raw: u32| HirId::from_raw(raw.wrapping_add(placing.id_base));
         // Each declared signature's text, made once however many
         // functions share it.
-        let mut signature_texts: std::collections::HashMap<Signature, String> =
-            std::collections::HashMap::new();
+        let mut signature_texts: HashMap<Signature, String> = HashMap::default();
         let mut signature_of = |be: &Self, id: HirId| {
             be.function_map.get(&id).map(|f| {
                 let signature = &be.module.declarations().get_function_decl(*f).signature;
@@ -1081,13 +1077,12 @@ impl CraneliftBackend {
                 None => {}
             }
         }
-        let mut symbol_texts = std::collections::HashMap::new();
+        let mut symbol_texts = HashMap::default();
         let placeable: Vec<&crate::portable_code::PortableFunctionRef> = functions
             .iter()
             .filter(|f| self.symbols_agree(f, &mut symbol_texts))
             .collect();
-        let placing_ids: std::collections::HashSet<HirId> =
-            placeable.iter().map(|f| here(f.id)).collect();
+        let placing_ids: HashSet<HirId> = placeable.iter().map(|f| here(f.id)).collect();
         let named = |raw: u32| {
             module
                 .functions
@@ -1155,7 +1150,7 @@ impl CraneliftBackend {
         // A lazy function this code reaches and that is not placed with it
         // has its stub in its cell before the code runs, as it would for
         // code compiled here; a hook is called at its stub.
-        let mut hooks: std::collections::HashSet<HirId> = Default::default();
+        let mut hooks: HashSet<HirId> = Default::default();
         for reloc in placeable.iter().flat_map(|f| &f.relocs) {
             match &reloc.anchor {
                 CodeAnchor::Cell(raw) => {
@@ -1576,7 +1571,7 @@ impl CraneliftBackend {
 
         let runtime_symbol_names = runtime_symbols.iter().map(|(n, _)| n.clone()).collect();
         Ok(Self {
-            declined_functions: std::collections::HashSet::default(),
+            declined_functions: HashSet::default(),
             module,
             jit_reservation,
             isa: isa_shared,
@@ -1757,10 +1752,7 @@ impl CraneliftBackend {
     /// Declarations are always emitted for every function in the module —
     /// only function-body codegen is gated. This keeps cross-function
     /// symbol resolution intact for the BC interpreter's lazy fallback.
-    pub fn set_only_compile_reachable(
-        &mut self,
-        allowed: Option<std::collections::HashSet<HirId>>,
-    ) {
+    pub fn set_only_compile_reachable(&mut self, allowed: Option<HashSet<HirId>>) {
         self.only_compile_reachable = allowed.map(|ids| ids.into_iter().collect());
     }
 
@@ -3584,8 +3576,8 @@ impl CraneliftBackend {
             // code in the helper and would reference HirIds (function
             // params, etc.) that we don't put in `value_map`.
             let block_order: Vec<HirId> = if let Some(layout) = &osr_helper {
-                let reachable: std::collections::HashSet<HirId> = {
-                    let mut visited = std::collections::HashSet::default();
+                let reachable: HashSet<HirId> = {
+                    let mut visited = HashSet::default();
                     let mut stack = vec![layout.header];
                     while let Some(id) = stack.pop() {
                         if !visited.insert(id) {
@@ -3612,12 +3604,12 @@ impl CraneliftBackend {
             // that nothing will ever install a helper, so the probe stream
             // would be pure overhead.
             let phase_started = web_time::Instant::now();
-            let osr_loop_headers: std::collections::HashSet<HirId> = if self.emit_osr_probes {
+            let osr_loop_headers: HashSet<HirId> = if self.emit_osr_probes {
                 crate::osr::find_loop_headers(function)
                     .into_iter()
                     .collect()
             } else {
-                std::collections::HashSet::default()
+                HashSet::default()
             };
             // Stable per-function block index (matches `osr::block_index_of`).
             let osr_block_index: HashMap<HirId, u64> = function
@@ -4154,8 +4146,7 @@ impl CraneliftBackend {
 
             // Track which blocks can be sealed and which are already sealed
             let mut seal_tracker: HashMap<HirId, usize> = HashMap::default();
-            let mut sealed_blocks: std::collections::HashSet<HirId> =
-                std::collections::HashSet::default();
+            let mut sealed_blocks: HashSet<HirId> = HashSet::default();
             for hir_block_id in &block_order {
                 let pred_count = predecessor_map
                     .get(hir_block_id)
@@ -8610,7 +8601,7 @@ impl CraneliftBackend {
     fn symbols_agree<'a>(
         &self,
         function: &crate::portable_code::PortableFunctionRef<'a>,
-        texts: &mut std::collections::HashMap<&'a str, String>,
+        texts: &mut HashMap<&'a str, String>,
     ) -> bool {
         let differs = function.symbols.iter().find(|(name, found)| match *found {
             "present" => !self.runtime_symbol_names.contains(*name),
@@ -12041,8 +12032,6 @@ impl CraneliftBackend {
     /// Compute block ordering for processing (reverse post-order)
     /// This ensures dominators are processed before dominated blocks
     fn compute_block_order(&self, function: &HirFunction) -> Vec<HirId> {
-        use std::collections::HashSet;
-
         let mut visited = HashSet::default();
         let mut post_order = Vec::new();
 
@@ -12325,7 +12314,7 @@ enum Anchor {
 struct Placing {
     code: crate::portable_code::PortableImage,
     id_base: u32,
-    eligible: std::collections::HashSet<HirId>,
+    eligible: HashSet<HirId>,
 }
 
 /// What a backend writing portable code keeps: the data imports standing

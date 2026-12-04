@@ -18,6 +18,7 @@ use crate::value::ZyntaxValue;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use zyntax_compiler::hir::{IdHashMap, IdHashSet};
 use zyntax_compiler::{
     CompilationConfig, CompilerError,
     hir::{HirId, HirModule},
@@ -40,8 +41,8 @@ fn release_unused_compile_pages() {
 /// The rest stay deferred.
 fn decode_bodies_facts_read(
     module: &mut HirModule,
-    mut deferred: HashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
-) -> HashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>> {
+    mut deferred: IdHashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
+) -> IdHashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>> {
     let unserved: Vec<HirId> = deferred
         .keys()
         .copied()
@@ -75,8 +76,8 @@ fn decode_bodies_facts_read(
 fn reachable_with_body_sources(
     module: &HirModule,
     entry_names: &[&str],
-    sources: &HashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
-) -> HashSet<HirId> {
+    sources: &IdHashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
+) -> IdHashSet<HirId> {
     zyntax_compiler::dce::reachable_function_ids_with(module, entry_names, &|id| {
         sources.get(&id)?.direct_callees(id)
     })
@@ -653,10 +654,7 @@ impl TieredRuntime {
         &mut self,
         mut module: HirModule,
         mut entered: Option<Vec<String>>,
-        mut deferred_prelowered: std::collections::HashMap<
-            HirId,
-            Arc<zyntax_compiler::bytecode::LazyModule>,
-        >,
+        mut deferred_prelowered: IdHashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
         joining: bool,
     ) -> RuntimeResult<()> {
         if let Some(error) = &self.initialization_error {
@@ -685,11 +683,11 @@ impl TieredRuntime {
         // else by name reaches it through its stub. Not under hot reload,
         // whose cells are spoken for. `ZYNTAX_DISABLE_LAZY=1` compiles
         // everything up front; safe to run with.
-        let mut lazy: std::collections::HashSet<HirId> = std::collections::HashSet::new();
+        let mut lazy: IdHashSet<HirId> = IdHashSet::default();
         // Of the lazy functions, those that came in optimised already (a
         // linked snapshot's): they need no pass of their own and are
         // compiled as they are on first call.
-        let mut finished: std::collections::HashSet<HirId> = std::collections::HashSet::new();
+        let mut finished: IdHashSet<HirId> = IdHashSet::default();
         let lazily = entered.is_some()
             && !joining
             && !self.config.enable_hot_reload
@@ -3147,7 +3145,7 @@ impl TieredRuntime {
     ) -> RuntimeResult<(
         HirModule,
         Option<Vec<String>>,
-        std::collections::HashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
+        IdHashMap<HirId, Arc<zyntax_compiler::bytecode::LazyModule>>,
     )> {
         let closed = self.closed;
         let lowered = crate::lower::lower_typed_program(

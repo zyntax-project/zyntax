@@ -38,7 +38,7 @@
 //! `AsyncSaveSlot` / `AsyncLoadSlot`, intercepted `__zyntax_effect_
 //! resume`), closures, trait-object dispatch, atomics, SIMD.
 
-use std::collections::HashMap;
+use crate::hir::IdHashMap as HashMap;
 
 mod frame_storage;
 use frame_storage::{FramePool, FrameStorage};
@@ -47,7 +47,7 @@ use numeric::ireg_i64;
 
 /// A map keyed by `HirId`, hashed cheaply: these are probed on every
 /// call the interpreter makes.
-type IdMap<V> = HashMap<HirId, V, std::hash::BuildHasherDefault<fnv::FnvHasher>>;
+type IdMap<V> = std::collections::HashMap<HirId, V, std::hash::BuildHasherDefault<fnv::FnvHasher>>;
 
 /// What a function uses that the bytecode interpreter cannot execute.
 ///
@@ -1420,7 +1420,7 @@ pub fn compile_function_with(
     // Loop headers promoted code can resume at, keyed by block.
     let mut header_sites: IdHashMap<HirId, u32> = IdHashMap::default();
     // Headers whose resumed code reads a repaired live-in through a join.
-    let mut joined: std::collections::HashSet<HirId> = std::collections::HashSet::new();
+    let mut joined: std::collections::HashSet<HirId> = std::collections::HashSet::default();
     if !address_taken {
         let headers = crate::osr::find_loop_headers(func);
         if !headers.is_empty() {
@@ -3204,7 +3204,7 @@ pub struct HirInterpreter {
     shapes: IdMap<(std::sync::Arc<NativeSig>, usize)>,
     /// Functions whose address the module takes, per module (by
     /// address; modules are shared and stay put).
-    address_taken: HashMap<usize, std::collections::HashSet<HirId>>,
+    address_taken: HashMap<usize, crate::hir::IdHashSet<HirId>>,
     /// Wasm-JIT compile hook (Phase E.6 — wasm32 only path).
     ///
     /// Called the first time a function crosses
@@ -3321,7 +3321,7 @@ impl Default for HirInterpreter {
 impl HirInterpreter {
     pub fn new() -> Self {
         Self {
-            symbols: HashMap::new(),
+            symbols: HashMap::default(),
             symbol_generation: 0,
             shared_symbols: None,
             profile: IdMap::default(),
@@ -3346,12 +3346,12 @@ impl HirInterpreter {
             frame_extent: 0,
             frame_tops: Vec::new(),
             frames: FramePool::default(),
-            thunks: HashMap::new(),
+            thunks: HashMap::default(),
             shapes: IdMap::default(),
-            address_taken: HashMap::new(),
+            address_taken: HashMap::default(),
             wasm_compile_hook: None,
             wasm_dispatch_hook: None,
-            wasm_jit_handles: HashMap::new(),
+            wasm_jit_handles: HashMap::default(),
             wasm_jit_threshold: 1,
             indirect_call_dispatcher: None,
             symbol_call_dispatcher: None,

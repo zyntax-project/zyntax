@@ -153,7 +153,7 @@ pub struct LLVMBackend<'ctx> {
     /// kernels) and pays 300-900 ms of codegen + verifier time per
     /// install plus surfaces every type-translation gap the prelude
     /// has.
-    only_compile_reachable: Option<std::collections::HashSet<HirId>>,
+    only_compile_reachable: Option<crate::hir::IdHashSet<HirId>>,
 
     /// Functions this module calls but does not hold: compiled by
     /// another tier and reached through their cells. See
@@ -406,10 +406,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         self.entry_names = names;
     }
 
-    pub fn set_only_compile_reachable(
-        &mut self,
-        allowed: Option<std::collections::HashSet<HirId>>,
-    ) {
+    pub fn set_only_compile_reachable(&mut self, allowed: Option<crate::hir::IdHashSet<HirId>>) {
         self.only_compile_reachable = allowed;
     }
 

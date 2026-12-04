@@ -7,8 +7,6 @@
 
 #![cfg(feature = "cranelift-backend")]
 
-use std::collections::HashSet;
-
 use zyntax_compiler::hir::{
     HirConstant, HirFunction, HirFunctionSignature, HirInstruction, HirModule, HirTerminator,
     HirType, HirValueKind,
@@ -66,7 +64,13 @@ fn a_hot_call_to_a_function_that_does_not_compile_runs_interpreted() {
     };
     let mut backend = TieredBackend::new(config).expect("tiered backend");
     backend
-        .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+        .compile_module_lazily(
+            module,
+            None,
+            [id].into_iter().collect(),
+            Default::default(),
+            false,
+        )
         .expect("module compiles");
     let mut tick = backend.interpreter_tick_callback(id).expect("a tick");
     for _ in 0..3 {

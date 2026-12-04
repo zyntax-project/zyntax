@@ -63,7 +63,7 @@ pub(crate) struct Lowered {
     /// The functions the program can be entered through, when it named
     /// an entry point; `None` when a host may call anything.
     pub entered: Option<Vec<String>>,
-    pub deferred_prelowered: std::collections::HashMap<
+    pub deferred_prelowered: zyntax_compiler::hir::IdHashMap<
         zyntax_compiler::hir::HirId,
         Arc<zyntax_compiler::bytecode::LazyModule>,
     >,

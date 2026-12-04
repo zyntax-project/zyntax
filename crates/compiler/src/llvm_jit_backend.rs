@@ -93,7 +93,7 @@ pub struct LLVMJitBackend<'ctx> {
     /// Functions of the module context whose address is observable,
     /// which changes how they return an aggregate; read with the
     /// context.
-    address_taken: std::collections::HashSet<HirId>,
+    address_taken: crate::hir::IdHashSet<HirId>,
 
     /// How a promotion reaches the rest of the program without
     /// compiling it: the cell registry key of the tier that holds the
@@ -146,7 +146,7 @@ pub struct LLVMJitBackend<'ctx> {
     /// `compile_module`. Set by the runtime via
     /// `set_only_compile_reachable`; mirrors the Cranelift JIT path
     /// that the runtime already gates on `reachable_function_ids`.
-    only_compile_reachable: Option<std::collections::HashSet<HirId>>,
+    only_compile_reachable: Option<crate::hir::IdHashSet<HirId>>,
     /// The functions a host enters through, which keep their source
     /// name so something outside can still ask for them by it.
     entry_names: std::collections::HashSet<String>,
@@ -257,7 +257,7 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         let mut backend = Self {
             context,
             module_context: None,
-            address_taken: std::collections::HashSet::new(),
+            address_taken: Default::default(),
             cross_tier_key: None,
             global_resolver: None,
             body_source: None,
@@ -684,10 +684,7 @@ impl<'ctx> LLVMJitBackend<'ctx> {
     /// this the LLVM backend lowers + verifies + O3s every prelude
     /// helper (~100 functions on a typical bench), even when the
     /// kernel reaches only a handful.
-    pub fn set_only_compile_reachable(
-        &mut self,
-        allowed: Option<std::collections::HashSet<HirId>>,
-    ) {
+    pub fn set_only_compile_reachable(&mut self, allowed: Option<crate::hir::IdHashSet<HirId>>) {
         self.only_compile_reachable = allowed;
     }
 

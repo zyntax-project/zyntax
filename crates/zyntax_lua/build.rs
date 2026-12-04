@@ -147,13 +147,20 @@ fn build() -> Result<(), BuildError> {
 
     // Which library functions can raise, for the frontend's checks,
     // and which may run the program's code before returning.
+    // Both tables are sorted, for lookup by binary search.
+    fn sorted<'a>(names: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+        let mut names: Vec<&String> = names.collect();
+        names.sort();
+        names.dedup();
+        names
+    }
     let mut fallible = String::from("pub const FALLIBLE: &[&str] = &[\n");
-    for name in &lib.fallible {
+    for name in sorted(lib.fallible.iter()) {
         fallible.push_str(&format!("    {name:?},\n"));
     }
     fallible.push_str("];\n");
     fallible.push_str("pub const REENTRANT: &[&str] = &[\n");
-    for name in &reentrant {
+    for name in sorted(reentrant.iter()) {
         fallible.push_str(&format!("    {name:?},\n"));
     }
     fallible.push_str("];\n");

@@ -33,7 +33,7 @@
 //! `ZYNTAX_DISABLE_BOX_READS=1` leaves the calls in place; safe.
 //! `ZYNTAX_DISABLE_INTERNED_BOXES=1` allocates every box; safe.
 
-use std::collections::{HashMap, HashSet};
+use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 
 use crate::hir::{
     CastOp, HirBlock, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule,
@@ -227,7 +227,7 @@ fn remove_dead_makers_in(func: &mut HirFunction, externs: &HashMap<HirId, String
     {
         return 0;
     }
-    let mut used: HashSet<HirId> = HashSet::new();
+    let mut used: HashSet<HirId> = HashSet::default();
     for block in func.blocks.values() {
         for inst in &block.instructions {
             inst.for_each_operand(|id| {
@@ -279,7 +279,7 @@ pub fn run_function(func: &mut HirFunction, externs: &HashMap<HirId, String>) ->
     // Boxes made in this function have no dropper, so their release is
     // the release intrinsic. A release site follows its box in block
     // order, which is the order walked here.
-    let mut made_here: HashSet<HirId> = HashSet::new();
+    let mut made_here: HashSet<HirId> = HashSet::default();
     let block_ids: Vec<HirId> = func.blocks.keys().copied().collect();
     for block_id in block_ids {
         let instructions =

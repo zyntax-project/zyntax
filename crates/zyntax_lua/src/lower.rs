@@ -169,6 +169,17 @@ enum Storage {
 /// code's address changes as the function is compiled again.
 const RECORD_CELLS_AT: usize = 3;
 
+/// A sorted table of names, looked up by binary search: nothing is
+/// built per program.
+#[derive(Clone, Copy)]
+struct Names(&'static [&'static str]);
+
+impl Names {
+    fn contains(&self, name: &str) -> bool {
+        self.0.binary_search_by(|probe| (*probe).cmp(name)).is_ok()
+    }
+}
+
 /// The whole program as the lowerers share it.
 struct Module<'a> {
     scopes: &'a Scopes,
@@ -193,10 +204,10 @@ struct Module<'a> {
     /// statements are on no line and its variables have no names.
     stripped: bool,
     /// The library functions that can raise.
-    fallible: HashSet<&'static str>,
+    fallible: Names,
     /// The library functions that may run the program's code before
     /// they return.
-    reentrant: HashSet<&'static str>,
+    reentrant: Names,
     /// The program's functions that can raise, once a first lowering
     /// has found out; every one, before.
     raising: Option<HashSet<FuncId>>,

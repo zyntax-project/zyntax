@@ -35,7 +35,7 @@
 //! Phase 2/3 will add OSR; phase 4 will add deopt-on-speculation.
 //! See `crates/compiler/BEADIE_INTEGRATION.md`.
 
-use std::collections::{HashMap, HashSet};
+use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 use std::ptr;
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -520,7 +520,7 @@ impl Scratch {
         }
         Self {
             module: scratch,
-            done: HashSet::new(),
+            done: HashSet::default(),
         }
     }
 
@@ -971,10 +971,10 @@ impl CompileQueue {
         Self {
             promote: Mutex::new(std::collections::VecDeque::new()),
             compile: Mutex::new(std::collections::VecDeque::new()),
-            queued: Mutex::new(HashSet::new()),
-            promoting: Mutex::new(HashMap::new()),
-            counts: Mutex::new(HashMap::new()),
-            ahead: Mutex::new(HashSet::new()),
+            queued: Mutex::new(HashSet::default()),
+            promoting: Mutex::new(HashMap::default()),
+            counts: Mutex::new(HashMap::default()),
+            ahead: Mutex::new(HashSet::default()),
             ready: std::sync::Condvar::new(),
             stop,
             workers: std::sync::atomic::AtomicUsize::new(workers),
@@ -1597,14 +1597,14 @@ impl TieredBackend {
             cranelift,
             #[cfg(feature = "llvm-backend")]
             llvm,
-            functions: HashMap::new(),
-            lazy: HashSet::new(),
+            functions: HashMap::default(),
+            lazy: HashSet::default(),
             optimized_bodies: Arc::new(OptimizedBodies::default()),
-            finished: HashSet::new(),
-            static_hot: HashMap::new(),
+            finished: HashSet::default(),
+            static_hot: HashMap::default(),
             portable_ids: Arc::new(std::sync::OnceLock::new()),
             optimize_extra: None,
-            interp_bodies: Arc::new(Mutex::new(HashMap::new())),
+            interp_bodies: Arc::new(Mutex::new(HashMap::default())),
             loop_regions: Arc::default(),
             scratches: Arc::new(Scratches::default()),
             make_interp_body: None,
@@ -1618,8 +1618,8 @@ impl TieredBackend {
             warm_up: Vec::new(),
             warm_up_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             compile_queue: None,
-            first_compiles: Arc::new((Mutex::new(HashMap::new()), std::sync::Condvar::new())),
-            held_promotions: Arc::new(Mutex::new(HashMap::new())),
+            first_compiles: Arc::new((Mutex::new(HashMap::default()), std::sync::Condvar::new())),
+            held_promotions: Arc::new(Mutex::new(HashMap::default())),
             runtime_symbols: Arc::new(RwLock::new(Vec::new())),
             shared_symbols: Mutex::new(None),
             binding_view: Arc::new(RwLock::new(BindingView::default())),
@@ -1643,7 +1643,13 @@ impl TieredBackend {
         module: HirModule,
         reachable: Option<HashSet<HirId>>,
     ) -> CompilerResult<()> {
-        self.compile_module_lazily(module, reachable, HashSet::new(), HashSet::new(), false)
+        self.compile_module_lazily(
+            module,
+            reachable,
+            HashSet::default(),
+            HashSet::default(),
+            false,
+        )
     }
 
     /// [`Self::compile_module_reaching`] with `lazy` naming functions to
@@ -1667,7 +1673,7 @@ impl TieredBackend {
             reachable,
             lazy,
             finished,
-            HashMap::new(),
+            HashMap::default(),
             joining,
         )
     }
@@ -2984,7 +2990,7 @@ impl TieredBackend {
     /// loading chunk after chunk would pay for on every chunk.
     fn loaded_modules(&self) -> Vec<&HirModule> {
         let mut out: Vec<&HirModule> = Vec::new();
-        let mut seen: HashSet<*const HirModule> = HashSet::new();
+        let mut seen: HashSet<*const HirModule> = HashSet::default();
         let current = self.current_module.as_deref();
         let loaded = self.loaded.iter().map(|l| &*l.module);
         for m in current
@@ -3153,7 +3159,7 @@ impl TieredBackend {
         // established, because reaching the same function under a
         // handler and without one are different questions.
         let mut seen: std::collections::HashSet<(HirId, Vec<u64>)> =
-            std::collections::HashSet::new();
+            std::collections::HashSet::default();
         let mut queue: Vec<(HirId, Vec<u64>)> = vec![(start, Vec::new())];
         while let Some((id, handled)) = queue.pop() {
             if !seen.insert((id, handled.clone())) {
@@ -3509,7 +3515,7 @@ impl TieredBackend {
     /// symbol table is made again only once more symbols are registered.
     pub fn interpreter_binding(
         &self,
-        typed: Arc<HashMap<String, crate::zrtl::ZrtlSymbolSig>>,
+        typed: Arc<std::collections::HashMap<String, crate::zrtl::ZrtlSymbolSig>>,
     ) -> InterpreterBinding {
         InterpreterBinding {
             parts: Arc::new(self.binding_parts()),
@@ -3522,7 +3528,7 @@ impl TieredBackend {
     /// interpreters share and build on their first lookup.
     fn shared_symbols(
         &self,
-        typed: Arc<HashMap<String, crate::zrtl::ZrtlSymbolSig>>,
+        typed: Arc<std::collections::HashMap<String, crate::zrtl::ZrtlSymbolSig>>,
     ) -> Arc<crate::hir_interp::SharedSymbols> {
         use crate::hir_interp::SymbolEntry;
         let count = self
@@ -3757,7 +3763,7 @@ impl TieredBackend {
                     .map(|(id, _)| *id)
                     .collect::<crate::hir::IdHashSet<HirId>>(),
             ),
-            None => (HashMap::new(), crate::hir::IdHashSet::default()),
+            None => (HashMap::default(), crate::hir::IdHashSet::default()),
         };
         // The program's own bodies were left as lowered. Each is
         // optimised on its own at its first compile, in a scratch module
@@ -4111,8 +4117,8 @@ impl TieredBackend {
             lazy: lazy.clone(),
             interp_bodies: Arc::clone(&self.interp_bodies),
             make_interp_body: self.make_interp_body.clone(),
-            cells: Mutex::new(HashMap::new()),
-            published_at: Mutex::new(HashMap::new()),
+            cells: Mutex::new(HashMap::default()),
+            published_at: Mutex::new(HashMap::default()),
         };
         // `quick`: the caller is a stub, off the warm-up threads, and
         // takes a quick baseline for a loop-free function. A call
@@ -4557,7 +4563,7 @@ impl TieredBackend {
     /// to the interpreter until it warms; safe to run with.
     fn static_hot_beads(&mut self, lazy: &HashSet<HirId>) -> HashSet<u64> {
         let off = std::env::var_os("ZYNTAX_DISABLE_STATIC_HOT").is_some();
-        let mut beads = HashSet::new();
+        let mut beads = HashSet::default();
         for id in lazy {
             let Some(entry) = self.functions.get(id) else {
                 continue;
@@ -4710,7 +4716,7 @@ impl TieredBackend {
         // asks through the region's own probes.
         #[allow(clippy::type_complexity)]
         let outlined_regions: Arc<Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+            Arc::new(Mutex::new(HashMap::default()));
         // Resume points asked for after a bead's promotion (see
         // [`LateResumePoints`]), and the regions promoted with it, which
         // a late request from a frame in one names by body tag.
@@ -4719,7 +4725,7 @@ impl TieredBackend {
         #[cfg(feature = "llvm-backend")]
         #[allow(clippy::type_complexity)]
         let promoted_regions: Arc<Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+            Arc::new(Mutex::new(HashMap::default()));
 
         // bead id -> everything a compile needs, so the handler can run on
         // the thread that raised the request without reaching for `self`.
@@ -4823,7 +4829,7 @@ impl TieredBackend {
         // refused the body costs the asking frame this lookup and no
         // more. Made anew with the requester, which a reload reinstalls.
         let outcomes: Arc<Mutex<HashMap<(u64, usize), PromotionOutcome>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+            Arc::new(Mutex::new(HashMap::default()));
         osr::set_promotion_requester(move |bead_id, from| {
             let Some((func_id, bound, swapped, module_arc, lazy)) = by_bead.get(&bead_id) else {
                 if osr::osr_trace_enabled() {
@@ -6621,8 +6627,8 @@ impl InterpreterBinding {
         let warm = (binding.parts.baseline_threshold / 4).max(2);
         // Which beads' calls run interpreted at all, and which have had
         // their compile asked for.
-        let eligible: Mutex<HashMap<u64, bool>> = Mutex::new(HashMap::new());
-        let asked: Mutex<HashSet<u64>> = Mutex::new(HashSet::new());
+        let eligible: Mutex<HashMap<u64, bool>> = Mutex::new(HashMap::default());
+        let asked: Mutex<HashSet<u64>> = Mutex::new(HashSet::default());
         osr::set_lazy_interpreter(Some(Arc::new(move |bead_id, words, out| {
             let Some((func_id, module)) = binding.function_of_bead(bead_id) else {
                 osr::note_lazy_declined(bead_id, "not a function of this binding");
@@ -6900,7 +6906,7 @@ impl TieredStatistics {
 fn site_layouts(
     func: &HirFunction,
 ) -> std::collections::HashMap<u64, (u64, (usize, Vec<crate::hir::HirType>))> {
-    let mut map = std::collections::HashMap::new();
+    let mut map = std::collections::HashMap::default();
     for header in osr::find_loop_headers(func) {
         if let Ok(layout) = osr::osr_layout(func, header) {
             let site = layout.site_key();
@@ -7162,9 +7168,9 @@ mod tests {
         scratch.reach(
             [id],
             &callees,
-            &HashMap::new(),
+            &Default::default(),
             &bodies,
-            &HashSet::from([id]),
+            &[id].into_iter().collect(),
         );
         assert!(scratch.done.contains(&id));
         assert_eq!(

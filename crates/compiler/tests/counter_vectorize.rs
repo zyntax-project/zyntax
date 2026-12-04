@@ -275,7 +275,6 @@ fn inclusive_bound_overflow_and_loop_local_liveouts_are_rejected() {
 #[test]
 fn lazy_counter_vectors_are_shared_by_every_tier() {
     let _guard = TIERED_TEST.lock().unwrap();
-    use std::collections::HashSet;
     use zyntax_compiler::tiered_backend::{Tier2Backend, TieredBackend, TieredConfig};
 
     for (tier, vectorized) in [
@@ -292,7 +291,13 @@ fn lazy_counter_vectors_are_shared_by_every_tier() {
         })
         .unwrap();
         backend
-            .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+            .compile_module_lazily(
+                module,
+                None,
+                [id].into_iter().collect(),
+                Default::default(),
+                false,
+            )
             .unwrap();
         let (_, _, bead_of) = backend.interpreter_bridge();
         let body = zyntax_compiler::osr::lazy_optimized_body(bead_of(id).unwrap())
@@ -321,7 +326,6 @@ fn lazy_counter_vectors_are_shared_by_every_tier() {
 #[test]
 fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
     let _guard = TIERED_TEST.lock().unwrap();
-    use std::collections::HashSet;
     use zyntax_compiler::{
         osr,
         tiered_backend::{Tier2Backend, TieredBackend, TieredConfig},
@@ -344,7 +348,13 @@ fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
         })
         .unwrap();
         backend
-            .compile_module_lazily(module, None, HashSet::from([id]), HashSet::new(), false)
+            .compile_module_lazily(
+                module,
+                None,
+                [id].into_iter().collect(),
+                Default::default(),
+                false,
+            )
             .unwrap();
         let module = backend.interpreter_module(id).unwrap();
         let (thunk, entry, bead_of) = backend.interpreter_bridge();
