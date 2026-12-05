@@ -92,6 +92,10 @@ pub struct LLVMBackend<'ctx> {
     /// Maps HIR phi result IDs to LLVM phi nodes (for adding incoming edges later)
     phi_map: IndexMap<HirId, PhiValue<'ctx>>,
 
+    /// Arms of the current function whose conditional branch is weighted
+    /// as rarely taken.
+    rare_arms: std::collections::HashSet<HirId>,
+
     /// Current function being compiled (for accessing locals, blocks, etc.)
     current_function: Option<FunctionValue<'ctx>>,
 
@@ -222,6 +226,7 @@ impl<'ctx> LLVMBackend<'ctx> {
             functions: IndexMap::new(),
             block_map: IndexMap::new(),
             phi_map: IndexMap::new(),
+            rare_arms: std::collections::HashSet::new(),
             current_function: None,
             globals_map: IndexMap::new(),
             symbol_signatures: std::collections::HashMap::new(),
@@ -826,6 +831,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         // Clear block, value, and phi maps for this function
         self.block_map.clear();
         self.phi_map.clear();
+        self.rare_arms = rare_fixup_arms(func);
         self.value_map.clear(); // Clear value_map between functions
         self.type_map.clear(); // Clear type_map between functions
 
@@ -1199,6 +1205,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         self.current_function = Some(helper);
         self.block_map.clear();
         self.phi_map.clear();
+        self.rare_arms = rare_fixup_arms(func);
         self.value_map.clear();
         self.type_map.clear();
 
@@ -2058,11 +2065,22 @@ impl<'ctx> LLVMBackend<'ctx> {
                         false_target
                     ))
                 })?;
-                self.builder.build_conditional_branch(
+                let branch = self.builder.build_conditional_branch(
                     cond.into_int_value(),
                     *true_block,
                     *false_block,
                 )?;
+                if self.rare_arms.contains(true_target) {
+                    // Biased past the threshold at which codegen keeps a
+                    // branch rather than forming a select.
+                    let i32_ty = self.context.i32_type();
+                    let weights = self.context.metadata_node(&[
+                        self.context.metadata_string("branch_weights").into(),
+                        i32_ty.const_int(1, false).into(),
+                        i32_ty.const_int(2000, false).into(),
+                    ]);
+                    let _ = branch.set_metadata(weights, self.context.get_kind_id("prof"));
+                }
             }
 
             HirTerminator::Switch {
@@ -6607,6 +6625,86 @@ impl<'ctx> LLVMBackend<'ctx> {
     }
 }
 
+/// Arms of the form `if x < 0 { x += m }`, the fix-up that turns a
+/// truncated remainder into a floored one. Operands are mostly
+/// non-negative, so the arm is rare; weighting it keeps the branch,
+/// where a select would put the add on the loop-carried path.
+fn rare_fixup_arms(func: &HirFunction) -> std::collections::HashSet<HirId> {
+    let mut defs: std::collections::HashMap<HirId, (BinaryOp, HirId, HirId)> =
+        std::collections::HashMap::new();
+    for block in func.blocks.values() {
+        for inst in &block.instructions {
+            if let HirInstruction::Binary {
+                op,
+                result,
+                left,
+                right,
+                ..
+            } = inst
+            {
+                defs.insert(*result, (*op, *left, *right));
+            }
+        }
+    }
+    let is_zero = |id: HirId| {
+        matches!(
+            func.values.get(&id).map(|v| &v.kind),
+            Some(HirValueKind::Constant(
+                HirConstant::Bool(false)
+                    | HirConstant::I8(0)
+                    | HirConstant::I16(0)
+                    | HirConstant::I32(0)
+                    | HirConstant::I64(0)
+                    | HirConstant::I128(0)
+                    | HirConstant::ISize(0)
+            ))
+        )
+    };
+    let mut arms = std::collections::HashSet::new();
+    for block in func.blocks.values() {
+        let HirTerminator::CondBranch {
+            condition,
+            true_target,
+            false_target,
+        } = &block.terminator
+        else {
+            continue;
+        };
+        let mut test = *condition;
+        if let Some(&(BinaryOp::Ne, inner, rhs)) = defs.get(&test)
+            && is_zero(rhs)
+        {
+            test = inner;
+        }
+        let Some(&(BinaryOp::Lt, x, zero)) = defs.get(&test) else {
+            continue;
+        };
+        if !is_zero(zero) {
+            continue;
+        }
+        let Some(arm) = func.blocks.get(true_target) else {
+            continue;
+        };
+        let [
+            HirInstruction::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+                ..
+            },
+        ] = arm.instructions.as_slice()
+        else {
+            continue;
+        };
+        let joins =
+            matches!(arm.terminator, HirTerminator::Branch { target } if target == *false_target);
+        if arm.phis.is_empty() && (*left == x || *right == x) && joins {
+            arms.insert(*true_target);
+        }
+    }
+    arms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6653,5 +6751,80 @@ mod tests {
         // Bool constants
         let bool_const = backend.compile_constant(&HirConstant::Bool(true));
         assert!(bool_const.is_ok());
+    }
+
+    /// `r < 0` guarding a one-instruction arm that rejoins, as the
+    /// builtin floored remainder lowers; `arm_op` and `bound` vary it.
+    fn fixup_function(arm_op: BinaryOp, bound: i64) -> (HirFunction, HirId) {
+        use zyntax_typed_ast::InternedString;
+        let sig = HirFunctionSignature {
+            params: vec![],
+            returns: vec![HirType::I64],
+            type_params: vec![],
+            const_params: vec![],
+            lifetime_params: vec![],
+            is_variadic: false,
+            is_async: false,
+            is_fiber: false,
+            effects: vec![],
+            is_pure: false,
+        };
+        let mut f = HirFunction::new(InternedString::new_global("f"), sig);
+        let entry = f.entry_block;
+        let arm = f.create_block();
+        let join = f.create_block();
+        let r = f.create_value(HirType::I64, HirValueKind::Instruction);
+        let seven = f.create_value(HirType::I64, HirValueKind::Constant(HirConstant::I64(7)));
+        let limit = f.create_value(
+            HirType::I64,
+            HirValueKind::Constant(HirConstant::I64(bound)),
+        );
+        let lt = f.create_value(HirType::Bool, HirValueKind::Instruction);
+        let fixed = f.create_value(HirType::I64, HirValueKind::Instruction);
+        f.blocks[&entry].instructions.extend([
+            HirInstruction::Binary {
+                op: BinaryOp::Rem,
+                result: r,
+                ty: HirType::I64,
+                left: seven,
+                right: seven,
+            },
+            HirInstruction::Binary {
+                op: BinaryOp::Lt,
+                result: lt,
+                ty: HirType::Bool,
+                left: r,
+                right: limit,
+            },
+        ]);
+        f.blocks[&entry].terminator = HirTerminator::CondBranch {
+            condition: lt,
+            true_target: arm,
+            false_target: join,
+        };
+        f.blocks[&arm].instructions.push(HirInstruction::Binary {
+            op: arm_op,
+            result: fixed,
+            ty: HirType::I64,
+            left: r,
+            right: seven,
+        });
+        f.blocks[&arm].terminator = HirTerminator::Branch { target: join };
+        f.blocks[&join].terminator = HirTerminator::Return { values: vec![r] };
+        (f, arm)
+    }
+
+    #[test]
+    fn fixup_arm_is_weighted_as_rare() {
+        let (f, arm) = fixup_function(BinaryOp::Add, 0);
+        assert_eq!(rare_fixup_arms(&f), [arm].into_iter().collect());
+    }
+
+    #[test]
+    fn other_arms_and_bounds_are_not_weighted() {
+        let (f, _) = fixup_function(BinaryOp::Sub, 0);
+        assert!(rare_fixup_arms(&f).is_empty());
+        let (f, _) = fixup_function(BinaryOp::Add, 5);
+        assert!(rare_fixup_arms(&f).is_empty());
     }
 }
