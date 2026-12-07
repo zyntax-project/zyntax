@@ -3750,6 +3750,14 @@ impl TieredBackend {
         let reload_key = self.cranelift.with_lock(|be| be.reload_key());
         let lazy: HashSet<HirId> = lazy.difference(finished).copied().collect();
         let static_hot = self.static_hot_beads(&lazy);
+        // Under an LLVM ladder each of these asks for promotion when its
+        // baseline body is published, whichever body runs until then.
+        #[cfg(feature = "llvm-backend")]
+        if matches!(tier2_backend, Tier2Backend::LLVM) {
+            for bead in &static_hot {
+                osr::mark_promoted_statically(*bead);
+            }
+        }
         let finished = finished.clone();
         let done = Arc::clone(&self.first_compiles);
         // What the per-function finishing passes read from the module.

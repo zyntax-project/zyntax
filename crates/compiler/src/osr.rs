@@ -1736,6 +1736,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_bead_is_promoted_statically_once_marked() {
+        let bead = 0xfeed_0001;
+        assert!(!is_promoted_statically(bead));
+        mark_promoted_statically(bead);
+        assert!(is_promoted_statically(bead));
+        assert!(!is_promoted_statically(bead + 1));
+    }
+
     /// An unreachable block must not constrain the blocks that list it
     /// as a predecessor.
     ///
@@ -3170,6 +3179,25 @@ impl Requester {
 fn asked_sites() -> &'static RwLock<HashMap<u64, HashMap<u64, bool>>> {
     static S: OnceLock<RwLock<HashMap<u64, HashMap<u64, bool>>>> = OnceLock::new();
     S.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Beads whose baseline compile is followed by a promotion request at
+/// each of their statically hot loops, so those loops need no back-edge
+/// counter to ask.
+fn statically_promoted() -> &'static RwLock<std::collections::HashSet<u64>> {
+    static S: OnceLock<RwLock<std::collections::HashSet<u64>>> = OnceLock::new();
+    S.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
+
+/// Records that `bead_id`'s promotion is requested when its baseline
+/// compile is published, whatever its loops count.
+pub fn mark_promoted_statically(bead_id: u64) {
+    statically_promoted().write().unwrap().insert(bead_id);
+}
+
+/// Whether [`mark_promoted_statically`] was called for `bead_id`.
+pub fn is_promoted_statically(bead_id: u64) -> bool {
+    statically_promoted().read().unwrap().contains(&bead_id)
 }
 
 /// Record that a frame of `bead_id` asked for a resume point at `site`.

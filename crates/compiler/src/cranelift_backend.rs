@@ -187,6 +187,9 @@ const OSR_REQUEST_BACKEDGES: i64 = 1024;
 /// been entered this many times, over all its invocations.
 const OSR_REQUEST_CALLS: i64 = 2048;
 
+/// The entry at which a body whose loops count nothing asks.
+const OSR_REQUEST_STATIC_CALLS: i64 = 2;
+
 /// Emit an inline byte-by-byte aggregate copy using straight-line
 /// scalar loads/stores. Used in place of `call_memcpy` for small
 /// aggregates (`size <= INLINE_COPY_MAX_BYTES`) where the libc thunk's
@@ -3889,12 +3892,25 @@ impl CraneliftBackend {
                 builder.seal_block(entry_block);
             }
 
+            // A loop hot before the first call has its promotion requested
+            // when this body is published, so it counts nothing.
+            let requested_statically: HashSet<HirId> =
+                if osr_helper.is_none() && crate::osr::is_promoted_statically(osr_bead_id) {
+                    crate::loop_facts::hot_static_loops(function)
+                        .into_iter()
+                        .filter(|(_, runs)| *runs >= crate::loop_facts::STATIC_HOT_TRIPS)
+                        .map(|(header, _)| header)
+                        .collect()
+                } else {
+                    HashSet::default()
+                };
             // One visit counter per resumable header: the request names
             // the header the frame is hot at, where its resume point goes.
             let osr_backedges: HashMap<HirId, cranelift_frontend::Variable> =
                 if osr_helper.is_none() {
                     osr_layouts
                         .keys()
+                        .filter(|header| !requested_statically.contains(*header))
                         .map(|header| {
                             let counter = builder.declare_var(types::I64);
                             let zero = builder.ins().iconst(types::I64, 0);
@@ -3907,8 +3923,16 @@ impl CraneliftBackend {
                 };
             // Tier-0 entry probe: a callee that compiled code reaches
             // through its cell is counted here, and asks for promotion
-            // once it is hot.
+            // once it is hot. A body whose loops count nothing asks at
+            // its second entry: the first may be a frame leaving into the
+            // optimizing tier's region, and a later call is one the region
+            // does not serve.
             if self.emit_osr_probes && osr_helper.is_none() {
+                let request_at = if requested_statically.is_empty() {
+                    OSR_REQUEST_CALLS
+                } else {
+                    OSR_REQUEST_STATIC_CALLS
+                };
                 emit_osr_request_after_calls(
                     &mut builder,
                     &mut self.module,
@@ -3918,6 +3942,7 @@ impl CraneliftBackend {
                         bead: osr_bead_id,
                     },
                     pointer_type,
+                    request_at,
                 );
             }
 
@@ -12491,6 +12516,7 @@ fn emit_osr_request_after_calls(
     mut portable: Option<&mut PortableCapture>,
     owner: ProbeOwner,
     pointer_type: types::Type,
+    request_at: i64,
 ) {
     let addr = emit_anchor(
         builder,
@@ -12504,9 +12530,7 @@ fn emit_osr_request_after_calls(
     let count = builder.ins().load(types::I64, flags, addr, 0);
     let next = builder.ins().iadd_imm(count, 1);
     builder.ins().store(flags, next, addr, 0);
-    let request = builder
-        .ins()
-        .icmp_imm(IntCC::Equal, next, OSR_REQUEST_CALLS);
+    let request = builder.ins().icmp_imm(IntCC::Equal, next, request_at);
     let request_block = builder.create_block();
     let continue_block = builder.create_block();
     builder
