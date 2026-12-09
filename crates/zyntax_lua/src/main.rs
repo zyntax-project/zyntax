@@ -18,6 +18,10 @@ static ALLOCATOR: allocation_audit::CountingAllocator = allocation_audit::Counti
 /// limit, not the main thread's.
 const STACK_BYTES: usize = 1 << 30;
 
+/// The stack the chunk is parsed on, deep enough for the nesting Lua
+/// accepts.
+const PARSE_STACK_BYTES: usize = 256 << 20;
+
 fn main() -> ExitCode {
     note_clock("main");
     let run = std::thread::Builder::new()
@@ -174,9 +178,33 @@ fn run() -> ExitCode {
             }
         }
     }
-    #[cfg(feature = "allocation-audit")]
-    allocation_audit::set_phase(Phase::Parse);
-    let program = match zyntax_lua::parse_program(&source, &file) {
+    // Only the LLVM build changes the default.
+    #[allow(unused_mut)]
+    let mut config = TieredConfig::default();
+    #[cfg(feature = "llvm-backend")]
+    if llvm {
+        config.tier2_backend = zyntax_compiler::tiered_backend::Tier2Backend::LLVM;
+    }
+    // The runtime does not depend on the program, so it is made while the
+    // chunk is parsed.
+    let (parsed, runtime) = std::thread::scope(|scope| {
+        let parser = std::thread::Builder::new()
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                #[cfg(feature = "allocation-audit")]
+                allocation_audit::set_phase(Phase::Parse);
+                zyntax_lua::parse_program(&source, &file)
+            })
+            .expect("the parser's thread");
+        let runtime = start_runtime(config, &mut lap);
+        (parser.join(), runtime)
+    });
+    let parsed = parsed.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    let mut rt = match runtime {
+        Ok(rt) => rt,
+        Err(code) => return code,
+    };
+    let program = match parsed {
         Ok(p) => p,
         Err(e) => {
             if pretty {
@@ -193,34 +221,11 @@ fn run() -> ExitCode {
                 e,
                 zyntax_lua::Error::Rejected(_) | zyntax_lua::Error::Syntax { .. }
             );
-            return ExitCode::from(if refused { 1 } else { 3 });
+            return exit_now(rt, if refused { 1 } else { 3 });
         }
     };
-    lap("parse");
-    // Only the LLVM build changes the default.
-    #[allow(unused_mut)]
-    let mut config = TieredConfig::default();
-    #[cfg(feature = "llvm-backend")]
-    if llvm {
-        config.tier2_backend = zyntax_compiler::tiered_backend::Tier2Backend::LLVM;
-    }
-    let mut rt = match TieredRuntime::new(config) {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("zylua: runtime: {e}");
-            return ExitCode::from(4);
-        }
-    };
-    lap("runtime");
-    if let Err(e) = zyntax_lua::register_runtime(&mut rt) {
-        eprintln!("zylua: runtime: {e}");
-        return ExitCode::from(4);
-    }
-    // The program is entered through its main chunk, and a loaded chunk
-    // through its own, and nothing else.
-    rt.enter_only_through_entry_points();
     zyntax_lua::set_runtime(&mut rt);
-    lap("register");
+    lap("parse");
     if let Err(e) = rt.compile_typed_program(program) {
         eprintln!("zylua: compile: {e}");
         return ExitCode::from(3);
@@ -242,6 +247,31 @@ fn run() -> ExitCode {
     #[cfg(feature = "allocation-audit")]
     allocation_audit::report();
     exit_now(rt, code)
+}
+
+/// The runtime a program runs on: made, given the library and plugins,
+/// and entered through the main chunk only. The error is the exit status.
+fn start_runtime(
+    config: TieredConfig,
+    lap: &mut impl FnMut(&str),
+) -> Result<TieredRuntime, ExitCode> {
+    let mut rt = match TieredRuntime::new(config) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("zylua: runtime: {e}");
+            return Err(ExitCode::from(4));
+        }
+    };
+    lap("runtime");
+    if let Err(e) = zyntax_lua::register_runtime(&mut rt) {
+        eprintln!("zylua: runtime: {e}");
+        return Err(ExitCode::from(4));
+    }
+    // The program is entered through its main chunk, and a loaded chunk
+    // through its own, and nothing else.
+    rt.enter_only_through_entry_points();
+    lap("register");
+    Ok(rt)
 }
 
 /// End the process at once, the runtime left where it stands: no
