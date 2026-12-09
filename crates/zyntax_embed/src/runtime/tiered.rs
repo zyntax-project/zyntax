@@ -751,9 +751,7 @@ impl TieredRuntime {
             // and needs no pass of its own: what it allocates it stores.
             if lazily {
                 for (id, f) in module.functions.iter_mut() {
-                    if f.name.resolve_global().as_deref()
-                        == Some(zyntax_compiler::const_boxes::INIT_FUNCTION)
-                    {
+                    if f.name.as_str() == Some(zyntax_compiler::const_boxes::INIT_FUNCTION) {
                         lazy.insert(*id);
                         finished.insert(*id);
                         f.attributes.optimized = true;

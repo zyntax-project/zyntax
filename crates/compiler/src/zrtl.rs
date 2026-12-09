@@ -323,7 +323,7 @@ pub(crate) fn is_dynamic_box_pointer(ty: &HirType) -> bool {
     match ty {
         HirType::Ptr(inner) => matches!(
             inner.as_ref(),
-            HirType::Opaque(name) if name.resolve_global().as_deref() == Some(DYNAMIC_BOX_TYPE)
+            HirType::Opaque(name) if name.as_str() == Some(DYNAMIC_BOX_TYPE)
         ),
         _ => false,
     }

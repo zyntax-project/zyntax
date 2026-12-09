@@ -492,7 +492,7 @@ fn is_fatal(stmt: &Stmt) -> bool {
         TypedStatement::Expression(e) => match &e.node {
             TypedExpression::Call(c) => matches!(
                 &c.callee.node,
-                TypedExpression::Variable(n) if n.resolve_global().as_deref() == Some("zb_fatal")
+                TypedExpression::Variable(n) if n.as_str() == Some("zb_fatal")
             ),
             _ => false,
         },

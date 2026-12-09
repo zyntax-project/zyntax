@@ -1663,7 +1663,7 @@ impl<'g> GrammarInterpreter<'g> {
                 // nominal ones — resolving them through the registry
                 // would mint a placeholder that shadows their meaning
                 // (an `Any` field would silently lose its autoboxing).
-                match name.resolve_global().as_deref() {
+                match name.as_str() {
                     Some("Any") => return Ok(ParsedValue::Type(Type::Any)),
                     Some("Unknown") => return Ok(ParsedValue::Type(Type::Unknown)),
                     Some("Dynamic") => return Ok(ParsedValue::Type(Type::Dynamic)),
@@ -4806,7 +4806,7 @@ impl<'g> GrammarInterpreter<'g> {
                 }
             }
             ParsedValue::Interned(i) => {
-                if i.resolve_global().as_deref() == Some("*") {
+                if i.as_str() == Some("*") {
                     Ok(vec![TypedImportItem::Glob])
                 } else {
                     Ok(vec![TypedImportItem::Named {

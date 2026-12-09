@@ -2031,7 +2031,7 @@ fn counted_loop_bounds(iter: &TypedNode<TypedExpression>) -> Option<CountedLoop>
             let TypedExpression::Variable(name) = &call.callee.node else {
                 return None;
             };
-            if name.resolve_global().as_deref() != Some("range") {
+            if name.as_str() != Some("range") {
                 return None;
             }
             let (start, end, step) = match call.positional_args.as_slice() {

@@ -694,10 +694,10 @@ impl Snapshot {
                 .into_iter()
                 .zip(std::mem::take(&mut program.declarations))
                 .collect();
-            let mut names: Vec<String> = named.iter().filter_map(|n| n.resolve_global()).collect();
+            let mut names: Vec<&str> = named.iter().filter_map(|n| n.as_str()).collect();
             names.sort();
             for name in names {
-                declarations.extend(self.declaration_signatures_at(index, &name)?);
+                declarations.extend(self.declaration_signatures_at(index, name)?);
             }
             declarations.sort_by_key(|(position, _)| *position);
             program.declarations = declarations

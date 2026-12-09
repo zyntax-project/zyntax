@@ -74,7 +74,7 @@ const INTERNAL_STREAM_EVENT_ALIAS: &str = "__internal_stream_event";
 /// fallback.
 fn lookup_by_resolved_name(map: &IndexMap<InternedString, HirId>, target: &str) -> Option<HirId> {
     map.iter()
-        .find(|(k, _)| k.resolve_global().as_deref() == Some(target))
+        .find(|(k, _)| k.as_str() == Some(target))
         .map(|(_, v)| *v)
 }
 
@@ -84,7 +84,7 @@ fn lookup_link_by_resolved_name(
     target: &str,
 ) -> Option<String> {
     map.iter()
-        .find(|(k, _)| k.resolve_global().as_deref() == Some(target))
+        .find(|(k, _)| k.as_str() == Some(target))
         .map(|(_, v)| v.clone())
 }
 
@@ -1022,7 +1022,7 @@ impl SsaBuilder {
             || self
                 .body_fn_names
                 .iter()
-                .any(|n| n.resolve_global().as_deref() == Some(name_str))
+                .any(|n| n.as_str() == Some(name_str))
     }
 
     /// Set default parameter info for functions with optional parameters
@@ -2171,7 +2171,7 @@ impl SsaBuilder {
                 // Resolve the struct type from the aggregate's HIR type
                 let aggregate_hir_ty = self.function.values.get(&aggregate).map(|v| v.ty.clone());
 
-                let resolved_name = if struct_name.resolve_global().as_deref() == Some("") {
+                let resolved_name = if struct_name.as_str() == Some("") {
                     // Anonymous record: get name from HIR type
                     aggregate_hir_ty.as_ref().and_then(|t| match t {
                         HirType::Struct(st) => st.name,
@@ -3072,7 +3072,7 @@ impl SsaBuilder {
                             // First positional arg names the kernel kind
                             if let Some(first_arg) = call.positional_args.first() {
                                 if let TypedExpression::Variable(kind_name) = &first_arg.node {
-                                    match kind_name.resolve_global().as_deref().unwrap_or("") {
+                                    match kind_name.as_str().unwrap_or("") {
                                         "elementwise" => return ComputeKernelType::Elementwise,
                                         "reduce" => return ComputeKernelType::Reduce,
                                         _ => {}
@@ -4879,7 +4879,7 @@ impl SsaBuilder {
                         // Gated on resumable-handler context so a
                         // user-defined `abort` outside handlers doesn't
                         // accidentally get hijacked.
-                        if name.resolve_global().as_deref() == Some("abort") {
+                        if name.as_str() == Some("abort") {
                             let value_arg = if let Some(arg) = call.positional_args.first() {
                                 self.translate_expression(block_id, arg)?
                             } else {
@@ -10376,10 +10376,7 @@ impl SsaBuilder {
         };
         self.type_registry
             .get_all_types()
-            .find(|other| {
-                !other.fields.is_empty()
-                    && other.name.resolve_global().as_deref() == Some(name.as_str())
-            })
+            .find(|other| !other.fields.is_empty() && other.name.as_str() == Some(name.as_str()))
             .map(|other| other.id)
             .unwrap_or(id)
     }
@@ -10406,8 +10403,7 @@ impl SsaBuilder {
                 self.type_registry
                     .get_all_types()
                     .find(|def| {
-                        !def.fields.is_empty()
-                            && def.name.resolve_global().as_deref() == Some(resolved.as_str())
+                        !def.fields.is_empty() && def.name.as_str() == Some(resolved.as_str())
                     })
                     .map(|def| def.fields.iter().map(|f| f.ty.clone()).collect::<Vec<_>>())?
             }
@@ -13075,7 +13071,7 @@ impl SsaBuilder {
                     // opaque pointer the runtime symbol reinterprets
                     // as `&Resume`. See `lowering.rs::convert_type`
                     // for the design note.
-                    if type_def.name.resolve_global().as_deref() == Some("Resume") {
+                    if type_def.name.as_str() == Some("Resume") {
                         return HirType::Ptr(std::sync::Arc::new(HirType::U8));
                     }
 
@@ -15377,14 +15373,14 @@ impl SsaBuilder {
                         "unknown union alternative `{variant_name}`"
                     ))
                 }),
-            Type::Optional(inner) => match variant_name.resolve_global().as_deref() {
+            Type::Optional(inner) => match variant_name.as_str() {
                 Some("Some") => Ok((1, vec![inner.as_ref().clone()])),
                 Some("None") => Ok((0, vec![])),
                 _ => Err(crate::CompilerError::Analysis(format!(
                     "unknown variant `{variant_name}` for Option"
                 ))),
             },
-            Type::Result { ok_type, err_type } => match variant_name.resolve_global().as_deref() {
+            Type::Result { ok_type, err_type } => match variant_name.as_str() {
                 Some("Ok") => Ok((0, vec![ok_type.as_ref().clone()])),
                 Some("Err") => Ok((1, vec![err_type.as_ref().clone()])),
                 _ => Err(crate::CompilerError::Analysis(format!(
@@ -16100,14 +16096,14 @@ impl SsaBuilder {
                 (u32::try_from(index).unwrap_or(u32::MAX), payload_types)
             }
             Type::Optional(inner) => {
-                if variant_name.resolve_global().as_deref() == Some("Some") {
+                if variant_name.as_str() == Some("Some") {
                     (1, vec![inner.as_ref().clone()])
                 } else {
                     (0, vec![])
                 }
             }
             Type::Result { ok_type, err_type } => {
-                if variant_name.resolve_global().as_deref() == Some("Err") {
+                if variant_name.as_str() == Some("Err") {
                     (1, vec![err_type.as_ref().clone()])
                 } else {
                     (0, vec![ok_type.as_ref().clone()])

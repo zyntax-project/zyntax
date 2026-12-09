@@ -1722,7 +1722,7 @@ fn run_async_impl(source: &str, task_id: i64) -> RunResult {
     let main_is_async = hir_module
         .functions
         .values()
-        .any(|f| f.name.resolve_global().as_deref() == Some("main") && f.signature.is_async);
+        .any(|f| f.name.as_str() == Some("main") && f.signature.is_async);
 
     if let Err(e) = zyntax_embed::krio_lowering::apply_krio_async_lowering(&mut hir_module) {
         return compile_err(format!("krio-async lowering failed: {e}"));

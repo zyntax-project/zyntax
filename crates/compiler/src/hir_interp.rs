@@ -4013,7 +4013,7 @@ impl HirInterpreter {
         let func = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some(name))
+            .find(|f| f.name.as_str() == Some(name))
             .ok_or_else(|| InterpError::UnknownFunction(name.to_string()))?;
         let func_id = func.id;
         // A struct handed back through a destination needs storage that

@@ -657,7 +657,7 @@ impl LazyModule {
                 .shell()
                 .functions
                 .values()
-                .find(|f| f.name.resolve_global().as_deref() == Some(name));
+                .find(|f| f.name.as_str() == Some(name));
         }
         let named = self.functions_named(name);
         if named.is_empty() {

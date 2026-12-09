@@ -50,12 +50,8 @@ impl Serialize for InternedString {
     {
         // Serialize as the actual string value for portability
         // This makes the JSON human-readable and works across processes
-        if let Some(resolved) = self.resolve_global() {
-            resolved.serialize(serializer)
-        } else {
-            // Fallback to empty string if resolution fails
-            "".serialize(serializer)
-        }
+        // An unresolvable symbol serializes as the empty string
+        self.as_str().unwrap_or("").serialize(serializer)
     }
 }
 
@@ -110,23 +106,67 @@ impl fmt::Display for InternedString {
 // Global string interner for JSON deserialization
 // This is used when deserializing TypedAST from JSON without an explicit arena context
 use once_cell::sync::Lazy;
-use std::sync::Mutex;
+use std::sync::{OnceLock, RwLock};
 
-static GLOBAL_INTERNER: Lazy<Mutex<StringInterner<DefaultBackend>>> =
-    Lazy::new(|| Mutex::new(StringInterner::new()));
+/// Interning goes through a read lock when the string is already known
+/// and a write lock only to add one.
+static GLOBAL_INTERNER: Lazy<RwLock<StringInterner<DefaultBackend>>> =
+    Lazy::new(|| RwLock::new(StringInterner::new()));
+
+/// Slots in the first bucket of [`TEXTS`]: each later bucket doubles.
+const FIRST_BUCKET_BITS: u32 = 5;
+const BUCKETS: usize = 28;
+
+/// The text of every global symbol, by symbol index. A slot is written
+/// once, under the interner's write lock, before its symbol is handed
+/// out, and is read without a lock. Text is never freed.
+static TEXTS: [OnceLock<Box<[OnceLock<&'static str>]>>; BUCKETS] =
+    [const { OnceLock::new() }; BUCKETS];
+
+/// The bucket, the offset in it and the bucket's size for a symbol index.
+fn locate(index: usize) -> (usize, usize, usize) {
+    let shifted = index + (1 << FIRST_BUCKET_BITS);
+    let bits = usize::BITS - 1 - shifted.leading_zeros();
+    let size = 1usize << bits;
+    ((bits - FIRST_BUCKET_BITS) as usize, shifted - size, size)
+}
+
+fn publish(index: usize, text: &str) {
+    let (bucket, offset, size) = locate(index);
+    let slots = TEXTS[bucket].get_or_init(|| (0..size).map(|_| OnceLock::new()).collect());
+    let _ = slots[offset].set(Box::leak(text.to_owned().into_boxed_str()));
+}
 
 impl InternedString {
     /// Create an InternedString from a string using the global interner
     /// This is primarily used during JSON deserialization
     pub fn new_global(s: &str) -> Self {
-        let mut interner = GLOBAL_INTERNER.lock().unwrap();
-        InternedString(interner.get_or_intern(s))
+        {
+            let interner = GLOBAL_INTERNER.read().unwrap();
+            if let Some(symbol) = interner.get(s) {
+                return InternedString(symbol);
+            }
+        }
+        let mut interner = GLOBAL_INTERNER.write().unwrap();
+        let known = interner.len();
+        let symbol = interner.get_or_intern(s);
+        if interner.len() > known {
+            publish(symbol.to_usize(), s);
+        }
+        InternedString(symbol)
     }
 
-    /// Resolve this InternedString to a string using the global interner
+    /// The text of this symbol in the global interner, borrowed: no lock
+    /// and no copy. Compare with this rather than with `resolve_global`.
+    pub fn as_str(&self) -> Option<&'static str> {
+        let (bucket, offset, _) = locate(self.0.to_usize());
+        TEXTS.get(bucket)?.get()?.get(offset)?.get().copied()
+    }
+
+    /// Resolve this InternedString to an owned string using the global
+    /// interner; use [`as_str`](Self::as_str) unless the text must be owned.
     pub fn resolve_global(&self) -> Option<String> {
-        let interner = GLOBAL_INTERNER.lock().unwrap();
-        interner.resolve(self.0).map(|s| s.to_string())
+        self.as_str().map(str::to_owned)
     }
 }
 
@@ -449,6 +489,56 @@ mod tests {
             Some("std"),
             "Cross-arena resolution should work via global interner"
         );
+    }
+
+    #[test]
+    fn locate_covers_every_index_once() {
+        let mut next = (0usize, 0usize);
+        for index in 0..5000 {
+            let (bucket, offset, size) = locate(index);
+            assert_eq!(size, 1 << (bucket as u32 + FIRST_BUCKET_BITS));
+            assert!(offset < size);
+            assert_eq!((bucket, offset), next, "index {index}");
+            next = if offset + 1 == size {
+                (bucket + 1, 0)
+            } else {
+                (bucket, offset + 1)
+            };
+        }
+    }
+
+    #[test]
+    fn as_str_borrows_the_interned_text() {
+        let symbols: Vec<_> = (0..300)
+            .map(|i| InternedString::new_global(&format!("as_str_probe_{i}")))
+            .collect();
+        for (i, symbol) in symbols.iter().enumerate() {
+            let text = format!("as_str_probe_{i}");
+            assert_eq!(symbol.as_str(), Some(text.as_str()));
+            assert_eq!(symbol.resolve_global().as_deref(), Some(text.as_str()));
+            assert_eq!(InternedString::new_global(&text), *symbol);
+        }
+        assert_eq!(InternedString::new_global("").as_str(), Some(""));
+    }
+
+    #[test]
+    fn threads_intern_and_read_the_same_table() {
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..400 {
+                        let text = format!("shared_probe_{}", (i * 7 + t) % 400);
+                        let symbol = InternedString::new_global(&text);
+                        assert_eq!(symbol.as_str(), Some(text.as_str()));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let first = InternedString::new_global("shared_probe_0");
+        assert_eq!(first, InternedString::new_global("shared_probe_0"));
     }
 
     #[test]

@@ -142,13 +142,10 @@ pub(crate) fn lower_typed_program_in_place(
                 })
                 .collect();
 
-            let is_reference = class.annotations.iter().any(|ann| {
-                ann.name
-                    .resolve_global()
-                    .as_deref()
-                    .map(|n| n == "reference")
-                    .unwrap_or(false)
-            });
+            let is_reference = class
+                .annotations
+                .iter()
+                .any(|ann| ann.name.as_str().map(|n| n == "reference").unwrap_or(false));
             let mut metadata: TypeMetadata = Default::default();
             metadata.is_reference = is_reference;
             // A frontend that registered the type itself and marked its
@@ -342,12 +339,9 @@ fn rewrite_patterns(
 fn declares_effects(program: &TypedProgram) -> bool {
     use zyntax_typed_ast::{TypedAnnotation, TypedDeclaration};
     let marked = |annotations: &[TypedAnnotation]| {
-        annotations.iter().any(|a| {
-            matches!(
-                a.name.resolve_global().as_deref(),
-                Some("effect") | Some("with")
-            )
-        })
+        annotations
+            .iter()
+            .any(|a| matches!(a.name.as_str(), Some("effect") | Some("with")))
     };
     program.declarations.iter().any(|decl| match &decl.node {
         TypedDeclaration::Effect(_) | TypedDeclaration::EffectHandler(_) => true,

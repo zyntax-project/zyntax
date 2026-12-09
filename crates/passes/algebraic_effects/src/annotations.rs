@@ -30,12 +30,10 @@ pub fn extract_effect_annotations() -> DeclRewrite {
                     // Already processed by a prior iteration.
                     return None;
                 }
-                let has_effect_or_with = func.annotations.iter().any(|a| {
-                    matches!(
-                        a.name.resolve_global().as_deref(),
-                        Some("effect") | Some("with")
-                    )
-                });
+                let has_effect_or_with = func
+                    .annotations
+                    .iter()
+                    .any(|a| matches!(a.name.as_str(), Some("effect") | Some("with")));
                 if has_effect_or_with {
                     return Some(Bindings::new());
                 }

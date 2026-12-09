@@ -1211,8 +1211,8 @@ fn parse_program_once(
     records::watch(true);
     let kept = lower_all(&inferred, &mut dropped)?;
     declarations.extend(kept.into_iter().filter(|d| match &d.node {
-        TypedDeclaration::Function(f) => f.name.resolve_global().is_none_or(|n| {
-            !dropped.contains(&n) && !dropped.contains(n.trim_end_matches("$trusted"))
+        TypedDeclaration::Function(f) => f.name.as_str().is_none_or(|n| {
+            !dropped.contains(n) && !dropped.contains(n.trim_end_matches("$trusted"))
         }),
         _ => true,
     }));
@@ -1401,7 +1401,7 @@ fn emit_lifted(module: &types::Module, declarations: &mut Vec<TypedNode<TypedDec
         if !func
             .annotations
             .iter()
-            .any(|a| a.name.resolve_global().as_deref() == Some("strict_fp"))
+            .any(|a| a.name.as_str() == Some("strict_fp"))
         {
             func.annotations
                 .push(lower::strict_fp_annotation(Span::new(0, 0)));
@@ -1422,12 +1422,8 @@ fn mark_nothrow(declarations: &mut [TypedNode<TypedDeclaration>], non_raising: &
         let raises = f
             .annotations
             .iter()
-            .any(|a| a.name.resolve_global().as_deref() == Some("sets_error_flag"));
-        if !raises
-            && f.name
-                .resolve_global()
-                .is_some_and(|n| non_raising.contains(&n))
-        {
+            .any(|a| a.name.as_str() == Some("sets_error_flag"));
+        if !raises && f.name.as_str().is_some_and(|n| non_raising.contains(n)) {
             f.annotations
                 .push(zyntax_typed_ast::typed_ast::TypedAnnotation {
                     name: intern("nothrow"),

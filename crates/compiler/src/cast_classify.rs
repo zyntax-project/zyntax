@@ -185,10 +185,7 @@ pub fn is_any_type(ty: &Type, registry: &TypeRegistry) -> bool {
 }
 
 fn matches_any_spelling(name: zyntax_typed_ast::InternedString) -> bool {
-    match name.resolve_global() {
-        Some(s) => matches!(s.as_str(), "Any"),
-        None => false,
-    }
+    name.as_str() == Some("Any")
 }
 
 fn types_equal(a: &Type, b: &Type) -> bool {

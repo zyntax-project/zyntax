@@ -979,7 +979,7 @@ fn is_generator_start(r#gen: &Node) -> bool {
         &r#gen.node,
         TypedExpression::Call(c)
             if matches!(&c.callee.node, TypedExpression::Variable(v)
-                if v.resolve_global().as_deref() == Some("zb_fiber_start"))
+                if v.as_str() == Some("zb_fiber_start"))
     )
 }
 

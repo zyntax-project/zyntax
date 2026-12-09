@@ -2558,7 +2558,7 @@ mod tests {
         let caller = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some("caller"))
+            .find(|f| f.name.as_str() == Some("caller"))
             .unwrap();
         let entry = caller.blocks.get(&caller.entry_block).unwrap();
         assert!(
@@ -2610,7 +2610,7 @@ mod tests {
     fn a_call_to_a_shell_is_left_a_call() {
         let mut module = build_module();
         for function in module.functions.values_mut() {
-            if function.name.resolve_global().as_deref() == Some("square") {
+            if function.name.as_str() == Some("square") {
                 function.blocks.clear();
                 function.values.clear();
                 function.attributes.deferred = true;
@@ -2621,7 +2621,7 @@ mod tests {
         let caller = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some("caller"))
+            .find(|f| f.name.as_str() == Some("caller"))
             .unwrap();
         assert!(
             caller.blocks[&caller.entry_block]
@@ -3281,7 +3281,7 @@ mod tests {
         let caller_after = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some("caller"))
+            .find(|f| f.name.as_str() == Some("caller"))
             .unwrap();
         for block in caller_after.blocks.values() {
             assert!(

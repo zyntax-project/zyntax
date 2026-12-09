@@ -331,7 +331,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                 let fn_hir_id = hir_module
                     .functions
                     .iter()
-                    .find(|(_, f)| f.name.resolve_global().as_deref() == Some(mangled.as_str()))
+                    .find(|(_, f)| f.name.as_str() == Some(mangled.as_str()))
                     .map(|(id, _)| *id);
                 if let Some(fn_hir_id) = fn_hir_id {
                     self.effect_handler_index.insert(

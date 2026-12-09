@@ -2866,7 +2866,7 @@ impl TieredBackend {
         let by_name = |m: &HirModule, want: &str| -> Option<crate::hir::HirEffectHandler> {
             m.handlers
                 .values()
-                .find(|h| h.name.resolve_global().as_deref() == Some(want))
+                .find(|h| h.name.as_str() == Some(want))
                 .cloned()
         };
         let old_h = by_name(old_module, handler)?;
@@ -3040,7 +3040,7 @@ impl TieredBackend {
         if let Some(m) = self.current_module.as_ref() {
             if m.functions
                 .values()
-                .any(|f| f.name.resolve_global().as_deref() == Some(function))
+                .any(|f| f.name.as_str() == Some(function))
             {
                 return Some(m);
             }
@@ -3076,7 +3076,7 @@ impl TieredBackend {
         let Some(func) = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some(function))
+            .find(|f| f.name.as_str() == Some(function))
         else {
             return Vec::new();
         };
@@ -3089,7 +3089,7 @@ impl TieredBackend {
             let Some((eid, _)) = module
                 .effects
                 .iter()
-                .find(|(_, e)| e.name.resolve_global().as_deref() == Some(name.as_str()))
+                .find(|(_, e)| e.name.as_str() == Some(name.as_str()))
             else {
                 continue;
             };
@@ -3147,7 +3147,7 @@ impl TieredBackend {
             module
                 .functions
                 .iter()
-                .find(|(_, f)| f.name.resolve_global().as_deref() == Some(n))
+                .find(|(_, f)| f.name.as_str() == Some(n))
                 .map(|(id, f)| (*id, f))
         };
         let Some((start, _)) = by_name(function) else {
@@ -3308,7 +3308,7 @@ impl TieredBackend {
         let gid = module
             .globals
             .iter()
-            .find(|(_, g)| g.name.resolve_global().as_deref() == Some(table_name.as_str()))
+            .find(|(_, g)| g.name.as_str() == Some(table_name.as_str()))
             .map(|(id, _)| *id)
             .ok_or_else(|| format!("handler `{resolved}` has no `{table_name}` global"))?;
         let (addr, _size) = self

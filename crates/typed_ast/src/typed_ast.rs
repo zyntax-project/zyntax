@@ -241,7 +241,7 @@ pub fn effect_annotation_lists(
     let mut effects = Vec::new();
     let mut with_handlers = Vec::new();
     for ann in annotations {
-        let target = match ann.name.resolve_global().as_deref() {
+        let target = match ann.name.as_str() {
             Some("effect") => &mut effects,
             Some("with") => &mut with_handlers,
             _ => continue,
@@ -445,7 +445,7 @@ impl TypedFunction {
     pub fn is_generated(&self) -> bool {
         self.annotations
             .iter()
-            .any(|a| a.name.resolve_global().as_deref() == Some(GENERATED_ANNOTATION))
+            .any(|a| a.name.as_str() == Some(GENERATED_ANNOTATION))
     }
 
     /// Mark this function with [`GENERATED_ANNOTATION`].

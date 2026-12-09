@@ -592,7 +592,7 @@ mod tests {
                 .iter()
                 .find_map(|d| match &d.node {
                     zyntax_typed_ast::typed_ast::TypedDeclaration::Function(f)
-                        if f.name.resolve_global().as_deref() == Some(name) =>
+                        if f.name.as_str() == Some(name) =>
                     {
                         Some(
                             f.annotations

@@ -133,7 +133,7 @@ pub fn record_keeps(module: &mut HirModule, flag: &str) {
     let id = module
         .globals
         .iter()
-        .find(|(_, g)| g.name.resolve_global().as_deref() == Some(flag))
+        .find(|(_, g)| g.name.as_str() == Some(flag))
         .map(|(id, _)| *id)
         .unwrap_or_else(HirId::new);
     let summaries = summaries_for(module, id);

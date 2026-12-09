@@ -169,7 +169,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 .into_iter()
                 .filter(|decl| match &decl.node {
                     zyntax_typed_ast::typed_ast::TypedDeclaration::Function(f) => {
-                        f.name.resolve_global().as_deref() == Some(from.as_str())
+                        f.name.as_str() == Some(from.as_str())
                     }
                     _ => false,
                 }),

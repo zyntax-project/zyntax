@@ -161,7 +161,7 @@ pub fn apply_krio_effect_lowering(
             if let Some(handler_fn_id) = module
                 .functions
                 .iter()
-                .find(|(_, f)| f.name.resolve_global().as_deref() == Some(mangled.as_str()))
+                .find(|(_, f)| f.name.as_str() == Some(mangled.as_str()))
                 .map(|(id, _)| *id)
             {
                 record_handler_resolution(
@@ -329,7 +329,7 @@ pub fn apply_krio_async_lowering(
                 if let Some(handler_fn_id) = _module
                     .functions
                     .iter()
-                    .find(|(_, f)| f.name.resolve_global().as_deref() == Some(mangled.as_str()))
+                    .find(|(_, f)| f.name.as_str() == Some(mangled.as_str()))
                     .map(|(id, _)| *id)
                 {
                     record_handler_resolution(

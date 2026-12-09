@@ -3121,7 +3121,7 @@ impl LoweringContext {
                     if method
                         .annotations
                         .iter()
-                        .any(|a| a.name.resolve_global().as_deref() == Some("with"))
+                        .any(|a| a.name.as_str() == Some("with"))
                     {
                         return Err(crate::CompilerError::Lowering(format!(
                             "a handler-scoping annotation on `{}` is no longer supported (it \
@@ -3634,7 +3634,7 @@ impl LoweringContext {
         let has_with_annotation = func
             .annotations
             .iter()
-            .any(|a| a.name.resolve_global().as_deref() == Some("with"))
+            .any(|a| a.name.as_str() == Some("with"))
             || !func.with_handlers.is_empty();
         if has_with_annotation {
             return Err(crate::CompilerError::Lowering(format!(
@@ -3769,7 +3769,7 @@ impl LoweringContext {
             let is_resume = matches!(&p.ty, Type::Named { id, .. } if {
                 self.type_registry
                     .get_type_by_id(*id)
-                    .map(|def| def.name.resolve_global().as_deref() == Some("Resume"))
+                    .map(|def| def.name.as_str() == Some("Resume"))
                     .unwrap_or(false)
             });
             if is_resume {
@@ -4049,7 +4049,7 @@ impl LoweringContext {
                 .module
                 .functions
                 .iter()
-                .find(|(_, f)| f.name.resolve_global().as_deref() == Some(mangled.as_str()))
+                .find(|(_, f)| f.name.as_str() == Some(mangled.as_str()))
                 .map(|(id, _)| *id);
             let Some(func_id) = func_id else {
                 log::warn!(
@@ -4163,9 +4163,7 @@ impl LoweringContext {
                     self.module
                         .functions
                         .iter()
-                        .find(|(_, f)| {
-                            f.name.resolve_global().as_deref() == Some(new_name.as_str())
-                        })
+                        .find(|(_, f)| f.name.as_str() == Some(new_name.as_str()))
                         .map(|(id, _)| *id)
                 });
 
@@ -4408,7 +4406,7 @@ impl LoweringContext {
                 let declared_dynamic = param
                     .attributes
                     .iter()
-                    .any(|a| a.name.resolve_global().as_deref() == Some("dynamic"));
+                    .any(|a| a.name.as_str() == Some("dynamic"));
                 let is_internal = func_name == "main"
                     || (func.is_external && func.link_name.is_some())
                     || param.span.is_empty()
@@ -4618,7 +4616,7 @@ impl LoweringContext {
         let annotated = |name: &str| {
             func.annotations
                 .iter()
-                .any(|a| a.name.resolve_global().as_deref() == Some(name))
+                .any(|a| a.name.as_str() == Some(name))
         };
         // `@cold`: rarely runs, so it is never worth copying into a
         // caller. `@noinline`: stays a call whatever its size.
@@ -4859,10 +4857,7 @@ impl LoweringContext {
         };
         self.type_registry
             .get_all_types()
-            .find(|other| {
-                !other.fields.is_empty()
-                    && other.name.resolve_global().as_deref() == Some(name.as_str())
-            })
+            .find(|other| !other.fields.is_empty() && other.name.as_str() == Some(name.as_str()))
             .map(|other| other.id)
             .unwrap_or(id)
     }
@@ -5074,7 +5069,7 @@ impl LoweringContext {
                     // `Type::Array` path instead). A const-generic *variable*
                     // size resolves to no literal here and falls through to
                     // normal handling until monomorphization binds it.
-                    if type_def.name.resolve_global().as_deref() == Some("Array") {
+                    if type_def.name.as_str() == Some("Array") {
                         let literal_size = const_args.iter().find_map(|c| match c {
                             zyntax_typed_ast::ConstValue::UInt(u) => Some(*u),
                             zyntax_typed_ast::ConstValue::Int(i) => Some((*i).max(0) as u64),
@@ -5100,7 +5095,7 @@ impl LoweringContext {
                     // always null and the runtime symbol just returns the
                     // value — Phase I.2 will replace the perform-site
                     // padding with real struct allocation.
-                    if type_def.name.resolve_global().as_deref() == Some("Resume") {
+                    if type_def.name.as_str() == Some("Resume") {
                         return HirType::Ptr(std::sync::Arc::new(HirType::U8));
                     }
 
@@ -5691,7 +5686,7 @@ impl LoweringContext {
                 let is_resumable = impl_.params.iter().any(|p| {
                     matches!(&p.ty, Type::Named { id, .. } if {
                         self.type_registry.get_type_by_id(*id)
-                            .map(|def| def.name.resolve_global().as_deref() == Some("Resume"))
+                            .map(|def| def.name.as_str() == Some("Resume"))
                             .unwrap_or(false)
                     })
                 });

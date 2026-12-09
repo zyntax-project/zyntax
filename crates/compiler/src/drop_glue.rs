@@ -506,7 +506,7 @@ mod tests {
         let glue = module
             .functions
             .values()
-            .find(|f| f.name.resolve_global().as_deref() == Some("__drop__Node"))
+            .find(|f| f.name.as_str() == Some("__drop__Node"))
             .expect("the release should be named after its type");
 
         let calls_itself = glue.blocks.values().any(|b| {

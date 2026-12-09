@@ -48,8 +48,8 @@ pub fn reachable_function_ids_with(
 ) -> ResultSet {
     let mut roots: Vec<HirId> = Vec::new();
     for (id, function) in &module.functions {
-        if let Some(name) = function.name.resolve_global() {
-            if entry_names.iter().any(|e| *e == name) {
+        if let Some(name) = function.name.as_str() {
+            if entry_names.contains(&name) {
                 roots.push(*id);
             }
         }
@@ -73,8 +73,8 @@ pub fn reachable_function_ids_with(
 fn pinned_function_ids(module: &HirModule, entry_names: &[&str]) -> HashSet<HirId> {
     let mut worklist: Vec<HirId> = Vec::new();
     for (id, function) in &module.functions {
-        if let Some(name) = function.name.resolve_global() {
-            if entry_names.iter().any(|e| *e == name) {
+        if let Some(name) = function.name.as_str() {
+            if entry_names.contains(&name) {
                 worklist.push(*id);
             }
         }
@@ -89,9 +89,9 @@ fn pinned_function_ids(module: &HirModule, entry_names: &[&str]) -> HashSet<HirI
             worklist.extend(refs);
         }
     }
-    let mut by_name: HashMap<String, HirId> = HashMap::default();
+    let mut by_name: HashMap<&'static str, HirId> = HashMap::default();
     for (id, f) in &module.functions {
-        if let Some(name) = f.name.resolve_global() {
+        if let Some(name) = f.name.as_str() {
             by_name.insert(name, *id);
         }
     }
@@ -104,7 +104,7 @@ fn pinned_function_ids(module: &HirModule, entry_names: &[&str]) -> HashSet<HirI
                         callee: HirCallable::Symbol(name),
                         ..
                     } => {
-                        if let Some(id) = by_name.get(name) {
+                        if let Some(id) = by_name.get(name.as_str()) {
                             pinned.insert(*id);
                             worklist.push(*id);
                         }
@@ -127,7 +127,7 @@ fn pinned_function_ids(module: &HirModule, entry_names: &[&str]) -> HashSet<HirI
                                     handler.name,
                                     imp.op_name,
                                 );
-                                if let Some(id) = by_name.get(&mangled) {
+                                if let Some(id) = by_name.get(mangled.as_str()) {
                                     pinned.insert(*id);
                                     worklist.push(*id);
                                 }
@@ -251,7 +251,7 @@ fn host_reachable_roots(module: &HirModule) -> Vec<HirId> {
     let mut roots = module.initializers.clone();
     let mut root_named = |want: &str, roots: &mut Vec<HirId>| {
         for (id, f) in &module.functions {
-            if f.name.resolve_global().as_deref() == Some(want) {
+            if f.name.as_str() == Some(want) {
                 roots.push(*id);
             }
         }
@@ -335,7 +335,7 @@ pub fn reachable_from_roots_with(
     // The module's own functions by name, built at the first call by
     // name: resolving every function's name per such call site costs
     // the square of the module.
-    let mut by_name: Option<HashMap<String, Vec<HirId>>> = None;
+    let mut by_name: Option<HashMap<&'static str, Vec<HirId>>> = None;
 
     while let Some(fid) = worklist.pop() {
         if !reachable.insert(fid) {
@@ -464,7 +464,7 @@ pub fn reachable_from_roots_with(
                                 *op_name,
                             );
                             for (fid, f) in &module.functions {
-                                if f.name.resolve_global().as_deref() == Some(mangled.as_str())
+                                if f.name.as_str() == Some(mangled.as_str())
                                     && !reachable.contains(fid)
                                 {
                                     worklist.push(*fid);
@@ -510,8 +510,8 @@ pub fn reachable_from_roots_with(
             if reachable.contains(id) {
                 continue;
             }
-            if let Some(name) = function.name.resolve_global() {
-                if called_extern_names.contains(name.as_str()) {
+            if let Some(name) = function.name.as_str() {
+                if called_extern_names.contains(name) {
                     reachable.insert(*id);
                 }
             }
@@ -522,11 +522,11 @@ pub fn reachable_from_roots_with(
 }
 
 /// The module's own functions by name, those with a body.
-fn defined_by_name(module: &HirModule) -> HashMap<String, Vec<HirId>> {
-    let mut map: HashMap<String, Vec<HirId>> = HashMap::default();
+fn defined_by_name(module: &HirModule) -> HashMap<&'static str, Vec<HirId>> {
+    let mut map: HashMap<&'static str, Vec<HirId>> = HashMap::default();
     for (fid, f) in &module.functions {
         if !f.is_external
-            && let Some(n) = f.name.resolve_global()
+            && let Some(n) = f.name.as_str()
         {
             map.entry(n).or_default().push(*fid);
         }
@@ -555,12 +555,12 @@ pub fn address_taken_functions(module: &HirModule) -> ResultSet {
     // runs this again for every function it compiles on its own, so a
     // scan that walked the function table per call site would cost the
     // square of the module's size on the tiered path.
-    let mut by_name: HashMap<String, Vec<HirId>> = HashMap::default();
+    let mut by_name: HashMap<&'static str, Vec<HirId>> = HashMap::default();
     for (fid, f) in &module.functions {
         if f.is_external {
             continue;
         }
-        if let Some(name) = f.name.resolve_global() {
+        if let Some(name) = f.name.as_str() {
             by_name.entry(name).or_default().push(*fid);
         }
     }
@@ -612,7 +612,7 @@ pub fn address_taken_functions(module: &HirModule) -> ResultSet {
     for handler in module.handlers.values() {
         for imp in &handler.implementations {
             let mangled = crate::effect_codegen::mangle_handler_op_name(handler.name, imp.op_name);
-            taken.extend(by_name.get(&mangled).into_iter().flatten());
+            taken.extend(by_name.get(mangled.as_str()).into_iter().flatten());
         }
     }
 

@@ -1167,9 +1167,8 @@ impl TypeRegistry {
         // it loses the real definition's fields. Set the variable to a type
         // name to follow every registration under it instead.
         if let Ok(filter) = std::env::var("ZYNTAX_TYPE_TRACE") {
-            let watched = filter != "1"
-                && (filter == "*"
-                    || type_def.name.resolve_global().as_deref() == Some(filter.as_str()));
+            let watched =
+                filter != "1" && (filter == "*" || type_def.name.as_str() == Some(filter.as_str()));
             if watched || self.name_to_id.contains_key(&key) {
                 eprintln!(
                     "[type] reg#{} register {:?}::{:?} id={id:?} kind={} (was {:?})",

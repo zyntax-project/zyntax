@@ -20,7 +20,7 @@ pub(crate) fn synthesize_handler_state(program: &mut zyntax_typed_ast::TypedProg
     fn is_resume_param(ty: &Type, reg: &TypeRegistry) -> bool {
         matches!(ty, Type::Named { id, .. } if reg
             .get_type_by_id(*id)
-            .map(|d| d.name.resolve_global().as_deref() == Some("Resume"))
+            .map(|d| d.name.as_str() == Some("Resume"))
             .unwrap_or(false))
     }
 
