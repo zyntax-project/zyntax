@@ -355,6 +355,13 @@ pub extern "C" fn string_hash(s: StringPtr) -> i64 {
     unsafe { zrtl::string::string_hash32(s) as i64 }
 }
 
+/// The number of the entry of the builtins' dictionary `d` whose key is
+/// the string `key`, or -1.
+#[no_mangle]
+pub extern "C" fn string_dict_find(d: *const u8, key: StringPtr) -> i64 {
+    unsafe { zrtl::string::probe::find(d, key) }
+}
+
 /// Find last index of substring, returns -1 if not found
 #[no_mangle]
 pub extern "C" fn string_last_index_of(haystack: StringPtr, needle: StringPtr) -> i64 {
@@ -1247,6 +1254,7 @@ zrtl_plugin! {
         ("$String$index_of", string_index_of),
         ("$String$index_of_from", string_index_of_from),
         ("$String$hash", string_hash),
+        ("$String$dict_find", string_dict_find),
         ("$String$last_index_of", string_last_index_of),
         ("$String$count", string_count),
 

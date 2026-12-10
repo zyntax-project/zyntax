@@ -1554,7 +1554,9 @@ fn dynamic_dict(list_type: TypeId) -> Vec<Decl> {
 /// field `probe`: `zb_dict_{find_hashed,find,contains,get,get_default,
 /// set}_<suffix>`. The key hashes as its box would and compares with a
 /// stored box as the box would, so a key already present costs no box;
-/// one stored is boxed then.
+/// one stored is boxed then. A string key is probed by the string
+/// plugin, which reads the dict's layout itself: `find` is that call,
+/// and there is no `find_hashed`.
 pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> Vec<Decl> {
     let dt = dict_type(list_type);
     let t = Table {
@@ -1580,25 +1582,8 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
     let h = local("h", i64());
     let stored = local("stored", any());
     let name = |op: &str| format!("zb_dict_{op}_{suffix}");
-    // Whether the box `stored` holds a value equal to the key. A string
-    // box's text is read only once the box is known to hold one.
-    let when_matches = |found: Expr| match probe {
-        Field::Str => when(
-            eq(
-                call("zb_any_category", vec![stored.e()], i64()),
-                int(crate::dynamic::STR),
-            ),
-            vec![when(
-                call(
-                    "zb_str_eq",
-                    vec![call("zb_box_get_str", vec![stored.e()], string()), key.e()],
-                    boolean(),
-                ),
-                vec![ret(found)],
-            )],
-        ),
-        other => when(other.eq_boxed(stored.e(), key.e()), vec![ret(found)]),
-    };
+    // Whether the box `stored` holds a value equal to the key.
+    let when_matches = |found: Expr| when(probe.eq_boxed(stored.e(), key.e()), vec![ret(found)]);
     // The box a stored key becomes. A string is copied: the caller may
     // release the one it passed once the call returns.
     let boxed_key = || match probe {
@@ -1608,60 +1593,75 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
     let key_text = || probe.repr(key.e());
     let mixed = || call("zb_hash_mix", vec![probe.hash(key.e())], i64());
     let mut out = Vec::new();
-    out.push(define(
-        &name("find_hashed"),
-        &[&d, &key, &h],
-        i64(),
-        vec![
-            index.decl(t.index_at(t.ctrl(d.e()))),
-            mask.decl(sub(sub(len(index.e()), int(INDEX_HEAD)), int(1))),
-            slot.decl(bitand(h.e(), mask.e())),
-            i.decl(int(0)),
-            while_(
-                le(i.e(), mask.e()),
-                vec![
-                    e.decl(idx(index.e(), add(slot.e(), int(INDEX_HEAD)), i64())),
-                    when(lt(e.e(), int(0)), vec![ret(int(-1))]),
-                    en.decl(t.entry(d.e(), e.e())),
-                    when(
-                        eq(t.hash_of(en.e()), h.e()),
-                        vec![stored.decl(t.key_of(en.e())), when_matches(e.e())],
-                    ),
-                    slot.set(bitand(add(slot.e(), int(1)), mask.e())),
-                    i.add_assign(int(1)),
-                ],
-            ),
-            ret(int(-1)),
-        ],
-    ));
-    out.push(define(
-        &name("find"),
-        &[&d, &key],
-        i64(),
-        vec![
-            when(
-                eq(t.ctrl(d.e()), int(0)),
-                vec![
-                    n.decl(len(d.e())),
-                    i.decl(int(0)),
-                    while_(
-                        lt(i.e(), n.e()),
-                        vec![
-                            stored.decl(t.key_of(t.entry(d.e(), i.e()))),
-                            when_matches(i.e()),
-                            i.add_assign(int(1)),
-                        ],
-                    ),
-                    ret(int(-1)),
-                ],
-            ),
-            ret(call(
-                &name("find_hashed"),
-                vec![d.e(), key.e(), mixed()],
-                i64(),
-            )),
-        ],
-    ));
+    let find_hashed = || {
+        define(
+            &name("find_hashed"),
+            &[&d, &key, &h],
+            i64(),
+            vec![
+                index.decl(t.index_at(t.ctrl(d.e()))),
+                mask.decl(sub(sub(len(index.e()), int(INDEX_HEAD)), int(1))),
+                slot.decl(bitand(h.e(), mask.e())),
+                i.decl(int(0)),
+                while_(
+                    le(i.e(), mask.e()),
+                    vec![
+                        e.decl(idx(index.e(), add(slot.e(), int(INDEX_HEAD)), i64())),
+                        when(lt(e.e(), int(0)), vec![ret(int(-1))]),
+                        en.decl(t.entry(d.e(), e.e())),
+                        when(
+                            eq(t.hash_of(en.e()), h.e()),
+                            vec![stored.decl(t.key_of(en.e())), when_matches(e.e())],
+                        ),
+                        slot.set(bitand(add(slot.e(), int(1)), mask.e())),
+                        i.add_assign(int(1)),
+                    ],
+                ),
+                ret(int(-1)),
+            ],
+        )
+    };
+    let scan_find = || {
+        define(
+            &name("find"),
+            &[&d, &key],
+            i64(),
+            vec![
+                when(
+                    eq(t.ctrl(d.e()), int(0)),
+                    vec![
+                        n.decl(len(d.e())),
+                        i.decl(int(0)),
+                        while_(
+                            lt(i.e(), n.e()),
+                            vec![
+                                stored.decl(t.key_of(t.entry(d.e(), i.e()))),
+                                when_matches(i.e()),
+                                i.add_assign(int(1)),
+                            ],
+                        ),
+                        ret(int(-1)),
+                    ],
+                ),
+                ret(call(
+                    &name("find_hashed"),
+                    vec![d.e(), key.e(), mixed()],
+                    i64(),
+                )),
+            ],
+        )
+    };
+    if matches!(probe, Field::Str) {
+        out.push(extern_fn(
+            &name("find"),
+            &[("d", dt.clone()), ("key", probe.ty())],
+            i64(),
+            Some("$String$dict_find"),
+        ));
+    } else {
+        out.push(find_hashed());
+        out.push(scan_find());
+    }
     let find = || call(&name("find"), vec![d.e(), key.e()], i64());
     let value_at = |e: Expr| t.value_of(t.entry(d.e(), e));
     out.push(define(
@@ -1701,10 +1701,48 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
             ret_void(),
         ]
     };
-    out.push(define(
-        &name("set"),
-        &[&d, &key, &v],
-        unit(),
+    // The value of the entry `find` located, and the store of one: a
+    // caller that found a string key and updates it in place does not
+    // look it up twice.
+    if matches!(probe, Field::Str) {
+        out.push(define(
+            &name("entry_value"),
+            &[&d, &e],
+            any(),
+            vec![ret(value_at(e.e()))],
+        ));
+        out.push(define(
+            &name("entry_store"),
+            &[&d, &e, &v],
+            unit(),
+            store(e.e()),
+        ));
+    }
+    // A string key is found by the plugin, small container or not; its
+    // hash is mixed only when the key is stored.
+    let set_body = if matches!(probe, Field::Str) {
+        vec![
+            e.decl(find()),
+            when(ge(e.e(), int(0)), store(e.e())),
+            when(
+                eq(t.ctrl(d.e()), int(0)),
+                vec![
+                    expr(call(
+                        "zb_dict_insert",
+                        vec![d.e(), boxed_key(), v.e()],
+                        unit(),
+                    )),
+                    ret_void(),
+                ],
+            ),
+            expr(call(
+                "zb_dict_insert_hashed",
+                vec![d.e(), boxed_key(), v.e(), mixed()],
+                unit(),
+            )),
+            ret_void(),
+        ]
+    } else {
         vec![
             when(
                 eq(t.ctrl(d.e()), int(0)),
@@ -1732,8 +1770,9 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
                 unit(),
             )),
             ret_void(),
-        ],
-    ));
+        ]
+    };
+    out.push(define(&name("set"), &[&d, &key, &v], unit(), set_body));
     out
 }
 

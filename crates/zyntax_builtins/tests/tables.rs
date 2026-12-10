@@ -147,6 +147,7 @@ fn the_tables_run() {
         int_dict_deletes_and_compacts(list_type),
         int_set_keeps_its_mask(list_type),
         dynamic_keys_meet_typed_ones(list_type),
+        string_keys_are_probed_by_the_plugin(list_type),
     ];
     let mut declarations = lib.declarations;
     for case in &cases {
@@ -524,5 +525,147 @@ fn dynamic_keys_meet_typed_ones(list_type: TypeId) -> Case {
         decls,
         entry: "t_dynamic_keys",
         expected: 1 + 2 + 4 + 32 + 64 + 256,
+    }
+}
+
+/// A dict probed by string keys, which the string plugin reads in the
+/// dict's own layout: a small one scanned, a large one through its
+/// index, every key made anew so its text is compared, then stored
+/// again, absent, deleted (the probe passes the tombstones) and stored
+/// after its deletion.
+fn string_keys_are_probed_by_the_plugin(list_type: TypeId) -> Case {
+    let dt = dict_type(list_type);
+    let d = local("d", dt.clone());
+    let small = local("small", dt.clone());
+    let i = local("i", i64());
+    let s = local("s", i64());
+    let key = |i: Expr| {
+        call(
+            "zb_str_concat3",
+            vec![
+                text("key"),
+                call("zb_str_of_int", vec![i], string()),
+                text("!"),
+            ],
+            string(),
+        )
+    };
+    let set = |d: &Local, k: Expr, v: i64| {
+        expr(call("zb_dict_set_str", vec![d.e(), k, boxed(v)], unit()))
+    };
+    let set_expr = |d: &Local, k: Expr, v: Expr| {
+        expr(call(
+            "zb_dict_set_str",
+            vec![d.e(), k, call("zb_box_i64", vec![v], any())],
+            unit(),
+        ))
+    };
+    let get = |d: &Local, k: Expr| as_int(call("zb_dict_get_str", vec![d.e(), k], any()));
+    let or_minus = |d: &Local, k: Expr| {
+        as_int(call(
+            "zb_dict_get_default_str",
+            vec![d.e(), k, boxed(-1)],
+            any(),
+        ))
+    };
+    let len = |d: &Local| call("zb_dict_len", vec![d.e()], i64());
+    let add_to = |e: Expr| s.set(add(s.e(), e));
+    let mut body = vec![
+        s.decl(int(0)),
+        d.decl(call("zb_dict_new", vec![], dt.clone())),
+        small.decl(call("zb_dict_new", vec![], dt.clone())),
+    ];
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(5),
+        vec![set_expr(&small, key(i.e()), mul(i.e(), int(10)))],
+    ));
+    body.push(set(&small, key(int(3)), 333));
+    body.push(add_to(len(&small)));
+    body.push(add_to(get(&small, key(int(3)))));
+    body.push(add_to(get(&small, key(int(4)))));
+    body.push(add_to(or_minus(&small, key(int(9)))));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![set_expr(&d, key(i.e()), i.e())],
+    ));
+    body.push(add_to(mul(len(&d), int(1000))));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![add_to(get(&d, key(i.e())))],
+    ));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![set_expr(&d, key(i.e()), mul(i.e(), int(2)))],
+    ));
+    body.push(add_to(mul(len(&d), int(1000))));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![add_to(get(&d, key(i.e())))],
+    ));
+    body.push(add_to(or_minus(&d, key(int(400)))));
+    body.push(when(
+        call(
+            "zb_dict_contains_str",
+            vec![d.e(), key(int(399))],
+            boolean(),
+        ),
+        vec![add_to(int(5_000_000))],
+    ));
+    body.push(when(
+        call(
+            "zb_dict_contains_str",
+            vec![d.e(), key(int(400))],
+            boolean(),
+        ),
+        vec![add_to(int(7_000_000))],
+    ));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![when(
+            eq(rem(i.e(), int(2)), int(0)),
+            vec![expr(call(
+                "zb_dict_del",
+                vec![d.e(), call("zb_str_to_dynamic", vec![key(i.e())], any())],
+                unit(),
+            ))],
+        )],
+    ));
+    body.push(add_to(mul(len(&d), int(1000))));
+    body.extend(for_range(
+        &i,
+        int(0),
+        int(400),
+        vec![add_to(or_minus(&d, key(i.e())))],
+    ));
+    body.push(set(&d, key(int(0)), 7));
+    body.push(add_to(get(&d, key(int(0)))));
+    body.push(add_to(mul(len(&d), int(1000))));
+    body.push(ret(s.e()));
+    let decls = vec![define("t_string_keys", &[], i64(), body)];
+    let mut expected: i64 = 5 + 333 + 40 - 1;
+    expected += 400 * 1000 + (0..400).sum::<i64>();
+    expected += 400 * 1000 + (0..400).map(|i| i * 2).sum::<i64>();
+    expected += -1 + 5_000_000;
+    expected += 200 * 1000;
+    expected += (0..400)
+        .map(|i| if i % 2 == 0 { -1 } else { i * 2 })
+        .sum::<i64>();
+    expected += 7 + 201 * 1000;
+    Case {
+        decls,
+        entry: "t_string_keys",
+        expected,
     }
 }

@@ -26,6 +26,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub mod cache;
+pub mod probe;
 
 /// String pointer type: points to the header.
 ///
@@ -972,20 +973,30 @@ pub unsafe fn string_char_range(
 ///
 /// # Safety
 /// The pointer must be a valid string.
+#[inline]
 pub unsafe fn string_hash32(ptr: StringConstPtr) -> u32 {
+    if string_flags(ptr) & BUILDER == 0 {
+        // SAFETY: aux is a u32 at offset 8, stored to only through this.
+        let cached = (*((ptr as *const u8).add(8) as *const AtomicU32)).load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+    }
+    hash32_slow(ptr)
+}
+
+/// The hash of a string that has none cached: computed, and stored
+/// unless the string is a builder.
+#[cold]
+#[inline(never)]
+unsafe fn hash32_slow(ptr: StringConstPtr) -> u32 {
     let h = string_header(ptr);
-    if h.flags & BUILDER != 0 {
-        return hash32_of(string_as_bytes(ptr));
-    }
-    // SAFETY: aux is a u32 at offset 8, stored to only through this.
-    let aux = &*((ptr as *const u8).add(8) as *const AtomicU32);
-    let cached = aux.load(Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    debug_assert!(h.flags & IMMORTAL == 0, "an immortal string has its hash");
     let hash = hash32_of(string_as_bytes(ptr));
-    aux.store(hash, Ordering::Relaxed);
+    if h.flags & BUILDER == 0 {
+        debug_assert!(h.flags & IMMORTAL == 0, "an immortal string has its hash");
+        // SAFETY: as in `string_hash32`.
+        (*((ptr as *const u8).add(8) as *const AtomicU32)).store(hash, Ordering::Relaxed);
+    }
     hash
 }
 
@@ -1058,6 +1069,7 @@ pub unsafe fn string_share(ptr: StringPtr) -> bool {
 ///
 /// # Safety
 /// Both pointers must be valid or null.
+#[inline]
 pub unsafe fn string_equals(a: StringConstPtr, b: StringConstPtr) -> bool {
     if a == b {
         return true;
