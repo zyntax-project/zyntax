@@ -62,7 +62,11 @@ pub(super) extern "C" fn host_pat_cap_kind(i: i64) -> i64 {
 pub(super) extern "C" fn host_pat_cap_str(s: zrtl::StringConstPtr, i: i64) -> StringPtr {
     let src = unsafe { bytes_of(s) };
     match pattern::capture_text(i as usize) {
-        Ok(pattern::CaptureValue::Bytes(a, b)) => zrtl::string::string_from_bytes(&src[a..b]),
+        Ok(pattern::CaptureValue::Bytes(a, b)) => {
+            let text = &src[a..b];
+            unsafe { zrtl::string::cache::shared(text) }
+                .unwrap_or_else(|| zrtl::string::string_from_bytes(text))
+        }
         _ => zrtl::string::string_from_bytes(b""),
     }
 }

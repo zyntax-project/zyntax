@@ -416,6 +416,11 @@ impl DynamicBox {
     /// `ptr` must have come from `into_raw` and must not be used
     /// afterwards.
     pub unsafe fn free_raw(ptr: *mut Self) {
+        if (*ptr).tag == TypeTag::STRING
+            && crate::string::is_cached_box(ptr as *const u8, (*ptr).data)
+        {
+            return;
+        }
         crate::heap::free(
             ptr as *mut u8,
             Self::heap_size((*ptr).tag),

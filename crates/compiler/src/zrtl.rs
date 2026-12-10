@@ -1869,6 +1869,12 @@ pub unsafe extern "C" fn zyntax_box_free(boxed: *mut DynamicBoxRepr) {
     if boxed.is_null() {
         return;
     }
+    // The short-string table holds this box: the collector frees it.
+    if (*boxed).tag == TypeTag::STRING.0
+        && ::zrtl::string::is_cached_box(boxed as *const u8, (*boxed).data)
+    {
+        return;
+    }
     if let Some(dropper) = (*boxed).dropper {
         if !(*boxed).data.is_null() {
             dropper((*boxed).data);

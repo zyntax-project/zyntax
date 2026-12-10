@@ -5,7 +5,7 @@
 //! offset  0  u32 byte_len
 //! offset  4  u32 char_len   code points when TEXT, byte_len otherwise
 //! offset  8  u32 aux        cached hash (0 = not computed); a builder's capacity
-//! offset 12  u32 flags      TEXT | IMMORTAL | BUILDER | INDEXED | BOXED_PREFIX | SHARED | MAGIC
+//! offset 12  u32 flags      TEXT | IMMORTAL | BUILDER | INDEXED | BOXED_PREFIX | SHARED | CACHED | MAGIC
 //! offset 16  bytes[byte_len]
 //! ```
 //! The data is sixteen-aligned. An INDEXED string carries a character
@@ -24,6 +24,8 @@
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+pub mod cache;
 
 /// String pointer type: points to the header.
 ///
@@ -50,6 +52,9 @@ pub const BOXED_PREFIX: u32 = 1 << 4;
 /// a no-op, so the string stays valid for the box; the collector
 /// reclaims it once nothing reaches it.
 pub const SHARED: u32 = 1 << 5;
+/// The short-string table holds this string, and with BOXED_PREFIX its box.
+/// Neither is released explicitly; see [`cache`].
+pub const CACHED: u32 = 1 << 6;
 /// Set in every header.
 pub const MAGIC: u32 = 1 << 31;
 
@@ -707,7 +712,6 @@ pub unsafe fn string_concat_boxed(
     a: StringConstPtr,
     b: StringConstPtr,
 ) -> *mut crate::dynamic_box::DynamicBox {
-    use crate::dynamic_box::{DynamicBox, STRING_HASH_SIZE};
     let (pa, pb) = (string_as_bytes(a), string_as_bytes(b));
     let total = pa.len() + pb.len();
     if total <= 2 {
@@ -725,6 +729,14 @@ pub unsafe fn string_concat_boxed(
     let (Some(ca), Some(cb)) = (chars(a, pa), chars(b, pb)) else {
         return std::ptr::null_mut();
     };
+    if total <= cache::MAX_BYTES && ca + cb == total && cache::enabled() {
+        let mut joined = [0u8; cache::MAX_BYTES];
+        joined[..pa.len()].copy_from_slice(pa);
+        joined[pa.len()..total].copy_from_slice(pb);
+        if let Some(boxed) = cache::shared_boxed(&joined[..total]) {
+            return boxed;
+        }
+    }
     let string = string_build_in(BOXED_PREFIX_SIZE, total, ca + cb, true, |at| {
         copy_bytes(pa, at);
         copy_bytes(pb, at.add(pa.len()));
@@ -732,6 +744,16 @@ pub unsafe fn string_concat_boxed(
     if string.is_null() {
         return std::ptr::null_mut();
     }
+    init_prefix_box(string)
+}
+
+/// Write the box in front of a BOXED_PREFIX string, which holds the
+/// string and starts with no hash, and return it.
+///
+/// # Safety
+/// `string` must be a BOXED_PREFIX string whose prefix is unwritten.
+unsafe fn init_prefix_box(string: StringPtr) -> *mut crate::dynamic_box::DynamicBox {
+    use crate::dynamic_box::{DynamicBox, STRING_HASH_SIZE};
     let block = (string as *mut u8).sub(BOXED_PREFIX_SIZE);
     (block as *mut DynamicBox).write(DynamicBox {
         tag: crate::type_system::TypeTag::STRING,
@@ -790,6 +812,17 @@ pub unsafe fn string_free(ptr: StringPtr) {
     } else {
         crate::heap::free(ptr as *mut u8, size, 16);
     }
+}
+
+/// Whether the box at `boxed`, holding `data`, is the prefix box of a
+/// string the short-string table holds. No release frees such a box: the
+/// table and every other holder still reach it.
+///
+/// # Safety
+/// `boxed` must be a live string box.
+#[inline]
+pub unsafe fn is_cached_box(boxed: *const u8, data: *const u8) -> bool {
+    data == boxed.add(BOXED_PREFIX_SIZE) && string_flags(data as StringConstPtr) & CACHED != 0
 }
 
 /// Byte offset of character `index` of `bytes`, counted from the front.

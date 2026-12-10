@@ -328,6 +328,10 @@ pub fn register_runtime(
     // Boxing a string holds the string itself, so a string keeps its address
     // through a box; the collector reclaims it.
     zrtl::string::set_share_on_box(true);
+    // Equal short strings share one object; the collector sees the table.
+    zrtl::string::cache::enable_sharing(|table, bytes| {
+        zyntax_compiler::collector::add_root_range(table, bytes)
+    });
     // Opt-in collector-owned plain storage; safe with the configured collector.
     if std::env::var("ZYNTAX_GC_MANAGED_DROPS").as_deref() == Ok("1") {
         runtime.set_gc_managed_drops(true)?;

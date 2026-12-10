@@ -936,6 +936,12 @@ pub unsafe extern "C" fn io_string_to_dynamic(s: StringConstPtr) -> *mut zrtl::D
         return DynamicBox::null().into_raw();
     }
 
+    // A cached string that is its own box needs no other.
+    if zrtl::string::string_flags(s) & (zrtl::string::BOXED_PREFIX | zrtl::string::CACHED)
+        == zrtl::string::BOXED_PREFIX | zrtl::string::CACHED
+    {
+        return (s as *mut u8).sub(zrtl::string::BOXED_PREFIX_SIZE) as *mut zrtl::DynamicBox;
+    }
     // A host whose collector reclaims strings has the box hold the string
     // itself; any other box owns a copy it can free via its dropper.
     if zrtl::string::share_on_box() && zrtl::string::string_share(s as StringPtr) {
