@@ -1,0 +1,19 @@
+a=3:integer b=2:integer c=1:integer
+x=1:integer y=8:integer
+attempt to perform arithmetic on a nil value (field '?')
+11
+n=1	2
+2.5	float	11	integer
+attempt to perform arithmetic on a boolean value
+true
+g=1:integer
+attempt to index a string value (upvalue 'r')
+attempt to index a nil value (upvalue 'nilr')
+u=6:integer
+11	2
+3=2:integer 3=2:integer
+500500	13986	13959
+2
+18.5	float
+20000
+75000	1500	1500

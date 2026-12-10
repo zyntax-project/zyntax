@@ -504,6 +504,24 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
             ret(nil()),
         ],
     ));
+    // `zl_table_incr_str` on a value that may be a table.
+    let delta = local("delta", i64());
+    d.push(define(
+        "zl_incr_str",
+        &[o, s, &delta],
+        boolean(),
+        vec![
+            when(
+                is_table(o.e()),
+                vec![ret(call(
+                    "zl_table_incr_str",
+                    vec![unbox_table(o.e(), t), s.e(), delta.e()],
+                    boolean(),
+                ))],
+            ),
+            ret(bool(false)),
+        ],
+    ));
     d.push(define(
         "zl_index_key",
         &[o, k],

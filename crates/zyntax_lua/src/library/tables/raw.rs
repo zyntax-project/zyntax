@@ -665,6 +665,42 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
         ],
     ));
 
+    // `t[k] = (t[k] or 0) + c` when `k` is a string key in the hash
+    // part holding an integer: one lookup, the value replaced in place.
+    // A present key is stored raw whatever the metatable says, and no
+    // shape holds a slot for a key the hash part has. False when
+    // anything else is true, with nothing done, for the caller to run
+    // the statement as written.
+    let delta = local("delta", i64());
+    let dict = local("dict", t.dict());
+    let at = local("at", i64());
+    d.push(define(
+        "zl_table_incr_str",
+        &[tb, s, &delta],
+        boolean(),
+        vec![
+            // A shaped receiver may be nil.
+            when(eq(tb.e(), null(table.clone())), vec![ret(bool(false))]),
+            when(is_nil(hash_field(tb.e())), vec![ret(bool(false))]),
+            dict.decl(hash_of(tb.e())),
+            at.decl(call("zb_dict_find_str", vec![dict.e(), s.e()], i64())),
+            when(lt(at.e(), int(0)), vec![ret(bool(false))]),
+            x.decl(call(
+                "zb_dict_entry_value_str",
+                vec![dict.e(), at.e()],
+                any(),
+            )),
+            cat.decl(category(x.e())),
+            when(not(is_int_cat(cat)), vec![ret(bool(false))]),
+            expr(call(
+                "zb_dict_entry_store_str",
+                vec![dict.e(), at.e(), box_i64(add(get_i64(x.e()), delta.e()))],
+                unit(),
+            )),
+            ret(bool(true)),
+        ],
+    ));
+
     // `#t`: the array part's length, a border by construction.
     d.push(define(
         "zl_len",

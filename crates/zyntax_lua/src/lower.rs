@@ -60,6 +60,7 @@ mod field_read;
 mod field_write;
 mod finders;
 mod functions;
+mod increments;
 mod iterators;
 mod line_restores;
 mod loaded;

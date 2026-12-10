@@ -82,6 +82,11 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 let targets: Vec<&Var> = a.variables().iter().collect();
                 let exprs: Vec<&Expression> = a.expressions().iter().collect();
                 if targets.len() == 1 && exprs.len() == 1 {
+                    if let Some(st) = self.fused_increment(targets[0], exprs[0], span)? {
+                        out.push(st);
+                        self.note_stores(&targets, &exprs);
+                        return Ok(());
+                    }
                     // The common case: no temporaries.
                     let v = self.expr(exprs[0])?;
                     let st = self.assign_target(targets[0], v, span)?;
