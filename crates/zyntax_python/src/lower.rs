@@ -8926,9 +8926,9 @@ impl<'m> Lowerer<'m> {
 
     fn is_fallible_callee(&self, callee: &Node) -> bool {
         match &callee.node {
-            TypedExpression::Variable(n) => n
-                .resolve_global()
-                .is_some_and(|name| self.is_fallible_name(&name)),
+            TypedExpression::Variable(n) => {
+                n.as_str().is_some_and(|name| self.is_fallible_name(name))
+            }
             _ => false,
         }
     }
@@ -8937,7 +8937,7 @@ impl<'m> Lowerer<'m> {
     /// generated for a tuple shape raise where their dynamic-list
     /// counterparts do; reading a tuple back and ordering tuples can.
     fn is_fallible_name(&self, name: &str) -> bool {
-        if self.module.fallible.contains(name) {
+        if crate::fallible::contains(name) {
             return true;
         }
         if calls_back(name) {
@@ -8951,7 +8951,7 @@ impl<'m> Lowerer<'m> {
             && suffix.starts_with('t')
             && suffix[1..].chars().all(|c| c.is_ascii_digit())
         {
-            return self.module.fallible.contains(&format!("zb_list_{op}_any"));
+            return crate::fallible::contains_joined(&["zb_list_", op, "_any"]);
         }
         // An array storage kind's functions are generated with the
         // program and raise where the library's kinds do; narrowing and
@@ -8963,8 +8963,8 @@ impl<'m> Lowerer<'m> {
                 .any(|k| !zyntax_builtins::Kind::LIBRARY.contains(k) && k.suffix() == suffix)
         {
             return matches!(op, "narrow" | "from_wide" | "unbox_tagged")
-                || self.module.fallible.contains(&format!("zb_list_{op}_i64"))
-                || self.module.fallible.contains(&format!("zb_list_{op}_f64"));
+                || crate::fallible::contains_joined(&["zb_list_", op, "_i64"])
+                || crate::fallible::contains_joined(&["zb_list_", op, "_f64"]);
         }
         // A set or dict probed by a shape hashes the fields as their
         // boxes would be hashed, and raises where the boxed lookup does.
@@ -8972,14 +8972,14 @@ impl<'m> Lowerer<'m> {
             && suffix.starts_with('t')
             && suffix[1..].chars().all(|c| c.is_ascii_digit())
         {
-            return self.module.fallible.contains("zb_set_contains");
+            return crate::fallible::contains("zb_set_contains");
         }
         if let Some(rest) = name.strip_prefix("zb_dict_")
             && let Some((op, suffix)) = rest.rsplit_once('_')
             && suffix.starts_with('t')
             && suffix[1..].chars().all(|c| c.is_ascii_digit())
         {
-            return self.module.fallible.contains(&format!("zb_dict_{op}"));
+            return crate::fallible::contains_joined(&["zb_dict_", op]);
         }
         if let Some(fallible) = self.store_fn_fallible(name) {
             return fallible;
@@ -9035,7 +9035,7 @@ impl<'m> Lowerer<'m> {
             return Some(false);
         }
         Some(
-            self.module.fallible.contains(&format!("zb_{family}_{op}"))
+            crate::fallible::contains_joined(&["zb_", family, "_", op])
                 || !matches!(op, "len" | "new" | "box" | "raw" | "box_raw" | "clear"),
         )
     }

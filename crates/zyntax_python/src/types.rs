@@ -1812,8 +1812,6 @@ pub(crate) struct Module {
     /// The header-free structs a native lowering reads one value in
     /// memory through, by the value's primitive type.
     pub(crate) views: std::collections::HashMap<String, zyntax_typed_ast::TypeId>,
-    /// Library functions that can raise.
-    pub(crate) fallible: std::collections::BTreeSet<String>,
     pub(crate) list_type: Option<zyntax_typed_ast::TypeId>,
     /// What `__name__` is in this module.
     pub(crate) name: String,

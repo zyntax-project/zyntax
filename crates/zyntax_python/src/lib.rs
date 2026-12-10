@@ -266,6 +266,42 @@ const SNAPSHOT: &[u8] = zyntax_embed::include_snapshot!("python");
 
 mod fallible {
     include!(concat!(env!("OUT_DIR"), "/fallible.rs"));
+
+    /// Whether the library function `name` can raise. `FALLIBLE` is sorted.
+    pub(crate) fn contains(name: &str) -> bool {
+        FALLIBLE.binary_search(&name).is_ok()
+    }
+
+    /// `contains` for the name spelled by joining `parts`, assembled on
+    /// the stack.
+    pub(crate) fn contains_joined(parts: &[&str]) -> bool {
+        let mut buf = [0u8; 96];
+        let mut len = 0;
+        for part in parts {
+            let end = len + part.len();
+            let Some(slot) = buf.get_mut(len..end) else {
+                return contains(&parts.concat());
+            };
+            slot.copy_from_slice(part.as_bytes());
+            len = end;
+        }
+        std::str::from_utf8(&buf[..len]).is_ok_and(contains)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_list_is_sorted_and_joined_names_match() {
+            assert!(super::FALLIBLE.windows(2).all(|w| w[0] < w[1]));
+            let name = super::FALLIBLE[super::FALLIBLE.len() / 2];
+            assert!(super::contains(name));
+            let (head, tail) = name.split_at(name.len() / 2);
+            assert!(super::contains_joined(&[head, tail]));
+            assert!(!super::contains_joined(&[name, "_not_a_function"]));
+            let long = "x".repeat(200);
+            assert!(!super::contains_joined(&[&long, &long]));
+        }
+    }
 }
 
 /// The snapshot, decoded once per process.
@@ -284,11 +320,10 @@ fn snapshot() -> Result<std::sync::Arc<zyntax_embed::Snapshot>> {
 }
 
 /// What the frontend needs to know about the library: the registry its
-/// types live in, which type is `List<T>`, and which functions raise.
+/// types live in and which type is `List<T>`.
 struct Library {
     type_registry: zyntax_typed_ast::TypeRegistry,
     list_type: zyntax_typed_ast::TypeId,
-    fallible: std::collections::BTreeSet<String>,
 }
 
 fn library() -> Result<Library> {
@@ -320,7 +355,6 @@ fn library() -> Result<Library> {
     Ok(Library {
         type_registry,
         list_type,
-        fallible: fallible::FALLIBLE.iter().map(|s| s.to_string()).collect(),
     })
 }
 
@@ -714,7 +748,6 @@ fn parse_program_once(
         classes: class_infos,
         class_index,
         class_attrs,
-        fallible: library.fallible.clone(),
         name: ENTRY.to_string(),
         imports,
         from_names,
