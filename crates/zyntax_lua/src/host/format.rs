@@ -33,6 +33,29 @@ pub(super) unsafe fn read_arg<'a>(b: *const DynamicBox) -> Arg<'a> {
     }
 }
 
+/// The address `%p` prints for a string. A string of at most forty bytes
+/// has one address for its text, as the reference implementation's
+/// interned short strings do: that of a copy kept for the run. A longer
+/// string keeps its own.
+fn string_identity(bytes: &[u8], address: usize) -> usize {
+    const SHORT: usize = 40;
+    static CANONICAL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
+    > = std::sync::OnceLock::new();
+    if bytes.len() > SHORT {
+        return address;
+    }
+    let mut table = CANONICAL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *table.entry(bytes.to_vec()).or_insert_with(|| {
+        let mut copy = bytes.to_vec();
+        copy.push(0);
+        Box::leak(copy.into_boxed_slice()).as_ptr() as usize
+    })
+}
+
 pub(super) fn type_word(b: &DynamicBox) -> &'static str {
     let kind = b.tag.raw() >> 8;
     if kind == (zyntax_builtins::FUNC_TAG >> 8) as u32 {
@@ -261,9 +284,10 @@ pub fn format(fmt: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>, String> {
             // The address of what is allocated; nothing for a value
             // that is not, printed as C prints a null pointer.
             'p' => match take(&mut next)? {
-                Arg::Str(_, address) | Arg::Other(_, address) => {
-                    format!("0x{address:x}").into_bytes()
+                Arg::Str(bytes, address) => {
+                    format!("0x{:x}", string_identity(bytes, *address)).into_bytes()
                 }
+                Arg::Other(_, address) => format!("0x{address:x}").into_bytes(),
                 _ => b"(null)".to_vec(),
             },
             'q' => {

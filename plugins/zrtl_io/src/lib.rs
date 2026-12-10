@@ -936,7 +936,18 @@ pub unsafe extern "C" fn io_string_to_dynamic(s: StringConstPtr) -> *mut zrtl::D
         return DynamicBox::null().into_raw();
     }
 
-    // Copy the string so the DynamicBox owns its data and can free it via dropper
+    // A host whose collector reclaims strings has the box hold the string
+    // itself; any other box owns a copy it can free via its dropper.
+    if zrtl::string::share_on_box() && zrtl::string::string_share(s as StringPtr) {
+        return DynamicBox {
+            tag: TypeTag::STRING,
+            size: std::mem::size_of::<*const u8>() as u32,
+            data: s as *mut u8,
+            dropper: Some(drop_zrtl_string),
+            display_fn: None,
+        }
+        .into_raw();
+    }
     let copy = zrtl::string_copy(s);
 
     DynamicBox {

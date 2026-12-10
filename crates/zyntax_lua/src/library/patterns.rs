@@ -28,6 +28,10 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
     let env = kept("env", anys.clone());
     let packed = kept("packed", any());
     let done = local("done", boolean());
+    let changed = local("changed", boolean());
+    let added = local("added", boolean());
+    let result = local("result", string());
+    let shown = local("shown", string());
     let is_func = |x: Expr| {
         and(
             ne(x.clone(), nil()),
@@ -377,14 +381,14 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                         vec![s.e(), src.e(), e.e()],
                         unit(),
                     )),
-                    ret_void(),
+                    ret(bool(false)),
                 ],
             ),
             when(
                 eq(category(v.e()), int(STR)),
                 vec![
                     expr(call("zl_buf_push", vec![get_str(v.e())], unit())),
-                    ret_void(),
+                    ret(bool(true)),
                 ],
             ),
             when(
@@ -395,7 +399,7 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                         vec![call("zl_number_str", vec![v.e()], string())],
                         unit(),
                     )),
-                    ret_void(),
+                    ret(bool(true)),
                 ],
             ),
             lua_error(concat(vec![
@@ -403,13 +407,13 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                 type_name(v.e()),
                 text(")"),
             ])),
-            ret_void(),
+            ret(bool(false)),
         ]
     };
     d.push(define(
         "zl_gsub_add",
         &[&s, &repl, &src, &e],
-        unit(),
+        boolean(),
         vec![
             when(
                 eq(category(repl.e()), int(STR)),
@@ -421,7 +425,7 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                         ),
                         vec![pattern_error()],
                     ),
-                    ret_void(),
+                    ret(bool(true)),
                 ],
             ),
             when(
@@ -438,7 +442,7 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                         ),
                         vec![pattern_error()],
                     ),
-                    ret_void(),
+                    ret(bool(true)),
                 ],
             ),
             caps.decl(call(
@@ -459,7 +463,7 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                     any(),
                 ))],
             ),
-            when(not(is_nil(pending())), vec![ret_void()]),
+            when(not(is_nil(pending())), vec![ret(bool(false))]),
         ]
         .into_iter()
         .chain(value_of(&v))
@@ -502,6 +506,7 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
             last.decl(int(-1)),
             k.decl(int(0)),
             done.decl(bool(false)),
+            changed.decl(bool(false)),
             while_(
                 and(lt(k.e(), max_n.e()), not(done.e())),
                 vec![
@@ -522,11 +527,12 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                         and(ge(e.e(), int(0)), ne(e.e(), last.e())),
                         vec![
                             k.add_assign(int(1)),
-                            expr(call(
+                            added.decl(call(
                                 "zl_gsub_add",
                                 vec![s.e(), repl.e(), src.e(), e.e()],
-                                unit(),
+                                boolean(),
                             )),
+                            when(added.e(), vec![changed.set(bool(true))]),
                             when(
                                 not(is_nil(pending())),
                                 vec![expr(call("zl_buf_close", vec![], string())), ret(nil())],
@@ -555,13 +561,15 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                 vec![s.e(), src.e(), n.e()],
                 unit(),
             )),
+            // Nothing changed: the subject itself comes back, as it does in
+            // the reference implementation.
+            shown.decl(call("zl_buf_close", vec![], string())),
+            result.decl(s.e()),
+            when(changed.e(), vec![result.set(shown.e())]),
             ret(call(
                 "zb_box_tuple",
                 vec![list(
-                    vec![
-                        box_str(call("zl_buf_close", vec![], string())),
-                        box_i64(k.e()),
-                    ],
+                    vec![box_str(result.e()), box_i64(k.e())],
                     anys.clone(),
                 )],
                 any(),

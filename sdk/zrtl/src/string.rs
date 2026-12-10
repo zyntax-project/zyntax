@@ -5,7 +5,7 @@
 //! offset  0  u32 byte_len
 //! offset  4  u32 char_len   code points when TEXT, byte_len otherwise
 //! offset  8  u32 aux        cached hash (0 = not computed); a builder's capacity
-//! offset 12  u32 flags      TEXT | IMMORTAL | BUILDER | INDEXED | BOXED_PREFIX | MAGIC
+//! offset 12  u32 flags      TEXT | IMMORTAL | BUILDER | INDEXED | BOXED_PREFIX | SHARED | MAGIC
 //! offset 16  bytes[byte_len]
 //! ```
 //! The data is sixteen-aligned. An INDEXED string carries a character
@@ -23,7 +23,7 @@
 //! goes through [`string_free`].
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 /// String pointer type: points to the header.
 ///
@@ -46,6 +46,10 @@ pub const INDEXED: u32 = 1 << 3;
 /// A [`BOXED_PREFIX_SIZE`]-byte box precedes the header and shares its
 /// allocation.
 pub const BOXED_PREFIX: u32 = 1 << 4;
+/// A box holds this string itself, not a copy. An explicit release is
+/// a no-op, so the string stays valid for the box; the collector
+/// reclaims it once nothing reaches it.
+pub const SHARED: u32 = 1 << 5;
 /// Set in every header.
 pub const MAGIC: u32 = 1 << 31;
 
@@ -769,7 +773,7 @@ pub unsafe fn string_free(ptr: StringPtr) {
         return;
     }
     let h = string_header(ptr);
-    if h.flags & IMMORTAL != 0 {
+    if h.flags & (IMMORTAL | SHARED) != 0 {
         return;
     }
     debug_assert!(
@@ -975,8 +979,46 @@ pub unsafe fn string_copy(src: StringConstPtr) -> StringPtr {
     }
     std::ptr::copy_nonoverlapping(src as *const u8, dst, total);
     let flags = &mut (*(dst as *mut StringHeader)).flags;
-    *flags &= !(IMMORTAL | BOXED_PREFIX);
+    *flags &= !(IMMORTAL | BOXED_PREFIX | SHARED);
     dst as StringPtr
+}
+
+static SHARE_ON_BOX: AtomicBool = AtomicBool::new(false);
+
+/// Whether boxing a string holds the string itself, not a copy. Set by a
+/// host whose collector reclaims strings, so a box and the code that
+/// made the string never release it twice; off by default.
+pub fn share_on_box() -> bool {
+    SHARE_ON_BOX.load(Ordering::Relaxed)
+}
+
+/// Turn sharing on or off; see [`share_on_box`]. Set before the program
+/// runs.
+pub fn set_share_on_box(on: bool) {
+    SHARE_ON_BOX.store(on, Ordering::Relaxed);
+}
+
+/// Mark `ptr` as held without a copy, so that releasing it explicitly
+/// leaves it alone. False for a builder, which its owner still appends
+/// to: a holder of one needs a copy.
+///
+/// # Safety
+/// The pointer must be null or valid.
+pub unsafe fn string_share(ptr: StringPtr) -> bool {
+    if ptr.is_null() {
+        return true;
+    }
+    let flags = string_header(ptr).flags;
+    if flags & BUILDER != 0 {
+        return false;
+    }
+    if flags & (IMMORTAL | SHARED) == 0 {
+        // SAFETY: flags is a u32 at offset 12, stored to only here and
+        // when the string is made.
+        let word = &*((ptr as *const u8).add(12) as *const AtomicU32);
+        word.fetch_or(SHARED, Ordering::Relaxed);
+    }
+    true
 }
 
 /// Compare two strings for equality
@@ -1426,6 +1468,40 @@ mod tests {
             string_free(empty_string());
             assert_eq!(string_as_str(char_text(b'a')), Some("a"));
             assert_eq!(string_copy(a), a);
+        }
+    }
+
+    #[test]
+    fn a_shared_string_survives_a_release_and_a_copy_is_private() {
+        unsafe {
+            let s = string_from_bytes(b"a string longer than the immortal ones");
+            assert_eq!(string_header(s).flags & SHARED, 0);
+            assert!(string_share(s));
+            assert_ne!(string_header(s).flags & SHARED, 0);
+            // An explicit release leaves it intact, so a box still reads it.
+            string_free(s);
+            assert_eq!(
+                string_as_bytes(s),
+                b"a string longer than the immortal ones"
+            );
+            let copy = string_copy(s);
+            assert_ne!(copy, s);
+            assert_eq!(string_header(copy).flags & SHARED, 0);
+            string_free(copy);
+        }
+    }
+
+    #[test]
+    fn sharing_a_constant_or_null_changes_nothing() {
+        unsafe {
+            assert!(string_share(std::ptr::null_mut()));
+            let c = string_from_bytes(b"");
+            assert!(string_share(c));
+            assert_eq!(
+                string_header(c).flags & SHARED,
+                0,
+                "an immortal string needs no mark"
+            );
         }
     }
 

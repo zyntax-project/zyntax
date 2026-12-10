@@ -325,6 +325,9 @@ pub fn register_runtime(
     runtime.set_automatic_release(true);
     runtime.set_error_flag_global(library::PENDING);
     runtime.set_collector(zyntax_embed::Collector::MarkSweep);
+    // Boxing a string holds the string itself, so a string keeps its address
+    // through a box; the collector reclaims it.
+    zrtl::string::set_share_on_box(true);
     // Opt-in collector-owned plain storage; safe with the configured collector.
     if std::env::var("ZYNTAX_GC_MANAGED_DROPS").as_deref() == Ok("1") {
         runtime.set_gc_managed_drops(true)?;
