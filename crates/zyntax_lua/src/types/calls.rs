@@ -302,7 +302,7 @@ impl<'a> Round<'a> {
                     self.handler_calls(receiver);
                     let targets = match receiver {
                         Ty::Shape(k) => self.typer().method_targets(k, &name),
-                        Ty::Unknown => Some(Vec::new()),
+                        Ty::Unknown => Some(Targets::new()),
                         _ => None,
                     };
                     match targets {

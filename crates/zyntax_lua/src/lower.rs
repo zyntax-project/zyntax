@@ -238,7 +238,7 @@ struct Module<'a> {
     layouts: Vec<Option<ShapeLayout>>,
     /// The finder made for each (shape, name, mode) looked up through
     /// metatables so far; none when its lookups cannot be checked.
-    finders: RefCell<HashMap<(ShapeId, String, FinderMode), Option<Finder>>>,
+    finders: RefCell<HashMap<(ShapeId, InternedString, FinderMode), Option<Finder>>>,
     /// The helpers made here that may run the program's code before
     /// they return: a call through them is a dynamic call.
     reentrant_helpers: RefCell<HashSet<String>>,

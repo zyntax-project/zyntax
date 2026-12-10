@@ -193,6 +193,10 @@ pub struct Sig {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct ShapeId(pub u32);
 
+/// The functions a method name may resolve to: a handful at most, so
+/// they stay on the stack.
+pub type Targets = smallvec::SmallVec<[Ty; 4]>;
+
 /// The receiver at a tracked metatable write.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum MetaReceiver {

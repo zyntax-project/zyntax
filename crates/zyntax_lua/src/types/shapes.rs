@@ -156,19 +156,21 @@ impl Inferred {
     /// way is not a function, or the chain leads where the types do
     /// not follow. An `__index` function ends the chain with its first
     /// result, when that is a function.
-    pub fn resolve_method(&self, k: ShapeId, name: &str) -> Option<Vec<Ty>> {
+    pub fn resolve_method(&self, k: ShapeId, name: &str) -> Option<Targets> {
         let mut table = match self.shape(k).field("__index") {
             Some((_, Ty::Shape(t))) => t,
-            Some((_, Ty::Unknown)) => return Some(vec![Ty::Unknown]),
-            Some((_, Ty::Func(f))) => return Some(vec![self.handler_method(f)?]),
+            Some((_, Ty::Unknown)) => return Some(smallvec::smallvec![Ty::Unknown]),
+            Some((_, Ty::Func(f))) => return Some(smallvec::smallvec![self.handler_method(f)?]),
             _ => return None,
         };
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut out = Targets::new();
+        // An `__index` chain is a few tables long, so a scan finds a repeat.
+        let mut seen: smallvec::SmallVec<[ShapeId; 4]> = smallvec::SmallVec::new();
         loop {
-            if !seen.insert(table) {
+            if seen.contains(&table) {
                 break;
             }
+            seen.push(table);
             let info = self.shape(table);
             match info.field(name) {
                 Some((_, ty @ (Ty::Func(_) | Ty::Unknown))) => {

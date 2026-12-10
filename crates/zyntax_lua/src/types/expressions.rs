@@ -238,9 +238,9 @@ impl<'a> Typer<'a> {
     /// not one of the shape's own, every class resolves it, and no
     /// other metatable can reach the tables. Each is a function or,
     /// not settled yet, unknown.
-    pub fn method_targets(&self, k: ShapeId, name: &str) -> Option<Vec<Ty>> {
+    pub fn method_targets(&self, k: ShapeId, name: &str) -> Option<Targets> {
         let info = self.known.shapes.get(k.0 as usize)?;
-        let mut out = Vec::new();
+        let mut out = Targets::new();
         // The table's own field first; one that is always there is
         // all there is.
         match info.field(name) {

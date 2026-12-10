@@ -23,7 +23,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         mode: FinderMode,
         span: Span,
     ) -> Option<Finder> {
-        let key = (k, name.to_string(), mode);
+        let key = (k, intern(name), mode);
         if let Some(found) = self.m.finders.borrow().get(&key) {
             return found.clone();
         }
