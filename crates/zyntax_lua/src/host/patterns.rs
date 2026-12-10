@@ -53,7 +53,7 @@ pub(super) extern "C" fn host_pat_cap_kind(i: i64) -> i64 {
         Ok(pattern::CaptureValue::Bytes(..)) => 0,
         Ok(pattern::CaptureValue::Position(_)) => 1,
         Err(e) => {
-            pattern::STATE.with(|st| st.borrow_mut().error = e);
+            pattern::set_error(e);
             -1
         }
     }
@@ -75,7 +75,7 @@ pub(super) extern "C" fn host_pat_cap_pos(i: i64) -> i64 {
 }
 
 pub(super) extern "C" fn host_pat_error() -> StringPtr {
-    pattern::STATE.with(|st| zrtl::string::string_from_bytes(st.borrow().error.as_bytes()))
+    zrtl::string::string_from_bytes(pattern::error_text().as_bytes())
 }
 
 pub(super) extern "C" fn host_buf_open() {
@@ -121,7 +121,7 @@ pub(super) extern "C" fn host_buf_expand(
     match result {
         Ok(()) => 0,
         Err(e) => {
-            pattern::STATE.with(|st| st.borrow_mut().error = e);
+            pattern::set_error(e);
             -2
         }
     }

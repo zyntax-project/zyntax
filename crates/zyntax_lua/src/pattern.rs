@@ -5,6 +5,7 @@
 //! library reads back one by one.
 
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 
 pub const MAX_CAPTURES: usize = 32;
 const MAX_DEPTH: usize = 200;
@@ -28,7 +29,9 @@ pub struct Matcher<'a> {
     pat: &'a [u8],
     depth: usize,
     pub level: usize,
-    pub capture: [Capture; MAX_CAPTURES],
+    /// Written from the first on as captures open: only the first
+    /// `level` are ever read, so the array is not cleared.
+    capture: [MaybeUninit<Capture>; MAX_CAPTURES],
 }
 
 type MatchResult = Result<Option<usize>, String>;
@@ -193,8 +196,27 @@ impl<'a> Matcher<'a> {
             pat,
             depth: MAX_DEPTH,
             level: 0,
-            capture: [Capture { start: 0, len: 0 }; MAX_CAPTURES],
+            capture: [const { MaybeUninit::uninit() }; MAX_CAPTURES],
         }
+    }
+
+    /// Capture `i`, one already opened.
+    fn cap(&self, i: usize) -> Capture {
+        debug_assert!(i < self.level);
+        // SAFETY: a capture below `level` was written when it opened.
+        unsafe { self.capture[i].assume_init() }
+    }
+
+    fn cap_mut(&mut self, i: usize) -> &mut Capture {
+        debug_assert!(i < self.level);
+        // SAFETY: as in `cap`.
+        unsafe { self.capture[i].assume_init_mut() }
+    }
+
+    /// The captures opened so far.
+    fn opened(&self) -> &[Capture] {
+        // SAFETY: the first `level` captures were written when they opened.
+        unsafe { std::slice::from_raw_parts(self.capture.as_ptr().cast::<Capture>(), self.level) }
     }
 
     pub fn reset(&mut self) {
@@ -380,10 +402,10 @@ impl<'a> Matcher<'a> {
         if self.level >= MAX_CAPTURES {
             return Err("too many captures".into());
         }
-        self.capture[self.level] = Capture {
+        self.capture[self.level].write(Capture {
             start: s,
             len: what,
-        };
+        });
         self.level += 1;
         let res = self.do_match(s, p)?;
         if res.is_none() {
@@ -394,10 +416,11 @@ impl<'a> Matcher<'a> {
 
     fn end_capture(&mut self, s: usize, p: usize) -> MatchResult {
         let l = self.capture_to_close()?;
-        self.capture[l].len = (s - self.capture[l].start) as isize;
+        let start = self.cap(l).start;
+        self.cap_mut(l).len = (s - start) as isize;
         let res = self.do_match(s, p)?;
         if res.is_none() {
-            self.capture[l].len = CAP_UNFINISHED;
+            self.cap_mut(l).len = CAP_UNFINISHED;
         }
         Ok(res)
     }
@@ -406,7 +429,7 @@ impl<'a> Matcher<'a> {
         let mut level = self.level;
         while level > 0 {
             level -= 1;
-            if self.capture[level].len == CAP_UNFINISHED {
+            if self.cap(level).len == CAP_UNFINISHED {
                 return Ok(level);
             }
         }
@@ -416,7 +439,7 @@ impl<'a> Matcher<'a> {
     /// `%1`..`%9`: the capture's text again.
     fn match_capture(&self, s: usize, l: u8) -> Result<Option<usize>, String> {
         let l = self.check_capture(l)?;
-        let cap = self.capture[l];
+        let cap = self.cap(l);
         let len = cap.len as usize;
         if self.src.len() - s >= len && self.src[cap.start..cap.start + len] == self.src[s..s + len]
         {
@@ -428,7 +451,7 @@ impl<'a> Matcher<'a> {
 
     fn check_capture(&self, l: u8) -> Result<usize, String> {
         let l = l as isize - b'1' as isize;
-        if l < 0 || l as usize >= self.level || self.capture[l as usize].len == CAP_UNFINISHED {
+        if l < 0 || l as usize >= self.level || self.cap(l as usize).len == CAP_UNFINISHED {
             return Err(format!("invalid capture index %{} in pattern", l + 1));
         }
         Ok(l as usize)
@@ -534,17 +557,44 @@ impl<'a> Matcher<'a> {
 }
 
 /// The last match on this thread: the subject's span and the captures.
-#[derive(Default)]
 pub struct MatchState {
     pub start: usize,
     pub end: usize,
     pub level: usize,
-    pub capture: Vec<Capture>,
-    pub error: String,
+    pub capture: [Capture; MAX_CAPTURES],
+    /// The last pattern read for [`simple_of`], so a `gmatch` step
+    /// reads it once, not once per match.
+    kept: Kept,
+}
+
+const KEPT: usize = 32;
+
+#[derive(Clone, Copy)]
+struct Kept {
+    len: usize,
+    pat: [u8; KEPT],
+    simple: Option<(ByteSet, usize)>,
+}
+
+impl MatchState {
+    const EMPTY: MatchState = MatchState {
+        start: 0,
+        end: 0,
+        level: 0,
+        capture: [Capture { start: 0, len: 0 }; MAX_CAPTURES],
+        kept: Kept {
+            len: usize::MAX,
+            pat: [0; KEPT],
+            simple: None,
+        },
+    };
 }
 
 thread_local! {
-    pub static STATE: RefCell<MatchState> = RefCell::new(MatchState::default());
+    // No destructor and a constant start, so a read is a plain thread-local
+    // access.
+    pub static STATE: RefCell<MatchState> = const { RefCell::new(MatchState::EMPTY) };
+    static ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn record(m: &Matcher<'_>, start: usize, end: usize) {
@@ -553,13 +603,22 @@ fn record(m: &Matcher<'_>, start: usize, end: usize) {
         st.start = start;
         st.end = end;
         st.level = m.level;
-        st.capture.clear();
-        st.capture.extend_from_slice(&m.capture[..m.level]);
+        st.capture[..m.level].copy_from_slice(m.opened());
     });
 }
 
+/// Hold the text of the last pattern error, for `error_text`.
+pub fn set_error(e: String) {
+    ERROR.with(|slot| *slot.borrow_mut() = e);
+}
+
+/// The text of the last pattern error.
+pub fn error_text() -> String {
+    ERROR.with(|slot| slot.borrow().clone())
+}
+
 fn record_error(e: String) -> i64 {
-    STATE.with(|st| st.borrow_mut().error = e);
+    set_error(e);
     -2
 }
 
@@ -620,6 +679,100 @@ pub fn match_here(src: &[u8], pat: &[u8], s: usize) -> i64 {
 /// passed over): its end, -1 when none is left, or -2 for an error. One
 /// matcher serves every start the scan tries.
 pub fn gmatch_next(src: &[u8], pat: &[u8], init: usize, last: i64) -> i64 {
+    let run = STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        let simple = simple_of(&mut st.kept, pat)?;
+        let found = gmatch_next_run(src, &simple.0, simple.1, init, last);
+        if let Some((start, end)) = found {
+            st.start = start;
+            st.end = end;
+            st.level = 0;
+        }
+        Some(found)
+    });
+    match run {
+        Some(Some((_, end))) => end as i64,
+        Some(None) => -1,
+        None => gmatch_next_general(src, pat, init, last),
+    }
+}
+
+/// The first match at or after `init` of a pattern of one item and `+`
+/// or `*` that does not end at `last`: the bytes the item takes, scanned
+/// directly.
+fn gmatch_next_run(
+    src: &[u8],
+    set: &ByteSet,
+    min: usize,
+    init: usize,
+    last: i64,
+) -> Option<(usize, usize)> {
+    let mut at = init;
+    while at <= src.len() {
+        let mut e = at;
+        while e < src.len() && set.contains(src[e]) {
+            e += 1;
+        }
+        if e - at >= min && e as i64 != last {
+            return Some((at, e));
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The set and fewest repeats of a pattern that is one item (a class, a
+/// set, `.` or a byte) followed by `+` or `*`, with no anchor and no
+/// capture: such a pattern matches the longest run of the set from a
+/// start, so no backtracking is needed. None for any other pattern, which
+/// the general matcher reads. The last pattern read is kept in `kept`.
+fn simple_of(kept: &mut Kept, pat: &[u8]) -> Option<(ByteSet, usize)> {
+    if pat.len() > KEPT {
+        return read_simple(pat);
+    }
+    if kept.len != pat.len() || kept.pat[..pat.len()] != *pat {
+        kept.simple = read_simple(pat);
+        kept.pat[..pat.len()].copy_from_slice(pat);
+        kept.len = pat.len();
+    }
+    kept.simple
+}
+
+fn read_simple(pat: &[u8]) -> Option<(ByteSet, usize)> {
+    let first = *pat.first()?;
+    if matches!(first, b'^' | b'(' | b')' | b'$') {
+        return None;
+    }
+    let m = Matcher::new(b"", pat);
+    let ep = m.class_end(0).ok()?;
+    let min = match pat.get(ep) {
+        Some(b'+') => 1,
+        Some(b'*') => 0,
+        _ => return None,
+    };
+    if ep + 1 != pat.len() {
+        return None;
+    }
+    let set = match first {
+        ESC => {
+            let class = *pat.get(1)?;
+            if class.is_ascii_digit() || matches!(class, b'b' | b'f') {
+                return None;
+            }
+            ByteSet(class_set(class))
+        }
+        b'[' => m.set_of(0, ep - 1),
+        b'.' => ByteSet([u64::MAX; 4]),
+        byte => {
+            let mut set = ByteSet([0; 4]);
+            set.add(byte);
+            set
+        }
+    };
+    Some((set, min))
+}
+
+fn gmatch_next_general(src: &[u8], pat: &[u8], init: usize, last: i64) -> i64 {
     let mut m = Matcher::new(src, pat);
     let mut at = init;
     while at <= src.len() {
@@ -696,123 +849,4 @@ pub fn capture_text(i: usize) -> Result<CaptureValue, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The set a bracket class is read as holds what the class matches.
-    #[test]
-    fn a_set_holds_what_its_class_matches() {
-        let classes: [&[u8]; 10] = [
-            b"[^ ]",
-            b"[abc]",
-            b"[a-z]",
-            b"[^a-z]",
-            b"[%w_]",
-            b"[%a%d-]",
-            b"[^%s]",
-            b"[%W]",
-            b"[a-c%.x]",
-            b"[z-a]",
-        ];
-        for pat in classes {
-            let m = Matcher::new(b"", pat);
-            let set = m.set_of(0, pat.len() - 1);
-            for b in 0..=255u8 {
-                assert_eq!(
-                    set.contains(b),
-                    m.match_bracket_class(b, 0, pat.len() - 1),
-                    "{} on {b}",
-                    String::from_utf8_lossy(pat)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn capture_kinds_follow_the_pattern() {
-        assert_eq!(capture_kinds(b"[^ ]+"), Some(vec![]));
-        assert_eq!(
-            capture_kinds(b"(%a+)=()(%d+)"),
-            Some(vec![false, true, false])
-        );
-        assert_eq!(capture_kinds(b"[(]%((x)%)"), Some(vec![false]));
-        assert_eq!(capture_kinds(b"%b()(.)"), Some(vec![false]));
-        assert_eq!(capture_kinds(b"%f[%w](%w+)"), Some(vec![false]));
-        assert_eq!(capture_kinds(b"[]](a)"), Some(vec![false]));
-        assert_eq!(capture_kinds(b"(a"), None);
-        assert_eq!(capture_kinds(b"a)"), None);
-        assert_eq!(capture_kinds(b"a%"), None);
-        assert_eq!(capture_kinds(b"[a"), None);
-    }
-
-    fn found(s: &str, p: &str) -> Option<(usize, usize)> {
-        let r = find(s.as_bytes(), p.as_bytes(), 0);
-        if r < 0 {
-            return None;
-        }
-        Some(STATE.with(|st| (st.borrow().start, st.borrow().end)))
-    }
-
-    fn caps(s: &str, p: &str) -> Vec<String> {
-        let r = find(s.as_bytes(), p.as_bytes(), 0);
-        assert!(r >= 0, "no match of {p:?} in {s:?}");
-        let level = STATE.with(|st| st.borrow().level);
-        let n = if level == 0 { 1 } else { level };
-        (0..n)
-            .map(|i| match capture_text(i).unwrap() {
-                CaptureValue::Bytes(a, b) => s[a..b].to_string(),
-                CaptureValue::Position(p) => p.to_string(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn classes_sets_and_quantifiers() {
-        assert_eq!(found("hello world", "o w"), Some((4, 7)));
-        assert_eq!(found("hello", "^h.-l"), Some((0, 3)));
-        assert_eq!(found("hello", "l+"), Some((2, 4)));
-        assert_eq!(found("abc123", "%d+"), Some((3, 6)));
-        assert_eq!(found("abc123", "[%a]+"), Some((0, 3)));
-        assert_eq!(found("a-b", "[a%-]+"), Some((0, 2)));
-        assert_eq!(found("x]y", "[]]"), Some((1, 2)));
-        assert_eq!(found("hello", "^ello"), None);
-        assert_eq!(found("hello", "lo$"), Some((3, 5)));
-        assert_eq!(found("hello", "xyz"), None);
-        assert_eq!(found("aaa", "a-"), Some((0, 0)));
-        assert_eq!(found("", ""), Some((0, 0)));
-    }
-
-    #[test]
-    fn captures_balance_and_frontier() {
-        assert_eq!(caps("key=value", "(%w+)=(%w+)"), vec!["key", "value"]);
-        assert_eq!(caps("hello", "()ll()"), vec!["3", "5"]);
-        assert_eq!(caps("f(a(b)c)d", "%b()"), vec!["(a(b)c)"]);
-        assert_eq!(caps("THE (quick) fox", "%f[%a]%a+"), vec!["THE"]);
-        assert_eq!(caps("abab", "(ab)%1"), vec!["ab"]);
-        assert_eq!(caps("  x", "^%s*(.-)%s*$"), vec!["x"]);
-    }
-
-    #[test]
-    fn malformed_patterns_are_errors() {
-        assert_eq!(find(b"x", b"%", 0), -2);
-        assert_eq!(find(b"x", b"[a", 0), -2);
-        // A capture left open matches; reading it is the error.
-        assert_eq!(find(b"x", b"(x", 0), 0);
-        assert!(capture_text(0).is_err());
-        assert_eq!(find(b"x", b"%1", 0), -2);
-    }
-
-    #[test]
-    fn replacement_expands_captures() {
-        assert!(find(b"hello world", b"(o) (w)", 0) >= 0);
-        let mut out = Vec::new();
-        expand(b"hello world", b"[%2%1%%%0]", &mut out).unwrap();
-        assert_eq!(out, b"[wo%o w]");
-        assert!(expand(b"", b"%z", &mut out).is_err());
-        assert!(expand(b"", b"%3", &mut out).is_err());
-        assert!(find(b"abc", b"b", 0) >= 0);
-        out.clear();
-        expand(b"abc", b"<%1>", &mut out).unwrap();
-        assert_eq!(out, b"<b>");
-    }
-}
+mod tests;
