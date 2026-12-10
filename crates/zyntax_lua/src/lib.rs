@@ -575,8 +575,40 @@ pub(crate) fn intern(s: &str) -> InternedString {
     InternedString::new_global(s)
 }
 
+/// Intern the text `args` formats to, assembled on the stack when it
+/// fits.
+pub(crate) fn intern_fmt(args: std::fmt::Arguments<'_>) -> InternedString {
+    use std::io::Write;
+    const CAPACITY: usize = 96;
+    let mut buf = [0u8; CAPACITY];
+    let mut rest = &mut buf[..];
+    if rest.write_fmt(args).is_ok() {
+        let used = CAPACITY - rest.len();
+        if let Ok(text) = std::str::from_utf8(&buf[..used]) {
+            return intern(text);
+        }
+    }
+    intern(&std::fmt::format(args))
+}
+
 pub(crate) fn prim(p: PrimitiveType) -> Type {
     Type::Primitive(p)
+}
+
+#[cfg(test)]
+mod intern_fmt_tests {
+    use super::{intern, intern_fmt};
+
+    #[test]
+    fn formats_into_the_same_symbol_as_a_built_string() {
+        assert_eq!(intern_fmt(format_args!("$t{}", 7)), intern("$t7"));
+        assert_eq!(intern_fmt(format_args!("{}${}", "é", 3)), intern("é$3"));
+        let long = "x".repeat(300);
+        assert_eq!(
+            intern_fmt(format_args!("{long}${}", 9)),
+            intern(&format!("{long}$9"))
+        );
+    }
 }
 
 #[cfg(test)]

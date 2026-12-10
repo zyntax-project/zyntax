@@ -36,7 +36,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let local_ty = child.var_ty(*v);
             let vinfo = self.scopes().var(*v).clone();
             let symbol = child.local_symbol(*v);
-            let arg = intern(&format!("{}$arg", vinfo.name));
+            let arg = intern_fmt(format_args!("{}$arg", vinfo.name));
             params.push(parameter(arg, child.ir(param_ty), span));
             // The parameter as the body's variable: its own type, or a cell.
             let value = Val {
@@ -44,7 +44,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 ty: param_ty,
             };
             if vinfo.needs_cell() {
-                let cell_symbol = intern(&format!("{}$cell{}", vinfo.name, v.0));
+                let cell_symbol = intern_fmt(format_args!("{}$cell{}", vinfo.name, v.0));
                 child
                     .storage
                     .insert(*v, Storage::Cell(cell_symbol, local_ty));
@@ -189,7 +189,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         } else {
             for i in 0..n {
                 let param_ty = sig.params.get(i).copied().unwrap_or(Ty::Any).settled();
-                let arg = intern(&format!("a{i}"));
+                let arg = intern_fmt(format_args!("a{i}"));
                 params.push(parameter(arg, Type::Any, span));
                 args.push(child.coerce(
                     Val {

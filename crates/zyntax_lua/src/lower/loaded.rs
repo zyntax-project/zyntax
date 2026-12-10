@@ -77,7 +77,7 @@ pub(super) fn loaded_declarations(
     zyntax_typed_ast::TypeRegistry,
 )> {
     let tag = format!("l{index}$");
-    let env_var = intern(&format!("lua$l{index}$env"));
+    let env_var = intern_fmt(format_args!("lua$l{index}$env"));
     let mut declarations = Vec::new();
     // Its tables are plain: the program's hooks know nothing of a
     // chunk's shapes, and it defines none of its own.

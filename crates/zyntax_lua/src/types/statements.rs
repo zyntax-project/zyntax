@@ -98,7 +98,7 @@ impl<'a> Round<'a> {
             // its field.
             Binding::Field(env, name, _) => {
                 let receiver = self.known.var(*env);
-                self.store_through(receiver, Some(name.clone()), Ty::Str, ty, false);
+                self.store_through(receiver, Some(name.as_str()), Ty::Str, ty, false);
             }
         }
     }
@@ -258,7 +258,7 @@ impl<'a> Round<'a> {
                                     }
                                     _ => Ty::Str,
                                 };
-                                self.store_through(receiver, key, key_ty, ty, non_nil);
+                                self.store_through(receiver, key.as_deref(), key_ty, ty, non_nil);
                             }
                         }
                         _ => {}
@@ -295,7 +295,7 @@ impl<'a> Round<'a> {
                     for name in &names[1..path_len] {
                         receiver = self.typer().field_ty(receiver, &ident(name));
                     }
-                    self.store_through(receiver, Some(last), Ty::Str, Ty::Func(id), true);
+                    self.store_through(receiver, Some(&last), Ty::Str, Ty::Func(id), true);
                 }
                 self.function(f.body());
             }

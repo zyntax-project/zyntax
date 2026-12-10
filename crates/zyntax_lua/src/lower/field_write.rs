@@ -59,7 +59,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             if let Some((layout, slot)) = found {
                 let present = self
                     .value_fields(&obj)
-                    .is_some_and(|fields| fields.contains(&name));
+                    .is_some_and(|fields| fields.contains(name));
                 let bool_t = prim(PrimitiveType::Bool);
                 let mut pre = Vec::new();
                 let t = self.hold(obj, &mut pre);
@@ -107,7 +107,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 // A field every table of the shape is born with, that
                 // nothing stores nil in and no store under a computed
                 // key reaches, keeps its bit set.
-                let settled = present || (info.always_present(&name) && !info.dynamic_keys);
+                let settled = present || (info.always_present(name) && !info.dynamic_keys);
                 let then = self.slot_store(&t.node, layout, slot, stored.clone(), settled, span);
                 if present {
                     pre.extend(then);

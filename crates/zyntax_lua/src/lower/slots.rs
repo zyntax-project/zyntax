@@ -342,7 +342,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let words = [("i", int), ("f", float)]
             .into_iter()
             .map(|(suffix, value)| TypedFieldInit {
-                name: intern(&format!("s{}{suffix}", slot.bit)),
+                name: intern_fmt(format_args!("s{}{suffix}", slot.bit)),
                 value: Box::new(value),
             })
             .collect();

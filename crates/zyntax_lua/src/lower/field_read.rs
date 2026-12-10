@@ -4,11 +4,9 @@ use super::*;
 
 impl<'m, 'a> Lowerer<'m, 'a> {
     /// The name a constant string key spells.
-    pub(super) fn literal_key(&self, key: &Val) -> Option<String> {
+    pub(super) fn literal_key(&self, key: &Val) -> Option<&'static str> {
         match &key.node.node {
-            TypedExpression::Literal(TypedLiteral::String(s)) if key.ty == Ty::Str => {
-                s.resolve_global()
-            }
+            TypedExpression::Literal(TypedLiteral::String(s)) if key.ty == Ty::Str => s.as_str(),
             _ => None,
         }
     }

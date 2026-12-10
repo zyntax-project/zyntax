@@ -77,7 +77,7 @@ pub(super) fn key_may_be_string(ty: Ty) -> bool {
 /// The constant string an index suffix names: `.name` or `["name"]`.
 pub fn constant_key(index: &ast::Index) -> Option<String> {
     match index {
-        ast::Index::Dot { name, .. } => Some(ident(name)),
+        ast::Index::Dot { name, .. } => Some(ident(name).into_owned()),
         ast::Index::Brackets { expression, .. } => crate::scope::literal_string(expression),
         _ => None,
     }
@@ -90,7 +90,7 @@ pub fn constructor_keys(t: &ast::TableConstructor) -> Vec<String> {
     let mut keys = Vec::new();
     for field in t.fields() {
         match field {
-            ast::Field::NameKey { key, .. } => keys.push(ident(key)),
+            ast::Field::NameKey { key, .. } => keys.push(ident(key).into_owned()),
             ast::Field::ExpressionKey { key, .. } => {
                 if let Some(k) = crate::scope::literal_string(key) {
                     keys.push(k);

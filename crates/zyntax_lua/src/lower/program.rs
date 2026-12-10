@@ -276,7 +276,7 @@ pub(crate) fn program(
             .scopes
             .global_writes
             .contains_key("_ENV")
-            .then(|| intern(&format!("lua${tag}env")));
+            .then(|| intern_fmt(format_args!("lua${tag}env")));
         // Positions name the file as `require` found it.
         let found_as = format!("./{}.lua", m.name.replace('.', "/"));
         let source_name = format!("@{found_as}");
@@ -331,7 +331,7 @@ pub(crate) fn program(
             Type::Any,
             span,
         );
-        let chunk_var = intern(&format!("$chunk{k}"));
+        let chunk_var = intern_fmt(format_args!("$chunk{k}"));
         preloads.push(let_(chunk_var, Type::Any, record, span));
         if debug.on {
             preloads.push(expr_stmt(call(

@@ -595,7 +595,7 @@ pub(super) fn typed_function(
 
 /// A label's name in the typed program, from its number.
 pub(super) fn label_name(id: u32) -> InternedString {
-    intern(&format!("$label{id}"))
+    intern_fmt(format_args!("$label{id}"))
 }
 
 /// `zl_depth += by`.

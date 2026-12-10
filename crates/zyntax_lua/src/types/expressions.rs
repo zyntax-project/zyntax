@@ -377,7 +377,7 @@ impl<'a> Typer<'a> {
             return None;
         }
         match suffixes {
-            [Suffix::Index(ast::Index::Dot { name, .. })] => Some(ident(name)),
+            [Suffix::Index(ast::Index::Dot { name, .. })] => Some(ident(name).into_owned()),
             [Suffix::Index(ast::Index::Brackets { expression, .. })] => {
                 crate::scope::literal_string(expression)
             }

@@ -78,9 +78,9 @@ impl LineRestores<'_> {
             TypedExpression::Variable(name) => later || *name == self.line,
             TypedExpression::Call(c) => {
                 let reads = match &c.callee.node {
-                    TypedExpression::Variable(name) => name
-                        .resolve_global()
-                        .is_some_and(|n| (self.reads_line)(n.as_str())),
+                    TypedExpression::Variable(name) => {
+                        name.as_str().is_some_and(|n| (self.reads_line)(n))
+                    }
                     _ => true,
                 };
                 let mut later = later || reads;

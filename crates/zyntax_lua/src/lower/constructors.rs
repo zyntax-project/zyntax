@@ -222,13 +222,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     let parts = NumberParts::of(&stored, span);
                     for (suffix, part) in [("t", parts.tag), ("i", parts.int), ("f", parts.float)] {
                         inits.push(TypedFieldInit {
-                            name: intern(&format!("s{}{suffix}", slot.bit)),
+                            name: intern_fmt(format_args!("s{}{suffix}", slot.bit)),
                             value: Box::new(part),
                         });
                     }
                 }
                 _ => inits.push(TypedFieldInit {
-                    name: intern(&format!("s{}", slot.bit)),
+                    name: intern_fmt(format_args!("s{}", slot.bit)),
                     value: Box::new(stored),
                 }),
             }

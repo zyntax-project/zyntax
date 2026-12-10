@@ -60,7 +60,7 @@ impl Lowerer<'_, '_> {
                             e.suffixes().next()
                             && self.typer().non_nil(value)
                         {
-                            fields.insert(ident(name));
+                            fields.insert(ident(name).into_owned());
                         }
                     }
                 }

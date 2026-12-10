@@ -25,7 +25,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 && self.typer().non_nil(e)
             {
                 let receiver = self.typer().suffixed_ty(v.prefix(), init);
-                self.note_store(receiver, name);
+                self.note_store(receiver, &name);
             }
         }
     }
@@ -52,15 +52,15 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         for name in &path[1..] {
             receiver = typer.field_ty(receiver, &ident(name));
         }
-        self.note_store(receiver, last);
+        self.note_store(receiver, &last);
     }
 
-    pub(super) fn note_store(&mut self, receiver: Ty, name: String) {
+    pub(super) fn note_store(&mut self, receiver: Ty, name: &str) {
         if let Ty::Shape(k) = receiver
             && self.m.inferred.singleton(k)
-            && self.m.inferred.keeps(k, &name)
+            && self.m.inferred.keeps(k, name)
         {
-            self.present.insert((k, name));
+            self.present.insert((k, name.to_string()));
         }
     }
 

@@ -19,7 +19,7 @@ pub(super) fn upvalue_accessor(module: &Module<'_>, span: Span) -> TypedFunction
     let i64_t = prim(PrimitiveType::I64);
     let bool_t = prim(PrimitiveType::Bool);
     let anys = module.anys();
-    let arg = |i: usize| var(intern(&format!("a{i}")), Type::Any, span);
+    let arg = |i: usize| var(intern_fmt(format_args!("a{i}")), Type::Any, span);
     let int_of = |x: Node| call("zb_box_get_i64", vec![x], i64_t.clone(), span);
     let is = |x: Node, v: i64| binary(BinaryOp::Eq, x, int_lit(v, span), bool_t.clone(), span);
     let fid = || var(intern("fid"), i64_t.clone(), span);
@@ -239,7 +239,7 @@ pub(super) fn upvalue_accessor(module: &Module<'_>, span: Span) -> TypedFunction
     let mut params = vec![parameter(intern("env"), anys, span)];
     params.extend(
         (0..library::debug::UP_ARITY as usize)
-            .map(|i| parameter(intern(&format!("a{i}")), Type::Any, span)),
+            .map(|i| parameter(intern_fmt(format_args!("a{i}")), Type::Any, span)),
     );
     typed_function(
         &upvalue_accessor_name(&module.tag),

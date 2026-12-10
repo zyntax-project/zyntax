@@ -254,12 +254,12 @@ impl<'a> Module<'a> {
 
     /// The symbol of a global's module variable.
     pub(super) fn global_symbol(name: &str) -> InternedString {
-        intern(&format!("lua$g${name}"))
+        intern_fmt(format_args!("lua$g${name}"))
     }
 
     /// The symbol of a captured chunk local's module variable.
     pub(super) fn module_local_symbol(&self, v: VarId) -> InternedString {
-        intern(&format!(
+        intern_fmt(format_args!(
             "lua$l${}{}${}",
             self.tag,
             self.scopes.var(v).name,
@@ -403,7 +403,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     /// A local no Lua program can spell.
     pub(super) fn temp(&mut self) -> InternedString {
         self.temps += 1;
-        intern(&format!("$t{}", self.temps))
+        intern_fmt(format_args!("$t{}", self.temps))
     }
 
     /// The symbol a Lua local is lowered to: its name, or its name and
@@ -412,7 +412,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let name = &self.scopes().var(v).name;
         let plain = intern(name);
         let symbol = if self.bound.contains(&plain) {
-            intern(&format!("{name}${}", v.0))
+            intern_fmt(format_args!("{name}${}", v.0))
         } else {
             plain
         };

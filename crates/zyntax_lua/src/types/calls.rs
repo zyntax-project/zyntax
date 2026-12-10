@@ -208,7 +208,7 @@ impl<'a> Round<'a> {
                 let key = args.get(1).and_then(|k| crate::scope::literal_string(k));
                 let key_ty = tys.get(1).copied().unwrap_or(Ty::Nil);
                 let value = tys.get(2).copied().unwrap_or(Ty::Nil);
-                self.store_through(receiver, key, key_ty, value, false);
+                self.store_through(receiver, key.as_deref(), key_ty, value, false);
                 for t in tys.iter().skip(3) {
                     self.escape(*t);
                 }

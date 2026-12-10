@@ -124,13 +124,13 @@ impl<'a> Round<'a> {
     pub(super) fn store_through(
         &mut self,
         receiver: Ty,
-        key: Option<String>,
+        key: Option<&str>,
         key_ty: Ty,
         ty: Ty,
         non_nil: bool,
     ) {
         match (receiver, key) {
-            (Ty::Shape(k), Some(name)) => self.store_field(k, &name, ty, non_nil),
+            (Ty::Shape(k), Some(name)) => self.store_field(k, name, ty, non_nil),
             // Under a number the value is an element and stays typed.
             // Under a string it may land in any field, or under a name
             // that is none; under anything else in the hash part: what
@@ -164,11 +164,11 @@ impl<'a> Round<'a> {
                 let slot = self
                     .out
                     .blind_stores
-                    .get(&name)
+                    .get(name)
                     .copied()
                     .unwrap_or(Ty::Unknown);
                 let joined = self.join_into(slot, ty);
-                self.out.blind_stores.insert(name, joined);
+                self.out.blind_stores.insert(name.to_string(), joined);
                 self.escape(ty);
             }
             (_, None) => {

@@ -72,7 +72,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     /// and `?` for any other key, as the reference has it.
     pub(super) fn describe_suffix(s: &Suffix) -> Desc {
         let key = match s {
-            Suffix::Index(ast::Index::Dot { name, .. }) => ident(name),
+            Suffix::Index(ast::Index::Dot { name, .. }) => ident(name).into_owned(),
             Suffix::Index(ast::Index::Brackets { expression, .. }) => match expression {
                 Expression::String(t) => match string_bytes(t) {
                     Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -108,7 +108,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             self.m.declare_module_var(symbol, ty);
             Storage::Module(symbol, ty)
         } else if info.needs_cell() {
-            let symbol = intern(&format!("{}$cell{}", info.name, v.0));
+            let symbol = intern_fmt(format_args!("{}$cell{}", info.name, v.0));
             Storage::Cell(symbol, ty)
         } else {
             let symbol = self.local_symbol(v);
@@ -202,7 +202,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             .scopes()
             .binding(token)
             .cloned()
-            .unwrap_or_else(|| Binding::Global(ident(token)));
+            .unwrap_or_else(|| Binding::Global(ident(token).into_owned()));
         match binding {
             Binding::Local(v) | Binding::Upvalue(v) => Ok(self.read_var(v, span)),
             Binding::Global(name) => self.read_global(&name, span),
@@ -473,7 +473,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let ty = self.var_ty(*v);
             let info = self.scopes().var(*v);
             if info.needs_cell() {
-                let symbol = intern(&format!("{}$cell{}", info.name, v.0));
+                let symbol = intern_fmt(format_args!("{}$cell{}", info.name, v.0));
                 self.storage.insert(*v, Storage::Cell(symbol, ty));
                 out.push(let_(
                     symbol,

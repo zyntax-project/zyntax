@@ -36,7 +36,7 @@ use crate::library::values::*;
 use crate::library::{self, Types};
 use crate::scope::{Binding, CHUNK, FuncId, Scopes, VarId};
 use crate::types::{self, Hop, Inferred, Returns, ShapeId, Ty, Typer, ident};
-use crate::{ENTRY, Error, Library, Result, intern, prim};
+use crate::{ENTRY, Error, Library, Result, intern, intern_fmt, prim};
 use zyntax_typed_ast::TypeId;
 
 mod binary;

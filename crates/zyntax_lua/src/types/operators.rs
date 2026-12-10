@@ -48,11 +48,13 @@ pub(super) fn may_handle_arith(ty: Ty) -> bool {
     )
 }
 
-/// The identifier a name token holds.
-pub fn ident(token: &full_moon::tokenizer::TokenReference) -> String {
+/// The identifier a name token holds, borrowed from the token.
+pub fn ident(token: &full_moon::tokenizer::TokenReference) -> std::borrow::Cow<'_, str> {
     match token.token().token_type() {
-        full_moon::tokenizer::TokenType::Identifier { identifier } => identifier.to_string(),
-        _ => token.token().to_string(),
+        full_moon::tokenizer::TokenType::Identifier { identifier } => {
+            std::borrow::Cow::Borrowed(identifier.as_str())
+        }
+        _ => std::borrow::Cow::Owned(token.token().to_string()),
     }
 }
 

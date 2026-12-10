@@ -17,7 +17,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let exprs = self.args_exprs(args);
             if let Some(Expression::Var(Var::Name(token))) = exprs.first() {
                 let is_g = matches!(self.scopes().binding(token), Some(Binding::Global(g)) if Scopes::is_globals_name(g))
-                    && !self.scopes().global_writes.contains_key(&ident(token))
+                    && !self.scopes().global_writes.contains_key(&*ident(token))
                     && !self.scopes().dynamic_globals;
                 if is_g {
                     let name = exprs.get(1).and_then(|e| crate::scope::literal_string(e));

@@ -203,7 +203,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                         .scopes()
                         .binding(token)
                         .cloned()
-                        .unwrap_or_else(|| Binding::Global(ident(token)));
+                        .unwrap_or_else(|| Binding::Global(ident(token).into_owned()));
                     if let Binding::Global(name) = &binding
                         && self.scopes().known_global_function(name) == Some(id)
                     {
@@ -329,7 +329,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     .scopes()
                     .binding(token)
                     .cloned()
-                    .unwrap_or_else(|| Binding::Global(ident(token)));
+                    .unwrap_or_else(|| Binding::Global(ident(token).into_owned()));
                 match binding {
                     Binding::Local(id) | Binding::Upvalue(id) => {
                         if self.scopes().var(id).attribute.as_deref() == Some("const") {

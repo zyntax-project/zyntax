@@ -176,8 +176,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let TypedExpression::Variable(name) = &c.callee.node else {
             return false;
         };
-        name.resolve_global()
-            .is_some_and(|n| self.m.fallible.contains(n.as_str()))
+        name.as_str().is_some_and(|n| self.m.fallible.contains(n))
     }
 
     /// A value from a call that may have raised: held, then checked
