@@ -19,6 +19,7 @@
 //! calls pass and what the body assigns to it, which is exact where the
 //! program is consistent and dynamic where it is not.
 
+use crate::Name;
 use crate::infer_deps::{self as deps, Dep};
 use ruff_python_ast as py;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -2889,7 +2890,7 @@ pub(crate) fn array_call_code(args: &[py::Expr]) -> Option<Code> {
 /// A class: its place in the hierarchy, its layout and its methods.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClassInfo {
-    pub(crate) name: String,
+    pub(crate) name: Name,
     pub(crate) base: Option<usize>,
     /// How many classes the class and everything deriving from it are:
     /// they hold the indices from this one's for that many, since
@@ -2897,12 +2898,12 @@ pub(crate) struct ClassInfo {
     pub(crate) descendants: usize,
     /// Every field in layout order: the class tag first, then the
     /// base's fields, then this class's own.
-    pub(crate) fields: Vec<(String, Ty)>,
+    pub(crate) fields: Vec<(Name, Ty)>,
     /// The methods this class itself defines.
-    pub(crate) methods: Vec<String>,
+    pub(crate) methods: Vec<Name>,
     pub(crate) type_id: Option<zyntax_typed_ast::TypeId>,
     /// The module the class was declared in; `None` for the main file.
-    pub(crate) module: Option<String>,
+    pub(crate) module: Option<Name>,
 }
 
 /// The name of the function a method lowers to.
@@ -6246,7 +6247,7 @@ fn widen_field(classes: &mut [ClassInfo], k: usize, name: &str, ty: Ty) -> bool 
                 }
             }
             None => {
-                classes[c].fields.push((name.to_string(), ty));
+                classes[c].fields.push((Name::new(name), ty));
                 deps::wrote(Dep::Field(c, deps::name_key(name)));
                 deps::wrote(Dep::Class(c));
                 changed = true;
@@ -8768,7 +8769,7 @@ pub(crate) fn note_held(module: &Module, from: Ty, to: Ty) {
         if !module.held.contains(&c) {
             NEW_HOLD.with(|n| n.set(true));
         }
-        HELD.with(|h| h.borrow_mut().insert(module.classes[c].name.clone()));
+        HELD.with(|h| h.borrow_mut().insert(module.classes[c].name.to_string()));
     }
 }
 

@@ -11,6 +11,7 @@
 //! literals as dicts. A boxed record never exists, so nothing dynamic
 //! can ask one to grow.
 
+use crate::Name;
 use crate::types::{self, ClassInfo, Elem, Ty};
 use ruff_python_ast as py;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -118,10 +119,10 @@ pub(crate) fn collect(
     let mut classes = Vec::with_capacity(find.shapes.len());
     let mut records = Vec::with_capacity(find.shapes.len());
     for (n, keys) in find.shapes.into_iter().enumerate() {
-        let mut fields = vec![("$class".to_string(), Ty::Int)];
-        fields.extend((0..keys.len()).map(|i| (field_name(i), Ty::Unknown)));
+        let mut fields = vec![(Name::new("$class"), Ty::Int)];
+        fields.extend((0..keys.len()).map(|i| (Name::new(&field_name(i)), Ty::Unknown)));
         classes.push(ClassInfo {
-            name: format!("dict${n}"),
+            name: Name::new(&format!("dict${n}")),
             base: None,
             descendants: 1,
             fields,

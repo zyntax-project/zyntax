@@ -45,6 +45,7 @@ mod infer_deps;
 mod kwargs;
 mod lower;
 mod modules;
+mod name;
 mod namedtuple;
 mod patterns;
 mod prelude;
@@ -696,7 +697,7 @@ fn parse_program_once(
     let mut demoted = demoted.clone();
     demoted.extend(records::foreseen(&module.body));
     for record in records::collect(&module.body, &demoted, class_infos.len()) {
-        class_index.insert(record.name.clone(), class_infos.len());
+        class_index.insert(record.name.to_string(), class_infos.len());
         class_infos.push(record);
     }
     let mut items: Vec<types::Item<'_>> = defs
@@ -772,7 +773,7 @@ fn parse_program_once(
         .classes
         .iter()
         .enumerate()
-        .filter(|(_, c)| held.contains(&c.name) || library_held.contains(c.name.as_str()))
+        .filter(|(_, c)| held.contains(c.name.as_str()) || library_held.contains(c.name.as_str()))
         .map(|(k, _)| k)
         .collect();
     // A program that reads names by their text may make any class a
@@ -855,7 +856,7 @@ fn parse_program_once(
             .collect();
         types::collect_bound_methods(&mut inferred, file, &item.def.body, &params);
     }
-    let entry_scope = scope::Scope::of_body(Vec::new(), &owned);
+    let entry_scope = scope::Scope::shared(&owned);
     for (stmt, file) in owned.iter().zip(&entry_files) {
         types::collect_closures(
             &mut inferred,
@@ -887,7 +888,7 @@ fn parse_program_once(
     // never fewer, so the set only grows from there, and a set taken
     // earlier would open methods on account of what was not yet known.
     lap("closures");
-    let mut declared_classes = inferred.classes.clone();
+    let mut declared_classes = std::mem::take(&mut inferred.classes);
     let mut methods_settling = false;
     let mut rounds = 0;
     for _ in 0..12 {
@@ -899,10 +900,10 @@ fn parse_program_once(
             inferred.field_lists.clone(),
             inferred.dynamic_fields.clone(),
         );
-        inferred.classes = declared_classes.clone();
+        inferred.classes = std::mem::take(&mut declared_classes);
         let out = types::infer_module(&inferred, &items, &owned, &entry_files);
         inferred.funcs = out.funcs;
-        inferred.classes = out.classes;
+        declared_classes = std::mem::replace(&mut inferred.classes, out.classes);
         // A field a round found written on an instance other than
         // `self` (`x.symbol = v` for `x` of a known class) is the class's
         // from then on; its type is decided afresh each round like the
@@ -911,7 +912,7 @@ fn parse_program_once(
         for (declared, found) in declared_classes.iter_mut().zip(&inferred.classes) {
             for (name, _) in &found.fields {
                 if !declared.fields.iter().any(|(f, _)| f == name) {
-                    declared.fields.push((name.clone(), types::Ty::Unknown));
+                    declared.fields.push((*name, types::Ty::Unknown));
                     grew = true;
                 }
             }
@@ -1257,7 +1258,7 @@ fn parse_program_once(
         for name in inferred.globals.keys() {
             locals.vars.remove(name);
         }
-        let scope = scope::Scope::of_body(Vec::new(), &owned);
+        let scope = scope::Scope::shared(&owned);
         let statements = lower::Lowerer::new(
             &inferred,
             ENTRY,
@@ -1709,7 +1710,7 @@ fn module_globals(
     defs: &[&py::StmtFunctionDef],
     classes: &HashMap<String, usize>,
 ) -> Vec<String> {
-    let module = scope::Scope::of_body(Vec::new(), body);
+    let module = scope::Scope::shared(body);
     let mut functions: HashSet<&str> = defs.iter().map(|f| f.name.as_str()).collect();
     functions.extend(classes.keys().map(|k| k.as_str()));
     let mut names: std::collections::BTreeSet<String> =
@@ -1758,6 +1759,8 @@ fn uses_globals(body: &[py::Stmt], defs: &[&py::StmtFunctionDef]) -> bool {
     }
     finder.0
 }
+
+pub(crate) use name::Name;
 
 pub(crate) fn intern(s: &str) -> InternedString {
     InternedString::new_global(s)

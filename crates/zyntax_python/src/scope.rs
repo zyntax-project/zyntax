@@ -99,35 +99,27 @@ impl Scope {
         collector.finish(Vec::new())
     }
 
-    /// Cached by the body's address for the run of one program: the
-    /// scope of a body is a property of its syntax, and inference reads
-    /// it again every round. `reset_cache` clears it between programs,
-    /// whose syntax trees may reuse addresses.
-    pub(crate) fn of_body(params: Vec<String>, body: &[py::Stmt]) -> Scope {
-        if params.is_empty() {
-            return (*Self::shared(body)).clone();
-        }
-        Self::of_body_uncached(params, body)
-    }
-
-    /// [`Self::of_body`] with no parameters, shared rather than copied:
-    /// for a reader asking of every statement every round.
+    /// The scope of a body, shared rather than copied. Cached by the
+    /// body's address for the run of one program: the scope of a body is
+    /// a property of its syntax, and inference reads it again every
+    /// round. `reset_cache` clears it between programs, whose syntax
+    /// trees may reuse addresses.
     pub(crate) fn shared(body: &[py::Stmt]) -> Rc<Scope> {
         let key = (body.as_ptr() as usize, body.len());
         if let Some(scope) = BODY_SCOPES.with(|c| c.borrow().get(&key).cloned()) {
             return scope;
         }
-        let scope = Rc::new(Self::of_body_uncached(Vec::new(), body));
+        let scope = Rc::new(Self::of_body_uncached(body));
         BODY_SCOPES.with(|c| c.borrow_mut().insert(key, Rc::clone(&scope)));
         scope
     }
 
-    fn of_body_uncached(params: Vec<String>, body: &[py::Stmt]) -> Scope {
+    fn of_body_uncached(body: &[py::Stmt]) -> Scope {
         let mut collector = Collector::default();
         for s in body {
             collector.visit_stmt(s);
         }
-        collector.finish(params)
+        collector.finish(Vec::new())
     }
 
     /// Every name declared `global` here or in a nested body.
@@ -391,9 +383,9 @@ impl<'a> Visitor<'a> for Keeps<'_> {
 mod tests {
     use super::{Scope, handler_keeps_exception};
 
-    fn scope_of(src: &str) -> Scope {
+    fn scope_of(src: &str) -> std::rc::Rc<Scope> {
         let module = ruff_python_parser::parse_module(src).unwrap().into_syntax();
-        Scope::of_body(Vec::new(), &module.body)
+        Scope::shared(&module.body)
     }
 
     #[test]

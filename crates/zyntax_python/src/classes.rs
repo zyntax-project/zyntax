@@ -12,7 +12,7 @@ use crate::lower::{
 };
 use crate::scope::Scope;
 use crate::types::{ClassInfo, Elem, Locals, Module, Sig, Ty, method_fn};
-use crate::{Error, Result, intern};
+use crate::{Error, Name, Result, intern};
 use ruff_python_ast as py;
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap as HashMap;
@@ -168,13 +168,13 @@ pub(crate) fn skeletons(defs: &[ClassDef<'_>]) -> Result<(Vec<ClassInfo>, HashMa
         let def = &defs[i];
         index.insert(def.name.clone(), classes.len());
         classes.push(ClassInfo {
-            name: def.name.clone(),
+            name: Name::new(&def.name),
             base: base_of[i].map(|b| position[b]),
             descendants: descendants[i],
-            fields: vec![("$class".to_string(), Ty::Int)],
-            methods: def.methods.iter().map(|m| m.name.to_string()).collect(),
+            fields: vec![(Name::new("$class"), Ty::Int)],
+            methods: def.methods.iter().map(|m| Name::new(&m.name)).collect(),
             type_id: None,
-            module: def.module.clone(),
+            module: def.module.as_deref().map(Name::new),
         });
     }
     Ok((classes, index))
@@ -205,7 +205,7 @@ pub(crate) fn register(
             .fields
             .iter()
             .map(|(name, ty)| FieldDef {
-                name: intern(name),
+                name: name.interned(),
                 ty: ir(field_storage(*ty)),
                 visibility: Visibility::Public,
                 mutability: Mutability::Mutable,
@@ -247,7 +247,7 @@ pub(crate) fn register(
                     .fields
                     .iter()
                     .map(|(name, ty)| TypedField {
-                        name: intern(name),
+                        name: name.interned(),
                         ty: ir(field_storage(*ty)),
                         initializer: None,
                         visibility: Visibility::Public,
@@ -697,7 +697,7 @@ fn constructor(module: &Module, k: usize, span: Span) -> TypedFunction {
             }
         };
         fields.push(TypedFieldInit {
-            name: intern(name),
+            name: name.interned(),
             value: Box::new(value),
         });
     }

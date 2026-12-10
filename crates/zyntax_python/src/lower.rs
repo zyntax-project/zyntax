@@ -4671,7 +4671,7 @@ impl<'m> Lowerer<'m> {
         // never assigns holds what it held, into the statement and out
         // of it. A field is written by whatever the statement calls.
         let kept = if compound {
-            let scope = Scope::of_body(Vec::new(), std::slice::from_ref(s));
+            let scope = Scope::shared(std::slice::from_ref(s));
             // What an `except` or a pattern binds is not a stored name,
             // and a nested body may write through `nonlocal`.
             let binds_unseen =
@@ -5661,7 +5661,7 @@ impl<'m> Lowerer<'m> {
                 let class = py::Expr::Name(py::ExprName {
                     node_index: Default::default(),
                     range: target.range(),
-                    id: py::name::Name::new(self.module.classes[k as usize].name.clone()),
+                    id: py::name::Name::new(self.module.classes[k as usize].name),
                     ctx: py::ExprContext::Load,
                 });
                 let test = self.isinstance(
@@ -7109,9 +7109,7 @@ impl<'m> Lowerer<'m> {
         // body writes (a nested loop over the same name), is assigned
         // from a hidden counter each time round, since the range runs on
         // regardless.
-        let body_writes_target = Scope::of_body(Vec::new(), &f.body)
-            .bound
-            .contains(target.id.as_str());
+        let body_writes_target = Scope::shared(&f.body).bound.contains(target.id.as_str());
         let step_sign = match c.arguments.args.get(2) {
             _ if reversed.is_some() => Some(-1),
             None => Some(1),
@@ -8456,7 +8454,7 @@ impl<'m> Lowerer<'m> {
             Ty::Tuple(_) | Ty::TupleOf(_) => "tuple".to_string(),
             Ty::Dict(_) => "dict".to_string(),
             Ty::Set(_) => "set".to_string(),
-            Ty::Class(k) => self.module.classes[k as usize].name.clone(),
+            Ty::Class(k) => self.module.classes[k as usize].name.to_string(),
             _ => "object".to_string(),
         }
     }
@@ -9662,7 +9660,7 @@ impl<'m> Lowerer<'m> {
                 return Ok(r);
             }
             let (left_name, right_name) = (
-                self.module.classes[k as usize].name.clone(),
+                self.module.classes[k as usize].name.to_string(),
                 self.type_name(right_ty),
             );
             return Err(crate::diagnostics::no_binary(
@@ -9693,7 +9691,7 @@ impl<'m> Lowerer<'m> {
             }
             let (left_name, right_name) = (
                 self.type_name(left_ty),
-                self.module.classes[k as usize].name.clone(),
+                self.module.classes[k as usize].name.to_string(),
             );
             return Err(crate::diagnostics::no_binary(
                 op_text(op),
@@ -10126,7 +10124,7 @@ impl<'m> Lowerer<'m> {
                     });
                 }
                 let (left_name, right_name) = (
-                    self.module.classes[k as usize].name.clone(),
+                    self.module.classes[k as usize].name.to_string(),
                     self.type_name(right_ty),
                 );
                 return Err(crate::diagnostics::no_ordering(
@@ -17097,7 +17095,7 @@ impl<'m> Lowerer<'m> {
         at: &dyn Ranged,
         span: Span,
     ) -> Result<Val> {
-        let name = self.module.classes[k].name.clone();
+        let name = self.module.classes[k].name;
         let lowered = match self.module.method_sig(k, "__init__") {
             Some((sig, _)) => {
                 let sig = without_self(sig);
@@ -18031,7 +18029,7 @@ impl<'m> Lowerer<'m> {
                     .fields
                     .iter()
                     .take(shape.len())
-                    .map(|(f, _)| f.clone())
+                    .map(|(f, _)| f.to_string())
                     .collect()
             };
             if fields.len() < shape.len() || layout(k)? != shape || names(k) != names(first) {
