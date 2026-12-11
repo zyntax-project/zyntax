@@ -30,6 +30,11 @@
 //! on the value for an integer. Only when [`set_interning`] has said the
 //! module runs in this process, since the addresses are this process's.
 //!
+//! The length of a string is a word of its header, and the byte of one a
+//! byte of its data: calls of `$String$length`, `$String$char_count` and
+//! `$String$byte_at` become those loads in the same pass, the first two
+//! behind a test for a null string, which is empty.
+//!
 //! `ZYNTAX_DISABLE_BOX_READS=1` leaves the calls in place; safe.
 //! `ZYNTAX_DISABLE_INTERNED_BOXES=1` allocates every box; safe.
 
@@ -54,6 +59,34 @@ const DISPLAY_OFFSET: i64 = 24;
 const HEADER_SIZE: i64 = 32;
 /// Byte offset of the hash a string box carries after its header.
 const HASH_OFFSET: i64 = HEADER_SIZE;
+
+/// A word of a string's header that a call reads.
+#[derive(Clone, Copy)]
+enum StringRead {
+    /// `byte_len`, a signed 32-bit word.
+    Bytes,
+    /// `char_len`, an unsigned 32-bit word.
+    Chars,
+}
+
+fn string_read_of(symbol: &str) -> Option<StringRead> {
+    match symbol {
+        "$String$length" => Some(StringRead::Bytes),
+        "$String$char_count" => Some(StringRead::Chars),
+        _ => None,
+    }
+}
+
+/// The byte of a string at a position its caller has checked.
+const STRING_BYTE_AT: &str = "$String$byte_at";
+/// Byte offset of `byte_len` in a string's header.
+const STRING_BYTES_OFFSET: i64 =
+    std::mem::offset_of!(::zrtl::string::StringHeader, byte_len) as i64;
+/// Byte offset of `char_len` in a string's header.
+const STRING_CHARS_OFFSET: i64 =
+    std::mem::offset_of!(::zrtl::string::StringHeader, char_len) as i64;
+/// Byte offset of a string's bytes.
+const STRING_DATA_OFFSET: i64 = ::zrtl::string::STRING_HEADER_SIZE as i64;
 
 /// A box the pass makes: the tag it carries and the payload's type.
 #[derive(Clone)]
@@ -132,7 +165,7 @@ enum Read {
 /// Whether `symbol` is a box reader this pass replaces with loads: for
 /// the inliner, a callee made of these is leaf work, not a call.
 pub fn is_reader(symbol: &str) -> bool {
-    read_of(symbol).is_some()
+    read_of(symbol).is_some() || string_read_of(symbol).is_some() || symbol == STRING_BYTE_AT
 }
 
 fn read_of(symbol: &str) -> Option<Read> {
@@ -329,6 +362,18 @@ pub fn run_function(func: &mut HirFunction, externs: &HashMap<HirId, String>) ->
                     made_here.insert(*result);
                     stats.made += 1;
                 }
+                (Some(result), None, None)
+                    if args.len() == 1 && string_read_of(&symbol).is_some() =>
+                {
+                    let read = string_read_of(&symbol).expect("tested above");
+                    let taken = std::mem::take(&mut out);
+                    current = string_word(func, current, taken, *result, args[0], read);
+                    stats.expanded += 1;
+                }
+                (Some(result), None, None) if args.len() == 2 && symbol == STRING_BYTE_AT => {
+                    string_byte(func, *result, args[0], args[1], &mut out);
+                    stats.expanded += 1;
+                }
                 (None, _, _) if symbol == SET_HASH && args.len() == 2 => {
                     store_field(func, args[0], HASH_OFFSET, args[1], HirType::I64, &mut out);
                     stats.expanded += 1;
@@ -352,6 +397,155 @@ pub fn run_function(func: &mut HirFunction, externs: &HashMap<HirId, String>) ->
         func.blocks.get_mut(&current).unwrap().instructions = out;
     }
     stats
+}
+
+/// A word of the header of the string `s`, or 0 for a null one, as the
+/// value `result` the call defined. `current` is closed with what came
+/// before the site and a test for null; the block returned takes what
+/// followed the site, and the blocks that followed `current` now follow
+/// it.
+fn string_word(
+    func: &mut HirFunction,
+    current: HirId,
+    mut before: Vec<HirInstruction>,
+    result: HirId,
+    s: HirId,
+    read: StringRead,
+) -> HirId {
+    let result_ty = func.values[&result].ty.clone();
+    let (offset, word_ty, widen) = match read {
+        StringRead::Bytes => (STRING_BYTES_OFFSET, HirType::I32, CastOp::SExt),
+        StringRead::Chars => (STRING_CHARS_OFFSET, HirType::U32, CastOp::ZExt),
+    };
+    let reads = HirId::new();
+    let rest = HirId::new();
+
+    // Compared as an address: a backend reads two string pointers
+    // compared for equality as two strings to compare.
+    let address = value(func, HirType::I64);
+    before.push(HirInstruction::Cast {
+        result: address,
+        ty: HirType::I64,
+        op: CastOp::PtrToInt,
+        operand: s,
+    });
+    let null = constant(func, HirType::I64, HirConstant::I64(0));
+    let missing = value(func, HirType::Bool);
+    before.push(HirInstruction::Binary {
+        op: crate::hir::BinaryOp::Eq,
+        result: missing,
+        ty: HirType::Bool,
+        left: address,
+        right: null,
+    });
+    let (terminator, successors) = {
+        let block = func.blocks.get_mut(&current).unwrap();
+        block.instructions = before;
+        let terminator = std::mem::replace(
+            &mut block.terminator,
+            HirTerminator::CondBranch {
+                condition: missing,
+                true_target: rest,
+                false_target: reads,
+            },
+        );
+        let successors = std::mem::replace(&mut block.successors, vec![rest, reads]);
+        (terminator, successors)
+    };
+
+    // reads: the word, widened.
+    let mut insts = Vec::new();
+    let ptr = field_ptr(func, s, offset, word_ty.clone(), &mut insts);
+    let word = value(func, word_ty.clone());
+    insts.push(load(word, word_ty, ptr));
+    let wide = value(func, result_ty.clone());
+    insts.push(HirInstruction::Cast {
+        result: wide,
+        ty: result_ty.clone(),
+        op: widen,
+        operand: word,
+    });
+    func.blocks.insert(
+        reads,
+        HirBlock {
+            instructions: insts,
+            terminator: HirTerminator::Branch { target: rest },
+            predecessors: vec![current],
+            successors: vec![rest],
+            ..HirBlock::new(reads)
+        },
+    );
+
+    // rest: whichever arrived, then what followed the site.
+    let zero = constant(func, result_ty.clone(), HirConstant::I64(0));
+    func.blocks.insert(
+        rest,
+        HirBlock {
+            phis: vec![HirPhi {
+                result,
+                ty: result_ty,
+                incoming: vec![(zero, current), (wide, reads)],
+            }],
+            terminator,
+            predecessors: vec![current, reads],
+            successors: successors.clone(),
+            ..HirBlock::new(rest)
+        },
+    );
+    for succ in successors {
+        if let Some(block) = func.blocks.get_mut(&succ) {
+            for p in block.predecessors.iter_mut() {
+                if *p == current {
+                    *p = rest;
+                }
+            }
+            for phi in block.phis.iter_mut() {
+                for (_, from) in phi.incoming.iter_mut() {
+                    if *from == current {
+                        *from = rest;
+                    }
+                }
+            }
+        }
+    }
+    rest
+}
+
+/// The byte at 0-based `at` of the string `s`, zero-extended, as the value
+/// `result` the call defined.
+fn string_byte(
+    func: &mut HirFunction,
+    result: HirId,
+    s: HirId,
+    at: HirId,
+    out: &mut Vec<HirInstruction>,
+) {
+    let result_ty = func.values[&result].ty.clone();
+    let data = constant(func, HirType::I64, HirConstant::I64(STRING_DATA_OFFSET));
+    let offset = value(func, HirType::I64);
+    out.push(HirInstruction::Binary {
+        op: crate::hir::BinaryOp::Add,
+        result: offset,
+        ty: HirType::I64,
+        left: at,
+        right: data,
+    });
+    let ptr_ty = HirType::Ptr(std::sync::Arc::new(HirType::U8));
+    let ptr = value(func, ptr_ty);
+    out.push(HirInstruction::GetElementPtr {
+        result: ptr,
+        ty: HirType::U8,
+        ptr: s,
+        indices: vec![offset],
+    });
+    let byte = value(func, HirType::U8);
+    out.push(load(byte, HirType::U8, ptr));
+    out.push(HirInstruction::Cast {
+        result,
+        ty: result_ty,
+        op: CastOp::ZExt,
+        operand: byte,
+    });
 }
 
 fn make_payload_is_i64(make: &Make) -> bool {
@@ -873,6 +1067,26 @@ mod tests {
             DISPLAY_OFFSET
         );
         assert_eq!(std::mem::size_of::<DynamicBoxRepr>() as i64, HEADER_SIZE);
+    }
+
+    #[test]
+    fn string_offsets_match_the_runtime_header() {
+        assert_eq!(STRING_BYTES_OFFSET, 0);
+        assert_eq!(STRING_CHARS_OFFSET, 4);
+        assert_eq!(STRING_DATA_OFFSET, 16);
+        let sample = ::zrtl::string::string_new("h\u{e9}llo");
+        // SAFETY: a string just made.
+        let (bytes, chars) = unsafe {
+            let base = sample as *const u8;
+            (
+                (base.add(STRING_BYTES_OFFSET as usize) as *const i32).read(),
+                (base.add(STRING_CHARS_OFFSET as usize) as *const u32).read(),
+            )
+        };
+        assert_eq!((bytes, chars), (6, 5));
+        // SAFETY: as above.
+        let first = unsafe { *(sample as *const u8).add(STRING_DATA_OFFSET as usize) };
+        assert_eq!(first, b'h');
     }
 
     fn call_maker(result: HirId, args: Vec<HirId>) -> HirInstruction {

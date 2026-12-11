@@ -7,6 +7,13 @@ use crate::build::*;
 /// The primitives, bound to the string plugin's symbols.
 const PRIMITIVES: &[(&str, &[(&str, &str)], &str, &str)] = &[
     ("zb_str_len", &[("s", "str")], "i64", "$String$length"),
+    // The byte at a 0-based position the caller has checked.
+    (
+        "zb_str_byte_at",
+        &[("s", "str"), ("i", "i64")],
+        "i64",
+        "$String$byte_at",
+    ),
     (
         "zb_str_chars_len",
         &[("s", "str")],

@@ -53,6 +53,17 @@ pub extern "C" fn string_len(s: StringPtr) -> i64 {
     unsafe { string_length(s) as i64 }
 }
 
+/// The byte at 0-based `i` of a string that holds it: no check, the
+/// caller has made one. The compiler reads the byte in place of a call
+/// to this where it can.
+///
+/// # Safety
+/// `s` must be a valid string with more than `i` bytes, and `i` not negative.
+#[no_mangle]
+pub unsafe extern "C" fn string_byte_at(s: StringPtr, i: i64) -> i64 {
+    unsafe { *zrtl::string::string_data(s).add(i as usize) as i64 }
+}
+
 /// Get string length in characters (Unicode-aware)
 #[no_mangle]
 pub extern "C" fn string_char_count(s: StringPtr) -> i64 {
@@ -1267,6 +1278,7 @@ zrtl_plugin! {
         ("$String$substring", string_substring),
         ("$String$char_at", string_char_at),
         ("$String$char_at_byte", string_char_at_byte),
+        ("$String$byte_at", string_byte_at),
         ("$String$next_byte", string_next_byte),
         ("$String$bytes", string_bytes),
         ("$String$char_code_at", string_char_code_at),
@@ -1477,6 +1489,15 @@ mod tests {
         assert_eq!(unsafe { string_header(mixed) }.flags & TEXT, 0);
         assert_eq!(string_hash(b), zrtl::string::hash32_of(&[b'x'; 40]) as i64);
         assert_eq!(string_hash(b), string_hash(b));
+    }
+
+    #[test]
+    fn a_byte_is_read_at_its_position() {
+        let s = string_new("h\u{e9}y");
+        let read = |i| unsafe { string_byte_at(s, i) };
+        assert_eq!((read(0), read(1), read(2), read(3)), (104, 0xC3, 0xA9, 121));
+        assert_eq!(string_len(s), 4);
+        assert_eq!(string_char_count(s), 3);
     }
 
     #[test]
