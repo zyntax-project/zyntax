@@ -44,6 +44,7 @@ mod blocks;
 mod builders;
 mod builtin_args;
 mod builtins;
+mod byte_reads;
 mod coerce;
 mod compare;
 mod constructors;

@@ -253,6 +253,30 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
     ));
     let size = local("size", i64());
     let pos = local("pos", i64());
+    // The byte at `i` of a string, or -1 where there is none: what a
+    // single value of `string.byte(s, i)` is made from.
+    d.push(define(
+        "zl_string_byte_int",
+        &[s, i],
+        i64(),
+        vec![
+            size.decl(call("zb_str_len", vec![s.e()], i64())),
+            pos.decl(i.e()),
+            when(
+                lt(pos.e(), int(0)),
+                vec![pos.set(add(add(size.e(), pos.e()), int(1)))],
+            ),
+            when(
+                and(ge(pos.e(), int(1)), le(pos.e(), size.e())),
+                vec![ret(call(
+                    "zb_str_byte_at",
+                    vec![s.e(), sub(pos.e(), int(1))],
+                    i64(),
+                ))],
+            ),
+            ret(int(-1)),
+        ],
+    ));
     // `string.byte(s, i)` of a string: the byte as its own carrier, or no
     // values. Small enough for the callers to inline.
     d.push(define(

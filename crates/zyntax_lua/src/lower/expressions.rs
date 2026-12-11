@@ -78,6 +78,9 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             Expression::TableConstructor(t) => self.table_constructor(t, span),
             Expression::FunctionCall(c) => {
                 let suffixes: Vec<&Suffix> = c.suffixes().collect();
+                if let Some(byte) = self.single_byte(c.prefix(), &suffixes, span)? {
+                    return Ok(byte);
+                }
                 let multi = self.suffixed(c.prefix(), &suffixes, span)?;
                 let first = self.first_of(multi, span);
                 Ok(self.as_typed(first, e))
@@ -86,6 +89,9 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 Var::Name(token) => self.read_name(token),
                 Var::Expression(v) => {
                     let suffixes: Vec<&Suffix> = v.suffixes().collect();
+                    if let Some(byte) = self.single_byte(v.prefix(), &suffixes, span)? {
+                        return Ok(byte);
+                    }
                     let multi = self.suffixed(v.prefix(), &suffixes, span)?;
                     let first = self.first_of(multi, span);
                     Ok(self.as_typed(first, e))
@@ -249,6 +255,11 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         n: usize,
         span: Span,
     ) -> Result<(Vec<St>, Vec<Val>)> {
+        // One value from one expression is the single value of it: a
+        // call whose first value has a type of its own gives that.
+        if let ([e], 1) = (exprs, n) {
+            return Ok((Vec::new(), vec![self.expr(e)?]));
+        }
         let listed = self.expr_list(exprs)?;
         Ok(self.adjust(listed, n, span))
     }

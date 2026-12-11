@@ -122,3 +122,26 @@ for i = 1, 40 do
   if c and c >= 48 and c <= 57 then digits = digits + 1 end
 end
 print(digits)
+
+-- A byte read straight from an integer: the order its parts are made in,
+-- an alias of the function, and a position that is not an integer.
+local order = {}
+local function subject() order[#order + 1] = "s"; return "xyz" end
+local function position() order[#order + 1] = "i"; return 2 end
+print(string.byte(subject(), position()), (("xyz"):byte(position())), table.concat(order))
+local sbyte = string.byte
+print(sbyte("abc", 2), sbyte("abc", 9), (sbyte("abc", -1)), sbyte("abc"))
+print(string.byte("abc", 2.0), string.byte("abc", "2"), pcall(string.byte, "abc", 1.5))
+local count = 0
+local line = "hello world, hello there"
+for i = 1, #line do
+  if line:byte(i) == 111 then count = count + 1 end
+  if string.byte(line, i) == string.byte("l") then count = count + 10 end
+end
+print(count)
+local back = {}
+for i = #line, #line - 3, -1 do back[#back + 1] = line:byte(i) end
+print(table.concat(back, ","), line:byte(#line + 1) == nil, line:byte(-#line) == 104, line:byte(-#line - 1))
+local function third(s) return s:byte(3) end
+local ok, err = pcall(third, nil)
+print(third("ab"), third("abc"), ok, (tostring(err):gsub("^.-:(%d+): ", "L%1: ")))

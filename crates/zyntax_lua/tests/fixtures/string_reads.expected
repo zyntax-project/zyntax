@@ -383,3 +383,9 @@ false	L112: attempt to compare number with nil
 false	L113: attempt to compare two nil values
 false	L114: attempt to compare number with nil
 5
+121	121	sii
+98	nil	99	97
+98	98	false	bad argument #2 to 'string.byte' (number has no integer representation)
+53
+101,114,101,104	true	true
+nil	99	false	L145: attempt to index a nil value (local 's')

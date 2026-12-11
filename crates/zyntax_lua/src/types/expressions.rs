@@ -387,7 +387,7 @@ impl<'a> Typer<'a> {
 
     /// Whether the call ending `suffixes` is `string.byte`, or `byte` of a
     /// string: its first value is an integer or nil, whatever it is given.
-    fn is_string_byte(&self, prefix: &Prefix, suffixes: &[&Suffix]) -> bool {
+    pub fn is_string_byte(&self, prefix: &Prefix, suffixes: &[&Suffix]) -> bool {
         if let Some(b) = self.builtin_callee(prefix, suffixes) {
             return b.lib == "string" && b.name == "byte";
         }
