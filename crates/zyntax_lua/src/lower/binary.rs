@@ -18,10 +18,78 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             _ => {}
         }
         let a = self.expr(lhs)?;
-        let b = self.expr(rhs)?;
+        let mut fused = None;
+        if matches!(op, BinOp::TwoDots(_))
+            && a.ty == Ty::Any
+            && let Some((int, as_text)) = self.int_text_operand(rhs)
+        {
+            let n = self.expr(int)?;
+            if n.ty == Ty::Int {
+                let helper = if as_text {
+                    "zl_concat_at"
+                } else {
+                    "zl_concat_ai"
+                };
+                let v = Val {
+                    node: call(helper, vec![a.node, n.node], Type::Any, span),
+                    ty: Ty::Any,
+                };
+                let descs = Described::operands(self.describe(lhs), self.describe(rhs));
+                return Ok(self.guarded_described(v, &descs));
+            }
+            fused = Some(if as_text {
+                Val {
+                    node: self.text_of(n),
+                    ty: Ty::Str,
+                }
+            } else {
+                n
+            });
+        }
+        let b = match fused {
+            Some(b) => b,
+            None => self.expr(rhs)?,
+        };
         let descs = Described::operands(self.describe(lhs), self.describe(rhs));
         let v = self.binary_vals(op, a, b, &descs, span)?;
         Ok(self.guarded_described(v, &descs))
+    }
+
+    /// The integer whose digits the right side of `..` stands for, and
+    /// whether it stands for them as text: `n` itself when it is an
+    /// integer, or the argument of `tostring` when that is. Joining a
+    /// string to it is one call and no temporary string.
+    fn int_text_operand<'e>(&mut self, e: &'e Expression) -> Option<(&'e Expression, bool)> {
+        let e = match e {
+            Expression::Parentheses { expression, .. } => &**expression,
+            _ => e,
+        };
+        if self.typer().ty_of(e) == Ty::Int {
+            return Some((e, false));
+        }
+        let Expression::FunctionCall(c) = e else {
+            return None;
+        };
+        let suffixes: Vec<&Suffix> = c.suffixes().collect();
+        let b = self.typer().builtin_callee(c.prefix(), &suffixes)?;
+        if !(b.lib.is_empty() && b.name == "tostring") {
+            return None;
+        }
+        let [
+            Suffix::Call(ast::Call::AnonymousCall(ast::FunctionArgs::Parentheses {
+                arguments,
+                ..
+            })),
+        ] = suffixes.as_slice()
+        else {
+            return None;
+        };
+        let mut args = arguments.iter();
+        let arg = args.next()?;
+        if args.next().is_some() {
+            return None;
+        }
+        (self.typer().ty_of(arg) == Ty::Int).then_some((arg, true))
     }
 
     pub(super) fn binary_vals(

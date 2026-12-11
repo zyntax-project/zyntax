@@ -134,6 +134,62 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
             ],
         ));
     }
+    // `..` of a dynamic value and an integer: a string is joined to the
+    // integer's digits in one call. `zl_concat_ai` is `a .. n`, whose
+    // handler receives the number; `zl_concat_at` is `a .. tostring(n)`,
+    // whose handler receives its text.
+    let n = kept("n", i64());
+    for (name, as_text) in [("zl_concat_ai", false), ("zl_concat_at", true)] {
+        d.push(define(
+            name,
+            &[a, &n],
+            any(),
+            vec![
+                when(
+                    not(is_nil(a.e())),
+                    vec![
+                        cat.decl(category(a.e())),
+                        when(
+                            is_cat(cat, STR),
+                            vec![ret(call(
+                                "zb_str_concat_int_boxed",
+                                vec![get_str(a.e()), n.e()],
+                                any(),
+                            ))],
+                        ),
+                        when(
+                            is_number_cat(cat),
+                            vec![ret(call(
+                                "zb_str_concat_boxed",
+                                vec![
+                                    call("zl_number_str", vec![a.e()], string()),
+                                    call("zb_str_of_int", vec![n.e()], string()),
+                                ],
+                                any(),
+                            ))],
+                        ),
+                    ],
+                ),
+                ret(call(
+                    "zl_arith_meta",
+                    vec![
+                        int(OP_CONCAT),
+                        a.e(),
+                        if as_text {
+                            call(
+                                "zb_str_to_dynamic",
+                                vec![call("zb_str_of_int", vec![n.e()], string())],
+                                any(),
+                            )
+                        } else {
+                            box_i64(n.e())
+                        },
+                    ],
+                    any(),
+                )),
+            ],
+        ));
+    }
     // `#x`: a string's bytes, a table's border or its `__len`, a
     // buffer's bytes.
     d.push(define(

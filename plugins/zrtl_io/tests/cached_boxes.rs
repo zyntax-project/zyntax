@@ -3,7 +3,7 @@
 //! its own: the table is process-wide.
 
 use zrtl::string::{cache, string_from_bytes, BOXED_PREFIX_SIZE};
-use zrtl_io::{io_string_concat_boxed, io_string_to_dynamic};
+use zrtl_io::{io_string_concat_boxed, io_string_concat_int_boxed, io_string_to_dynamic};
 
 #[test]
 fn boxing_a_cached_string_returns_its_own_box() {
@@ -20,6 +20,11 @@ fn boxing_a_cached_string_returns_its_own_box() {
         // A join of equal pieces is the same box, however it is made.
         let (a, b) = (string_from_bytes(b"theta"), string_from_bytes(b"99"));
         assert_eq!(io_string_concat_boxed(a, b), boxed);
+        assert_eq!(io_string_concat_int_boxed(a, 99), boxed);
+
+        // A join too short to share is boxed from the plain join.
+        let short = &*io_string_concat_int_boxed(zrtl::string::string_empty(), 5);
+        assert_eq!(zrtl::string::string_as_bytes(short.data as _), b"5");
 
         // A short string that is not held gets a box of its own, which
         // holds it without a copy.

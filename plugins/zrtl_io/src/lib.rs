@@ -1005,6 +1005,26 @@ pub unsafe extern "C" fn io_string_concat_boxed(
     io_string_adopt_dynamic(zrtl::string::string_concat(a, b))
 }
 
+/// Concatenate a string and the decimal text of an integer into a box,
+/// as `io_string_concat_boxed` does for two strings.
+///
+/// # Safety
+/// `a` must be null or a valid string.
+#[no_mangle]
+pub unsafe extern "C" fn io_string_concat_int_boxed(
+    a: StringConstPtr,
+    n: i64,
+) -> *mut zrtl::DynamicBox {
+    let boxed = zrtl::string::string_concat_int_boxed(a, n);
+    if !boxed.is_null() {
+        return boxed;
+    }
+    let digits = zrtl::string::string_from_bytes(n.to_string().as_bytes());
+    let joined = zrtl::string::string_concat(a, digits);
+    zrtl::string::string_free(digits);
+    io_string_adopt_dynamic(joined)
+}
+
 /// Concatenate two ZRTL strings
 ///
 /// Returns a new ZRTL string, caller must free with `string_free`.
@@ -1137,6 +1157,7 @@ zrtl_plugin! {
         ("$IO$string_adopt_dynamic", io_string_adopt_dynamic, (i64) -> i64),
         ("$IO$string_to_dynamic", io_string_to_dynamic, (i64) -> i64),
         ("$IO$string_concat_boxed", io_string_concat_boxed, (i64, i64) -> i64),
+        ("$IO$string_concat_int_boxed", io_string_concat_int_boxed, (i64, i64) -> i64),
         ("$IO$concat_dynamic", io_concat_dynamic, dynamic(2) -> dynamic),
     ]
 }

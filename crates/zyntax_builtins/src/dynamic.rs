@@ -674,6 +674,13 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         any(),
         Some("$IO$string_concat_boxed"),
     ));
+    // A string and the decimal text of an integer joined and boxed so.
+    d.push(extern_fn(
+        "zb_str_concat_int_boxed",
+        &[("a", string()), ("n", i64())],
+        any(),
+        Some("$IO$string_concat_int_boxed"),
+    ));
     let s_in = local("v", string());
     d.push(define(
         "zb_box_str",

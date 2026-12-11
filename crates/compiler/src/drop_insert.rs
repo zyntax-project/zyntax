@@ -2117,7 +2117,9 @@ pub(crate) fn symbol_role(name: &str) -> Option<SymbolRole> {
         STRING_INTO_BOX => Some(SymbolRole::KEEPS_INTO_BOX),
         // A box made of the strings it reads, in one block with the joined
         // string: released with the box.
-        "$IO$string_concat_boxed" => Some(SymbolRole::COPIES_INTO_BOX),
+        "$IO$string_concat_boxed" | "$IO$string_concat_int_boxed" => {
+            Some(SymbolRole::COPIES_INTO_BOX)
+        }
         // A typed host constructor hands back an owned opaque word.
         _ if name.starts_with("$Foreign$construct") && name.contains("_word") => Some(SymbolRole {
             allocates: Some(FOREIGN_WORD_FREE),
