@@ -251,50 +251,103 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
         i64(),
         vec![ret(call("zb_str_len", vec![s.e()], i64()))],
     ));
+    let size = local("size", i64());
+    let pos = local("pos", i64());
+    // `string.byte(s, i)` of a string: the byte as its own carrier, or no
+    // values. Small enough for the callers to inline.
+    d.push(define(
+        "zl_string_byte_one",
+        &[s, i],
+        any(),
+        vec![
+            size.decl(call("zb_str_len", vec![s.e()], i64())),
+            pos.decl(i.e()),
+            when(
+                lt(pos.e(), int(0)),
+                vec![pos.set(add(add(size.e(), pos.e()), int(1)))],
+            ),
+            when(
+                and(ge(pos.e(), int(1)), le(pos.e(), size.e())),
+                vec![ret(box_i64(call(
+                    "zb_str_byte_at",
+                    vec![s.e(), sub(pos.e(), int(1))],
+                    i64(),
+                )))],
+            ),
+            ret(call(
+                "zb_box_tuple",
+                vec![list(vec![], anys.clone())],
+                any(),
+            )),
+        ],
+    ));
     // `string.byte(s, i, j)`: the bytes at `i..=j`, `j` being `i` when
     // absent; its `$any` form reads a string or a buffer.
     let subject_any = kept("s", any());
-    for (name, subject, len_of, byte_at) in [
-        ("zl_string_byte", s, "zb_str_len", "zl_byte_at"),
+    for (name, subject, len_of, byte_at, one_byte) in [
+        ("zl_string_byte", s, "zb_str_len", "zl_byte_at", true),
         (
             "zl_string_byte$any",
             &subject_any,
             "zl_string_len$any",
             "zl_byte_at$any",
+            false,
         ),
     ] {
-        d.push(define(
-            name,
-            &[subject, i, j],
-            any(),
-            vec![
-                when(eq(j.e(), int(i64::MIN)), vec![j.set(i.e())]),
-                n.decl(call(len_of, vec![subject.e()], i64())),
-                when(
-                    lt(i.e(), int(0)),
-                    vec![i.set(add(add(n.e(), i.e()), int(1)))],
-                ),
-                when(
-                    lt(j.e(), int(0)),
-                    vec![j.set(add(add(n.e(), j.e()), int(1)))],
-                ),
-                when(lt(i.e(), int(1)), vec![i.set(int(1))]),
-                when(gt(j.e(), n.e()), vec![j.set(n.e())]),
-                out.decl(list(vec![], anys.clone())),
-                k.decl(i.e()),
-                while_(
-                    le(k.e(), j.e()),
-                    vec![
-                        push(
-                            out.e(),
-                            box_i64(call(byte_at, vec![subject.e(), k.e()], i64())),
-                        ),
-                        k.add_assign(int(1)),
-                    ],
-                ),
-                ret(call("zb_box_tuple", vec![out.e()], any())),
-            ],
-        ));
+        // One position of a string that holds it is one value, which is
+        // its own carrier: no list and no tuple, and a shared box.
+        let single = if one_byte {
+            vec![when(
+                or(eq(j.e(), int(i64::MIN)), eq(j.e(), i.e())),
+                vec![
+                    size.decl(call(len_of, vec![subject.e()], i64())),
+                    pos.decl(i.e()),
+                    when(
+                        lt(pos.e(), int(0)),
+                        vec![pos.set(add(add(size.e(), pos.e()), int(1)))],
+                    ),
+                    when(
+                        and(ge(pos.e(), int(1)), le(pos.e(), size.e())),
+                        vec![ret(box_i64(call(
+                            "zb_str_byte_at",
+                            vec![subject.e(), sub(pos.e(), int(1))],
+                            i64(),
+                        )))],
+                    ),
+                ],
+            )]
+        } else {
+            vec![]
+        };
+        let mut body = single;
+        body.extend(vec![
+            when(eq(j.e(), int(i64::MIN)), vec![j.set(i.e())]),
+            n.decl(call(len_of, vec![subject.e()], i64())),
+            when(
+                lt(i.e(), int(0)),
+                vec![i.set(add(add(n.e(), i.e()), int(1)))],
+            ),
+            when(
+                lt(j.e(), int(0)),
+                vec![j.set(add(add(n.e(), j.e()), int(1)))],
+            ),
+            when(lt(i.e(), int(1)), vec![i.set(int(1))]),
+            when(gt(j.e(), n.e()), vec![j.set(n.e())]),
+            out.decl(list(vec![], anys.clone())),
+            k.decl(i.e()),
+            while_(
+                le(k.e(), j.e()),
+                vec![
+                    push(
+                        out.e(),
+                        box_i64(call(byte_at, vec![subject.e(), k.e()], i64())),
+                    ),
+                    k.add_assign(int(1)),
+                ],
+            ),
+            ret(call("zb_box_tuple", vec![out.e()], any())),
+        ]);
+        d.push(define(name, &[subject, i, j], any(), body));
     }
     d.push(define(
         "zl_string_char",

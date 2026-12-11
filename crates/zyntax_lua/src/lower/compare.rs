@@ -134,6 +134,40 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 mixed_numeric_compare(b.node, a.node, how, false, span)
             };
         }
+        // An integer or nil against one: the integers compare directly;
+        // a nil raises as the dynamic comparison does.
+        if matches!(a.ty, Ty::Int | Ty::IntOrNil)
+            && matches!(b.ty, Ty::Int | Ty::IntOrNil)
+            && (a.ty == Ty::IntOrNil || b.ty == Ty::IntOrNil)
+        {
+            let mut pre = Vec::new();
+            let a = self.hold(a, &mut pre);
+            let b = self.hold(b, &mut pre);
+            let part = |v: &Val| match v.ty {
+                Ty::IntOrNil => NumberParts::of(&v.node, span).int,
+                _ => v.node.clone(),
+            };
+            let missing = |v: &Val| match v.ty {
+                Ty::IntOrNil => Some(NumberParts::of(&v.node, span).has_tag(TAG_NIL, span)),
+                _ => None,
+            };
+            let nil = match (missing(&a), missing(&b)) {
+                (Some(x), Some(y)) => binary(BinaryOp::Or, x, y, bool_t.clone(), span),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => unreachable!("one side may be nil"),
+            };
+            let fast = binary(op, part(&a), part(&b), bool_t.clone(), span);
+            let x = self.boxed(a);
+            let y = self.boxed(b);
+            let slow = call(
+                if or_equal { "zl_le" } else { "zl_lt" },
+                vec![x, y],
+                bool_t.clone(),
+                span,
+            );
+            let value = if_value(nil, slow, fast, bool_t, span);
+            return block_value(pre, value, span);
+        }
         if a.ty == Ty::Str && b.ty == Ty::Str {
             let cmp = call(
                 "zb_str_cmp",

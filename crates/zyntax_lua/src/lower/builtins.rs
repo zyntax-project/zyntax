@@ -335,6 +335,21 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         } else {
             b.func.to_string()
         };
+        // `string.byte(s, i)` of a string, no end given: one position.
+        let one_position = b.lib == "string"
+            && b.name == "byte"
+            && !any_bytes
+            && lowered.len() == 3
+            && matches!(
+                &lowered[2].node,
+                TypedExpression::Literal(TypedLiteral::Integer(n)) if *n == i64::MIN as i128
+            );
+        let (func, lowered) = if one_position {
+            lowered.truncate(2);
+            ("zl_string_byte_one".to_string(), lowered)
+        } else {
+            (func, lowered)
+        };
         let value = call(&func, lowered, ret_ir, span);
         let raises = self.call_can_raise(&value);
         let ty = match b.ret {

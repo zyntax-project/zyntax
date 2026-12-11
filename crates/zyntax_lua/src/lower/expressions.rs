@@ -79,14 +79,16 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             Expression::FunctionCall(c) => {
                 let suffixes: Vec<&Suffix> = c.suffixes().collect();
                 let multi = self.suffixed(c.prefix(), &suffixes, span)?;
-                Ok(self.first_of(multi, span))
+                let first = self.first_of(multi, span);
+                Ok(self.as_typed(first, e))
             }
             Expression::Var(v) => match v {
                 Var::Name(token) => self.read_name(token),
                 Var::Expression(v) => {
                     let suffixes: Vec<&Suffix> = v.suffixes().collect();
                     let multi = self.suffixed(v.prefix(), &suffixes, span)?;
-                    Ok(self.first_of(multi, span))
+                    let first = self.first_of(multi, span);
+                    Ok(self.as_typed(first, e))
                 }
                 _ => unsupported("this variable form", span),
             },
@@ -98,6 +100,18 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             Expression::BinaryOperator { lhs, binop, rhs } => self.binary_op(binop, lhs, rhs, span),
             _ => unsupported("this expression form", span),
         }
+    }
+
+    /// A single value the types know to be an integer or nil, which the
+    /// call that made it left dynamic, as that.
+    fn as_typed(&mut self, v: Val, e: &Expression) -> Val {
+        if v.ty == Ty::Any && self.typer().ty_of(e) == Ty::IntOrNil {
+            return Val {
+                node: self.coerce(v, Ty::IntOrNil),
+                ty: Ty::IntOrNil,
+            };
+        }
+        v
     }
 
     /// The single value of what may be several.

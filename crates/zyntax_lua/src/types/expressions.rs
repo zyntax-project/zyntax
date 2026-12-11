@@ -385,6 +385,20 @@ impl<'a> Typer<'a> {
         }
     }
 
+    /// Whether the call ending `suffixes` is `string.byte`, or `byte` of a
+    /// string: its first value is an integer or nil, whatever it is given.
+    fn is_string_byte(&self, prefix: &Prefix, suffixes: &[&Suffix]) -> bool {
+        if let Some(b) = self.builtin_callee(prefix, suffixes) {
+            return b.lib == "string" && b.name == "byte";
+        }
+        let Some(Suffix::Call(ast::Call::MethodCall(m))) = suffixes.last() else {
+            return false;
+        };
+        ident(m.name()) == "byte"
+            && self.suffixed_ty(prefix, &suffixes[..suffixes.len() - 1]) == Ty::Str
+            && builtin_member(self.scopes, "string", "byte").is_some()
+    }
+
     /// The type of a prefix followed by some of its suffixes.
     pub fn suffixed_ty(&self, prefix: &Prefix, suffixes: &[&Suffix]) -> Ty {
         if suffixes.is_empty() {
@@ -394,6 +408,7 @@ impl<'a> Typer<'a> {
             return self.global_ty(&name);
         }
         match suffixes.last().unwrap() {
+            Suffix::Call(_) if self.is_string_byte(prefix, suffixes) => Ty::IntOrNil,
             Suffix::Call(_) => self.call_returns(prefix, suffixes).first(),
             Suffix::Index(index) => {
                 let receiver = self.suffixed_ty(prefix, &suffixes[..suffixes.len() - 1]);
