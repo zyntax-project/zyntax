@@ -40,9 +40,46 @@ thread_local! {
     static TAG: u8 = const { 0 };
 }
 
-#[inline]
+/// A value that tells the calling thread from every other live one: its
+/// thread pointer, read from the register where the platform keeps it, or
+/// the address of a thread-local where it does not.
+#[inline(always)]
 fn this_thread() -> usize {
-    TAG.with(|tag| tag as *const u8 as usize)
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let tp: usize;
+        // SAFETY: reads a register; the low bits hold the CPU number.
+        unsafe {
+            std::arch::asm!("mrs {}, tpidrro_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
+        }
+        tp & !7
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        let tp: usize;
+        // SAFETY: reads a register.
+        unsafe {
+            std::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
+        }
+        tp
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let tp: usize;
+        // SAFETY: the word at fs:0 is the thread pointer.
+        unsafe {
+            std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags, readonly));
+        }
+        tp
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "linux")
+    )))]
+    {
+        TAG.with(|tag| tag as *const u8 as usize)
+    }
 }
 
 /// Turn sharing on for the calling thread, once per process.
@@ -81,7 +118,7 @@ pub fn sharing() -> bool {
 /// The result is valid for as long as it is reachable; the caller keeps
 /// it as it keeps any string.
 pub unsafe fn shared(bytes: &[u8]) -> Option<StringPtr> {
-    lookup(bytes, false)
+    lookup(bytes, false, false)
 }
 
 /// As [`shared`], returning the box that holds the string, which is
@@ -90,21 +127,62 @@ pub unsafe fn shared(bytes: &[u8]) -> Option<StringPtr> {
 /// # Safety
 /// As [`shared`]; the box is never released explicitly.
 pub unsafe fn shared_boxed(bytes: &[u8]) -> Option<*mut crate::dynamic_box::DynamicBox> {
-    let string = lookup(bytes, true)?;
+    let string = lookup(bytes, true, false)?;
     Some((string as *mut u8).sub(BOXED_PREFIX_SIZE) as *mut crate::dynamic_box::DynamicBox)
 }
 
-unsafe fn lookup(bytes: &[u8], boxed: bool) -> Option<StringPtr> {
+/// As [`shared_boxed`] for bytes the caller knows are ASCII.
+///
+/// # Safety
+/// As [`shared_boxed`]; `bytes` must be ASCII.
+#[inline]
+pub unsafe fn shared_boxed_ascii(bytes: &[u8]) -> Option<*mut crate::dynamic_box::DynamicBox> {
+    let string = lookup(bytes, true, true)?;
+    Some((string as *mut u8).sub(BOXED_PREFIX_SIZE) as *mut crate::dynamic_box::DynamicBox)
+}
+
+/// Whether the `n` bytes at `a` and `b` are equal, for `n` up to
+/// [`MAX_BYTES`]: overlapping words, not a call to `memcmp`.
+#[inline(always)]
+unsafe fn same_short(a: *const u8, b: *const u8, n: usize) -> bool {
+    fn word<T: Copy>(p: *const u8, at: usize) -> T {
+        // SAFETY: the callers read within their `n` bytes.
+        unsafe { p.add(at).cast::<T>().read_unaligned() }
+    }
+    match n {
+        0 => true,
+        1..=3 => *a == *b && *a.add(n / 2) == *b.add(n / 2) && *a.add(n - 1) == *b.add(n - 1),
+        4..=7 => {
+            word::<u32>(a, 0) == word::<u32>(b, 0) && word::<u32>(a, n - 4) == word::<u32>(b, n - 4)
+        }
+        8..=16 => {
+            word::<u64>(a, 0) == word::<u64>(b, 0) && word::<u64>(a, n - 8) == word::<u64>(b, n - 8)
+        }
+        _ => {
+            (word::<u128>(a, 0) ^ word::<u128>(b, 0))
+                | (word::<u128>(a, n - 16) ^ word::<u128>(b, n - 16))
+                == 0
+        }
+    }
+}
+
+/// The shared string for `bytes`; `ascii` says the caller knows they are.
+#[inline]
+unsafe fn lookup(bytes: &[u8], boxed: bool, ascii: bool) -> Option<StringPtr> {
     if bytes.len() < MIN_BYTES || bytes.len() > MAX_BYTES || !sharing() {
         return None;
     }
-    let chars = text_char_len(bytes)?;
+    let chars = if ascii {
+        bytes.len()
+    } else {
+        text_char_len(bytes)?
+    };
     let hash = hash32_of(bytes);
     let slot = &TABLE[(hash ^ (hash >> 12)) as usize & (SLOTS - 1)];
     let held = slot.load(Ordering::Relaxed) as StringPtr;
     let seen = !held.is_null()
         && string_header(held).byte_len as usize == bytes.len()
-        && string_as_bytes(held) == bytes;
+        && same_short(string_data(held), bytes.as_ptr(), bytes.len());
     if seen && string_flags(held) & BOXED_PREFIX != 0 {
         return Some(held);
     }
@@ -130,4 +208,27 @@ unsafe fn lookup(bytes: &[u8], boxed: bool) -> Option<StringPtr> {
     (*header).flags |= SHARED | CACHED;
     slot.store(made as usize, Ordering::Relaxed);
     Some(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_short;
+
+    #[test]
+    fn short_runs_compare_at_every_length_and_position() {
+        for n in 0..=MAX_BYTES_TESTED {
+            let a: Vec<u8> = (0..n).map(|i| i as u8 + 1).collect();
+            assert!(unsafe { same_short(a.as_ptr(), a.clone().as_ptr(), n) });
+            for at in 0..n {
+                let mut b = a.clone();
+                b[at] ^= 0x40;
+                assert!(
+                    !unsafe { same_short(a.as_ptr(), b.as_ptr(), n) },
+                    "length {n}, byte {at}"
+                );
+            }
+        }
+    }
+
+    const MAX_BYTES_TESTED: usize = super::MAX_BYTES;
 }

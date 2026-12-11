@@ -94,9 +94,71 @@ pub const fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-/// The hash a header caches: the low half of [`fnv1a_bytes`], never 0.
+/// The 128-bit product of `a` and `b`, its halves folded together.
+#[inline(always)]
+const fn fold(a: u64, b: u64) -> u64 {
+    let r = (a as u128) * (b as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// The eight bytes at `at`, little endian: one load once compiled.
+#[inline(always)]
+const fn le64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        b[at],
+        b[at + 1],
+        b[at + 2],
+        b[at + 3],
+        b[at + 4],
+        b[at + 5],
+        b[at + 6],
+        b[at + 7],
+    ])
+}
+
+/// The four bytes at `at`, little endian.
+#[inline(always)]
+const fn le32(b: &[u8], at: usize) -> u64 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as u64
+}
+
+/// A 64-bit hash of `bytes` that reads a word at a time: up to sixteen
+/// bytes are two overlapping loads and two folds.
+pub const fn hash64_of(b: &[u8]) -> u64 {
+    const K0: u64 = 0xa076_1d64_78bd_642f;
+    const K1: u64 = 0xe703_7ed1_a0b4_28db;
+    const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    let n = b.len();
+    let mut seed = K0;
+    let (x, y);
+    if n >= 8 && n <= 16 {
+        x = le64(b, 0);
+        y = le64(b, n - 8);
+    } else if n >= 4 && n < 8 {
+        x = le32(b, 0);
+        y = le32(b, n - 4);
+    } else if n > 0 && n < 4 {
+        x = ((b[0] as u64) << 16) | ((b[n >> 1] as u64) << 8) | b[n - 1] as u64;
+        y = 0;
+    } else if n == 0 {
+        x = 0;
+        y = 0;
+    } else {
+        let mut i = 0;
+        while i + 16 < n {
+            seed = fold(le64(b, i) ^ K1, le64(b, i + 8) ^ seed);
+            i += 16;
+        }
+        x = le64(b, n - 16);
+        y = le64(b, n - 8);
+    }
+    fold(fold(x ^ K1, y ^ seed), n as u64 ^ K2)
+}
+
+/// The hash a header caches: [`hash64_of`] folded to 32 bits, never 0.
 pub const fn hash32_of(bytes: &[u8]) -> u32 {
-    let h = fnv1a_bytes(bytes) as u32;
+    let h = hash64_of(bytes);
+    let h = (h ^ (h >> 32)) as u32;
     if h == 0 { 1 } else { h }
 }
 
@@ -714,31 +776,44 @@ pub unsafe fn string_concat_boxed(
     b: StringConstPtr,
 ) -> *mut crate::dynamic_box::DynamicBox {
     let (pa, pb) = (string_as_bytes(a), string_as_bytes(b));
+    let (Some(ca), Some(cb)) = (piece_chars(a, pa), piece_chars(b, pb)) else {
+        return std::ptr::null_mut();
+    };
+    join_boxed(pa, pb, ca + cb)
+}
+
+/// The characters of the string `p`, whose bytes are `bytes`, when a join
+/// of it can count them without looking at its neighbour: none when it
+/// is a byte string with a byte that no ASCII text holds.
+#[inline(always)]
+unsafe fn piece_chars(p: StringConstPtr, bytes: &[u8]) -> Option<usize> {
+    if p.is_null() || string_flags(p) & TEXT != 0 {
+        Some(string_char_count(p))
+    } else if bytes.is_ascii() {
+        Some(bytes.len())
+    } else {
+        None
+    }
+}
+
+/// `pa` and `pb` joined and boxed as [`string_concat_boxed`] does, the
+/// join `chars` characters long. Null for a join of at most two bytes.
+#[inline(always)]
+unsafe fn join_boxed(pa: &[u8], pb: &[u8], chars: usize) -> *mut crate::dynamic_box::DynamicBox {
     let total = pa.len() + pb.len();
     if total <= 2 {
         return std::ptr::null_mut();
     }
-    let chars = |p: StringConstPtr, bytes: &[u8]| -> Option<usize> {
-        if p.is_null() || string_flags(p) & TEXT != 0 {
-            Some(string_char_count(p))
-        } else if bytes.is_ascii() {
-            Some(bytes.len())
-        } else {
-            None
-        }
-    };
-    let (Some(ca), Some(cb)) = (chars(a, pa), chars(b, pb)) else {
-        return std::ptr::null_mut();
-    };
-    if total <= cache::MAX_BYTES && ca + cb == total && cache::enabled() {
+    if total <= cache::MAX_BYTES && chars == total && cache::enabled() {
+        // Every piece is ASCII, so the join is `total` characters.
         let mut joined = [0u8; cache::MAX_BYTES];
-        joined[..pa.len()].copy_from_slice(pa);
-        joined[pa.len()..total].copy_from_slice(pb);
-        if let Some(boxed) = cache::shared_boxed(&joined[..total]) {
+        copy_bytes(pa, joined.as_mut_ptr());
+        copy_bytes(pb, joined.as_mut_ptr().add(pa.len()));
+        if let Some(boxed) = cache::shared_boxed_ascii(&joined[..total]) {
             return boxed;
         }
     }
-    let string = string_build_in(BOXED_PREFIX_SIZE, total, ca + cb, true, |at| {
+    let string = string_build_in(BOXED_PREFIX_SIZE, total, chars, true, |at| {
         copy_bytes(pa, at);
         copy_bytes(pb, at.add(pa.len()));
     });
@@ -746,6 +821,43 @@ pub unsafe fn string_concat_boxed(
         return std::ptr::null_mut();
     }
     init_prefix_box(string)
+}
+
+/// The string `a` followed by the decimal text of `n`, boxed as
+/// [`string_concat_boxed`] boxes a join: the same result as joining `a`
+/// to the string `n` is, without making that string. Null when the join
+/// is not this call's to make, as there.
+///
+/// # Safety
+/// `a` must be null or a valid string.
+pub unsafe fn string_concat_int_boxed(
+    a: StringConstPtr,
+    n: i64,
+) -> *mut crate::dynamic_box::DynamicBox {
+    let pa = string_as_bytes(a);
+    let Some(ca) = piece_chars(a, pa) else {
+        return std::ptr::null_mut();
+    };
+    if let Some(digits) = small_int_string(n) {
+        let pb = string_as_bytes(digits);
+        return join_boxed(pa, pb, ca + pb.len());
+    }
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    join_boxed(pa, &buf[at..], ca + (buf.len() - at))
 }
 
 /// Write the box in front of a BOXED_PREFIX string, which holds the
@@ -791,14 +903,18 @@ pub unsafe fn string_slice(ptr: StringConstPtr, start: usize, end: usize) -> Str
 /// # Safety
 /// The pointer must be null or a string made by this SDK or a backend,
 /// not used afterwards.
+#[inline]
 pub unsafe fn string_free(ptr: StringPtr) {
-    if ptr.is_null() {
+    if ptr.is_null() || string_flags(ptr) & (IMMORTAL | SHARED) != 0 {
         return;
     }
+    free_owned(ptr);
+}
+
+/// Release a string that is neither static nor held by a box.
+#[inline(never)]
+unsafe fn free_owned(ptr: StringPtr) {
     let h = string_header(ptr);
-    if h.flags & (IMMORTAL | SHARED) != 0 {
-        return;
-    }
     debug_assert!(
         h.flags & BUILDER == 0 || crate::heap::has_allocator(),
         "a builder string is released only through a host allocator"
@@ -1314,6 +1430,35 @@ unsafe impl Sync for OwnedString {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hash_reads_every_byte_and_the_length() {
+        // One byte changed anywhere, at every length through the
+        // single-word, two-word and looped cases, changes the hash; a
+        // longer run of the same byte does too; none is 0.
+        for n in 0..=100usize {
+            let base: Vec<u8> = (0..n).map(|i| (i * 7 + 1) as u8).collect();
+            let h = hash32_of(&base);
+            assert_ne!(h, 0);
+            for at in 0..n {
+                let mut other = base.clone();
+                other[at] ^= 0x20;
+                assert_ne!(hash32_of(&other), h, "length {n}, byte {at}");
+            }
+            let mut longer = base.clone();
+            longer.push(0);
+            assert_ne!(hash32_of(&longer), h, "length {n} against {}", n + 1);
+        }
+    }
+
+    #[test]
+    fn the_hash_of_a_constant_is_the_hash_of_its_bytes() {
+        const AT_COMPILE_TIME: u32 = hash32_of(b"alpha42");
+        assert_eq!(AT_COMPILE_TIME, hash32_of(&b"alpha42".to_vec()));
+        let image = encode_constant(b"alpha42");
+        let header = image.as_ptr() as *const StringHeader;
+        assert_eq!(unsafe { header.read_unaligned() }.aux, AT_COMPILE_TIME);
+    }
 
     #[test]
     fn concat_n_joins_text_and_bytes() {
