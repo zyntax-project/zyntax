@@ -210,6 +210,91 @@ impl TargetData {
     }
 }
 
+/// A body ready to be built into SSA form, see [`LoweringContext::body_job`].
+struct BodyJob {
+    builder: SsaBuilder,
+    entry_block: HirId,
+}
+
+/// A body built into SSA form, checked and with its trivial phis removed.
+struct BodyBuilt {
+    ssa: crate::ssa::SsaForm,
+    /// The `with` scopes of the body's own statements.
+    with_scopes: Vec<crate::typed_cfg::WithScopeInfo>,
+}
+
+impl BodyJob {
+    fn run(
+        self,
+        body: &zyntax_typed_ast::TypedBlock,
+        trace: bool,
+        name: InternedString,
+    ) -> CompilerResult<BodyBuilt> {
+        let stage = trace.then(web_time::Instant::now);
+        let mut cfg_builder = crate::typed_cfg::TypedCfgBuilder::new();
+        let typed_cfg = cfg_builder.build_from_block(body, self.entry_block)?;
+        if let Some(stage) = stage {
+            let ms = stage.elapsed().as_secs_f64() * 1000.0;
+            if ms > 10.0 {
+                eprintln!(
+                    "[LOWER-FUNCTION] {ms:10.2} ms CFG {} nodes {} edges for {}",
+                    typed_cfg.graph.node_count(),
+                    typed_cfg.graph.edge_count(),
+                    name.resolve_global().unwrap_or_default(),
+                );
+            }
+        }
+        let stage = trace.then(web_time::Instant::now);
+        let mut ssa = self.builder.build_from_typed_cfg(&typed_cfg)?;
+        if let Some(stage) = stage {
+            let ms = stage.elapsed().as_secs_f64() * 1000.0;
+            if ms > 10.0 {
+                let instructions: usize = ssa
+                    .function
+                    .blocks
+                    .values()
+                    .map(|block| block.instructions.len())
+                    .sum();
+                eprintln!(
+                    "[LOWER-FUNCTION] {ms:10.2} ms SSA {} blocks {} values {} instructions for {}",
+                    ssa.function.blocks.len(),
+                    ssa.function.values.len(),
+                    instructions,
+                    name.resolve_global().unwrap_or_default(),
+                );
+            }
+        }
+        ssa.verify()?;
+        ssa.optimize_trivial_phis();
+        Ok(BodyBuilt {
+            ssa,
+            with_scopes: std::mem::take(&mut cfg_builder.with_scopes),
+        })
+    }
+}
+
+/// The stack of a thread that builds bodies: as deep as the thread the
+/// front ends run lowering on, since a body nests as deep as its source
+/// does. Reserved, and touched only as far as a body goes.
+const BODY_STACK_BYTES: usize = 1 << 30;
+
+/// How many threads build the bodies of one round. `ZYNTAX_LOWER_THREADS`
+/// sets it, 1 builds on the calling thread alone; safe to run with.
+fn lowering_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("ZYNTAX_LOWER_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(4)
+            })
+    })
+}
+
 /// Lowering context for a compilation unit
 pub struct LoweringContext {
     /// Which module each function name was declared in, so a second
@@ -331,6 +416,8 @@ pub struct LoweringContext {
     /// be in the module, which isn't guaranteed at the point the
     /// enclosing function is lowered).
     pub pending_with_scopes: Vec<(HirId, Vec<crate::typed_cfg::WithScopeInfo>)>,
+    /// Bodies built ahead of their turn by [`Self::prebuild_bodies`], by name.
+    prebuilt: std::collections::HashMap<InternedString, CompilerResult<BodyBuilt>>,
 }
 
 /// Symbol table for name resolution
@@ -632,6 +719,7 @@ impl LoweringContext {
             builtin_registry: Arc::new(crate::builtin_class::BuiltinRegistry::with_defaults()),
             handler_op_tables: HashMap::new(),
             pending_with_scopes: Vec::new(),
+            prebuilt: std::collections::HashMap::new(),
         }
     }
 
@@ -3347,6 +3435,7 @@ impl LoweringContext {
             if progressed {
                 sites.sort_unstable();
                 sites.dedup();
+                self.prebuild_bodies(program, &sites);
                 for index in sites {
                     self.current_decl = index;
                     let at = self.trace_phases.then(web_time::Instant::now);
@@ -3645,27 +3734,9 @@ impl LoweringContext {
             )));
         }
 
-        // Convert function signature
-        let signature = self.convert_function_signature(func)?;
-
-        // Create HIR function
-        let mut hir_func = HirFunction::new(func.name, signature);
-        hir_func.id = match self.symbols.functions.get(&func.name) {
-            Some(&id) => id,
-            None => {
-                return Err(crate::CompilerError::Lowering(format!(
-                    "function `{}` reached lowering without a collected symbol; \
-                     it was added to the program after declaration collection ran",
-                    func.name.resolve_global().unwrap_or_default()
-                )));
-            }
-        };
-
-        // Set function attributes
-        self.set_function_attributes(&mut hir_func, func);
-
         // Gap 11: Handle extern functions
         if func.is_external {
+            let mut hir_func = self.new_hir_function(func)?;
             // Mark as external in HIR
             hir_func.is_external = true;
 
@@ -3700,175 +3771,23 @@ impl LoweringContext {
             ))
         })?;
 
-        // Build TypedCFG from function body (new approach - Gap #4 solution!)
-        // This creates CFG structure from TypedAST without converting to HIR first
-        let stage = self.trace_phases.then(web_time::Instant::now);
-        let mut typed_cfg_builder = crate::typed_cfg::TypedCfgBuilder::new();
-        let typed_cfg = typed_cfg_builder.build_from_block(body, hir_func.entry_block)?;
-        if let Some(stage) = stage {
-            let ms = stage.elapsed().as_secs_f64() * 1000.0;
-            if ms > 10.0 {
-                eprintln!(
-                    "[LOWER-FUNCTION] {ms:10.2} ms CFG {} nodes {} edges for {}",
-                    typed_cfg.graph.node_count(),
-                    typed_cfg.graph.edge_count(),
-                    func.name.resolve_global().unwrap_or_default(),
-                );
+        // The body's SSA form: built ahead on another thread when this
+        // round's bodies were prebuilt, here otherwise.
+        let built = match self.prebuilt.remove(&func.name) {
+            Some(done) => done?,
+            None => {
+                let hir_func = self.new_hir_function(func)?;
+                self.body_job(func, hir_func)
+                    .run(body, self.trace_phases, func.name)?
             }
-        }
-
-        // Debug: check TypedCFG
-        log::trace!(
-            "[LOWERING] TypedCFG for function {:?} (is_async={}): entry={:?}, nodes={}, edges={}",
-            func.name,
-            func.is_async,
-            hir_func.entry_block,
-            typed_cfg.graph.node_count(),
-            typed_cfg.graph.edge_count()
-        );
-
-        // Phase H, M1.3: build the per-function effect-operation index.
-        // For each effect this fn declares (`@effect(E)` → `func.effects`),
-        // resolve E to its `HirEffect` in `self.module.effects` and
-        // collect all its operations into a name → (effect_id, return_ty)
-        // map. The SSA builder consults this to emit `PerformEffect`
-        // instead of `Call` for effect-op call sites.
-        let mut effect_op_map: indexmap::IndexMap<
-            InternedString,
-            (crate::hir::HirId, crate::hir::HirType),
-        > = indexmap::IndexMap::new();
-        for effect_name in &func.effects {
-            if let Some(hir_effect) = self
-                .module
-                .effects
-                .values()
-                .find(|e| e.name == *effect_name)
-            {
-                for op in &hir_effect.operations {
-                    effect_op_map.insert(op.name, (hir_effect.id, op.return_type.clone()));
-                }
-            } else {
-                log::warn!(
-                    "[LOWERING] @effect({}) referenced but no matching effect declaration found",
-                    effect_name.resolve_global().unwrap_or_default()
-                );
-            }
-        }
-
-        // Phase H Tier 3: detect Resume<T>-typed parameters in this
-        // function — the handler body uses these as continuations
-        // (`k(value)` calls). Mirrors the resumability detection at
-        // `convert_handler_impl` (this file, ~line 2962). Collect
-        // their parameter NAMES — the SSA builder mints fresh HirIds
-        // per param at `build_from_typed_cfg` time, so HirId-based
-        // identification doesn't survive; name-based does, since the
-        // SSA Call handler already matches on `Variable(name)`.
-        let mut resume_param_names: std::collections::HashSet<InternedString> =
-            std::collections::HashSet::new();
-        for p in &func.params {
-            let is_resume = matches!(&p.ty, Type::Named { id, .. } if {
-                self.type_registry
-                    .get_type_by_id(*id)
-                    .map(|def| def.name.as_str() == Some("Resume"))
-                    .unwrap_or(false)
-            });
-            if is_resume {
-                resume_param_names.insert(p.name);
-            }
-        }
-
-        // Collect parameter typed-AST types up-front so the SSA
-        // layer can see the un-stripped `Array<Body>` / `List<T>`
-        // shape rather than the HirType round-trip's
-        // `Named { type_args: [] }` (which drops the `<T>`).
-        let mut param_typed_ast_types: indexmap::IndexMap<InternedString, Type> =
-            indexmap::IndexMap::new();
-        for p in &func.params {
-            param_typed_ast_types.insert(p.name, p.ty.clone());
-        }
-
-        // Convert to SSA form, processing TypedStatements to emit HIR instructions
-        // The tables are shared, not copied: the builder reads them.
-        let ssa_builder = SsaBuilder::with_builtin_registry(
-            hir_func,
-            self.type_registry.clone(),
-            self.arena.clone(),
-            Arc::clone(&self.symbols.functions),
-            self.builtin_registry.clone(),
-        )
-        .with_return_type(func.return_type.clone())
-        .with_extern_link_names(Arc::clone(&self.symbols.extern_link_names))
-        .with_function_default_params(Arc::clone(&self.symbols.function_default_params))
-        .with_function_return_types(Arc::clone(&self.symbols.function_return_types))
-        .with_function_param_types(Arc::clone(&self.symbols.function_param_types))
-        .with_effect_op_map(effect_op_map)
-        .with_resume_param_names(resume_param_names)
-        .with_param_typed_ast_types(param_typed_ast_types)
-        .with_fiber_fn_names(Arc::clone(&self.symbols.fiber_fn_names))
-        .with_body_fn_names(Arc::clone(&self.symbols.body_fn_names))
-        .with_module_globals(self.module_globals());
-        let stage = self.trace_phases.then(web_time::Instant::now);
-        let ssa = ssa_builder.build_from_typed_cfg(&typed_cfg)?;
-        if let Some(stage) = stage {
-            let ms = stage.elapsed().as_secs_f64() * 1000.0;
-            if ms > 10.0 {
-                let instructions: usize = ssa
-                    .function
-                    .blocks
-                    .values()
-                    .map(|block| block.instructions.len())
-                    .sum();
-                eprintln!(
-                    "[LOWER-FUNCTION] {ms:10.2} ms SSA {} blocks {} values {} instructions for {}",
-                    ssa.function.blocks.len(),
-                    ssa.function.values.len(),
-                    instructions,
-                    func.name.resolve_global().unwrap_or_default(),
-                );
-            }
-        }
-
-        // Debug: check SSA result
-        if func.is_async {
-            log::trace!(
-                "[LOWERING] After SSA build for async function {:?}: {} blocks",
-                func.name,
-                ssa.function.blocks.len()
-            );
-        }
-
-        // Verify SSA properties
-        ssa.verify()?;
-
-        // Debug: print phi count before optimization
-        let total_phis_before: usize = ssa.function.blocks.values().map(|b| b.phis.len()).sum();
-        log::debug!(
-            "[Lowering] Before optimize_trivial_phis: {} total phis",
-            total_phis_before
-        );
-        for (block_id, block) in &ssa.function.blocks {
-            if !block.phis.is_empty() {
-                log::debug!(
-                    "[Lowering]   Block {:?} has {} phis",
-                    block_id,
-                    block.phis.len()
-                );
-            }
-        }
-
-        // Optimize trivial phis
+        };
+        let BodyBuilt {
+            ssa,
+            with_scopes: body_with_scopes,
+        } = built;
         let mut ssa = ssa;
-        ssa.optimize_trivial_phis();
-
-        // Debug: print phi count after optimization
-        let total_phis_after: usize = ssa.function.blocks.values().map(|b| b.phis.len()).sum();
-        log::debug!(
-            "[Lowering] After optimize_trivial_phis: {} total phis",
-            total_phis_after
-        );
-
         let nested_with_scopes = std::mem::take(&mut ssa.with_scopes);
-        hir_func = ssa.function;
+        let mut hir_func = ssa.function;
 
         // Fiber drop-site insertion: free fibers created (and not
         // moved out) in this function before it returns.
@@ -3880,9 +3799,9 @@ impl LoweringContext {
         // guaranteed when the enclosing function is lowered. Block ids
         // are preserved from the typed CFG, so the recorded scope ids
         // stay valid in the finished function.
-        if !typed_cfg_builder.with_scopes.is_empty() {
+        if !body_with_scopes.is_empty() {
             self.pending_with_scopes
-                .push((hir_func.id, typed_cfg_builder.with_scopes.clone()));
+                .push((hir_func.id, body_with_scopes));
         }
         let mut nested_by_fn: indexmap::IndexMap<
             crate::hir::HirId,
@@ -3948,6 +3867,216 @@ impl LoweringContext {
         self.module.add_function(hir_func);
 
         Ok(())
+    }
+
+    /// The HIR function a typed function lowers into, with its signature,
+    /// the id its declaration was given and its attributes, and no body.
+    fn new_hir_function(&self, func: &TypedFunction) -> CompilerResult<HirFunction> {
+        let signature = self.convert_function_signature(func)?;
+        let mut hir_func = HirFunction::new(func.name, signature);
+        hir_func.id = match self.symbols.functions.get(&func.name) {
+            Some(&id) => id,
+            None => {
+                return Err(crate::CompilerError::Lowering(format!(
+                    "function `{}` reached lowering without a collected symbol; \
+                     it was added to the program after declaration collection ran",
+                    func.name.resolve_global().unwrap_or_default()
+                )));
+            }
+        };
+        self.set_function_attributes(&mut hir_func, func);
+        Ok(hir_func)
+    }
+
+    /// Everything building `func`'s body reads, gathered from the context.
+    /// The job owns its inputs or shares them read-only, so it can run on
+    /// any thread.
+    fn body_job(&mut self, func: &TypedFunction, hir_func: HirFunction) -> BodyJob {
+        let entry_block = hir_func.entry_block;
+        // Phase H, M1.3: build the per-function effect-operation index.
+        // For each effect this fn declares (`@effect(E)` → `func.effects`),
+        // resolve E to its `HirEffect` in `self.module.effects` and
+        // collect all its operations into a name → (effect_id, return_ty)
+        // map. The SSA builder consults this to emit `PerformEffect`
+        // instead of `Call` for effect-op call sites.
+        let mut effect_op_map: indexmap::IndexMap<
+            InternedString,
+            (crate::hir::HirId, crate::hir::HirType),
+        > = indexmap::IndexMap::new();
+        for effect_name in &func.effects {
+            if let Some(hir_effect) = self
+                .module
+                .effects
+                .values()
+                .find(|e| e.name == *effect_name)
+            {
+                for op in &hir_effect.operations {
+                    effect_op_map.insert(op.name, (hir_effect.id, op.return_type.clone()));
+                }
+            } else {
+                log::warn!(
+                    "[LOWERING] @effect({}) referenced but no matching effect declaration found",
+                    effect_name.resolve_global().unwrap_or_default()
+                );
+            }
+        }
+
+        // Phase H Tier 3: detect Resume<T>-typed parameters in this
+        // function — the handler body uses these as continuations
+        // (`k(value)` calls). Mirrors the resumability detection at
+        // `convert_handler_impl` (this file, ~line 2962). Collect
+        // their parameter NAMES — the SSA builder mints fresh HirIds
+        // per param at `build_from_typed_cfg` time, so HirId-based
+        // identification doesn't survive; name-based does, since the
+        // SSA Call handler already matches on `Variable(name)`.
+        let mut resume_param_names: std::collections::HashSet<InternedString> =
+            std::collections::HashSet::new();
+        for p in &func.params {
+            let is_resume = matches!(&p.ty, Type::Named { id, .. } if {
+                self.type_registry
+                    .get_type_by_id(*id)
+                    .map(|def| def.name.as_str() == Some("Resume"))
+                    .unwrap_or(false)
+            });
+            if is_resume {
+                resume_param_names.insert(p.name);
+            }
+        }
+
+        // Collect parameter typed-AST types up-front so the SSA
+        // layer can see the un-stripped `Array<Body>` / `List<T>`
+        // shape rather than the HirType round-trip's
+        // `Named { type_args: [] }` (which drops the `<T>`).
+        let mut param_typed_ast_types: indexmap::IndexMap<InternedString, Type> =
+            indexmap::IndexMap::new();
+        for p in &func.params {
+            param_typed_ast_types.insert(p.name, p.ty.clone());
+        }
+
+        // Convert to SSA form, processing TypedStatements to emit HIR instructions
+        // The tables are shared, not copied: the builder reads them.
+        let builder = SsaBuilder::with_builtin_registry(
+            hir_func,
+            self.type_registry.clone(),
+            self.arena.clone(),
+            Arc::clone(&self.symbols.functions),
+            self.builtin_registry.clone(),
+        )
+        .with_return_type(func.return_type.clone())
+        .with_extern_link_names(Arc::clone(&self.symbols.extern_link_names))
+        .with_function_default_params(Arc::clone(&self.symbols.function_default_params))
+        .with_function_return_types(Arc::clone(&self.symbols.function_return_types))
+        .with_function_param_types(Arc::clone(&self.symbols.function_param_types))
+        .with_effect_op_map(effect_op_map)
+        .with_resume_param_names(resume_param_names)
+        .with_param_typed_ast_types(param_typed_ast_types)
+        .with_fiber_fn_names(Arc::clone(&self.symbols.fiber_fn_names))
+        .with_body_fn_names(Arc::clone(&self.symbols.body_fn_names))
+        .with_module_globals(self.module_globals());
+        BodyJob {
+            builder,
+            entry_block,
+        }
+    }
+
+    /// Build the SSA form of the bodies of `sites` that are not built yet,
+    /// on several threads, and keep them for [`Self::lower_function`] to
+    /// take in its own turn. Everything that changes the module stays on
+    /// this thread and in the order of `sites`. A body that cannot be
+    /// prepared is left for the ordinary path, which reports why.
+    fn prebuild_bodies(&mut self, program: &TypedProgram, sites: &[usize]) {
+        let threads = lowering_threads();
+        if threads < 2 || sites.len() < 3 {
+            return;
+        }
+        let mut jobs: Vec<(
+            InternedString,
+            BodyJob,
+            &zyntax_typed_ast::TypedBlock,
+            usize,
+        )> = Vec::new();
+        for &index in sites {
+            let TypedDeclaration::Function(func) = &program.declarations[index].node else {
+                continue;
+            };
+            let Some(body) = func.body.as_ref() else {
+                continue;
+            };
+            let eligible = !func.is_external
+                && !func.is_async
+                && !func.is_fiber
+                && func.with_handlers.is_empty()
+                && !func
+                    .annotations
+                    .iter()
+                    .any(|a| a.name.as_str() == Some("with"))
+                && !self.is_prelowered(func.name)
+                && !self.lowered_fns.contains(&func.name)
+                && !self.prebuilt.contains_key(&func.name)
+                && (func.module.is_none()
+                    || self.wanted.as_ref().is_none_or(|w| w.contains(&func.name)));
+            if !eligible {
+                continue;
+            }
+            let Ok(hir_func) = self.new_hir_function(func) else {
+                continue;
+            };
+            jobs.push((
+                func.name,
+                self.body_job(func, hir_func),
+                body,
+                body.statements.len(),
+            ));
+        }
+        if jobs.len() < 3 {
+            return;
+        }
+        // The largest first, so the last ones to start are the cheap ones.
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.3));
+        let trace = self.trace_phases;
+        let queue: Vec<_> = jobs
+            .into_iter()
+            .map(|(name, job, body, _)| (name, std::sync::Mutex::new(Some(job)), body))
+            .collect();
+        let done: Vec<std::sync::Mutex<Option<CompilerResult<BodyBuilt>>>> =
+            queue.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((name, job, body)) = queue.get(i) else {
+                    break;
+                };
+                let job = job.lock().unwrap().take().expect("each job is taken once");
+                *done[i].lock().unwrap() = Some(job.run(body, trace, *name));
+            }
+        };
+        let started = trace.then(web_time::Instant::now);
+        let used = threads.min(queue.len());
+        std::thread::scope(|scope| {
+            for _ in 1..used {
+                let spawned = std::thread::Builder::new()
+                    .name("zyntax-lower".into())
+                    .stack_size(BODY_STACK_BYTES)
+                    .spawn_scoped(scope, work);
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+        if let Some(started) = started {
+            eprintln!(
+                "[LOWER-PROGRAM] {:10.2} ms built {} bodies ahead on {used} threads",
+                started.elapsed().as_secs_f64() * 1000.0,
+                queue.len(),
+            );
+        }
+        for ((name, _, _), built) in queue.iter().zip(done) {
+            if let Some(built) = built.into_inner().unwrap() {
+                self.prebuilt.insert(*name, built);
+            }
+        }
     }
 
     /// Insert `FiberDrop` before every `Return` for each fiber this
