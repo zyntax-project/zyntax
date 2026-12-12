@@ -41,7 +41,7 @@
 use crate::hir::IdHashMap as HashMap;
 
 mod frame_storage;
-use frame_storage::{FramePool, FrameStorage};
+use frame_storage::{FramePool, FrameStorage, LoopSlot};
 mod numeric;
 use numeric::ireg_i64;
 
@@ -921,6 +921,8 @@ pub struct CompiledFunction {
     /// through a join, the site of the loop it sits directly in, if that
     /// loop has one.
     pub osr_enclosing: Vec<Option<u32>>,
+    /// The registers and blocks, for a function with sites.
+    pub loop_maps: Option<std::sync::Arc<LoopMaps>>,
     /// Per-register hint of the SSA value's HirType. Used to size
     /// extern-call returns and width-correct integer ops.
     pub reg_types: Vec<HirType>,
@@ -1159,6 +1161,78 @@ pub struct OsrSite {
     /// Frame offset of the destination pointer, for a function that
     /// returns through one.
     pub destination: Option<u32>,
+    /// The key of the loop-only region of this loop: the frame asks for
+    /// it, and comes back from it when the loop is left.
+    pub loop_key: u64,
+    /// Whether another loop with a site encloses this one: its frames ask
+    /// for the whole-function region, which keeps the enclosing loop's
+    /// iterations in compiled code, where a region of the loop alone would
+    /// be left and entered again at each of them.
+    pub nested: bool,
+    /// What a frame needs to enter that region and continue after it, in
+    /// this function's registers and blocks, made when first needed.
+    resolved: std::cell::OnceCell<Option<std::sync::Arc<ResolvedLoop>>>,
+}
+
+/// A loop-only region's frame and exits as this function's registers and
+/// program counters.
+#[derive(Debug)]
+struct ResolvedLoop {
+    info: std::sync::Arc<crate::osr::LoopInfo>,
+    live_ins: Vec<(Reg, HirType, u32)>,
+    exits: Vec<ResolvedExit>,
+}
+
+#[derive(Debug)]
+struct ResolvedExit {
+    /// Where the frame continues.
+    to: Pc,
+    outs: Vec<(Reg, HirType, u32)>,
+    /// The phi copies of the edge, as `(destination, source)`.
+    copies: Vec<(Reg, Reg)>,
+}
+
+/// The registers and blocks of a function as its bytecode names them,
+/// kept for the functions that have a loop a frame can leave from.
+#[derive(Debug, Default)]
+pub struct LoopMaps {
+    regs: IdHashMap<HirId, Reg>,
+    blocks: IdHashMap<HirId, Pc>,
+}
+
+impl ResolvedLoop {
+    fn of(maps: &LoopMaps, info: std::sync::Arc<crate::osr::LoopInfo>) -> Option<Self> {
+        let reg = |id: &HirId| maps.regs.get(id).copied();
+        let live_ins = info
+            .live_ins
+            .iter()
+            .map(|(id, ty, at)| Some((reg(id)?, ty.clone(), *at)))
+            .collect::<Option<Vec<_>>>()?;
+        let exits = info
+            .exits
+            .iter()
+            .map(|exit| {
+                Some(ResolvedExit {
+                    to: *maps.blocks.get(&exit.target)?,
+                    outs: exit
+                        .outs
+                        .iter()
+                        .map(|(id, ty, at)| Some((reg(id)?, ty.clone(), *at)))
+                        .collect::<Option<Vec<_>>>()?,
+                    copies: exit
+                        .copies
+                        .iter()
+                        .map(|(phi, value)| Some((reg(phi)?, reg(value)?)))
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            info,
+            live_ins,
+            exits,
+        })
+    }
 }
 
 /// Header visits before an interpreted frame asks for promoted code.
@@ -1465,6 +1539,9 @@ pub fn compile_function_with(
                     frame: layout.frame.clone(),
                     ret: layout.return_type.clone(),
                     destination: layout.destination,
+                    loop_key: crate::osr::loop_site_key(layout.body_tag, layout.loop_ordinal),
+                    nested: false,
+                    resolved: Default::default(),
                 });
             }
             let mut by_site = vec![HirId::new(); cf.osr_sites.len()];
@@ -1472,6 +1549,9 @@ pub fn compile_function_with(
                 by_site[*site as usize] = *header;
             }
             let enclosing = crate::osr::enclosing_headers(func, &by_site, &dominators);
+            for (site, header) in by_site.iter().enumerate() {
+                cf.osr_sites[site].nested = enclosing.contains_key(header);
+            }
             // Only an innermost loop whose resumed code reads through a
             // join asks for the loop it sits in: a region resumed at such
             // a header merges the frame's values with the region's at
@@ -1501,7 +1581,7 @@ pub fn compile_function_with(
     for (r, _) in &cf.entry_storage {
         set_bit(&mut always, *r as usize);
     }
-    let mut read_sets = live_across_calls(func, &reg_of, &always);
+    let mut read_sets = live_across_calls(func, &reg_of, &always, &header_sites);
     let union_slot_of: IdHashMap<HirId, u32> =
         confined_unions(func).into_iter().zip(0u32..).collect();
     cf.union_slots = union_slot_of.len() as u32;
@@ -1536,7 +1616,14 @@ pub fn compile_function_with(
             .ok_or_else(|| InterpError::Host(format!("missing block {:?}", bid)))?;
 
         if let Some(&site) = header_sites.get(bid) {
+            let at = cf.code.len();
             cf.code.push(Op::LoopHeader { site });
+            // While a frame runs the loop natively from here, what is
+            // dead at the header is not held.
+            if let Some(read) = read_sets.remove(&(*bid, usize::MAX)) {
+                call_ops.push((at, at + 1, cf.read_sets.len() as u32));
+                cf.read_sets.push(read);
+            }
         }
 
         // Lower each instruction.
@@ -1590,6 +1677,12 @@ pub fn compile_function_with(
         }
     }
 
+    if !cf.osr_sites.is_empty() {
+        cf.loop_maps = Some(std::sync::Arc::new(LoopMaps {
+            regs: reg_of,
+            blocks: block_pcs,
+        }));
+    }
     Ok(cf)
 }
 
@@ -1628,6 +1721,7 @@ fn live_across_calls(
     func: &HirFunction,
     reg_of: &IdHashMap<HirId, Reg>,
     always: &[u64],
+    headers: &IdHashMap<HirId, u32>,
 ) -> IdHashMap<(HirId, usize), Vec<u64>> {
     let mut sets = IdHashMap::default();
     let words = always.len();
@@ -1710,6 +1804,19 @@ fn live_across_calls(
                     changed = true;
                 }
             }
+        }
+    }
+
+    // A loop header a frame can run natively from keeps the registers
+    // live there, under the index no instruction has.
+    for header in headers.keys() {
+        if let Some(&b) = index.get(header) {
+            let read = live_in[row(b)]
+                .iter()
+                .zip(always)
+                .map(|(l, a)| l | a)
+                .collect();
+            sets.insert((*header, usize::MAX), read);
         }
     }
 
@@ -3689,6 +3796,121 @@ impl HirInterpreter {
         )
     }
 
+    /// Run the loop of `site` natively through `helper`, the adapter of its
+    /// loop-only region, and report where the frame goes on: the region
+    /// returns the number of the exit it left through, and the values that
+    /// exit hands on are in the frame. `None` where the loop has no region
+    /// this function can use.
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_loop(
+        &mut self,
+        helper: *const u8,
+        bead: u64,
+        cf: &CompiledFunction,
+        site: &OsrSite,
+        regs: &mut [ZyntaxValue],
+        slot: &mut LoopSlot,
+        counted: &mut bool,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Pc>, InterpError> {
+        let resolved = match site.resolved.get() {
+            Some(resolved) => resolved.clone(),
+            None => {
+                let resolved = crate::osr::loop_info_for(bead, site.loop_key).and_then(|info| {
+                    let maps = cf.loop_maps.as_deref()?;
+                    ResolvedLoop::of(maps, info).map(std::sync::Arc::new)
+                });
+                if crate::osr::osr_trace_enabled() && resolved.is_none() {
+                    eprintln!(
+                        "[osr] loop site=0x{:x}: its region does not fit this frame",
+                        site.loop_key
+                    );
+                }
+                let _ = site.resolved.set(resolved.clone());
+                resolved
+            }
+        };
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let info = &resolved.info;
+        if slot.frame.is_null() {
+            slot.frame = self.frame_alloc(scratch, info.frame_size.max(8) as usize);
+            if slot.frame.is_null() {
+                return Err(InterpError::OutOfMemory);
+            }
+        }
+        let frame = slot.frame;
+        for (reg, ty, offset) in &resolved.live_ins {
+            let value = &regs[*reg as usize];
+            // SAFETY: the frame has `frame_size` bytes and the offsets lie
+            // within it.
+            unsafe {
+                let at = frame.add(*offset as usize);
+                if crate::osr::is_held_by_reference(ty) {
+                    *(at as *mut i64) = value_to_i64(value).unwrap_or(0);
+                } else {
+                    write_typed(at, value, ty);
+                }
+            }
+        }
+        // SAFETY: the slot lies within the frame.
+        unsafe {
+            *(frame.add(info.out_slot as usize) as *mut *mut u8) = frame;
+        }
+        self.transfers += 1;
+        // A call that runs loops natively is one entry of the function.
+        if !*counted {
+            *counted = true;
+            crate::osr::note_interpreted_entry(bead);
+        }
+        let sig = NativeSig::of_site(
+            vec![HirType::Ptr(std::sync::Arc::new(HirType::U8))],
+            HirType::I64,
+        );
+        if trace_enabled() {
+            eprintln!("[interp] loop site=0x{:x} -> {helper:?}", site.loop_key);
+        } else if crate::osr::osr_trace_enabled() {
+            eprintln!(
+                "[osr] interpreted frame runs the loop at site=0x{:x} -> {helper:?}",
+                site.loop_key
+            );
+        }
+        info.exited
+            .store(false, std::sync::atomic::Ordering::Release);
+        let away = self.away();
+        let returned = self.call_native(
+            helper,
+            &sig,
+            &[ZyntaxValue::Pointer(frame)],
+            core::ptr::null_mut(),
+        );
+        drop(away);
+        info.exited
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::collector::clear_dead_frames();
+        let exit = value_to_i64(&returned?)
+            .and_then(|n| resolved.exits.get(n as usize))
+            .ok_or_else(|| {
+                InterpError::Host("a loop region returned an unknown exit".to_string())
+            })?;
+        for (reg, ty, offset) in &exit.outs {
+            // SAFETY: the region wrote `ty` at `offset` of the frame.
+            regs[*reg as usize] = unsafe { read_typed(frame.add(*offset as usize), ty) };
+        }
+        // The edge's phi copies read every source before any destination
+        // is written.
+        let sources: smallvec::SmallVec<[ZyntaxValue; 4]> = exit
+            .copies
+            .iter()
+            .map(|(_, src)| regs[*src as usize].clone())
+            .collect();
+        for ((dst, _), value) in exit.copies.iter().zip(sources) {
+            regs[*dst as usize] = value;
+        }
+        Ok(Some(exit.to))
+    }
+
     /// Box the arguments an extern declares as dynamic, as a compiled call
     /// site does: a pointer-shaped value is the box's payload itself, a
     /// scalar is copied into a slot the box points at. Returns the boxes
@@ -4455,6 +4677,7 @@ impl HirInterpreter {
             slots,
             deferred,
             wanted,
+            loops,
             call_args,
         } = storage;
         // The registers hold pointers the collector cannot see on any
@@ -4473,6 +4696,10 @@ impl HirInterpreter {
         } else {
             self.bead_source.as_ref().and_then(|f| f(func_id))
         };
+        // Whether a loop's frame asks for the region of the loop alone.
+        let loop_regions = crate::osr::loop_regions_enabled();
+        // Whether this frame has been counted as an entry of its function.
+        let mut counted_entry = false;
         // Header visits at every site; for a site that left its ask to
         // its enclosing loop's, that count and the enclosing site's visits
         // when it did; and the sites an inner loop left its ask to.
@@ -5335,6 +5562,12 @@ impl HirInterpreter {
                     visits[i] = visits[i].saturating_add(1);
                     header_visits = header_visits.saturating_add(1);
                     let osr_site = &cf.osr_sites[i];
+                    // Whether this loop's frame asks for the region of the
+                    // loop alone, which it comes back from, and not for
+                    // the rest of the function.
+                    let by_loop = |at: usize, loops: &[LoopSlot]| {
+                        loop_regions && !cf.osr_sites[at].nested && !loops[at].whole
+                    };
                     // Ask once: early while the loop is warm when a worker
                     // will take it, else when it is hot. An innermost loop
                     // inside another with a site leaves its ask to that
@@ -5343,13 +5576,18 @@ impl HirInterpreter {
                     // own, where one resumed here heads every enclosing
                     // cycle at this header. It asks for its own if the
                     // frame stays in it instead. From then on the slot is
-                    // watched.
+                    // watched. A loop's own region has no such need.
                     let mut asks = None;
                     if slots[i].is_null() {
                         let warm = visits[i] == OSR_REQUEST_VISITS
                             || (visits[i] == OSR_WARM_VISITS
                                 && crate::osr::compile_worker_present());
-                        match (deferred[i], cf.osr_enclosing.get(i).copied().flatten()) {
+                        let enclosing = if by_loop(i, loops) {
+                            None
+                        } else {
+                            cf.osr_enclosing.get(i).copied().flatten()
+                        };
+                        match (deferred[i], enclosing) {
                             _ if wanted[i] => asks = Some(i),
                             (None, Some(e)) if warm => {
                                 deferred[i] = Some((header_visits, visits[e as usize]));
@@ -5376,7 +5614,11 @@ impl HirInterpreter {
                             self.waiting_marks.push(bead);
                             crate::osr::frame_waits(bead);
                         }
-                        let site_key = cf.osr_sites[a].site_key;
+                        let site_key = if by_loop(a, loops) {
+                            cf.osr_sites[a].loop_key
+                        } else {
+                            cf.osr_sites[a].site_key
+                        };
                         if trace_enabled() {
                             eprintln!(
                                 "[interp] asks at site=0x{:x} after {} visits of site=0x{:x}",
@@ -5392,8 +5634,38 @@ impl HirInterpreter {
                     }
                     // SAFETY: the slot lives for the process.
                     let helper = unsafe { &*slots[i] }.load(std::sync::atomic::Ordering::Acquire);
+                    if helper == 0 {
+                        continue;
+                    }
+                    if by_loop(i, loops) {
+                        // The loop alone: the frame runs it natively and is
+                        // back here, at the block the loop left for.
+                        if helper != crate::osr::NO_LOOP_REGION as u64 {
+                            if let Some(to) = self.transfer_loop(
+                                helper as *const u8,
+                                bead,
+                                cf,
+                                osr_site,
+                                regs,
+                                &mut loops[i],
+                                &mut counted_entry,
+                                scratch,
+                            )? {
+                                pc = to as usize;
+                                continue;
+                            }
+                        }
+                        // No region for the loop alone: the frame asks for
+                        // the rest of the function's, as one without such
+                        // regions does, and leaves through it.
+                        loops[i].whole = true;
+                        crate::osr::osr_request_promotion_interpreted(bead, osr_site.site_key);
+                        slots[i] = crate::osr::helper_slot_addr(bead, osr_site.site_key)
+                            as *const std::sync::atomic::AtomicU64;
+                        continue;
+                    }
                     // A frame with nowhere to write its result stays here.
-                    if helper != 0 && (osr_site.destination.is_none() || !dest.is_null()) {
+                    if osr_site.destination.is_none() || !dest.is_null() {
                         // Leaving through this one: the frame runs natively
                         // from here, so no other resume point is owed to it.
                         if waits {

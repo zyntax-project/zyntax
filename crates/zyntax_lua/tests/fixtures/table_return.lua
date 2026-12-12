@@ -1,6 +1,6 @@
 -- A driver loop in a function that returns the table it fills: the
--- interpreted frame leaves through a resume point, whose result is the
--- table, and the second call runs the compiled body.
+-- interpreted frame runs the loop natively and returns the table, and
+-- the second call runs the compiled body.
 local function main(n)
   local times = {}
   local total = 0

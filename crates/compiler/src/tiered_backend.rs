@@ -783,6 +783,94 @@ impl Facts {
     }
 }
 
+/// How many loops hot before a function's first call get their regions
+/// made at once, ahead of it.
+const EARLY_LOOP_REGIONS: usize = 4;
+
+/// How many of the loops after the one a frame asked at get their regions
+/// made behind it.
+const FOLLOWING_LOOP_REGIONS: usize = 4;
+
+/// The loops to make regions for behind a frame's request.
+struct FollowingLoops {
+    cranelift: Arc<ZyntaxCraneliftBackend>,
+    func_id: HirId,
+    bead_id: u64,
+    body: Arc<HirFunction>,
+    module: Arc<HirModule>,
+    /// Ordinal of the loop the frame asked at.
+    after: u64,
+    optimize: Arc<dyn Fn(u64, HirFunction, bool) -> HirFunction + Send + Sync>,
+    optimized: bool,
+    loop_regions: Arc<LoopRegions>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Make, on threads of their own, the regions of the standalone loops
+/// that come after the one a frame asked at, which that frame, still in
+/// the interpreter, reaches next. A loop whose region another thread is
+/// making, or made, is left to it.
+fn spawn_following_loop_regions(task: FollowingLoops) {
+    let _ = std::thread::Builder::new()
+        .name("zyntax-loop-regions".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let _heap = crate::host_heap::ThreadGuard::enter();
+            let flat = crate::loop_facts::flat_loops(&task.body);
+            let headers = osr::find_loop_headers(&task.body);
+            let Some(asked) = headers.get(task.after as usize) else {
+                return;
+            };
+            let Some(at) = flat.iter().position(|h| h == asked) else {
+                return;
+            };
+            let tag = osr::body_tag(&task.body);
+            std::thread::scope(|scope| {
+                for header in flat.into_iter().skip(at + 1).take(FOLLOWING_LOOP_REGIONS) {
+                    let Some(ordinal) = osr::loop_ordinal_of(&task.body, header) else {
+                        continue;
+                    };
+                    let task = &task;
+                    let _ = std::thread::Builder::new()
+                        .name("zyntax-loop-region".into())
+                        .spawn_scoped(scope, move || {
+                            if task.stop.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            let site = osr::loop_site_key(tag, ordinal);
+                            let made = loop_region(&task.loop_regions, task.bead_id, site);
+                            let Ok(mut made) = made.try_lock() else {
+                                return;
+                            };
+                            if !matches!(*made, LoopRegion::Unmade) {
+                                return;
+                            }
+                            let def = ZyntaxFunctionDef {
+                                id: task.func_id,
+                                function: Arc::clone(&task.body),
+                                module: Arc::clone(&task.module),
+                                tier: OptimizationTier::Baseline.index(),
+                                bead_id: task.bead_id,
+                            };
+                            let bead_id = task.bead_id;
+                            let optimized = task.optimized;
+                            if let Some(region) = outline_resume_point(
+                                &task.cranelift,
+                                &def,
+                                ordinal,
+                                true,
+                                &|f| (task.optimize)(bead_id, f, optimized),
+                                None,
+                            ) {
+                                note_ahead_region(task.bead_id, &region);
+                                *made = LoopRegion::Made(Some(region));
+                            }
+                        });
+                }
+            });
+        });
+}
+
 /// The resume point of one loop of one body: made once, by whichever
 /// request gets there first, and held by it meanwhile, so a request made
 /// during that waits for it.
@@ -794,6 +882,26 @@ enum LoopRegion {
     /// tier above, which the first request a frame makes at the loop
     /// hands it to.
     Made(Option<(HirId, Arc<HirFunction>)>),
+}
+
+/// Regions made ahead of any frame's request, by bead. A frame can run
+/// one the moment its site is published, and its own probes ask for the
+/// optimizing tier's resume point before the request that would hand the
+/// region over is answered, so a late resume point looks here too. The
+/// promotion does not: only a frame's request makes a region its own.
+fn ahead_regions() -> &'static Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>> {
+    static AHEAD: std::sync::OnceLock<Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>> =
+        std::sync::OnceLock::new();
+    AHEAD.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+fn note_ahead_region(bead_id: u64, region: &(HirId, Arc<HirFunction>)) {
+    ahead_regions()
+        .lock()
+        .unwrap()
+        .entry(bead_id)
+        .or_default()
+        .push(region.clone());
 }
 
 /// The loop resume points of a module, by (bead, body tag, loop ordinal).
@@ -4672,6 +4780,75 @@ impl TieredBackend {
                     else {
                         continue;
                     };
+                    // Each loop that stands alone and is hot before the
+                    // call: it asks for the loop alone, which it comes back
+                    // from, and the code is there when it does, all of them
+                    // made at once. A nest keeps the region its frame
+                    // leaves for.
+                    let alone: Vec<HirId> = if osr::loop_regions_enabled() {
+                        let tag = osr::body_tag(&body);
+                        let flat = crate::loop_facts::hot_flat_loops(&body);
+                        std::thread::scope(|scope| {
+                            let tasks: Vec<_> = flat
+                                .into_iter()
+                                .take(EARLY_LOOP_REGIONS)
+                                .filter_map(|header| {
+                                    let ordinal = osr::loop_ordinal_of(&body, header)?;
+                                    let site = osr::loop_site_key(tag, ordinal);
+                                    let (body, module, cranelift, optimize, loop_regions, stop) = (
+                                        &body,
+                                        &module,
+                                        &cranelift,
+                                        &optimize,
+                                        &loop_regions,
+                                        &stop,
+                                    );
+                                    std::thread::Builder::new()
+                                        .name("zyntax-early-loop".into())
+                                        .spawn_scoped(scope, move || {
+                                            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                                return None;
+                                            }
+                                            let made = loop_region(loop_regions, bead, site);
+                                            let mut made = made.lock().unwrap();
+                                            if !matches!(*made, LoopRegion::Unmade) {
+                                                return None;
+                                            }
+                                            let def = ZyntaxFunctionDef {
+                                                id,
+                                                function: Arc::clone(body),
+                                                module: Arc::clone(module),
+                                                tier: OptimizationTier::Baseline.index(),
+                                                bead_id: bead,
+                                            };
+                                            let region = outline_resume_point(
+                                                cranelift,
+                                                &def,
+                                                ordinal,
+                                                true,
+                                                &|f| optimize(bead, f, false),
+                                                None,
+                                            )?;
+                                            note_ahead_region(bead, &region);
+                                            *made = LoopRegion::Made(Some(region));
+                                            Some(header)
+                                        })
+                                        .ok()
+                                })
+                                .collect();
+                            tasks
+                                .into_iter()
+                                .filter_map(|task| task.join().ok().flatten())
+                                .collect()
+                        })
+                    } else {
+                        Vec::new()
+                    };
+                    // The loop its frame asks at first is one of those:
+                    // the whole-function region is not made for it.
+                    if crate::loop_facts::first_hot_ask(&body).is_some_and(|h| alone.contains(&h)) {
+                        continue;
+                    }
                     let Some(site) = first_resume_site(&body) else {
                         continue;
                     };
@@ -4690,6 +4867,7 @@ impl TieredBackend {
                             &cranelift,
                             &def,
                             ordinal,
+                            false,
                             &|f| optimize(bead, f, false),
                             None,
                         );
@@ -4783,6 +4961,7 @@ impl TieredBackend {
         // Each loop is outlined, and optimised, once.
         self.loop_regions = Arc::default();
         let loop_regions = Arc::clone(&self.loop_regions);
+        let warm_up_stop = Arc::clone(&self.warm_up_stop);
 
         // After every install at the optimizing tier, whichever path
         // made it, the sites frames asked at meanwhile get its resume
@@ -4988,7 +5167,10 @@ impl TieredBackend {
             // They carry probes of their own, so the frame moves on again
             // once the optimizing tier publishes.
             if let osr::Requester::Interpreted { site } = from {
-                let (body_tag, ordinal, _) = osr::decode_osr_site(site);
+                let (body_tag, _, _) = osr::decode_osr_site(site);
+                // A loop-only site names the loop by its ordinal too.
+                let loop_only = osr::is_loop_site(site).then_some(site);
+                let ordinal = osr::site_ordinal(site);
                 // The frame runs the body its tag names: the one the
                 // interpreter made for the first runs, or the module's,
                 // when it started before any optimised body existed; else
@@ -5032,6 +5214,7 @@ impl TieredBackend {
                                     &body,
                                     &module_arc,
                                     ordinal,
+                                    loop_only,
                                     &|f| optimize(bead_id, f, optimized),
                                     // Kept for the tier above, when there
                                     // is one.
@@ -5039,6 +5222,55 @@ impl TieredBackend {
                                 );
                                 if attempted {
                                     *made = LoopRegion::Made(None);
+                                }
+                                // The loops that follow are likely to be run
+                                // next, and to be worth leaving for too.
+                                if loop_only.is_some()
+                                    && osr::helper_for(bead_id, site) as usize
+                                        != osr::NO_LOOP_REGION
+                                {
+                                    spawn_following_loop_regions(FollowingLoops {
+                                        cranelift: Arc::clone(&cranelift),
+                                        func_id,
+                                        bead_id,
+                                        body: Arc::clone(&body),
+                                        module: Arc::clone(&module_arc),
+                                        after: ordinal,
+                                        optimize: Arc::clone(&optimize),
+                                        optimized,
+                                        loop_regions: Arc::clone(&loop_regions),
+                                        stop: Arc::clone(&warm_up_stop),
+                                    });
+                                }
+                                // A loop with no region of its own sends its
+                                // frame to the whole-function region: made
+                                // now, so it is there when the frame asks.
+                                if loop_only.is_some()
+                                    && osr::helper_for(bead_id, site) as usize
+                                        == osr::NO_LOOP_REGION
+                                    && let Some(layout) = osr::find_loop_headers(&body)
+                                        .get(ordinal as usize)
+                                        .and_then(|h| osr::osr_layout(&body, *h).ok())
+                                {
+                                    let whole =
+                                        loop_region(&loop_regions, bead_id, layout.site_key());
+                                    let mut whole = whole.lock().unwrap();
+                                    if matches!(*whole, LoopRegion::Unmade) {
+                                        let attempted = publish_outlined_resume_point(
+                                            &cranelift,
+                                            func_id,
+                                            bead_id,
+                                            &body,
+                                            &module_arc,
+                                            ordinal,
+                                            None,
+                                            &|f| optimize(bead_id, f, optimized),
+                                            optimizing.then_some(&*outlined_regions),
+                                        );
+                                        if attempted {
+                                            *whole = LoopRegion::Made(None);
+                                        }
+                                    }
                                 }
                             }
                             LoopRegion::Made(held) if optimizing => {
@@ -5049,6 +5281,10 @@ impl TieredBackend {
                             }
                             LoopRegion::Made(_) => {}
                         }
+                    }
+                    // Without outlining there is no loop-only region.
+                    (Some(_), None) | (None, _) if loop_only.is_some() => {
+                        osr::publish_helper(bead_id, site, osr::NO_LOOP_REGION as *mut ());
                     }
                     (Some((body, _)), None) => {
                         publish_baseline_resume_points(
@@ -5200,6 +5436,9 @@ impl TieredBackend {
                 #[cfg(feature = "llvm-backend")]
                 if let Some(llvm) = &llvm {
                     for (region_id, region) in &regions {
+                        if osr::loop_region_exited(*region_id) {
+                            continue;
+                        }
                         promote_outlined_region(
                             llvm,
                             bead,
@@ -5705,6 +5944,13 @@ fn late_regions(
             .flatten()
             .cloned(),
     );
+    // Made ahead, and possibly handed over since.
+    let ahead = ahead_regions().lock().unwrap();
+    for region in ahead.get(&bead_id).into_iter().flatten() {
+        if !regions.iter().any(|(id, _)| *id == region.0) {
+            regions.push(region.clone());
+        }
+    }
     regions
 }
 
@@ -5724,11 +5970,12 @@ fn spawn_late_resume_points(
 ) {
     sites.retain(|site| {
         let (tag, _, _) = osr::decode_osr_site(*site);
-        let found = bodies.iter().any(|(_, f)| osr::body_tag(f) == tag);
-        if !found && osr::osr_trace_enabled() {
+        let body = bodies.iter().find(|(_, f)| osr::body_tag(f) == tag);
+        if body.is_none() && osr::osr_trace_enabled() {
             eprintln!("[osr] bead={bead_id} site=0x{site:x}: no body for a late resume point");
         }
-        found
+        // A loop that is over needs no resume point.
+        body.is_some_and(|(id, _)| !osr::loop_region_exited(*id))
     });
     if sites.is_empty() {
         return;
@@ -5928,6 +6175,10 @@ fn ensure_baseline(
 /// `optimize` and compiled as a function of its own (see
 /// [`osr::outline`]); the site gets the adapter that enters it. Where the
 /// region cannot stand alone, the baseline's own resume point instead.
+/// With `loop_only` the region is the loop alone (see
+/// [`osr::OutlinedLoop`]) and `site` is its key; where that cannot stand
+/// alone the site is marked so, and the frame asks for the whole-function
+/// region instead.
 /// The region goes into `regions`, given when there is a tier above,
 /// under the bead before the site is published, for that tier to give
 /// the frame resume points of its
@@ -5942,6 +6193,7 @@ fn publish_outlined_resume_point(
     func_arc: &Arc<HirFunction>,
     module_arc: &Arc<HirModule>,
     asked_at: u64,
+    loop_only: Option<u64>,
     optimize: &(dyn Fn(HirFunction) -> HirFunction + Send + Sync),
     regions: Option<&Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>>,
 ) -> bool {
@@ -5967,7 +6219,26 @@ fn publish_outlined_resume_point(
         }
         return false;
     }
-    if outline_resume_point(cranelift, &def, asked_at, optimize, regions).is_none() {
+    if outline_resume_point(
+        cranelift,
+        &def,
+        asked_at,
+        loop_only.is_some(),
+        optimize,
+        regions,
+    )
+    .is_none()
+    {
+        if let Some(site) = loop_only {
+            if osr::osr_trace_enabled() {
+                eprintln!(
+                    "[osr] {}: loop region not outlined, the frame asks for the whole function",
+                    func_arc.name.resolve_global().unwrap_or_default()
+                );
+            }
+            osr::publish_helper(bead_id, site, osr::NO_LOOP_REGION as *mut ());
+            return true;
+        }
         if osr::osr_trace_enabled() {
             eprintln!(
                 "[osr] {}: region not outlined, resume point from the body",
@@ -5981,7 +6252,8 @@ fn publish_outlined_resume_point(
 
 /// The region of `def` from the loop header with ordinal `ordinal`,
 /// outlined, optimised with `optimize`, compiled and published at the
-/// header's site. It goes into `regions`, when given, under the bead
+/// header's site: the loop alone when `loop_only`, else everything from
+/// the header on. It goes into `regions`, when given, under the bead
 /// before the site is published. `None` when there was no such loop or the
 /// region cannot stand alone.
 #[allow(clippy::type_complexity)]
@@ -5989,6 +6261,7 @@ fn outline_resume_point(
     cranelift: &Arc<ZyntaxCraneliftBackend>,
     def: &ZyntaxFunctionDef,
     ordinal: u64,
+    loop_only: bool,
     optimize: &(dyn Fn(HirFunction) -> HirFunction + Send + Sync),
     regions: Option<&Mutex<HashMap<u64, Vec<(HirId, Arc<HirFunction>)>>>>,
 ) -> Option<(HirId, Arc<HirFunction>)> {
@@ -6002,21 +6275,24 @@ fn outline_resume_point(
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
                 let _heap = crate::host_heap::ThreadGuard::enter();
-                cranelift
-                    .outlined_resume_point_at(def, header, optimize)
-                    .map(|out| {
-                        let sites: Vec<(u64, usize)> = out
-                            .sites
-                            .iter()
-                            .map(|(site, code)| (*site, *code as usize))
-                            .collect();
-                        (sites, out.region_id, out.region)
-                    })
+                let out = if loop_only {
+                    cranelift.outlined_loop_at(def, header, optimize)
+                } else {
+                    cranelift.outlined_resume_point_at(def, header, optimize)
+                };
+                out.map(|out| {
+                    let sites: Vec<(u64, usize)> = out
+                        .sites
+                        .iter()
+                        .map(|(site, code)| (*site, *code as usize))
+                        .collect();
+                    (sites, out.region_id, out.region, out.loop_info)
+                })
             })
             .map(|h| h.join().unwrap_or_default())
             .unwrap_or_default()
     });
-    let (sites, region_id, region) = outlined?;
+    let (sites, region_id, region, loop_info) = outlined?;
     let region = (region_id, Arc::new(region));
     if let Some(regions) = regions {
         let mut regions = regions.lock().unwrap();
@@ -6030,6 +6306,10 @@ fn outline_resume_point(
                     "[osr] {} site=0x{site:x}: outlined resume point",
                     def.function.name.resolve_global().unwrap_or_default()
                 );
+            }
+            // How a frame continues is known before it can leave.
+            if let Some(info) = &loop_info {
+                osr::publish_loop_info(bead_id, site, Arc::clone(info));
             }
             osr::publish_helper(bead_id, site, code);
         }

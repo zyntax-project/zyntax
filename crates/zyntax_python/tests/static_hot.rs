@@ -37,7 +37,8 @@ fn a_constant_bound_loop_starts_interpreted_and_transfers_its_running_frame() {
         .find("[interp] asks at site=")
         .expect("the running loop asks for code");
     let transferred = stderr
-        .find("[interp] transfer site=")
+        .find("[interp] loop site=")
+        .or_else(|| stderr.find("[interp] transfer site="))
         .expect("the frame transfers to native code");
     assert!(entered < asked && asked < transferred, "{stderr}");
 }

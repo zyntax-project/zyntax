@@ -9,4 +9,4 @@ def run(n):
     return total
 
 
-print(run(50000000))
+print(run(200000000))

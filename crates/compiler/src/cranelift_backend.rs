@@ -183,12 +183,8 @@ const INLINE_COPY_MAX_BYTES: u32 = 64;
 /// background promotion. The count is local to the invocation.
 const OSR_REQUEST_BACKEDGES: i64 = 1024;
 
-/// A function's baseline code asks for background promotion once it has
-/// been entered this many times, over all its invocations.
-const OSR_REQUEST_CALLS: i64 = 2048;
-
-/// The entry at which a body whose loops count nothing asks.
-const OSR_REQUEST_STATIC_CALLS: i64 = 2;
+const OSR_REQUEST_CALLS: i64 = crate::osr::REQUEST_CALLS;
+const OSR_REQUEST_STATIC_CALLS: i64 = crate::osr::REQUEST_STATIC_CALLS;
 
 /// Emit an inline byte-by-byte aggregate copy using straight-line
 /// scalar loads/stores. Used in place of `call_memcpy` for small
@@ -3927,7 +3923,8 @@ impl CraneliftBackend {
             // its second entry: the first may be a frame leaving into the
             // optimizing tier's region, and a later call is one the region
             // does not serve.
-            if self.emit_osr_probes && osr_helper.is_none() {
+            if self.emit_osr_probes && osr_helper.is_none() && !function.attributes.osr_loop_region
+            {
                 let request_at = if requested_statically.is_empty() {
                     OSR_REQUEST_CALLS
                 } else {

@@ -49,6 +49,13 @@ use beadie::Bead;
 
 use crate::hir::{HirFunction, HirId, HirTerminator, HirType};
 
+mod loop_region;
+pub(crate) use loop_region::outline_loop_with_facts;
+pub use loop_region::{
+    LoopExitInfo, LoopInfo, NO_LOOP_REGION, OutlinedLoop, loop_info_for, loop_region_exited,
+    loop_regions_enabled, outline_loop, publish_loop_info,
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Site-key encoding
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,6 +94,29 @@ pub fn encode_osr_site(body_tag: u16, loop_ordinal: u64, live_in_count: u16) -> 
 #[inline]
 pub fn site_loop(site: u64) -> u64 {
     site & 0x0000_FFFF_FFFF_FFFF
+}
+
+/// Bit of the loop ordinal in a site key that marks a loop-only region.
+const LOOP_SITE_BIT: u64 = 1 << 31;
+
+/// The site key of the loop-only region of the loop with `ordinal` in a
+/// body tagged `body_tag`. The loop alone names it: the live-ins are the
+/// region's own, which the frame learns when the region is published.
+#[inline]
+pub fn loop_site_key(body_tag: u16, ordinal: u64) -> u64 {
+    encode_osr_site(body_tag, (ordinal & !LOOP_SITE_BIT) | LOOP_SITE_BIT, 0)
+}
+
+/// Whether `site` is the key of a loop-only region.
+#[inline]
+pub fn is_loop_site(site: u64) -> bool {
+    site != NO_SITE && (decode_osr_site(site).1 & LOOP_SITE_BIT) != 0
+}
+
+/// The loop ordinal a site names, without the loop-only bit.
+#[inline]
+pub fn site_ordinal(site: u64) -> u64 {
+    decode_osr_site(site).1 & !LOOP_SITE_BIT
 }
 
 /// Unpack a site key. Returns `(body_tag, loop_ordinal, live_in_count)`.
@@ -525,6 +555,9 @@ pub struct OsrLayout {
     /// frame's value with the region's own, and as a phi at each join
     /// where the two meet again.
     pub repairs: Vec<Repair>,
+    /// Whether this is the layout of a loop-only region (see
+    /// [`outline_loop`]), whose site key names the loop alone.
+    pub loop_only: bool,
 }
 
 /// One live-in the resumed region redefines, and the phis that stand
@@ -569,6 +602,9 @@ impl OsrLayout {
 impl OsrLayout {
     /// Encoded site key for this layout — see [`encode_osr_site`].
     pub fn site_key(&self) -> u64 {
+        if self.loop_only {
+            return loop_site_key(self.body_tag, self.loop_ordinal);
+        }
         encode_osr_site(self.body_tag, self.loop_ordinal, self.live_ins.len() as u16)
     }
 }
@@ -934,6 +970,7 @@ pub fn osr_layout_with(
         frame,
         destination,
         repairs,
+        loop_only: false,
     })
 }
 
@@ -1190,32 +1227,46 @@ pub struct Outlined {
 /// Ownership a live-in carries across an OSR transfer. Parameters keep
 /// their declared mode. A loop value that this body explicitly releases
 /// is handed to the outlined region as owned: the old frame stops at the
-/// transfer, so the region becomes the sole holder of that claim.
-fn live_in_release_symbol(function: &HirFunction, value: HirId) -> Option<String> {
-    function.blocks.values().find_map(|block| {
-        block.instructions.iter().find_map(|inst| {
-            let crate::hir::HirInstruction::Call { callee, args, .. } = inst else {
-                return None;
-            };
-            if args.first() != Some(&value) {
-                return None;
-            }
-            match callee {
-                crate::hir::HirCallable::Symbol(name)
-                    if matches!(
-                        name.as_str(),
-                        "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
-                    ) =>
-                {
-                    Some(name.clone())
+/// transfer, so the region becomes the sole holder of that claim. Where
+/// the frame goes on after the region, only a release inside `blocks`
+/// is the region's.
+fn live_in_release_symbol(
+    function: &HirFunction,
+    value: HirId,
+    blocks: Option<&IdSet>,
+) -> Option<String> {
+    function
+        .blocks
+        .iter()
+        .filter(|(id, _)| blocks.is_none_or(|set| set.contains(*id)))
+        .find_map(|(_, block)| {
+            block.instructions.iter().find_map(|inst| {
+                let crate::hir::HirInstruction::Call { callee, args, .. } = inst else {
+                    return None;
+                };
+                if args.first() != Some(&value) {
+                    return None;
                 }
-                _ => None,
-            }
+                match callee {
+                    crate::hir::HirCallable::Symbol(name)
+                        if matches!(
+                            name.as_str(),
+                            "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
+                        ) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                }
+            })
         })
-    })
 }
 
-fn live_in_ownership(function: &HirFunction, value: HirId) -> crate::hir::ParamOwnership {
+fn live_in_ownership(
+    function: &HirFunction,
+    value: HirId,
+    blocks: Option<&IdSet>,
+) -> crate::hir::ParamOwnership {
     if let Some(crate::hir::HirValue {
         kind: crate::hir::HirValueKind::Parameter(position),
         ..
@@ -1225,26 +1276,30 @@ fn live_in_ownership(function: &HirFunction, value: HirId) -> crate::hir::ParamO
         return param.ownership;
     }
 
-    let released = function.blocks.values().any(|block| {
-        block.instructions.iter().any(|inst| {
-            let crate::hir::HirInstruction::Call { callee, args, .. } = inst else {
-                return false;
-            };
-            if args.first() != Some(&value) {
-                return false;
-            }
-            match callee {
-                crate::hir::HirCallable::Intrinsic(
-                    crate::hir::Intrinsic::Free | crate::hir::Intrinsic::Drop,
-                ) => true,
-                crate::hir::HirCallable::Symbol(name) => matches!(
-                    name.as_str(),
-                    "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
-                ),
-                _ => false,
-            }
-        })
-    });
+    let released = function
+        .blocks
+        .iter()
+        .filter(|(id, _)| blocks.is_none_or(|set| set.contains(*id)))
+        .any(|(_, block)| {
+            block.instructions.iter().any(|inst| {
+                let crate::hir::HirInstruction::Call { callee, args, .. } = inst else {
+                    return false;
+                };
+                if args.first() != Some(&value) {
+                    return false;
+                }
+                match callee {
+                    crate::hir::HirCallable::Intrinsic(
+                        crate::hir::Intrinsic::Free | crate::hir::Intrinsic::Drop,
+                    ) => true,
+                    crate::hir::HirCallable::Symbol(name) => matches!(
+                        name.as_str(),
+                        "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
+                    ),
+                    _ => false,
+                }
+            })
+        });
     if released {
         crate::hir::ParamOwnership::Owned
     } else {
@@ -1327,13 +1382,13 @@ pub(crate) fn outline_with_facts(
         let mut attributes = crate::hir::ParamAttributes::default();
         attributes.nonnull = matches!(ty, HirType::Ptr(_)) && nonzero.contains(id);
         attributes.allocation_backed = matches!(ty, HirType::Ptr(_)) && allocated.contains(id);
-        attributes.release_symbol = live_in_release_symbol(function, *id);
+        attributes.release_symbol = live_in_release_symbol(function, *id, None);
         params.push(HirParam {
             id: param_id,
             name: zyntax_typed_ast::InternedString::new_global(&format!("live_in{i}")),
             ty: ty.clone(),
             attributes,
-            ownership: live_in_ownership(function, *id),
+            ownership: live_in_ownership(function, *id, None),
         });
     }
     // Every other value the region names: constants, globals and its
@@ -1546,6 +1601,7 @@ pub(crate) fn outline_with_facts(
         frame: layout.frame.clone(),
         destination: layout.destination,
         repairs: Vec::new(),
+        loop_only: false,
     };
     Some(Outlined {
         function: region,
@@ -2497,6 +2553,31 @@ pub fn entry_counter_addr(bead_id: u64) -> *const u8 {
     counter.as_ptr() as *const u8
 }
 
+/// A function's baseline code asks for background promotion once it has
+/// been entered this many times, over all its invocations.
+pub const REQUEST_CALLS: i64 = 2048;
+
+/// The entry at which a body whose loops count nothing asks.
+pub const REQUEST_STATIC_CALLS: i64 = 2;
+
+/// An interpreted frame of `bead_id` runs a loop of its own natively,
+/// which counts as an entry of the function, as the entry of the region
+/// it would have left into does: the count asks for promotion where
+/// compiled entries do.
+pub fn note_interpreted_entry(bead_id: u64) {
+    let counter = entry_counter_addr(bead_id) as *const AtomicU64;
+    // SAFETY: the counter lives for the process.
+    let next = unsafe { &*counter }.fetch_add(1, Ordering::Relaxed) + 1;
+    let at = if is_promoted_statically(bead_id) {
+        REQUEST_STATIC_CALLS
+    } else {
+        REQUEST_CALLS
+    };
+    if next as i64 == at {
+        request(bead_id, Requester::Compiled { site: NO_SITE });
+    }
+}
+
 /// How often compiled code has entered the function of `bead_id`.
 pub fn entry_calls(bead_id: u64) -> u64 {
     entry_counters()
@@ -2681,6 +2762,16 @@ impl OsrFrame {
             size: size as u32,
             align: align as u32,
         }
+    }
+
+    /// Add a slot for a `ty` after what the frame holds; its offset.
+    pub fn push(&mut self, ty: &HirType) -> u32 {
+        let a = frame_align_of(ty).max(1);
+        let at = (self.size as usize).div_ceil(a) * a;
+        self.align = self.align.max(a as u32);
+        let end = at + frame_size_of(ty);
+        self.size = (end.div_ceil(self.align as usize) * self.align as usize) as u32;
+        at as u32
     }
 
     /// Add a pointer-sized slot after the live-ins; its offset.
@@ -3496,7 +3587,9 @@ pub fn run_promotion(bead_id: u64, from: Requester) -> bool {
 }
 
 fn request(bead_id: u64, from: Requester) {
-    if from.site() != NO_SITE {
+    // A loop-only region is the only code its frame needs, so the tier
+    // above makes no resume point for it.
+    if from.site() != NO_SITE && !is_loop_site(from.site()) {
         note_site_asked(
             bead_id,
             from.site(),

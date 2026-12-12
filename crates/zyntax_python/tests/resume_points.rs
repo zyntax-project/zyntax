@@ -1,9 +1,9 @@
 use std::path::Path;
 use std::process::Command;
 
-/// An interpreted frame leaves through a resume point compiled before
-/// the function's own body; the resumed code calls the function, whose
-/// definition does not exist yet.
+/// An interpreted frame leaves through a region compiled before the
+/// function's own body; the region calls the function, whose definition
+/// does not exist yet.
 #[test]
 fn a_resumed_frame_calls_its_function_before_the_body_is_compiled() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recursive_loop.py");
@@ -23,7 +23,7 @@ fn a_resumed_frame_calls_its_function_before_the_body_is_compiled() {
         "the resume point was not outlined:\n{stderr}"
     );
     assert!(
-        stderr.contains("[interp] transfer site="),
+        stderr.contains("[interp] loop site=") || stderr.contains("[interp] transfer site="),
         "the frame never left through a resume point:\n{stderr}"
     );
 }
@@ -125,13 +125,14 @@ fn a_frame_in_the_outlined_region_moves_to_the_optimizing_tier() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(stdout.trim(), "25574991424", "{stderr}");
+    assert_eq!(stdout.trim(), "102299981056", "{stderr}");
     assert!(
         stderr.contains("outlined resume point"),
         "the resume point was not outlined:\n{stderr}"
     );
     let region = stderr
         .find("(run$resume0) at tier 1")
+        .or_else(|| stderr.find("(run$loop0) at tier 1"))
         .expect("the region is compiled at the optimizing tier");
     assert!(
         stderr[region..].contains("(llvm)"),
@@ -166,9 +167,9 @@ fn a_loop_reading_a_two_way_callee_moves_to_the_optimizing_tier() {
     );
 }
 
-/// The function returns the list its loop fills. The frame leaves
-/// through a resume point that hands the list back as the address of
-/// its header, and the call after runs the compiled body.
+/// The function returns the list its loop fills. The frame runs the loop
+/// natively, and the list is handed back as the address of its header;
+/// the call after runs the compiled body.
 #[test]
 fn a_frame_in_a_function_returning_a_list_leaves_through_a_resume_point() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/list_return.py");
@@ -188,7 +189,9 @@ fn a_frame_in_a_function_returning_a_list_leaves_through_a_resume_point() {
         "main's loop header has no resume point:\n{stderr}"
     );
     assert!(
-        stderr.contains("[osr] main site=") && stderr.contains("[interp] transfer site="),
+        stderr.contains("[osr] main site=")
+            && (stderr.contains("[interp] loop site=")
+                || stderr.contains("[interp] transfer site=")),
         "the frame never left through a resume point:\n{stderr}"
     );
 }
@@ -212,15 +215,17 @@ fn a_region_returning_a_list_compiles_at_the_optimizing_tier() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stdout.trim(), "30 0 1483337328\n30 1483337328", "{stderr}");
     assert!(
-        stderr.contains("[osr] main site=") && stderr.contains("[interp] transfer site="),
+        stderr.contains("[osr] main site=")
+            && (stderr.contains("[interp] loop site=")
+                || stderr.contains("[interp] transfer site=")),
         "the frame never left through a resume point:\n{stderr}"
     );
     assert!(!stderr.contains("LLVM compile failed"), "{stderr}");
 }
 
-/// A frame that leaves at a loop header stops rooting its registers:
-/// a structure it finished with before the loop is reclaimed by a
-/// collection during the loop.
+/// A frame that runs a loop natively does not root the registers that
+/// are dead at its header: a structure it finished with before the loop
+/// is reclaimed by a collection during the loop.
 #[test]
 fn a_frame_that_left_no_longer_roots_what_died_before_the_loop() {
     if std::env::var_os("ZYNTAX_DISABLE_GC").is_some() {
@@ -250,7 +255,7 @@ fn a_frame_that_left_no_longer_roots_what_died_before_the_loop() {
     let mut before = Vec::new();
     let mut after = Vec::new();
     for line in stderr.lines() {
-        if line.starts_with("[interp] transfer site=") {
+        if line.starts_with("[interp] transfer site=") || line.starts_with("[interp] loop site=") {
             before.append(&mut after);
         } else if let Some(kb) = reached(line) {
             after.push(kb);
@@ -367,10 +372,15 @@ fn a_region_taking_a_void_loop_value_gets_the_parameters_after_it() {
                 .split_once(" site=")?;
             (name == "main" || name.starts_with("main$s")).then_some((name, site))
         });
-        let promoted =
-            outlined.and_then(|(name, _)| stderr.find(&format!("({name}$resume0) at tier 1")));
+        let promoted = outlined.and_then(|(name, _)| {
+            stderr
+                .find(&format!("({name}$resume0) at tier 1"))
+                .or_else(|| stderr.find(&format!("({name}$loop0) at tier 1")))
+        });
         if let (Some((_, site)), Some(promoted)) = (outlined, promoted)
-            && stderr[promoted..].contains(&format!("interpreted frame leaves at site={site} "))
+            && (stderr[promoted..].contains(&format!("interpreted frame leaves at site={site} "))
+                || stderr[promoted..]
+                    .contains(&format!("interpreted frame runs the loop at site={site} ")))
         {
             entered = true;
             break;

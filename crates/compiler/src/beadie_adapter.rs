@@ -17,7 +17,7 @@
 //! No backend state is exposed publicly — anything the parent
 //! `TieredBackend` needs goes through `with_lock`.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use beadie::{Bead, JitBackend};
 
@@ -174,6 +174,8 @@ pub struct OutlinedResumePoint {
     pub sites: Vec<(u64, *mut ())>,
     pub region_id: HirId,
     pub region: crate::hir::HirFunction,
+    /// For a loop-only region, how a frame continues after it.
+    pub loop_info: Option<Arc<crate::osr::LoopInfo>>,
 }
 
 impl ZyntaxCraneliftBackend {
@@ -199,7 +201,7 @@ impl ZyntaxCraneliftBackend {
         ));
         let nonnull = crate::sign_fold::inferred_nonnull_callees(&def.module);
         let allocated = crate::allocation_provenance::returning_functions(&def.module);
-        let Some(mut outlined) = crate::osr::outline_with_facts(
+        let Some(outlined) = crate::osr::outline_with_facts(
             &def.function,
             &layout,
             region_id,
@@ -209,6 +211,47 @@ impl ZyntaxCraneliftBackend {
         ) else {
             return None;
         };
+        self.compile_outlined(def, outlined, region_id, None, optimize)
+    }
+
+    /// As [`Self::outlined_resume_point_at`] for the loop alone: the
+    /// region returns when the loop is left, and the frame continues
+    /// after it (see [`crate::osr::OutlinedLoop`]). The result carries
+    /// how the frame continues, to publish before the site.
+    pub fn outlined_loop_at(
+        &self,
+        def: &ZyntaxFunctionDef,
+        header: HirId,
+        optimize: &dyn Fn(crate::hir::HirFunction) -> crate::hir::HirFunction,
+    ) -> Option<OutlinedResumePoint> {
+        let region_id = HirId::new();
+        let name = zyntax_typed_ast::InternedString::new_global(&format!(
+            "{}$loop{}",
+            def.function.name.resolve_global().unwrap_or_default(),
+            crate::osr::loop_ordinal_of(&def.function, header)?
+        ));
+        let nonnull = crate::sign_fold::inferred_nonnull_callees(&def.module);
+        let allocated = crate::allocation_provenance::returning_functions(&def.module);
+        let crate::osr::OutlinedLoop { outlined, info } = crate::osr::outline_loop_with_facts(
+            &def.function,
+            header,
+            region_id,
+            name,
+            &nonnull,
+            &allocated,
+        )?;
+        self.compile_outlined(def, outlined, region_id, Some(Arc::new(info)), optimize)
+    }
+
+    /// `outlined` optimised, compiled and installed.
+    fn compile_outlined(
+        &self,
+        def: &ZyntaxFunctionDef,
+        mut outlined: crate::osr::Outlined,
+        region_id: HirId,
+        loop_info: Option<Arc<crate::osr::LoopInfo>>,
+        optimize: &dyn Fn(crate::hir::HirFunction) -> crate::hir::HirFunction,
+    ) -> Option<OutlinedResumePoint> {
         // `ZYNTAX_DUMP_HIR_DIR` gets the region before and after its
         // optimisation, and the adapter.
         let dump = |f: &crate::hir::HirFunction, stage: &str| {
@@ -296,6 +339,7 @@ impl ZyntaxCraneliftBackend {
             sites,
             region_id,
             region: outlined.function,
+            loop_info,
         })
     }
 }

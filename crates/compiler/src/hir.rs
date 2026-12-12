@@ -2435,6 +2435,10 @@ pub struct FunctionAttributes {
     /// of them for distinct memory.
     #[serde(default)]
     pub osr_region: bool,
+    /// The region is the loop alone, run by a frame that comes back from
+    /// it: its entries are not calls of the function it was outlined from.
+    #[serde(default)]
+    pub osr_loop_region: bool,
     /// What the release pass found of this body when its module was
     /// optimised, for a module that links the body later to read
     /// instead of recomputing. Holds for the body as recorded: a pass

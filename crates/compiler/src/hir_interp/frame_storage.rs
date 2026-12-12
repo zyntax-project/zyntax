@@ -15,7 +15,26 @@ pub(super) struct FrameStorage {
     pub slots: Vec<*const AtomicU64>,
     pub deferred: Vec<Option<(u32, u32)>>,
     pub wanted: Vec<bool>,
+    pub loops: Vec<LoopSlot>,
     pub call_args: Vec<ZyntaxValue>,
+}
+
+/// What a frame keeps for one loop site's loop-only region.
+#[derive(Clone, Copy)]
+pub(super) struct LoopSlot {
+    /// The loop has no such region: the frame uses the whole-function one.
+    pub whole: bool,
+    /// The frame the region is called with, made on first use.
+    pub frame: *mut u8,
+}
+
+impl Default for LoopSlot {
+    fn default() -> Self {
+        Self {
+            whole: false,
+            frame: std::ptr::null_mut(),
+        }
+    }
 }
 
 impl FrameStorage {
@@ -27,6 +46,7 @@ impl FrameStorage {
         self.slots.resize(sites, std::ptr::null());
         self.deferred.resize(sites, None);
         self.wanted.resize(sites, false);
+        self.loops.resize(sites, LoopSlot::default());
     }
 
     fn clear(&mut self) {
@@ -38,6 +58,7 @@ impl FrameStorage {
         self.slots.clear();
         self.deferred.clear();
         self.wanted.clear();
+        self.loops.clear();
     }
 
     fn bytes(&self) -> usize {
@@ -48,6 +69,7 @@ impl FrameStorage {
             + self.slots.capacity() * size_of::<*const AtomicU64>()
             + self.deferred.capacity() * size_of::<Option<(u32, u32)>>()
             + self.wanted.capacity() * size_of::<bool>()
+            + self.loops.capacity() * size_of::<LoopSlot>()
     }
 }
 

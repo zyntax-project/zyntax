@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Static trip counts must not make first entry wait for compilation.
-/// The lowered frame starts, asks at its loop, and resumes in Cranelift.
+/// The lowered frame starts, asks at its loop, and runs it in Cranelift.
 #[test]
 fn a_static_hot_chunk_starts_interpreted_and_transfers_its_running_frame() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_hot_entry.lua");
@@ -25,7 +25,8 @@ fn a_static_hot_chunk_starts_interpreted_and_transfers_its_running_frame() {
         .find("[interp] asks at site=")
         .expect("running loop asks for code");
     let transferred = stderr
-        .find("[interp] transfer site=")
+        .find("[interp] loop site=")
+        .or_else(|| stderr.find("[interp] transfer site="))
         .expect("frame transfers to native code");
     assert!(entered < asked && asked < transferred, "{stderr}");
 }
@@ -55,9 +56,9 @@ fn a_first_call_runs_the_code_that_lands_within_the_wait() {
     assert!(waited, "every run interpreted the loop");
 }
 
-/// The function returns the table its loop fills. The frame leaves
-/// through a resume point that hands the table back, and the call after
-/// runs the compiled body.
+/// The function returns the table its loop fills. The frame runs the
+/// loop natively, which hands the table back, and the call after runs
+/// the compiled body.
 #[test]
 fn a_frame_in_a_function_returning_a_table_leaves_through_a_resume_point() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/table_return.lua");
@@ -77,7 +78,9 @@ fn a_frame_in_a_function_returning_a_table_leaves_through_a_resume_point() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("lua$main$1 site=") && stderr.contains("[interp] transfer site="),
+        stderr.contains("lua$main$1 site=")
+            && (stderr.contains("[interp] loop site=")
+                || stderr.contains("[interp] transfer site=")),
         "the frame never left through a resume point:\n{stderr}"
     );
 }
@@ -209,7 +212,8 @@ fn a_function_called_once_compiles_its_region_and_not_its_body() {
     let stderr = llvm_trace("once_called_loops.lua", "239999993");
     assert!(stderr.contains("lua$main$1: body not compiled"), "{stderr}");
     assert!(
-        stderr.contains("(lua$main$1$resume0) at tier 1"),
+        stderr.contains("(lua$main$1$resume0) at tier 1")
+            || stderr.contains("(lua$main$1$loop0) at tier 1"),
         "{stderr}"
     );
     assert!(!stderr.contains("(lua$main$1) at tier 1"), "{stderr}");

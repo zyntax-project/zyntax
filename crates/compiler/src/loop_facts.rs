@@ -269,6 +269,40 @@ pub fn first_hot_ask(func: &HirFunction) -> Option<HirId> {
     Some(loops[at].header)
 }
 
+/// The headers of the loops of `func` that stand alone, with no loop
+/// around them and none inside, in the order a frame reaches them.
+pub fn flat_loops(func: &HirFunction) -> Vec<HirId> {
+    let dt = DominatorTree::of(func);
+    let forest = LoopForest::detect(func, &dt);
+    let loops = forest.loops();
+    let mut flat: Vec<(usize, HirId)> = (0..loops.len())
+        .filter(|&i| {
+            forest.parent_of(i).is_none()
+                && !(0..loops.len()).any(|j| forest.parent_of(j) == Some(i))
+        })
+        .filter_map(|i| Some((dt.rpo_position(loops[i].header)?, loops[i].header)))
+        .collect();
+    flat.sort_by_key(|(position, _)| *position);
+    flat.into_iter().map(|(_, header)| header).collect()
+}
+
+/// The loops of [`flat_loops`] that are hot before the first call (see
+/// [`hot_static_loops`]).
+pub fn hot_flat_loops(func: &HirFunction) -> Vec<HirId> {
+    let hot: Vec<HirId> = hot_static_loops(func)
+        .into_iter()
+        .filter(|(_, runs)| *runs >= STATIC_HOT_TRIPS)
+        .map(|(header, _)| header)
+        .collect();
+    if hot.is_empty() {
+        return hot;
+    }
+    flat_loops(func)
+        .into_iter()
+        .filter(|header| hot.contains(header))
+        .collect()
+}
+
 /// Whether some block could head a counted loop: it has phis and
 /// branches on an ordered compare it makes. Spares the loop analysis
 /// of a function that has none.
