@@ -394,6 +394,9 @@ pub struct SsaBuilder {
     global_refs: IndexMap<InternedString, HirId>,
     /// The one undefined value of each scalar type, see `create_undef`.
     shared_undefs: IdHashMap<HirType, HirId>,
+    /// The values already made for a scalar constant, by constant, so a
+    /// constant read in many places is one value. See `create_value`.
+    shared_constants: IdHashMap<(u8, u128), smallvec::SmallVec<[HirId; 2]>>,
     /// Every name a `let` in this function binds, whatever its type.
     let_names: IdHashSet<InternedString>,
     /// External function link names (alias -> ZRTL symbol)
@@ -851,6 +854,7 @@ impl SsaBuilder {
             module_globals: None,
             global_refs: IndexMap::new(),
             shared_undefs: IdHashMap::default(),
+            shared_constants: IdHashMap::default(),
             let_names: IdHashSet::default(),
             extern_link_names: Arc::default(),
             compute_yield_stack: Vec::new(),
@@ -914,6 +918,7 @@ impl SsaBuilder {
             module_globals: None,
             global_refs: IndexMap::new(),
             shared_undefs: IdHashMap::default(),
+            shared_constants: IdHashMap::default(),
             let_names: IdHashSet::default(),
             extern_link_names: Arc::default(),
             compute_yield_stack: Vec::new(),
@@ -9316,9 +9321,29 @@ impl SsaBuilder {
         }
     }
 
-    /// Create a new SSA value
+    /// Create a new SSA value. A scalar constant of a type already made
+    /// with the same bits is that value again: constants are defined at
+    /// function entry, so one value serves every block.
     fn create_value(&mut self, ty: HirType, kind: HirValueKind) -> HirId {
-        self.function.create_value(ty, kind)
+        let key = match &kind {
+            HirValueKind::Constant(constant) if !matches!(ty, HirType::Vector(..)) => {
+                scalar_constant_key(constant)
+            }
+            _ => None,
+        };
+        let Some(key) = key else {
+            return self.function.create_value(ty, kind);
+        };
+        if let Some(candidates) = self.shared_constants.get(&key)
+            && let Some(&id) = candidates
+                .iter()
+                .find(|id| self.function.values.get(*id).is_some_and(|v| v.ty == ty))
+        {
+            return id;
+        }
+        let id = self.function.create_value(ty, kind);
+        self.shared_constants.entry(key).or_default().push(id);
+        id
     }
 
     /// Normalize a pair of integer-valued operands so they share the
@@ -16862,6 +16887,29 @@ impl SsaBuilder {
         // Return environment pointer
         Ok(env_ptr_result)
     }
+}
+
+/// What identifies a scalar constant apart from its type: a tag for the
+/// variant and its bits. `None` for constants that are not worth sharing.
+fn scalar_constant_key(constant: &HirConstant) -> Option<(u8, u128)> {
+    Some(match constant {
+        HirConstant::Bool(v) => (0, *v as u128),
+        HirConstant::I8(v) => (1, *v as i128 as u128),
+        HirConstant::I16(v) => (2, *v as i128 as u128),
+        HirConstant::I32(v) => (3, *v as i128 as u128),
+        HirConstant::I64(v) => (4, *v as i128 as u128),
+        HirConstant::I128(v) => (5, *v as u128),
+        HirConstant::U8(v) => (6, *v as u128),
+        HirConstant::U16(v) => (7, *v as u128),
+        HirConstant::U32(v) => (8, *v as u128),
+        HirConstant::U64(v) => (9, *v as u128),
+        HirConstant::U128(v) => (10, *v),
+        HirConstant::F32(v) => (11, v.to_bits() as u128),
+        HirConstant::F64(v) => (12, v.to_bits() as u128),
+        HirConstant::USize(v) => (13, *v as u128),
+        HirConstant::ISize(v) => (14, *v as i128 as u128),
+        _ => return None,
+    })
 }
 
 impl SsaForm {
