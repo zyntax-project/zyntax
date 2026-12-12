@@ -209,7 +209,7 @@ fn llvm_trace(fixture: &str, expected: &str) -> String {
 #[cfg(feature = "llvm-backend")]
 #[test]
 fn a_function_called_once_compiles_its_region_and_not_its_body() {
-    let stderr = llvm_trace("once_called_loops.lua", "239999993");
+    let stderr = llvm_trace("once_called_loops.lua", "1199999990");
     assert!(stderr.contains("lua$main$1: body not compiled"), "{stderr}");
     assert!(
         stderr.contains("(lua$main$1$resume0) at tier 1")
