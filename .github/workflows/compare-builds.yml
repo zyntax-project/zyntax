@@ -1,0 +1,136 @@
+name: Compare two builds of zylua
+
+# Started by hand. Builds zylua twice, once with the default flags and once
+# with the RUSTFLAGS given below, then runs the two interleaved on several
+# hosted machines. The runner pool mixes CPU models (AMD EPYC and Intel
+# Xeon) and GitHub does not let a job pick one, so each job records the CPU
+# it was given and each result is one sample of the pool: run the workflow
+# a few times to see more models. Results are in each job's summary and in
+# the compare-<n> artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustflags:
+        description: RUSTFLAGS of the second build
+        default: "-C target-cpu=x86-64-v3"
+      rounds:
+        description: Interleaved rounds per program
+        default: "61"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, alt]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compare-builds-${{ matrix.variant }}
+
+      - name: Install LLVM 21
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+
+      # The llvm-backend build, as the language benchmarks use it.
+      - name: Build zylua
+        env:
+          VARIANT: ${{ matrix.variant }}
+          ALT_FLAGS: ${{ inputs.rustflags }}
+        run: |
+          if [ "$VARIANT" = alt ]; then export RUSTFLAGS="$ALT_FLAGS"; fi
+          cargo build --release -p zyntax_lua --features llvm-backend --bin zylua
+          mkdir -p out
+          cp target/release/zylua "out/zylua-$VARIANT"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zylua-${{ matrix.variant }}
+          path: out/zylua-${{ matrix.variant }}
+          retention-days: 7
+
+  compare:
+    name: compare (${{ matrix.n }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zylua-*
+          path: bins
+          merge-multiple: true
+
+      # Only a build that loads LLVM as a shared library needs it here.
+      - name: Install LLVM 21 if the binary loads it
+        run: |
+          chmod +x bins/zylua-base bins/zylua-alt
+          if ldd bins/zylua-base | grep -q libLLVM; then
+            wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+            chmod +x llvm.sh
+            sudo ./llvm.sh 21 all
+          fi
+          ZYLUA_LLVM=1 bins/zylua-base backend
+          ZYLUA_LLVM=1 bins/zylua-alt backend
+
+      - name: Time the PAUSE instruction
+        run: |
+          mkdir -p out
+          gcc -O2 -o pause_cost .github/scripts/pause_cost.c
+          ./pause_cost | tee out/pause-${{ matrix.n }}.json
+
+      - name: Compare the builds
+        env:
+          RUST_MIN_STACK: 134217728
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          for mode in cranelift llvm; do
+            extra=""
+            if [ "$mode" = llvm ]; then extra="--env ZYLUA_LLVM=1"; fi
+            python3 .github/scripts/ab_binaries.py \
+              --a bins/zylua-base --b bins/zylua-alt \
+              --benchmarks crates/zyntax_lua/benchmarks \
+              --rounds "$ROUNDS" $extra \
+              --out "out/compare-${{ matrix.n }}-$mode.json" | tee "out/compare-$mode.txt"
+          done
+          {
+            echo '### '"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
+            echo '```'
+            cat out/pause-${{ matrix.n }}.json
+            grep -h 'geometric mean' out/compare-cranelift.txt out/compare-llvm.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-${{ matrix.n }}
+          path: out/
+          retention-days: 30
