@@ -358,6 +358,46 @@ jobs:
           path: bench-out/${{ matrix.suite }}.json
           retention-days: 90
 
+      # Where the fixed cost goes on this runner: the launch floor, an empty
+      # program, and the phase split of each row. It runs after the results
+      # are uploaded and fails softly, and it is a separate artifact, so the
+      # published tables never read it.
+      - name: Measure start-up of ${{ matrix.suite }}
+        continue-on-error: true
+        env:
+          RUST_MIN_STACK: 134217728
+        run: |
+          mkdir -p bench-out
+          case "${{ matrix.suite }}" in
+            zylua)
+              python3 .github/scripts/startup_probe.py --suite zylua \
+                --bin "$PWD/target/release/zylua" --env ZYLUA_LLVM=1 \
+                --out bench-out/startup-zylua.json
+              ;;
+            zypy)
+              python3 .github/scripts/startup_probe.py --suite zypy \
+                --bin "$PWD/target/release/zypy" --env ZYPY_LLVM=1 \
+                --out bench-out/startup-zypy.json
+              ;;
+          esac | tee bench-out/startup-${{ matrix.suite }}.txt
+          {
+            echo '### start-up of ${{ matrix.suite }}'
+            echo '```'
+            cat bench-out/startup-${{ matrix.suite }}.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ${{ matrix.suite }} start-up
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-${{ matrix.suite }}-${{ matrix.os }}
+          path: |
+            bench-out/startup-${{ matrix.suite }}.json
+            bench-out/startup-${{ matrix.suite }}.txt
+          if-no-files-found: ignore
+          retention-days: 90
+
   benchmark-aggregate:
     name: Aggregate benchmark results
     needs: [benchmark, lang-bench]
