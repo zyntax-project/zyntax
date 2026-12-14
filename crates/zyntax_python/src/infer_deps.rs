@@ -1,8 +1,8 @@
 //! What one item's inference reads of the module while
-//! [`crate::types::infer_module`] runs, and when each part it read last
-//! changed: an item none of whose reads changed since it was inferred
-//! would be inferred to the same result again, so a round may keep that
-//! result instead.
+//! [`crate::types::infer_module`] or [`crate::types::specialise`] runs,
+//! and when each part it read last changed: an item none of whose reads
+//! changed since it was inferred would be inferred to the same result
+//! again, so a round may keep that result instead.
 
 use rustc_hash::FxHashMap as HashMap;
 use std::cell::{Cell, RefCell};
@@ -35,6 +35,10 @@ pub(crate) enum Dep {
     FieldByClass(u64),
     /// Which dict shapes, and which set shapes, are one class.
     ShapeClasses,
+    /// The instances made of an item, by [`name_key`] of its name: which
+    /// exist and what each returns. They change only while
+    /// [`crate::types::specialise`] runs.
+    Specs(u64),
 }
 
 /// The key a name's parts go by. Two names sharing a key share their
@@ -72,6 +76,9 @@ thread_local! {
     static CHANGES: RefCell<Changes> = RefCell::new(Changes::default());
     /// Whether reads are recorded: while one item is inferred.
     static READING: Cell<bool> = const { Cell::new(false) };
+    /// Whether the reads of instances are recorded: while instances are
+    /// made, and no instance exists to read before.
+    static SPECS: Cell<bool> = const { Cell::new(false) };
     static READS: RefCell<Reads> = const {
         RefCell::new(Reads {
             keys: Vec::new(),
@@ -89,11 +96,18 @@ impl Tracking {
         TRACKING.with(|t| t.set(true));
         Tracking(())
     }
+
+    /// [`Self::start`], also recording each read of an item's instances.
+    pub(crate) fn start_specs() -> Self {
+        SPECS.with(|s| s.set(true));
+        Self::start()
+    }
 }
 
 impl Drop for Tracking {
     fn drop(&mut self) {
         TRACKING.with(|t| t.set(false));
+        SPECS.with(|s| s.set(false));
         READING.with(|r| r.set(false));
         READS.with(|r| r.borrow_mut().keys.clear());
         CHANGES.with(|c| *c.borrow_mut() = Changes::default());
@@ -112,6 +126,14 @@ pub(crate) fn read(dep: Dep) {
                 r.keys.push(key);
             }
         });
+    }
+}
+
+/// The read of the instances of the item `key` names, when they are
+/// tracked.
+pub(crate) fn read_specs(key: u64) {
+    if SPECS.with(|s| s.get()) {
+        read(Dep::Specs(key));
     }
 }
 

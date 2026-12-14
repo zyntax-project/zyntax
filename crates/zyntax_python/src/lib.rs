@@ -561,8 +561,9 @@ fn parse_program_once(
     let mut lap = |what: &str| {
         if trace {
             eprintln!(
-                "[PY-FRONT] {what:<14} {:8.2} ms",
-                phase.elapsed().as_secs_f64() * 1000.0
+                "[PY-FRONT] {what:<14} {:8.2} ms{}",
+                phase.elapsed().as_secs_f64() * 1000.0,
+                zyntax_compiler::profiling::instructions_text()
             );
         }
         phase = std::time::Instant::now();

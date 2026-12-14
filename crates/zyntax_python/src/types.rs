@@ -3123,6 +3123,7 @@ impl Module {
         let key = deps::name_key(name);
         deps::read(Dep::Ret(key));
         deps::read(Dep::Params(key));
+        deps::read_specs(key);
         Some((sig, name))
     }
 
@@ -3152,10 +3153,12 @@ impl Module {
         match self.method_sig_fixed(k, method) {
             Some((sig, name)) => {
                 deps::read(Dep::Ret(deps::name_key(name)));
+                deps::read_specs(deps::name_key(name));
                 let mut ret = sig.ret;
                 for sub in self.overriders(k, method) {
                     if let Some((sub_sig, sub_name)) = self.method_sig_fixed(sub, method) {
                         deps::read(Dep::Ret(deps::name_key(sub_name)));
+                        deps::read_specs(deps::name_key(sub_name));
                         ret = self.join_classes(ret, sub_sig.ret);
                     }
                 }
@@ -5070,6 +5073,57 @@ fn specialisable(module: &Module, item: &Item<'_>) -> bool {
     true
 }
 
+/// The calls a body makes to the module's own functions, each as the
+/// function and the types passed to its parameters.
+type Sites = Vec<(String, Vec<Ty>)>;
+
+/// What one walk of a body in [`specialise`] gave, with what it read and
+/// the change clock when it began.
+struct Walk<T> {
+    value: T,
+    reads: Vec<u64>,
+    at: u64,
+}
+
+/// A [`Walk`] kept for the next round, and the signature it was made
+/// against where that can change.
+struct Kept<T> {
+    walk: Walk<T>,
+    shape: Option<(Vec<(String, Ty)>, Ty)>,
+}
+
+/// The value of a walk of a body, kept from an earlier round when its
+/// signature and everything it read are as they were. With
+/// `ZYNTAX_CHECK_INFER_DEPS=1` the walk is made again and must agree.
+fn kept_walk<T: Clone + PartialEq + std::fmt::Debug>(
+    slot: &mut Option<Kept<T>>,
+    sig: Option<&Sig>,
+    check: bool,
+    name: &str,
+    walk: impl FnOnce() -> Walk<T>,
+) -> T {
+    let shape = sig.map(|s| (s.params.clone(), s.ret));
+    if let Some(kept) = slot.as_ref()
+        && kept.shape == shape
+        && deps::unchanged_since(&kept.walk.reads, kept.walk.at)
+    {
+        if !check {
+            return kept.walk.value.clone();
+        }
+        let again = walk();
+        assert!(
+            again.value == kept.walk.value,
+            "walking {name} again gave another result though nothing it was recorded reading changed (recorded {:?})",
+            kept.walk.reads
+        );
+        return again.value;
+    }
+    let walk = walk();
+    let value = walk.value.clone();
+    *slot = Some(Kept { walk, shape });
+    value
+}
+
 /// Make the per-signature instances of the items: for each call of a
 /// [`specialisable`] item with every argument typed, and the types not
 /// the item's own parameters, an instance for those types, up to
@@ -5103,7 +5157,12 @@ pub(crate) fn specialise(
         ret: Ty::None,
         defaults: Vec::new(),
     };
-    let sites_of = |module: &Module, sig: &Sig, item: &Item<'_>, sites: &mut Vec<_>| {
+    // The calls a body makes, as the module's own functions and what
+    // each is passed, with what the walk read and when it began.
+    let sites_of = |module: &Module, sig: &Sig, item: &Item<'_>| -> Walk<Sites> {
+        let at = deps::now();
+        deps::start_reading();
+        let mut sites = Vec::new();
         let file = module.file_of(item.module.as_deref());
         in_file(file, || {
             let locals = infer_locals_open(module, sig, &item.def.body, &[], false);
@@ -5123,46 +5182,86 @@ pub(crate) fn specialise(
                 settled: true,
                 files: &[],
                 no_outer: HashMap::default(),
-                sites: Some(sites),
+                sites: Some(&mut sites),
             }
             .stmts(&item.def.body)
         });
+        Walk {
+            value: sites,
+            reads: deps::finish_reading(),
+            at,
+        }
     };
+    // Each body's walks are kept from one round to the next while no
+    // instance they read was made or changed what it returns.
+    let _tracking = deps::Tracking::start_specs();
+    let check = check_kept_inferences();
+    let mut item_sites: Vec<Option<Kept<Sites>>> = (0..items.len()).map(|_| None).collect();
+    let mut entry_sites: Option<Kept<Sites>> = None;
+    let mut spec_sites: Vec<Option<Kept<Sites>>> = Vec::new();
+    let mut spec_rets: Vec<Option<Kept<(bool, Ty)>>> = Vec::new();
     // Signatures whose instance would narrow nothing worth narrowing.
     let mut declined: HashSet<(String, Vec<Ty>)> = HashSet::default();
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let mut sites: Vec<(String, Vec<Ty>)> = guarded_sites.clone();
-        for item in items {
-            let sig = module.funcs[&item.name].clone();
-            sites_of(module, &sig, item, &mut sites);
+        let mut sites: Sites = guarded_sites.clone();
+        for (i, item) in items.iter().enumerate() {
+            sites.extend(kept_walk(
+                &mut item_sites[i],
+                None,
+                check,
+                &item.name,
+                || sites_of(module, &module.funcs[&item.name], item),
+            ));
         }
-        {
-            let locals = infer_locals_open(module, &entry_sig, entry, entry_files, true);
-            let mut passed = Vec::new();
-            let mut escaped = Vec::new();
-            let mut dynamic_methods = HashSet::default();
-            Calls {
-                module,
-                vars: &locals.vars,
-                class: None,
-                opaque: false,
-                comp_vars: None,
-                passed: &mut passed,
-                allow_closure: false,
-                escaped: &mut escaped,
-                dynamic_methods: &mut dynamic_methods,
-                settled: true,
-                files: entry_files,
-                no_outer: HashMap::default(),
-                sites: Some(&mut sites),
-            }
-            .stmts(entry);
-        }
+        sites.extend(kept_walk(
+            &mut entry_sites,
+            None,
+            check,
+            "the module body",
+            || {
+                let at = deps::now();
+                deps::start_reading();
+                let mut sites = Vec::new();
+                let locals = infer_locals_open(module, &entry_sig, entry, entry_files, true);
+                let mut passed = Vec::new();
+                let mut escaped = Vec::new();
+                let mut dynamic_methods = HashSet::default();
+                Calls {
+                    module,
+                    vars: &locals.vars,
+                    class: None,
+                    opaque: false,
+                    comp_vars: None,
+                    passed: &mut passed,
+                    allow_closure: false,
+                    escaped: &mut escaped,
+                    dynamic_methods: &mut dynamic_methods,
+                    settled: true,
+                    files: entry_files,
+                    no_outer: HashMap::default(),
+                    sites: Some(&mut sites),
+                }
+                .stmts(entry);
+                Walk {
+                    value: sites,
+                    reads: deps::finish_reading(),
+                    at,
+                }
+            },
+        ));
+        spec_sites.resize_with(module.specs.len(), || None);
         for i in 0..module.specs.len() {
-            let spec = module.specs[i].clone();
-            sites_of(module, &spec.sig, by_name[spec.item.as_str()], &mut sites);
+            let spec = &module.specs[i];
+            let item = by_name[spec.item.as_str()];
+            sites.extend(kept_walk(
+                &mut spec_sites[i],
+                Some(&spec.sig),
+                check,
+                &spec.name,
+                || sites_of(module, &spec.sig, item),
+            ));
         }
         let mut changed = false;
         for (name, tys) in sites {
@@ -5224,8 +5323,10 @@ pub(crate) fn specialise(
             }
             module.spec_index.insert(index, module.specs.len());
             module.specs.push(spec);
+            deps::wrote(Dep::Specs(deps::name_key(&name)));
             changed = true;
         }
+        spec_rets.resize_with(module.specs.len(), || None);
         for i in 0..module.specs.len() {
             let spec = module.specs[i].clone();
             let item = by_name[spec.item.as_str()];
@@ -5233,10 +5334,25 @@ pub(crate) fn specialise(
                 continue;
             }
             let file = module.file_of(item.module.as_deref());
-            let locals = in_file(file, || {
-                infer_locals_open(module, &spec.sig, &item.def.body, &[], false)
-            });
-            let mut ret = if locals.returns { locals.ret } else { Ty::None };
+            let (returns, found) = kept_walk(
+                &mut spec_rets[i],
+                Some(&spec.sig),
+                check,
+                &spec.name,
+                || {
+                    let at = deps::now();
+                    deps::start_reading();
+                    let locals = in_file(file, || {
+                        infer_locals_open(module, &spec.sig, &item.def.body, &[], false)
+                    });
+                    Walk {
+                        value: (locals.returns, locals.ret),
+                        reads: deps::finish_reading(),
+                        at,
+                    }
+                },
+            );
+            let mut ret = if returns { found } else { Ty::None };
             // Where the item returns a dynamic value, an instance does
             // not narrow it to a list of one kind: a caller may write any
             // kind into what it gets back.
@@ -5253,6 +5369,7 @@ pub(crate) fn specialise(
                     );
                 }
                 module.specs[i].sig.ret = ret;
+                deps::wrote(Dep::Specs(deps::name_key(&spec.item)));
                 changed = true;
             }
         }
@@ -10043,6 +10160,7 @@ impl Typer<'_> {
     fn read_ret(&self, name: &str) {
         let key = deps::name_key(name);
         deps::read(Dep::Ret(key));
+        deps::read_specs(key);
         if !self.module.specs.is_empty() {
             deps::read(Dep::Params(key));
         }
