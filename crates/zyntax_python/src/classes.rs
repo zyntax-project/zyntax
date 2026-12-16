@@ -1571,6 +1571,8 @@ fn arms_over_builtins(
         };
         Some(parsed.into_syntax().body)
     };
+    // A kind that refuses the source gets no arm; its error is dropped.
+    let _probing = crate::diagnostics::Probing::new();
     let category = |c: i64| {
         binary(
             BinaryOp::Eq,

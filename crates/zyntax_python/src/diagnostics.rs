@@ -6,7 +6,28 @@
 
 use crate::Error;
 use ruff_python_ast as py;
+use std::cell::Cell;
 use zyntax_typed_ast::source::Span;
+
+thread_local! {
+    static PROBING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While this lives, a lowering that fails is a probe whose error is
+/// dropped, so errors skip the help text.
+pub(crate) struct Probing(bool);
+
+impl Probing {
+    pub(crate) fn new() -> Self {
+        Probing(PROBING.with(|p| p.replace(true)))
+    }
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        PROBING.with(|p| p.set(self.0));
+    }
+}
 
 /// The methods zypy compiles of a builtin type, by the type's name.
 pub(crate) fn methods_of(ty: &str) -> Option<&'static [&'static str]> {
@@ -347,19 +368,26 @@ pub(crate) fn unsupported_method(ty: &str, method: &str, given: usize, span: Spa
     let Some(known) = methods_of(ty) else {
         return Error::unsupported_span(format!("`{ty}.{method}()`"), span);
     };
+    let probing = PROBING.with(|p| p.get());
     // A name Python does not define is the error Python raises.
     if let Some(all) = python_methods_of(ty)
         && !all.contains(&method)
     {
+        let error = no_attribute(ty, method, span);
+        if probing {
+            return error;
+        }
         let near = all
             .iter()
             .filter(|m| distance(m, method) <= (method.len() / 3).max(2))
             .min_by_key(|m| distance(m, method));
-        let error = no_attribute(ty, method, span);
         return match near {
             Some(near) => error.with_help(format!("Did you mean `{near}`?")),
             None => error,
         };
+    }
+    if probing {
+        return Error::unsupported_span(format!("the `{ty}` method `{method}()`"), span);
     }
     let list = known
         .iter()

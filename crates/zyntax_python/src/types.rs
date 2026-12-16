@@ -6857,6 +6857,10 @@ pub(crate) fn list_sites<'ast>(
     names: Vec<String>,
     returns_read: bool,
 ) -> HashMap<String, ListSites<'ast>> {
+    // Nothing followed, nothing found.
+    if names.is_empty() {
+        return HashMap::default();
+    }
     // Sites are typed before the body binds its locals: a record's
     // fields are typed by the walk that does.
     let _quiet = crate::records::Quiet::new();

@@ -1806,10 +1806,22 @@ fn lower_item_as(
     if inferred.trusted.contains(fn_name) {
         variants.push((types::trusted_name(fn_name), true));
     }
+    // Both variants lower the same body against the same types.
+    let mut inferred_locals: Option<types::Locals> = None;
+    let several = variants.len() > 1;
     for (name, trusted) in variants {
         let sig = sig.clone();
         lower::set_current_file(inferred.file_of(item.module.as_deref()));
-        let mut locals = types::infer_locals(inferred, &sig, &item.def.body);
+        let mut locals = match &inferred_locals {
+            Some(locals) => locals.clone(),
+            None => {
+                let locals = types::infer_locals(inferred, &sig, &item.def.body);
+                if several {
+                    inferred_locals = Some(locals.clone());
+                }
+                locals
+            }
+        };
         if let Some(shapes) = unpack_shapes.get(&item.name) {
             for (name, ty) in shapes {
                 if !sig.params.iter().any(|(param, _)| param == name)
