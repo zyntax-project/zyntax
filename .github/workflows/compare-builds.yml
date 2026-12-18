@@ -1,22 +1,46 @@
-name: Compare two builds of zylua
+name: Compare two builds of a language binary
 
-# Started by hand. Builds zylua twice, once with the default flags and once
-# with the RUSTFLAGS given below, then runs the two interleaved on several
-# hosted machines. The runner pool mixes CPU models (AMD EPYC and Intel
-# Xeon) and GitHub does not let a job pick one, so each job records the CPU
-# it was given and each result is one sample of the pool: run the workflow
-# a few times to see more models. Results are in each job's summary and in
-# the compare-<n> artifacts.
+# Started by hand. Builds zylua or zypy twice, then runs the two builds
+# interleaved on several hosted machines. The builds differ by the commit
+# each is built from (base_ref and alt_ref, the dispatched commit when
+# empty), by the RUSTFLAGS of the second build, or both. The benchmark
+# programs and the runner always come from the dispatched commit, so both
+# builds run the same programs. The runner pool mixes CPU models (AMD EPYC
+# and Intel Xeon) and GitHub does not let a job pick one, so each job
+# records the CPU it was given and each result is one sample of the pool:
+# run the workflow a few times to see more models. Results are in each
+# job's summary and in the compare-<n> artifacts.
+#
+# The zypy suite runs every speed-center kernel once per process
+# (`zypy run kernel -n 1`), so a row is the whole process, compile
+# included. A row whose first run is slow gets fewer rounds.
 
 on:
   workflow_dispatch:
     inputs:
+      suite:
+        description: Language binary to build and time
+        type: choice
+        options: [zylua, zypy]
+        default: zylua
+      base_ref:
+        description: Full commit hash, branch or tag of the first build (empty for the dispatched commit)
+        default: ""
+      alt_ref:
+        description: Full commit hash, branch or tag of the second build (empty for the dispatched commit)
+        default: ""
       rustflags:
-        description: RUSTFLAGS of the second build
-        default: "-C target-cpu=x86-64-v3"
+        description: RUSTFLAGS of the second build (empty for none)
+        default: ""
       rounds:
         description: Interleaved rounds per program
         default: "61"
+      slow_ms:
+        description: zypy only, a program whose first run takes longer than this many ms gets slow_rounds (0 for none)
+        default: "1500"
+      slow_rounds:
+        description: zypy only, interleaved rounds of a slow program
+        default: "11"
 
 permissions:
   contents: read
@@ -29,10 +53,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, alt]
+        include:
+          - variant: base
+            ref: ${{ inputs.base_ref }}
+          - variant: alt
+            ref: ${{ inputs.alt_ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,7 +70,7 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: compare-builds-${{ matrix.variant }}
+          shared-key: compare-builds-${{ matrix.variant }}${{ inputs.suite == 'zypy' && '-zypy' || '' }}
 
       - name: Install LLVM 21
         run: |
@@ -50,21 +80,31 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
 
       # The llvm-backend build, as the language benchmarks use it.
-      - name: Build zylua
+      - name: Build ${{ inputs.suite }}
         env:
+          SUITE: ${{ inputs.suite }}
           VARIANT: ${{ matrix.variant }}
           ALT_FLAGS: ${{ inputs.rustflags }}
         run: |
           if [ "$VARIANT" = alt ]; then export RUSTFLAGS="$ALT_FLAGS"; fi
-          cargo build --release -p zyntax_lua --features llvm-backend --bin zylua
+          case "$SUITE" in
+            zylua) package=zyntax_lua ;;
+            zypy) package=zyntax_python ;;
+          esac
+          cargo build --release -p "$package" --features llvm-backend --bin "$SUITE"
           mkdir -p out
-          cp target/release/zylua "out/zylua-$VARIANT"
+          cp "target/release/$SUITE" "out/$SUITE-$VARIANT"
+          {
+            echo "commit $(git rev-parse HEAD)"
+            echo "subject $(git log -1 --format=%s)"
+            echo "rustflags ${RUSTFLAGS:-}"
+          } > "out/$SUITE-$VARIANT.rev"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: zylua-${{ matrix.variant }}
-          path: out/zylua-${{ matrix.variant }}
+          name: ${{ inputs.suite }}-${{ matrix.variant }}
+          path: out/${{ inputs.suite }}-${{ matrix.variant }}*
           retention-days: 7
 
   compare:
@@ -83,21 +123,27 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: zylua-*
+          pattern: ${{ inputs.suite }}-*
           path: bins
           merge-multiple: true
 
       # Only a build that loads LLVM as a shared library needs it here.
       - name: Install LLVM 21 if the binary loads it
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
-          chmod +x bins/zylua-base bins/zylua-alt
-          if ldd bins/zylua-base | grep -q libLLVM; then
+          chmod +x "bins/$SUITE-base" "bins/$SUITE-alt"
+          if ldd "bins/$SUITE-base" | grep -q libLLVM; then
             wget -qO llvm.sh https://apt.llvm.org/llvm.sh
             chmod +x llvm.sh
             sudo ./llvm.sh 21 all
           fi
-          ZYLUA_LLVM=1 bins/zylua-base backend
-          ZYLUA_LLVM=1 bins/zylua-alt backend
+          case "$SUITE" in
+            zylua) export ZYLUA_LLVM=1 ;;
+            zypy) export ZYPY_LLVM=1 ;;
+          esac
+          "bins/$SUITE-base" backend
+          "bins/$SUITE-alt" backend
 
       - name: Time the PAUSE instruction
         run: |
@@ -105,25 +151,47 @@ jobs:
           gcc -O2 -o pause_cost .github/scripts/pause_cost.c
           ./pause_cost | tee out/pause-${{ matrix.n }}.json
 
+      # zylua is timed on both backends. zypy is timed on LLVM only, the
+      # build the speed benchmarks require.
       - name: Compare the builds
         env:
+          SUITE: ${{ inputs.suite }}
           RUST_MIN_STACK: 134217728
           ROUNDS: ${{ inputs.rounds }}
+          SLOW_MS: ${{ inputs.slow_ms }}
+          SLOW_ROUNDS: ${{ inputs.slow_rounds }}
         run: |
-          for mode in cranelift llvm; do
+          case "$SUITE" in
+            zylua)
+              modes="cranelift llvm"
+              suite_args="--suite lua --benchmarks crates/zyntax_lua/benchmarks"
+              ;;
+            zypy)
+              modes="llvm"
+              suite_args="--suite python --benchmarks crates/zyntax_python/benchmarks/speed --iterations 1 --slow-ms $SLOW_MS --slow-rounds $SLOW_ROUNDS"
+              ;;
+          esac
+          for mode in $modes; do
             extra=""
-            if [ "$mode" = llvm ]; then extra="--env ZYLUA_LLVM=1"; fi
+            if [ "$mode" = llvm ]; then
+              case "$SUITE" in
+                zylua) extra="--env ZYLUA_LLVM=1" ;;
+                zypy) extra="--env ZYPY_LLVM=1" ;;
+              esac
+            fi
             python3 .github/scripts/ab_binaries.py \
-              --a bins/zylua-base --b bins/zylua-alt \
-              --benchmarks crates/zyntax_lua/benchmarks \
+              --a "bins/$SUITE-base" --b "bins/$SUITE-alt" \
+              $suite_args \
               --rounds "$ROUNDS" $extra \
               --out "out/compare-${{ matrix.n }}-$mode.json" | tee "out/compare-$mode.txt"
           done
+          cp bins/*.rev out/
           {
             echo '### '"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
             echo '```'
+            for rev in bins/*.rev; do echo "$(basename "$rev" .rev): $(tr '\n' ' ' < "$rev")"; done
             cat out/pause-${{ matrix.n }}.json
-            grep -h 'geometric mean' out/compare-cranelift.txt out/compare-llvm.txt
+            grep -h 'geometric mean' out/compare-*.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
