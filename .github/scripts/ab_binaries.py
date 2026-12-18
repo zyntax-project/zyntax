@@ -255,7 +255,9 @@ def main():
     for item in args.env:
         k, _, v = item.partition("=")
         env[k] = v
-    bins = {"a": args.a, "b": args.b}
+    # The python suite runs from a staged directory, so a relative path
+    # would not resolve there.
+    bins = {"a": os.path.abspath(args.a), "b": os.path.abspath(args.b)}
     only = [n for n in args.only.split(",") if n]
     if args.suite == "python":
         speed = load_speed(args.benchmarks)
