@@ -35,6 +35,9 @@ on:
       rounds:
         description: Interleaved rounds per program
         default: "61"
+      only:
+        description: Comma-separated program names to time (empty for all)
+        default: ""
       slow_ms:
         description: zypy only, a program whose first run takes longer than this many ms gets slow_rounds (0 for none)
         default: "1500"
@@ -158,6 +161,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
           RUST_MIN_STACK: 134217728
           ROUNDS: ${{ inputs.rounds }}
+          ONLY: ${{ inputs.only }}
           SLOW_MS: ${{ inputs.slow_ms }}
           SLOW_ROUNDS: ${{ inputs.slow_rounds }}
         run: |
@@ -182,7 +186,7 @@ jobs:
             python3 .github/scripts/ab_binaries.py \
               --a "bins/$SUITE-base" --b "bins/$SUITE-alt" \
               $suite_args \
-              --rounds "$ROUNDS" $extra \
+              --rounds "$ROUNDS" --only "$ONLY" $extra \
               --out "out/compare-${{ matrix.n }}-$mode.json" | tee "out/compare-$mode.txt"
           done
           cp bins/*.rev out/
