@@ -2723,6 +2723,30 @@ fn run_interp_safe_opts_with(
         }
         checkpoint!("licm+cse+load_cse");
         check_hir_uses(module, "licm+cse+load_cse");
+
+        // A loop the first round refused for a call can be free of calls
+        // now that its box readers are loads and what they read has left
+        // it.
+        if av.rejected_hazard > 0 {
+            let again = auto_vectorize::run_module_with_counter_vectors(module, counter_vectors);
+            stats.auto_vectorize.vectorized += again.vectorized;
+            checkpoint!("late auto_vectorize");
+            check_hir_uses(module, "late auto_vectorize");
+            if again.vectorized > 0 {
+                let cf = const_fold::fold_module(module);
+                stats.const_fold.folded += cf.folded;
+                let cs = cse::eliminate_module(module);
+                stats.cse.eliminated += cs.eliminated;
+                stats.cse.rewrites += cs.rewrites;
+                let ppf = phi_prune::run_module(module);
+                stats.phi_prune.removed += ppf.removed;
+                let cs_cfg = cfg_simplify::run_module(module);
+                stats.cfg_simplify.merged += cs_cfg.merged;
+                stats.cfg_simplify.threaded += cs_cfg.threaded;
+                checkpoint!("late vector cleanup");
+                check_hir_uses(module, "late vector cleanup");
+            }
+        }
     }
 
     let pruned = cfg_simplify::prune_unreachable_module(module);
