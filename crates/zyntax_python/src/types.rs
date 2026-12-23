@@ -4126,6 +4126,15 @@ pub(crate) fn infer_module(
     entry: &[py::Stmt],
     entry_files: &[u32],
 ) -> Inferred {
+    // Padding that is jumped over and never run; it moves the code after it.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!("jmp 2f", ".skip 10768, 0xcc", "2:", options(nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("b 2f", ".skip 10768, 0", "2:", options(nomem, nostack));
+    }
     let mut closures = known.closures.borrow().clone();
     for c in &mut closures {
         c.reset();
