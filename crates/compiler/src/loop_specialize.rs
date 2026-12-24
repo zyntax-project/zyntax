@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 
 const MAX_BODY: usize = 128;
+const MAX_EXITS: usize = 4;
 
 /// `ZYNTAX_DISABLE_LOOP_SPECIALIZE=1` keeps generic loops; safe to run with.
 pub fn run_module(module: &mut HirModule) -> usize {
@@ -67,7 +68,7 @@ fn version(func: &mut HirFunction, lp: &NaturalLoop, dt: &DominatorTree) -> bool
         })
         .sum();
     if size > MAX_BODY
-        || lp.exits.len() != 1
+        || lp.exits.len() > MAX_EXITS
         || lp.body.iter().any(|b| {
             *b != lp.header
                 && func.blocks[b]
@@ -85,7 +86,7 @@ fn version(func: &mut HirFunction, lp: &NaturalLoop, dt: &DominatorTree) -> bool
     {
         return false;
     }
-    let Some(merges) = exit_merges(func, lp, dt) else {
+    let Some((exit, merges)) = exit_merges(func, lp, dt) else {
         return false;
     };
     let mut plan = None;
@@ -118,7 +119,7 @@ fn version(func: &mut HirFunction, lp: &NaturalLoop, dt: &DominatorTree) -> bool
             constant
         );
     }
-    apply(func, lp, state, constant, body, merges, dt);
+    apply(func, lp, state, constant, body, (exit, merges), dt);
     true
 }
 
@@ -316,10 +317,36 @@ fn specialize(
     Some(body)
 }
 
-/// Loop-defined values read outside its exit phis need an explicit
-/// merge at an exit that dominates each read.
-fn exit_merges(func: &HirFunction, lp: &NaturalLoop, dt: &DominatorTree) -> Option<Vec<HirId>> {
-    let exit = *lp.exits.iter().next()?;
+/// The exit the loop's results leave through, and the loop-defined
+/// values read outside it, which need an explicit merge there. Any
+/// other exit is a side exit: it has no phis, and nothing reached from
+/// it reads a loop-defined value, so the copy can branch to it as the
+/// original does.
+fn exit_merges(
+    func: &HirFunction,
+    lp: &NaturalLoop,
+    dt: &DominatorTree,
+) -> Option<(HirId, Vec<HirId>)> {
+    let mut exits: Vec<_> = lp.exits.iter().copied().collect();
+    exits.sort_by_key(|e| dt.rpo_position(*e));
+    exits.iter().find_map(|exit| {
+        let side_exits_are_plain = exits
+            .iter()
+            .filter(|other| *other != exit)
+            .all(|other| func.blocks[other].phis.is_empty());
+        if !side_exits_are_plain {
+            return None;
+        }
+        Some((*exit, merges_at(func, lp, dt, *exit)?))
+    })
+}
+
+fn merges_at(
+    func: &HirFunction,
+    lp: &NaturalLoop,
+    dt: &DominatorTree,
+    exit: HirId,
+) -> Option<Vec<HirId>> {
     let defs: HashSet<_> = lp
         .body
         .iter()
@@ -395,7 +422,7 @@ fn apply(
     state: HirId,
     constant: HirConstant,
     body: HirFunction,
-    merges: Vec<HirId>,
+    (exit, merges): (HirId, Vec<HirId>),
     dt: &DominatorTree,
 ) {
     let order: Vec<_> = func
@@ -472,7 +499,6 @@ fn apply(
         }
         copies.push(copy);
     }
-    let exit = *lp.exits.iter().next().unwrap();
     let extra_edges: HashMap<_, _> = order
         .iter()
         .filter_map(|b| {

@@ -2816,6 +2816,16 @@ fn run_interp_safe_opts_with(
         const_fold::fold_module(module);
         phi_prune::run_module(module);
         cfg_simplify::run_module(module);
+        // The copy runs without the tests that kept some reads inside
+        // the loop, so they can leave it now.
+        let lc = licm::run_module(module);
+        stats.licm.hoisted += lc.hoisted;
+        let cs = cse::eliminate_module(module);
+        stats.cse.eliminated += cs.eliminated;
+        stats.cse.rewrites += cs.rewrites;
+        if late_load_cleanup {
+            stats.load_cse.eliminated += load_cse::run_module(module).eliminated;
+        }
         check_hir_uses(module, "loop_specialize");
     }
 

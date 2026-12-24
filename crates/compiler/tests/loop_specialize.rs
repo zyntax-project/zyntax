@@ -425,3 +425,119 @@ fn a_restart_does_not_make_a_changing_inner_tag_constant() {
     let (mut module, _) = restarted(true);
     assert_eq!(loop_specialize::run_module(&mut module), 0);
 }
+
+/// The loop of [`build`] with an early return from its body: a second
+/// exit that reads nothing the loop defines.
+fn bailing() -> (HirModule, HirId, HirId) {
+    let (mut module, id) = build(false);
+    let f = module.functions.get_mut(&id).unwrap();
+    let entry = f.entry_block;
+    let HirTerminator::Branch { target: header } = f.blocks[&entry].terminator else {
+        panic!()
+    };
+    let HirTerminator::CondBranch {
+        true_target: body, ..
+    } = f.blocks[&header].terminator
+    else {
+        panic!()
+    };
+    let n = f.signature.params[1].id;
+    let latch = f.create_block();
+    let bail = f.create_block();
+    let limit = konst(f, 999);
+    let minus_one = konst(f, -1);
+    let over = add_value(f, HirType::Bool, HirValueKind::Instruction);
+    for phi in &mut f.blocks.get_mut(&header).unwrap().phis {
+        for (_, from) in &mut phi.incoming {
+            if *from == body {
+                *from = latch;
+            }
+        }
+    }
+    let block = f.blocks.get_mut(&body).unwrap();
+    block.instructions.push(bin(BinaryOp::Eq, over, n, limit));
+    block.terminator = HirTerminator::CondBranch {
+        condition: over,
+        true_target: bail,
+        false_target: latch,
+    };
+    f.blocks.get_mut(&latch).unwrap().terminator = HirTerminator::Branch { target: header };
+    f.blocks.get_mut(&bail).unwrap().terminator = HirTerminator::Return {
+        values: vec![minus_one],
+    };
+    (module, id, bail)
+}
+
+#[test]
+fn an_early_return_from_the_body_is_a_side_exit_of_the_copy() {
+    let (mut module, id, _) = bailing();
+    assert_eq!(loop_specialize::run_module(&mut module), 1);
+    assert_eq!(loop_specialize::run_module(&mut module), 0);
+    let expect = |tag, n, seed| {
+        if n == 999 {
+            -1
+        } else {
+            reference(tag, n, seed)
+        }
+    };
+    let check_all = |mut run: Box<dyn FnMut(i64, i64, i64) -> i64>| {
+        for tag in [0, 1, 2, -1] {
+            for n in [-1, 0, 1, 2, 3, 4, 20, 998, 999, 1000] {
+                for seed in [-7, 0, 19] {
+                    assert_eq!(
+                        run(tag, n, seed),
+                        expect(tag, n, seed),
+                        "tag={tag}, n={n}, seed={seed}"
+                    );
+                }
+            }
+        }
+    };
+    let mut interp = zyntax_compiler::hir_interp::HirInterpreter::new();
+    let interpreted = module.clone();
+    check_all(Box::new(move |tag, n, seed| {
+        use zyntax_compiler::{hir_interp::value_to_i64, value::ZyntaxValue};
+        value_to_i64(
+            &interp
+                .call(
+                    &interpreted,
+                    "f",
+                    vec![
+                        ZyntaxValue::Int(tag),
+                        ZyntaxValue::Int(n),
+                        ZyntaxValue::Int(seed),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    }));
+    let mut clif = zyntax_compiler::cranelift_backend::CraneliftBackend::new().unwrap();
+    clif.compile_module(&module).unwrap();
+    clif.finalize_definitions().unwrap();
+    let f: unsafe extern "C" fn(i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(clif.get_function_ptr(id).unwrap()) };
+    check_all(Box::new(move |tag, n, seed| unsafe { f(tag, n, seed) }));
+    #[cfg(feature = "llvm-backend")]
+    {
+        let context = inkwell::context::Context::create();
+        let mut llvm = zyntax_compiler::llvm_jit_backend::LLVMJitBackend::new(&context).unwrap();
+        llvm.compile_module(&module).unwrap();
+        let f: unsafe extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(llvm.get_function_pointer(id).unwrap()) };
+        check_all(Box::new(move |tag, n, seed| unsafe { f(tag, n, seed) }));
+    }
+}
+
+#[test]
+fn a_side_exit_that_reads_a_loop_value_is_not_specialized() {
+    let (mut module, id, bail) = bailing();
+    let f = module.functions.get_mut(&id).unwrap();
+    let header = match f.blocks[&f.entry_block].terminator {
+        HirTerminator::Branch { target } => target,
+        _ => panic!(),
+    };
+    let acc = f.blocks[&header].phis[2].result;
+    f.blocks.get_mut(&bail).unwrap().terminator = HirTerminator::Return { values: vec![acc] };
+    assert_eq!(loop_specialize::run_module(&mut module), 0);
+}
