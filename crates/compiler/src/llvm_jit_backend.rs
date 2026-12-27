@@ -477,6 +477,11 @@ impl<'ctx> LLVMJitBackend<'ctx> {
     /// The engine is retained because it owns the code pages.
     fn install_via_mcjit(&mut self, hir_module: &HirModule) -> CompilerResult<()> {
         let started = web_time::Instant::now();
+        crate::profiling::install_trace(format_args!(
+            "start tier={} functions={}",
+            self.compile_tier,
+            hir_module.functions.len()
+        ));
         if crate::osr::osr_trace_enabled() {
             eprintln!(
                 "[osr] llvm install tier={} functions={}",
@@ -615,6 +620,10 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         if let Err(error) = engine.remove_module(backend.module()) {
             log::warn!("MCJIT retained module IR: {error:?}");
         }
+        crate::profiling::install_trace(format_args!(
+            "end took {:.2} ms",
+            started.elapsed().as_secs_f64() * 1e3
+        ));
         Ok(())
     }
 

@@ -210,7 +210,7 @@ def main():
             print(f"floor {label:<11} wall median {s['median']:7.2f} ms  min {s['min']:7.2f}  "
                   f"p25-p75 {s['p25']:6.2f}-{s['p75']:6.2f}  cpu median {floor_stats[w]['cpu']['median']:7.2f}  n={s['n']}", flush=True)
 
-        traced_env = dict(env, ZYNTAX_TRACE_LOWER_PHASES="1")
+        traced_env = dict(env, ZYNTAX_TRACE_LOWER_PHASES="1", ZYNTAX_TRACE_INSTALLS="1")
         rows = {}
         plan = rows_for(args.suite, args.only)
         for name, argv, cwd, extra in plan:

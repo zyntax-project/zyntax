@@ -380,3 +380,31 @@ pub fn instructions_text() -> String {
     }
     String::new()
 }
+
+/// One `[INSTALL]` line stamped with the monotonic clock of the
+/// `[ZYLUA] clock at` lines and the calling thread, so installs line up
+/// with the program's own phases. `ZYNTAX_TRACE_INSTALLS=1` turns it on;
+/// it adds trace lines only and is safe to run with.
+pub fn install_trace(event: std::fmt::Arguments<'_>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("ZYNTAX_TRACE_INSTALLS").is_some()) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a live local the call fills.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let ms = ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6;
+        let thread = std::thread::current();
+        eprintln!(
+            "[INSTALL] {event} clock {ms:.3} ms thread {}",
+            thread.name().unwrap_or("-")
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = event;
+}
