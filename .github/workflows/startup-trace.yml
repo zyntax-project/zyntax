@@ -1,0 +1,161 @@
+name: Trace start-up in both modes
+
+# Started by hand. Builds zylua or zypy once from the dispatched commit, then
+# each of six hosted machines runs the start-up probe (launch floor, empty
+# file, phase split and CPU time of every benchmark row) in the Cranelift
+# mode and in the LLVM mode, so both traces come from the same machine. The
+# first mode alternates between jobs to cancel drift inside a job. Each job
+# records the CPU, the thread layout and the steal time it was given. The
+# runner pool mixes CPU models, so each result is one sample of the pool.
+# Results are in each job's summary and in the startup-trace-<n> artifacts.
+#
+# zypy is traced on LLVM only, the build the speed benchmarks require.
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Language binary to build and trace
+        type: choice
+        options: [zylua, zypy]
+        default: zylua
+      runs:
+        description: Runs of each floor
+        default: "101"
+      traced_runs:
+        description: Traced runs of each row
+        default: "7"
+      only:
+        description: Comma-separated program names to trace (empty for all)
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compare-builds-alt${{ inputs.suite == 'zypy' && '-zypy' || '' }}
+
+      - name: Install LLVM 21
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+
+      # The llvm-backend build, as the language benchmarks use it.
+      - name: Build ${{ inputs.suite }}
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          case "$SUITE" in
+            zylua) package=zyntax_lua ;;
+            zypy) package=zyntax_python ;;
+          esac
+          cargo build --release -p "$package" --features llvm-backend --bin "$SUITE"
+          mkdir -p out
+          cp "target/release/$SUITE" "out/$SUITE"
+          {
+            echo "commit $(git rev-parse HEAD)"
+            echo "subject $(git log -1 --format=%s)"
+          } > "out/$SUITE.rev"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.suite }}-trace-bin
+          path: out/${{ inputs.suite }}*
+          retention-days: 7
+
+  trace:
+    name: trace (${{ matrix.n }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.suite }}-trace-bin
+          path: bins
+
+      # Only a build that loads LLVM as a shared library needs it here.
+      - name: Install LLVM 21 if the binary loads it
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          chmod +x "bins/$SUITE"
+          if ldd "bins/$SUITE" | grep -q libLLVM; then
+            wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+            chmod +x llvm.sh
+            sudo ./llvm.sh 21 all
+          fi
+
+      - name: Trace start-up
+        env:
+          SUITE: ${{ inputs.suite }}
+          N: ${{ matrix.n }}
+          RUNS: ${{ inputs.runs }}
+          TRACED_RUNS: ${{ inputs.traced_runs }}
+          ONLY: ${{ inputs.only }}
+          RUST_MIN_STACK: 134217728
+        run: |
+          mkdir -p out
+          case "$SUITE" in
+            zylua)
+              if [ $((N % 2)) -eq 1 ]; then modes="cranelift llvm"; else modes="llvm cranelift"; fi
+              ;;
+            zypy)
+              modes="llvm"
+              ;;
+          esac
+          for mode in $modes; do
+            extra=""
+            if [ "$mode" = llvm ]; then
+              case "$SUITE" in
+                zylua) extra="--env ZYLUA_LLVM=1" ;;
+                zypy) extra="--env ZYPY_LLVM=1" ;;
+              esac
+            fi
+            python3 .github/scripts/startup_probe.py --suite "$SUITE" \
+              --bin "$PWD/bins/$SUITE" $extra \
+              --runs "$RUNS" --traced-runs "$TRACED_RUNS" --only "$ONLY" \
+              --out "out/startup-$N-$mode.json" | tee "out/startup-$N-$mode.txt"
+          done
+          cp bins/*.rev out/
+          {
+            echo '### '"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
+            for mode in $modes; do
+              echo "#### $mode"
+              echo '```'
+              cat "out/startup-$N-$mode.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-trace-${{ matrix.n }}
+          path: out/
+          retention-days: 30
