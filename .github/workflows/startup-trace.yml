@@ -14,6 +14,9 @@ name: Trace start-up in both modes
 # The sets input pins the probe, and the process under test, to a CPU set:
 # all is every CPU, cores is one thread on each of two cores, siblings is the
 # two threads of one core. Each set writes its own folder in the artifact.
+#
+# The noinstall input adds a third mode: the LLVM mode with every install
+# refused, so each function stays on its Cranelift code.
 
 on:
   workflow_dispatch:
@@ -35,6 +38,10 @@ on:
       sets:
         description: Space-separated CPU sets to trace, from all, cores, siblings
         default: "all"
+      noinstall:
+        description: Also trace the LLVM mode with every install refused
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -125,16 +132,24 @@ jobs:
           TRACED_RUNS: ${{ inputs.traced_runs }}
           ONLY: ${{ inputs.only }}
           SETS: ${{ inputs.sets }}
+          NOINSTALL: ${{ inputs.noinstall }}
           RUST_MIN_STACK: 134217728
         run: |
           mkdir -p out
           lscpu -p=CPU,CORE,SOCKET > out/topology-$N.txt
           case "$SUITE" in
             zylua)
-              if [ $((N % 2)) -eq 1 ]; then modes="cranelift llvm"; else modes="llvm cranelift"; fi
+              if [ "$NOINSTALL" = true ]; then
+                case $((N % 3)) in
+                  0) modes="cranelift llvm noinstall" ;;
+                  1) modes="llvm noinstall cranelift" ;;
+                  2) modes="noinstall cranelift llvm" ;;
+                esac
+              elif [ $((N % 2)) -eq 1 ]; then modes="cranelift llvm"; else modes="llvm cranelift"; fi
               ;;
             zypy)
-              modes="llvm"
+              if [ "$NOINSTALL" != true ]; then modes="llvm"
+              elif [ $((N % 2)) -eq 1 ]; then modes="llvm noinstall"; else modes="noinstall llvm"; fi
               ;;
           esac
           # The CPU list of a set, or nothing for the set that is not pinned.
@@ -168,11 +183,14 @@ jobs:
             echo "$cpus" > "out/$set/cpus.txt"
             for mode in $modes; do
               extra=""
-              if [ "$mode" = llvm ]; then
+              if [ "$mode" = llvm ] || [ "$mode" = noinstall ]; then
                 case "$SUITE" in
                   zylua) extra="--env ZYLUA_LLVM=1" ;;
                   zypy) extra="--env ZYPY_LLVM=1" ;;
                 esac
+              fi
+              if [ "$mode" = noinstall ]; then
+                extra="$extra --env ZYNTAX_DISABLE_LLVM_INSTALL=1"
               fi
               $pin python3 .github/scripts/startup_probe.py --suite "$SUITE" \
                 --bin "$PWD/bins/$SUITE" $extra \

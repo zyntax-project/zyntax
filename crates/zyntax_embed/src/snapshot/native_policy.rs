@@ -7,6 +7,7 @@ pub(super) fn allows_key(key: &str) -> bool {
             key,
             "ZYNTAX_COMPILE_WORKERS"
                 | "ZYNTAX_DISABLE_EARLY_RESUME"
+                | "ZYNTAX_DISABLE_LLVM_INSTALL"
                 | "ZYNTAX_DISABLE_WARM_UP"
                 | "ZYNTAX_FIRST_CALL_WAIT_US"
                 | "ZYNTAX_GC_THREADS"
@@ -29,6 +30,7 @@ mod tests {
         assert!(allows_key("ZYNTAX_COMPILE_WORKERS"));
         assert!(allows_key("ZYNTAX_GC_THREADS"));
         assert!(allows_key("ZYNTAX_DISABLE_EARLY_RESUME"));
+        assert!(allows_key("ZYNTAX_DISABLE_LLVM_INSTALL"));
     }
 
     #[test]

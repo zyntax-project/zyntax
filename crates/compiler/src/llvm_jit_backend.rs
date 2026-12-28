@@ -78,6 +78,13 @@ static DYLIB_CACHE: LazyLock<Mutex<HashMap<String, &'static HashMap<String, usiz
 /// Monotonic counter for tempfile naming uniqueness within a process.
 static AOT_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// `ZYNTAX_DISABLE_LLVM_INSTALL=1` makes every in-process install fail, so
+/// each function stays on its Cranelift code; safe to run with.
+fn installs_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("ZYNTAX_DISABLE_LLVM_INSTALL").is_some())
+}
+
 /// Compiles HIR to native code through MCJIT, or through the optional
 /// object-file/linker installer. Published code lives with the backend.
 pub struct LLVMJitBackend<'ctx> {
@@ -476,6 +483,9 @@ impl<'ctx> LLVMJitBackend<'ctx> {
     /// equivalent of the trampoline stubs the object path synthesises.
     /// The engine is retained because it owns the code pages.
     fn install_via_mcjit(&mut self, hir_module: &HirModule) -> CompilerResult<()> {
+        if installs_disabled() {
+            return Err(CompilerError::Backend("LLVM installs are disabled".into()));
+        }
         let started = web_time::Instant::now();
         crate::profiling::install_trace(format_args!(
             "start tier={} functions={}",
