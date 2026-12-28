@@ -292,7 +292,9 @@ fn exit_now(rt: TieredRuntime, code: i32) -> ExitCode {
 
 /// Under `ZYNTAX_TRACE_LOWER_PHASES`, the system's monotonic clock when
 /// the process reaches `what`: a launcher reading the same clock tells
-/// the time before `main` and after the exit from it.
+/// the time before `main` and after the exit from it. The calling
+/// thread's CPU time follows, to tell a thread that waits from one that
+/// runs slower.
 fn note_clock(what: &str) {
     if std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_none() {
         return;
@@ -306,8 +308,15 @@ fn note_clock(what: &str) {
         // SAFETY: `ts` is a live local the call fills.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         let ms = ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6;
+        let mut cpu = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `cpu` is a live local the call fills.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut cpu) };
+        let cpu_ms = cpu.tv_sec as f64 * 1e3 + cpu.tv_nsec as f64 / 1e6;
         eprintln!(
-            "[ZYLUA] clock at {what:<6} {ms:.3} ms{}",
+            "[ZYLUA] clock at {what:<6} {ms:.3} ms, thread cpu {cpu_ms:.3} ms{}",
             zyntax_compiler::profiling::instructions_text()
         );
     }
