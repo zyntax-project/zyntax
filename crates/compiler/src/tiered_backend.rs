@@ -1157,6 +1157,7 @@ impl CompileQueue {
     /// Ask for `bead_id`'s compile ahead of its first call, which waits
     /// a moment for it.
     fn request_ahead(&self, bead_id: u64) {
+        crate::profiling::install_trace(format_args!("ahead bead={bead_id}"));
         self.ahead.lock().unwrap().insert(bead_id);
         self.request_compile(bead_id, None);
     }
@@ -4243,6 +4244,7 @@ impl TieredBackend {
             let trace = std::env::var_os("ZYNTAX_TRACE_LAZY").is_some();
             // The quick baseline this compile replaces.
             let mut replacing: Option<usize> = None;
+            let mut began = false;
             {
                 let (table, published) = &*done;
                 let mut table = table.lock().unwrap();
@@ -4270,10 +4272,16 @@ impl TieredBackend {
                         }
                         None => {
                             table.insert(bead_id, None);
+                            began = true;
                             break;
                         }
                     }
                 }
+            }
+            if began || replacing.is_some() {
+                crate::profiling::install_trace(format_args!(
+                    "compile begin bead={bead_id} quick={quick}"
+                ));
             }
             // Whatever this compile comes to, the mark is replaced and
             // the waiters woken. A replacement that fails leaves the
@@ -4290,6 +4298,11 @@ impl TieredBackend {
                     osr::set_published_entry(bead_id, entry);
                 }
                 published.notify_all();
+                drop(table);
+                crate::profiling::install_trace(format_args!(
+                    "compile end bead={bead_id} quick={quick} code={}",
+                    entry != 0
+                ));
                 entry as *const u8
             };
             let Some((func_id, bound, module_arc)) = by_bead.get(&bead_id) else {
@@ -4600,6 +4613,10 @@ impl TieredBackend {
                                     osr::run_promotion(bead_id, osr::Requester::Compiled { site });
                                 }
                                 Some(Job::Compile(bead_id, count, at)) => {
+                                    crate::profiling::install_trace(format_args!(
+                                        "take bead={bead_id} queued {:.3} ms",
+                                        at.elapsed().as_secs_f64() * 1e3
+                                    ));
                                     if queue.still_wanted(bead_id, count, at) {
                                         // A request the program's own calls
                                         // made is demand; a callee asked for
@@ -4654,6 +4671,7 @@ impl TieredBackend {
                 return *entry as *const u8;
             }
             let quick = !quick_off && !ON_WARM_UP.with(|on| on.get());
+            crate::profiling::install_trace(format_args!("stub call bead={bead_id} quick={quick}"));
             // A call on a thread's own stack with the room a compile needs
             // compiles there, without a thread started for it.
             if crate::collector::stack_room().is_some_and(|room| room >= FIRST_CALL_STACK) {
@@ -6610,7 +6628,14 @@ impl BindingParts {
                 // moment for the compile under way, and interprets if the
                 // code does not land.
                 if count == 1 && queue.as_ref().is_some_and(|q| q.asked_ahead(ctx.bead_id)) {
+                    let from = web_time::Instant::now();
                     await_first_compile(&first_compiles, ctx.bead_id, first_call_wait());
+                    crate::profiling::install_trace(format_args!(
+                        "first call bead={} waited {:.3} ms code={}",
+                        ctx.bead_id,
+                        from.elapsed().as_secs_f64() * 1e3,
+                        bound.bead().compiled().is_some()
+                    ));
                 }
                 if bound.bead().compiled().is_none() {
                     if count >= threshold {

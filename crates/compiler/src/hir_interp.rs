@@ -3868,6 +3868,10 @@ impl HirInterpreter {
             vec![HirType::Ptr(std::sync::Arc::new(HirType::U8))],
             HirType::I64,
         );
+        crate::profiling::install_trace(format_args!(
+            "frame enters loop site=0x{:x}",
+            site.loop_key
+        ));
         if trace_enabled() {
             eprintln!("[interp] loop site=0x{:x} -> {helper:?}", site.loop_key);
         } else if crate::osr::osr_trace_enabled() {

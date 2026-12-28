@@ -382,8 +382,9 @@ pub fn instructions_text() -> String {
 }
 
 /// One `[INSTALL]` line stamped with the monotonic clock of the
-/// `[ZYLUA] clock at` lines and the calling thread, so installs line up
-/// with the program's own phases. `ZYNTAX_TRACE_INSTALLS=1` turns it on;
+/// `[ZYLUA] clock at` lines and the calling thread, so installs and the
+/// steps of a first call line up with the program's own phases.
+/// `ZYNTAX_TRACE_INSTALLS=1` turns it on;
 /// it adds trace lines only and is safe to run with.
 pub fn install_trace(event: std::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

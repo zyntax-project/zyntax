@@ -41,7 +41,7 @@ SPEED = os.path.join(ROOT, "crates", "zyntax_python", "benchmarks", "speed")
 LAP = re.compile(r"^\[(ZYLUA|ZYPY|PY-FRONT)\]\s+(.+?)\s+([0-9]+(?:\.[0-9]+)?) ms")
 # `[LOWER-PROGRAM]      7.10 ms reached lua$chunk`
 LOWER = re.compile(r"^\[LOWER-PROGRAM\]\s+([0-9]+(?:\.[0-9]+)?) ms (.+)$")
-MAX_LINES = 120
+MAX_LINES = 250
 MAX_LINE = 200
 
 
