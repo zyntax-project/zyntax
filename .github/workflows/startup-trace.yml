@@ -10,6 +10,10 @@ name: Trace start-up in both modes
 # Results are in each job's summary and in the startup-trace-<n> artifacts.
 #
 # zypy is traced on LLVM only, the build the speed benchmarks require.
+#
+# The sets input pins the probe, and the process under test, to a CPU set:
+# all is every CPU, cores is one thread on each of two cores, siblings is the
+# two threads of one core. Each set writes its own folder in the artifact.
 
 on:
   workflow_dispatch:
@@ -28,6 +32,9 @@ on:
       only:
         description: Comma-separated program names to trace (empty for all)
         default: ""
+      sets:
+        description: Space-separated CPU sets to trace, from all, cores, siblings
+        default: "all"
 
 permissions:
   contents: read
@@ -117,9 +124,11 @@ jobs:
           RUNS: ${{ inputs.runs }}
           TRACED_RUNS: ${{ inputs.traced_runs }}
           ONLY: ${{ inputs.only }}
+          SETS: ${{ inputs.sets }}
           RUST_MIN_STACK: 134217728
         run: |
           mkdir -p out
+          lscpu -p=CPU,CORE,SOCKET > out/topology-$N.txt
           case "$SUITE" in
             zylua)
               if [ $((N % 2)) -eq 1 ]; then modes="cranelift llvm"; else modes="llvm cranelift"; fi
@@ -128,27 +137,59 @@ jobs:
               modes="llvm"
               ;;
           esac
-          for mode in $modes; do
-            extra=""
-            if [ "$mode" = llvm ]; then
-              case "$SUITE" in
-                zylua) extra="--env ZYLUA_LLVM=1" ;;
-                zypy) extra="--env ZYPY_LLVM=1" ;;
+          # The CPU list of a set, or nothing for the set that is not pinned.
+          cpus_of() {
+            case "$1" in
+              all) ;;
+              cores)
+                lscpu -p=CPU,CORE | grep -v '^#' |
+                  awk -F, 'NR==1 {c0=$2; print $1; next} $2!=c0 && !seen {print $1; seen=1}' | paste -sd, -
+                ;;
+              siblings)
+                lscpu -p=CPU,CORE | grep -v '^#' |
+                  awk -F, 'NR==1 {c0=$2} $2==c0 {print $1}' | head -2 | paste -sd, -
+                ;;
+              *) echo "unknown set $1" >&2; return 1 ;;
+            esac
+          }
+          # The last three jobs run the sets in reverse order, to cancel drift inside a job.
+          if [ "$N" -gt 3 ]; then sets=$(echo $SETS | tr ' ' '\n' | tac | tr '\n' ' '); else sets="$SETS"; fi
+          for set in $sets; do
+            cpus=$(cpus_of "$set")
+            pin=""
+            if [ "$set" != all ]; then
+              case "$cpus" in
+                *,*) pin="taskset -c $cpus" ;;
+                *) echo "set $set needs two CPUs on different threads, got '$cpus'" >&2; exit 1 ;;
               esac
             fi
-            python3 .github/scripts/startup_probe.py --suite "$SUITE" \
-              --bin "$PWD/bins/$SUITE" $extra \
-              --runs "$RUNS" --traced-runs "$TRACED_RUNS" --only "$ONLY" \
-              --out "out/startup-$N-$mode.json" | tee "out/startup-$N-$mode.txt"
+            echo "set $set cpus ${cpus:-all}"
+            mkdir -p "out/$set"
+            echo "$cpus" > "out/$set/cpus.txt"
+            for mode in $modes; do
+              extra=""
+              if [ "$mode" = llvm ]; then
+                case "$SUITE" in
+                  zylua) extra="--env ZYLUA_LLVM=1" ;;
+                  zypy) extra="--env ZYPY_LLVM=1" ;;
+                esac
+              fi
+              $pin python3 .github/scripts/startup_probe.py --suite "$SUITE" \
+                --bin "$PWD/bins/$SUITE" $extra \
+                --runs "$RUNS" --traced-runs "$TRACED_RUNS" --only "$ONLY" \
+                --out "out/$set/startup-$N-$mode.json" | tee "out/$set/startup-$N-$mode.txt"
+            done
           done
           cp bins/*.rev out/
           {
             echo '### '"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
-            for mode in $modes; do
-              echo "#### $mode"
-              echo '```'
-              cat "out/startup-$N-$mode.txt"
-              echo '```'
+            for set in $sets; do
+              for mode in $modes; do
+                echo "#### $set, $mode"
+                echo '```'
+                cat "out/$set/startup-$N-$mode.txt"
+                echo '```'
+              done
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
