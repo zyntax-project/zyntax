@@ -11,6 +11,10 @@ name: Compare two builds of a language binary
 # run the workflow a few times to see more models. Results are in each
 # job's summary and in the compare-<n> artifacts.
 #
+# The alt_env input gives one environment variable to the second build only,
+# so the two builds may be the same commit. A language then runs on its LLVM
+# backend alone.
+#
 # The zypy suite runs every speed-center kernel once per process
 # (`zypy run kernel -n 1`), so a row is the whole process, compile
 # included. A row whose first run is slow gets fewer rounds.
@@ -31,6 +35,9 @@ on:
         default: ""
       rustflags:
         description: RUSTFLAGS of the second build (empty for none)
+        default: ""
+      alt_env:
+        description: One K=V given to the second build only, which then runs on LLVM alone (empty for none)
         default: ""
       rounds:
         description: Interleaved rounds per program
@@ -164,10 +171,11 @@ jobs:
           ONLY: ${{ inputs.only }}
           SLOW_MS: ${{ inputs.slow_ms }}
           SLOW_ROUNDS: ${{ inputs.slow_rounds }}
+          ALT_ENV: ${{ inputs.alt_env }}
         run: |
           case "$SUITE" in
             zylua)
-              modes="cranelift llvm"
+              if [ -n "$ALT_ENV" ]; then modes="llvm"; else modes="cranelift llvm"; fi
               suite_args="--suite lua --benchmarks crates/zyntax_lua/benchmarks"
               ;;
             zypy)
@@ -186,7 +194,7 @@ jobs:
             python3 .github/scripts/ab_binaries.py \
               --a "bins/$SUITE-base" --b "bins/$SUITE-alt" \
               $suite_args \
-              --rounds "$ROUNDS" --only "$ONLY" $extra \
+              --rounds "$ROUNDS" --only "$ONLY" $extra ${ALT_ENV:+--env-b "$ALT_ENV"} \
               --out "out/compare-${{ matrix.n }}-$mode.json" | tee "out/compare-$mode.txt"
           done
           cp bins/*.rev out/

@@ -4,7 +4,7 @@
     ab_binaries.py --a PATH --b PATH --benchmarks DIR --out FILE
                    [--suite lua|python] [--rounds N] [--empty-rounds N]
                    [--only a,b] [--iterations N] [--slow-ms MS --slow-rounds N]
-                   [--pin CPUS] [--env K=V ...]
+                   [--pin CPUS] [--env K=V ...] [--env-b K=V ...]
 
 Each round runs both binaries once, in alternating order, so drift in the
 machine's speed lands on both. A row reports wall time, CPU time and the
@@ -109,10 +109,15 @@ def describe():
 
 
 class Runner:
-    def __init__(self, bins, pin, env):
+    def __init__(self, bins, pin, env, env_b=None):
         self.bins = bins
         self.pin = pin
         self.env = env
+        self.env_b = env_b or {}
+
+    def env_of(self, which):
+        """The environment of one binary: the shared one, and for B its own."""
+        return dict(self.env, **self.env_b) if which == "b" else self.env
 
     def run(self, which, script):
         argv = [self.bins[which], "run", script]
@@ -120,7 +125,7 @@ class Runner:
             argv = ["taskset", "-c", self.pin] + argv
         r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
         t = time.perf_counter()
-        p = subprocess.run(argv, capture_output=True, env=self.env, stdin=subprocess.DEVNULL)
+        p = subprocess.run(argv, capture_output=True, env=self.env_of(which), stdin=subprocess.DEVNULL)
         wall = (time.perf_counter() - t) * 1000
         r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = ((r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)) * 1000
@@ -142,8 +147,8 @@ class PythonRunner(Runner):
     names: a row is a dict with the kernel, its arguments and the files it
     imports, or an empty program."""
 
-    def __init__(self, bins, pin, env, speed, iterations, python, timeout):
-        super().__init__(bins, pin, env)
+    def __init__(self, bins, pin, env, speed, iterations, python, timeout, env_b=None):
+        super().__init__(bins, pin, env, env_b)
         self.speed = speed
         self.iterations = iterations
         self.python = python
@@ -152,7 +157,7 @@ class PythonRunner(Runner):
     def run(self, which, row):
         staged = None
         argv = [self.bins[which], "run"]
-        env = dict(self.env)
+        env = dict(self.env_of(which))
         if row.get("empty"):
             argv.append(row["script"])
         else:
@@ -248,6 +253,7 @@ def main():
     ap.add_argument("--empty-rounds", type=int, default=101)
     ap.add_argument("--pin", default="", help="a taskset CPU list; none by default")
     ap.add_argument("--env", action="append", default=[], help="K=V given to both binaries")
+    ap.add_argument("--env-b", action="append", default=[], help="K=V given to binary B only")
     ap.add_argument("--quiet-seconds", type=int, default=180)
     args = ap.parse_args()
 
@@ -255,6 +261,10 @@ def main():
     for item in args.env:
         k, _, v = item.partition("=")
         env[k] = v
+    env_b = {}
+    for item in args.env_b:
+        k, _, v = item.partition("=")
+        env_b[k] = v
     # The python suite runs from a staged directory, so a relative path
     # would not resolve there.
     bins = {"a": os.path.abspath(args.a), "b": os.path.abspath(args.b)}
@@ -262,9 +272,9 @@ def main():
     if args.suite == "python":
         speed = load_speed(args.benchmarks)
         python = args.python or shutil.which("python3") or sys.executable
-        runner = PythonRunner(bins, args.pin, env, speed, args.iterations, python, args.timeout)
+        runner = PythonRunner(bins, args.pin, env, speed, args.iterations, python, args.timeout, env_b)
     else:
-        runner = Runner(bins, args.pin, env)
+        runner = Runner(bins, args.pin, env, env_b)
 
     quiet = wait_quiet(args.quiet_seconds)
     meta = describe()
@@ -275,6 +285,7 @@ def main():
             "suite": args.suite,
             "iterations": args.iterations if args.suite == "python" else None,
             "env": args.env,
+            "env_b": args.env_b,
             "pin": args.pin,
             "quiet_gate": quiet,
             "load_start": load_average(),
