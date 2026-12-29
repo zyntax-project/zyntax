@@ -145,6 +145,7 @@ fn run() -> ExitCode {
     #[cfg(feature = "llvm-backend")]
     if llvm {
         config.tier2_backend = zyntax_compiler::tiered_backend::Tier2Backend::LLVM;
+        config.llvm_install_hold_ms = zyntax_compiler::tiered_backend::SCRIPT_LLVM_INSTALL_HOLD_MS;
     }
     let mut rt = match TieredRuntime::new(config) {
         Ok(rt) => rt,

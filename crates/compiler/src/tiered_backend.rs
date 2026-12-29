@@ -105,6 +105,10 @@ pub enum Tier2Backend {
     LLVM,
 }
 
+/// The install hold a script front end sets on an LLVM build: a program
+/// that ends within it never pays for an install it would not live to use.
+pub const SCRIPT_LLVM_INSTALL_HOLD_MS: u64 = 45;
+
 /// Configuration for tiered compilation.
 #[derive(Debug, Clone)]
 pub struct TieredConfig {
@@ -130,6 +134,10 @@ pub struct TieredConfig {
     /// iteration 2+ of the same kernel. When `None`, caching is off
     /// and every install pays the full pipeline cost.
     pub llvm_cache_key: Option<String>,
+    /// Milliseconds the LLVM backend must have existed before an install
+    /// starts, so a program that ends sooner never compiles one; 0 starts
+    /// installs at once. `ZYNTAX_LLVM_INSTALL_HOLD_MS` overrides it.
+    pub llvm_install_hold_ms: u64,
     /// Emit on-stack-replacement probes at tier-0 loop back-edges.
     ///
     /// A function entered once that runs a long loop cannot be promoted by
@@ -160,6 +168,7 @@ impl Default for TieredConfig {
             tier2_backend: Tier2Backend::Cranelift,
             verbosity: 0,
             llvm_cache_key: None,
+            llvm_install_hold_ms: 0,
             // `ZYNTAX_DISABLE_OSR=1` keeps every function in the tier it
             // started in; safe, and what to try first when a hot loop
             // misbehaves.
@@ -185,6 +194,7 @@ impl TieredConfig {
             tier2_backend: Tier2Backend::Cranelift,
             verbosity: 2,
             llvm_cache_key: None,
+            llvm_install_hold_ms: 0,
             enable_osr: true,
             enable_hot_reload: false,
             baseline_threshold: 20,
@@ -200,6 +210,7 @@ impl TieredConfig {
             tier2_backend: Tier2Backend::Cranelift,
             verbosity: 0,
             llvm_cache_key: None,
+            llvm_install_hold_ms: 0,
             enable_osr: true,
             enable_hot_reload: false,
             baseline_threshold: 20,
@@ -216,6 +227,7 @@ impl TieredConfig {
             tier2_backend: Tier2Backend::LLVM,
             verbosity: 0,
             llvm_cache_key: None,
+            llvm_install_hold_ms: 0,
             enable_osr: true,
             enable_hot_reload: false,
             baseline_threshold: 20,
@@ -1669,9 +1681,10 @@ impl TieredBackend {
             // LLVM's static initialisers, when the link left them to the
             // runtime, run at the backend's first compile, with its
             // context: a program that never promotes does not pay for them.
-            Some(Arc::new(
-                ZyntaxLlvmBackend::new(LLVMJitBackend::deferred()?),
-            ))
+            Some(Arc::new(ZyntaxLlvmBackend::new(
+                LLVMJitBackend::deferred()?,
+                config.llvm_install_hold_ms,
+            )))
         } else {
             None
         };

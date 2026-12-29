@@ -466,9 +466,10 @@ mod llvm_impl {
         _keepalive: Option<std::sync::Arc<LlvmContextKeepAlive>>,
     }
 
-    /// `ZYNTAX_LLVM_INSTALL_HOLD_MS=N` keeps an install from starting until
-    /// the backend is N ms old, so a run that ends sooner never compiles
-    /// one. It only delays installs and is safe to run with.
+    /// An install does not start until the backend is `hold_ms` old, so a
+    /// run that ends sooner never compiles one. `ZYNTAX_LLVM_INSTALL_HOLD_MS=N`
+    /// overrides the configured time and 0 turns the hold off; it only
+    /// delays installs and is safe to run with.
     struct InstallHold {
         until: Option<web_time::Instant>,
         closed: Mutex<bool>,
@@ -476,13 +477,12 @@ mod llvm_impl {
     }
 
     impl InstallHold {
-        fn from_env() -> Self {
-            let hold = std::env::var("ZYNTAX_LLVM_INSTALL_HOLD_MS")
+        fn configured(hold_ms: u64) -> Self {
+            let ms = std::env::var("ZYNTAX_LLVM_INSTALL_HOLD_MS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|ms| *ms > 0)
-                .map(std::time::Duration::from_millis);
-            Self::new(hold)
+                .unwrap_or(hold_ms);
+            Self::new((ms > 0).then(|| std::time::Duration::from_millis(ms)))
         }
 
         fn new(hold: Option<std::time::Duration>) -> Self {
@@ -529,10 +529,12 @@ mod llvm_impl {
     unsafe impl Sync for ZyntaxLlvmBackend {}
 
     impl ZyntaxLlvmBackend {
-        pub fn new(backend: LLVMJitBackend<'static>) -> Self {
+        /// `hold_ms` is how old the backend must be before an install
+        /// starts; 0 starts them at once.
+        pub fn new(backend: LLVMJitBackend<'static>, hold_ms: u64) -> Self {
             Self {
                 inner: Mutex::new(backend),
-                hold: InstallHold::from_env(),
+                hold: InstallHold::configured(hold_ms),
                 _keepalive: None,
             }
         }
@@ -703,7 +705,7 @@ mod llvm_impl {
         let keepalive = std::sync::Arc::new(LlvmContextKeepAlive { _context: context });
         let backend = ZyntaxLlvmBackend {
             inner: Mutex::new(inner),
-            hold: InstallHold::from_env(),
+            hold: InstallHold::configured(0),
             _keepalive: Some(std::sync::Arc::clone(&keepalive)),
         };
         Ok((std::sync::Arc::new(backend), keepalive))
