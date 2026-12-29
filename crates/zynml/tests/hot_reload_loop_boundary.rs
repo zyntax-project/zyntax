@@ -11,11 +11,15 @@
 use zynml::ZYNML_GRAMMAR;
 use zyntax_embed::{LanguageGrammar, TieredConfig, TieredRuntime};
 
+// The guard is never taken for the trip counts used here, but `n` is
+// unbounded, so the optimiser cannot drop it. Without it the loop is a
+// counted reduction, which is closed to a formula without running it.
 fn source(step: i64) -> String {
     format!(
         "def slow(n: i64): i64 {{\n    let mut acc: i64 = 0\n    let mut i: i64 = 0\n    \
-         while i < n {{\n        acc = acc + {step}\n        i = i + 1\n    }}\n    \
-         return acc\n}}\n"
+         let b: i64 = 1000000\n    let big: i64 = b * b\n    \
+         while i < n {{\n        acc = acc + {step}\n        if acc > big {{\n            \
+         acc = 0\n        }}\n        i = i + 1\n    }}\n    return acc\n}}\n"
     )
 }
 
