@@ -5694,6 +5694,10 @@ impl TieredBackend {
         osr::set_lazy_optimizer(|_| None);
         osr::set_lazy_interpreter(None);
         osr::set_compile_workers_present(false);
+        #[cfg(feature = "llvm-backend")]
+        if let Some(llvm) = &self.llvm {
+            llvm.close();
+        }
         self.warm_up_stop
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(queue) = &self.compile_queue {

@@ -462,7 +462,65 @@ mod llvm_impl {
     /// Reversing these fields would crash on drop.
     pub struct ZyntaxLlvmBackend {
         inner: Mutex<LLVMJitBackend<'static>>,
+        hold: InstallHold,
         _keepalive: Option<std::sync::Arc<LlvmContextKeepAlive>>,
+    }
+
+    /// `ZYNTAX_LLVM_INSTALL_HOLD_MS=N` keeps an install from starting until
+    /// the backend is N ms old, so a run that ends sooner never compiles
+    /// one. It only delays installs and is safe to run with.
+    struct InstallHold {
+        until: Option<web_time::Instant>,
+        closed: Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl InstallHold {
+        fn from_env() -> Self {
+            let hold = std::env::var("ZYNTAX_LLVM_INSTALL_HOLD_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis);
+            Self::new(hold)
+        }
+
+        fn new(hold: Option<std::time::Duration>) -> Self {
+            Self {
+                until: hold.map(|d| web_time::Instant::now() + d),
+                closed: Mutex::new(false),
+                wake: std::sync::Condvar::new(),
+            }
+        }
+
+        /// Blocks the calling worker until the hold ends. False when the
+        /// backend closed first, and the install must not run.
+        fn wait(&self) -> bool {
+            let Some(until) = self.until else {
+                return true;
+            };
+            let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *closed {
+                    return false;
+                }
+                let now = web_time::Instant::now();
+                if now >= until {
+                    return true;
+                }
+                closed = self
+                    .wake
+                    .wait_timeout(closed, until - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+
+        /// Ends every wait without letting its install run.
+        fn close(&self) {
+            *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.wake.notify_all();
+        }
     }
 
     // SAFETY: same justification as `ZyntaxCraneliftBackend` — the `Mutex`
@@ -474,8 +532,15 @@ mod llvm_impl {
         pub fn new(backend: LLVMJitBackend<'static>) -> Self {
             Self {
                 inner: Mutex::new(backend),
+                hold: InstallHold::from_env(),
                 _keepalive: None,
             }
+        }
+
+        /// Ends the install hold so a worker waiting on it returns without
+        /// compiling; the runtime calls it before joining its workers.
+        pub fn close(&self) {
+            self.hold.close();
         }
 
         pub fn with_lock<R>(&self, f: impl FnOnce(&mut LLVMJitBackend<'static>) -> R) -> R {
@@ -492,7 +557,7 @@ mod llvm_impl {
             def: &ZyntaxFunctionDef,
             sites: std::collections::HashSet<u64>,
         ) -> Vec<(u64, *mut ())> {
-            if sites.is_empty() {
+            if sites.is_empty() || !self.hold.wait() {
                 return Vec::new();
             }
             crate::opt_audit::note_llvm_body(def.id, &def.function);
@@ -539,6 +604,11 @@ mod llvm_impl {
             _bead: &std::sync::Arc<Bead>,
             def: Self::FunctionDef,
         ) -> Result<*mut (), Self::Error> {
+            if !self.hold.wait() {
+                return Err(CompileError::new(
+                    "the runtime closed before the LLVM install".to_string(),
+                ));
+            }
             let tier = def.tier;
             // Resume points where a frame can take one: the sites frames
             // asked at, and an outlined region's own header.
@@ -633,8 +703,43 @@ mod llvm_impl {
         let keepalive = std::sync::Arc::new(LlvmContextKeepAlive { _context: context });
         let backend = ZyntaxLlvmBackend {
             inner: Mutex::new(inner),
+            hold: InstallHold::from_env(),
             _keepalive: Some(std::sync::Arc::clone(&keepalive)),
         };
         Ok((std::sync::Arc::new(backend), keepalive))
+    }
+
+    #[cfg(test)]
+    mod install_hold_tests {
+        use super::InstallHold;
+        use std::time::Duration;
+
+        #[test]
+        fn no_hold_does_not_wait() {
+            let hold = InstallHold::new(None);
+            let started = web_time::Instant::now();
+            assert!(hold.wait());
+            assert!(started.elapsed() < Duration::from_millis(50));
+        }
+
+        #[test]
+        fn a_hold_waits_out_its_time() {
+            let hold = InstallHold::new(Some(Duration::from_millis(30)));
+            let started = web_time::Instant::now();
+            assert!(hold.wait());
+            assert!(started.elapsed() >= Duration::from_millis(30));
+        }
+
+        #[test]
+        fn closing_ends_the_wait_without_an_install() {
+            let hold = std::sync::Arc::new(InstallHold::new(Some(Duration::from_secs(60))));
+            let waiter = {
+                let hold = std::sync::Arc::clone(&hold);
+                std::thread::spawn(move || hold.wait())
+            };
+            std::thread::sleep(Duration::from_millis(20));
+            hold.close();
+            assert!(!waiter.join().unwrap());
+        }
     }
 }
