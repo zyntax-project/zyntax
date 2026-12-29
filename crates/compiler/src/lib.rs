@@ -25,6 +25,7 @@
 
 pub mod abi; // The calling convention every backend derives from a signature
 pub mod affine_loop; // Closed-form affine reduction loops (acc += invariant over a counted loop)
+pub mod affine_version; // Closed forms of reduction loops behind a run-time exactness test
 pub mod aggregate_scalarize; // Aggregate SSA values built by insertvalue become their fields
 pub mod aggregate_split; // Replace struct round-trips with direct field Load/Store (HIR-level SROA)
 pub mod alloca_promote; // Alloca → Malloc promotion for escaping allocations (pairs with drop_insert)
@@ -1828,6 +1829,7 @@ pub struct InterpOptStats {
     pub error_flag: error_flag::ErrorFlagStats,
     pub licm: licm::LicmStats,
     pub affine_loop: affine_loop::AffineLoopStats,
+    pub affine_version: affine_version::AffineVersionStats,
     pub inline: inline::InlineStats,
     pub loop_vectorize: loop_vectorize::VectorizeStats,
     pub reduction_vectorize: reduction_vectorize::ReductionStats,
@@ -2827,6 +2829,19 @@ fn run_interp_safe_opts_with(
             stats.load_cse.eliminated += load_cse::run_module(module).eliminated;
         }
         check_hir_uses(module, "loop_specialize");
+    }
+
+    // A reduction loop whose inputs are known only at run time, or whose
+    // constants a copy above exposed, is replaced by its closed form
+    // behind a test of the inputs.
+    let av = affine_version::run_module(module);
+    checkpoint!("affine_version");
+    if av.folded + av.versioned > 0 {
+        stats.affine_version.folded += av.folded;
+        stats.affine_version.versioned += av.versioned;
+        phi_prune::run_module(module);
+        cfg_simplify::run_module(module);
+        check_hir_uses(module, "affine_version");
     }
 
     stats
