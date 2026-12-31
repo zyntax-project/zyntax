@@ -4,9 +4,7 @@
 //! `@contextmanager` is a function that makes an instance of a class
 //! holding the generator, whose `__enter__` runs it to its `yield` and
 //! whose `__exit__` runs the rest.
-//!
-//! A context manager's code after the `yield` runs when the block
-//! raises too, where Python raises the exception at the `yield`.
+//! What the block raises is thrown into the generator at the `yield`.
 
 use crate::{Error, Result};
 use ruff_python_ast as py;
@@ -14,7 +12,10 @@ use ruff_text_size::Ranged;
 
 /// The names the program imports for what this pass rewrites.
 const IMPORTED: &[(&str, &[&str])] = &[
-    ("functools", &["lru_cache", "cache"]),
+    (
+        "functools",
+        &["lru_cache", "cache", "total_ordering", "cached_property"],
+    ),
     ("contextlib", &["contextmanager"]),
     ("abc", &["ABC", "ABCMeta", "abstractmethod"]),
     ("enum", &["Enum", "IntEnum", "StrEnum", "auto", "unique"]),
@@ -71,9 +72,22 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     });
     let abstracts = abstract_classes(body);
     if !abstracts
-        && !body
-            .iter()
-            .any(|s| matches!(s, py::Stmt::FunctionDef(f) if kind(f).is_some()))
+        && !body.iter().any(|s| match s {
+            py::Stmt::FunctionDef(f) => kind(f).is_some(),
+            // `callables` writes these out.
+            py::Stmt::ClassDef(c) => c
+                .decorator_list
+                .iter()
+                .chain(c.body.iter().flat_map(|m| match m {
+                    py::Stmt::FunctionDef(f) => &*f.decorator_list,
+                    _ => &[],
+                }))
+                .any(|d| {
+                    crate::callables::is_functools(&d.expression, "total_ordering")
+                        || crate::callables::is_functools(&d.expression, "cached_property")
+                }),
+            _ => false,
+        })
     {
         return Ok(());
     }
@@ -175,10 +189,26 @@ fn expand(f: py::StmtFunctionDef, k: Kind) -> Result<Vec<py::Stmt>> {
                  \x20   def __init__(self):\n\
                  \x20       self.gen = __gen_{name}({args})\n\
                  \x20   def __enter__(self):\n\
-                 \x20       return next(self.gen)\n\
-                 \x20   def __exit__(self, kind, error, trace):\n\
-                 \x20       next(self.gen, None)\n\
-                 \x20       return False\n"
+                 \x20       try:\n\
+                 \x20           return next(self.gen)\n\
+                 \x20       except StopIteration:\n\
+                 \x20           raise RuntimeError(\"generator didn't yield\")\n\
+                 \x20   def __exit__(self, kind, error: Any, trace) -> bool:\n\
+                 \x20       if error is None:\n\
+                 \x20           try:\n\
+                 \x20               next(self.gen)\n\
+                 \x20           except StopIteration:\n\
+                 \x20               return False\n\
+                 \x20           raise RuntimeError(\"generator didn't stop\")\n\
+                 \x20       try:\n\
+                 \x20           self.gen.throw(error)\n\
+                 \x20       except StopIteration as stopped:\n\
+                 \x20           return stopped is not error\n\
+                 \x20       except BaseException as raised:\n\
+                 \x20           if raised is error:\n\
+                 \x20               return False\n\
+                 \x20           raise\n\
+                 \x20       raise RuntimeError(\"generator didn't stop after throw()\")\n"
             ));
             if let py::Stmt::FunctionDef(wrapper) = &mut stmts[0] {
                 wrapper.parameters = f.parameters.clone();

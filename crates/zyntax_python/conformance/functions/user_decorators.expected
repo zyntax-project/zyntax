@@ -1,0 +1,10 @@
+2 3 9
+['hello bob.', 'hello bob.', 'hello bob.'] ['hello al?', 'hello al?', 'hello al?']
+HI ANN!
+['add', 'add', 'add', 'greet']
+['area', 'edge']
+6 12 10
+5 12 12 plain
+bad amount: -1
+12 20 scaled
+t:Thing t:Thing

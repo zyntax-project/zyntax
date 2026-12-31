@@ -1,0 +1,18 @@
+scale Scales x. 6 15
+8 Logs.
+square 2
+square 3
+square 4
+square 2
+4 4 9 16 4
+1 4 2 2
+CacheInfo(hits=1, misses=4, maxsize=2, currsize=2)
+CacheInfo(hits=0, misses=0, maxsize=2, currsize=0)
+12586269025
+184756 120
+8 9 32 31 (2,)
+['a', 'aa', 'bb', 'ccc']
+240
+True True False False False True True
+computing
+12 12

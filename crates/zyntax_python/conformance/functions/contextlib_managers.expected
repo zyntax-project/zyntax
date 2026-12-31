@@ -1,0 +1,12 @@
+['<a>', '<b>', 'AB', '</b>', '</a>', '<c>', 'value kept in', '</c>', '<d>', "key 'goes on'", '</d>', "outside 'goes on'"]
+R ['<r>', '</r>']
+not suppressed
+True
+False
+5
+True None None
+False ZeroDivisionError division by zero
+False KeyError 'k'
+again
+never yields
+generator didn't yield

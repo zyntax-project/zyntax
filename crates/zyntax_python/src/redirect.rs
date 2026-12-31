@@ -18,13 +18,83 @@ pub(crate) const INTBASE: &str = "__intbase";
 /// The module for `bytearray`.
 pub(crate) const BYTEARRAY: &str = "__bytearray";
 
+/// The modules for what functools, contextlib and operator define that
+/// makes functions and context managers.
+pub(crate) const FUNCTOOLS: &str = "__functools";
+pub(crate) const CONTEXTLIB: &str = "__contextlib";
+pub(crate) const OPERATOR: &str = "__operator";
+
 const OSPATH_NAMES: &[&str] = &["isabs", "split", "splitext", "normpath", "commonprefix"];
 const JSON_NAMES: &[&str] = &["loads", "load", "JSONDecodeError"];
+
+const FUNCTOOLS_NAMES: &[&str] = &["partial", "wraps", "update_wrapper", "cmp_to_key"];
+const CACHE_NAMES: &[&str] = &["lru_cache", "cache"];
+const CONTEXTLIB_NAMES: &[&str] = &["suppress", "nullcontext", "closing"];
+const MANAGER_NAMES: &[&str] = &["contextmanager"];
+const OPERATOR_NAMES: &[&str] = &["itemgetter", "attrgetter"];
+
+/// Whether the program uses one of the decorators `names` other than as
+/// the only one of a module function, which `decorators` writes out, or
+/// asks a cache what it holds.
+fn needs_value(main: &[py::Stmt], names: &[&str]) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    struct V<'n>(&'n [&'n str], bool);
+    let named = |e: &py::Expr, names: &[&str]| {
+        let head = match e {
+            py::Expr::Call(c) => &*c.func,
+            other => other,
+        };
+        match head {
+            py::Expr::Name(n) => names.contains(&n.id.as_str()),
+            py::Expr::Attribute(a) => names.contains(&a.attr.as_str()),
+            _ => false,
+        }
+    };
+    impl<'a> Visitor<'a> for V<'_> {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, e: &'a py::Expr) {
+            match e {
+                py::Expr::Name(n) => self.1 |= self.0.contains(&n.id.as_str()),
+                py::Expr::Attribute(a) => {
+                    self.1 |= self.0.contains(&a.attr.as_str())
+                        || matches!(
+                            a.attr.as_str(),
+                            "cache_info" | "cache_clear" | "__wrapped__"
+                        );
+                }
+                _ => {}
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut v = V(names, false);
+    for s in main {
+        match s {
+            py::Stmt::FunctionDef(f) if matches!(&*f.decorator_list, [d] if named(&d.expression, names)) => {
+                for s in &f.body {
+                    v.visit_stmt(s);
+                }
+            }
+            _ => v.visit_stmt(s),
+        }
+    }
+    v.1
+}
 
 /// Redirect the calls of the program, and import the modules that
 /// were used.
 pub(crate) fn rewrite(main: &mut Vec<py::Stmt>, big_ints: bool) {
     let used: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+    let mut functools = FUNCTOOLS_NAMES.to_vec();
+    if needs_value(main, CACHE_NAMES) {
+        functools.extend(CACHE_NAMES);
+    }
+    let mut contextlib = CONTEXTLIB_NAMES.to_vec();
+    if needs_value(main, MANAGER_NAMES) {
+        contextlib.extend(MANAGER_NAMES);
+    }
     // `from os.path import splitext` and `from json import loads`.
     let mut out = Vec::with_capacity(main.len());
     for s in std::mem::take(main) {
@@ -34,6 +104,9 @@ pub(crate) fn rewrite(main: &mut Vec<py::Stmt>, big_ints: bool) {
                 let (ours, names): (&str, &[&str]) = match module.as_deref() {
                     Some("os.path") => (OSPATH, OSPATH_NAMES),
                     Some("json") => (JSON, JSON_NAMES),
+                    Some("functools") => (FUNCTOOLS, &functools),
+                    Some("contextlib") => (CONTEXTLIB, &contextlib),
+                    Some("operator") => (OPERATOR, OPERATOR_NAMES),
                     _ => {
                         out.push(py::Stmt::ImportFrom(i));
                         continue;
@@ -65,6 +138,8 @@ pub(crate) fn rewrite(main: &mut Vec<py::Stmt>, big_ints: bool) {
     let rewriter = Redirect {
         used: &used,
         big_ints,
+        functools: &functools,
+        contextlib: &contextlib,
     };
     for s in main.iter_mut() {
         rewriter.visit_stmt(s);
@@ -87,6 +162,8 @@ pub(crate) fn rewrite(main: &mut Vec<py::Stmt>, big_ints: bool) {
 }
 
 struct Redirect<'a> {
+    functools: &'a [&'static str],
+    contextlib: &'a [&'static str],
     used: &'a RefCell<Vec<&'static str>>,
     /// The program has big ints, whose `int(text, base)` is the module's.
     big_ints: bool,
@@ -125,6 +202,21 @@ impl Transformer for Redirect<'_> {
                 ctx: py::ExprContext::Load,
             });
             self.used.borrow_mut().push(BYTEARRAY);
+            return;
+        }
+        // What these modules define is a value as often as it is called.
+        if let py::Expr::Attribute(a) = e
+            && let py::Expr::Name(m) = &mut *a.value
+        {
+            let name = a.attr.as_str();
+            let ours = match m.id.as_str() {
+                "functools" if self.functools.contains(&name) => FUNCTOOLS,
+                "contextlib" if self.contextlib.contains(&name) => CONTEXTLIB,
+                "operator" if OPERATOR_NAMES.contains(&name) => OPERATOR,
+                _ => return,
+            };
+            m.id = py::name::Name::new(ours);
+            self.used.borrow_mut().push(ours);
             return;
         }
         let py::Expr::Call(c) = e else {
