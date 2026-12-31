@@ -3457,7 +3457,18 @@ impl Default for HirInterpreter {
 impl HirInterpreter {
     pub fn new() -> Self {
         Self {
-            symbols: HashMap::default(),
+            // What lowering itself calls resolves in any interpreter.
+            symbols: crate::string_intrinsics::string_runtime_symbols()
+                .into_iter()
+                .map(|(name, ptr)| {
+                    let entry = SymbolEntry {
+                        ptr,
+                        param_count: 2,
+                        sig: None,
+                    };
+                    (name.to_string(), entry)
+                })
+                .collect(),
             symbol_generation: 0,
             shared_symbols: None,
             profile: IdMap::default(),

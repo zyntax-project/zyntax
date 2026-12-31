@@ -2164,6 +2164,7 @@ pub(crate) fn symbol_role(name: &str) -> Option<SymbolRole> {
         // The IO, string and math plugins read their arguments and hand
         // back fresh storage; none keeps a pointer it was given.
         _ if name.starts_with("$IO$")
+            || crate::string_intrinsics::is_string_comparison(name)
             || name.starts_with("$String$")
             || name.starts_with("$Math$") =>
         {

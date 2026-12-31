@@ -4338,6 +4338,12 @@ impl SsaBuilder {
                     return Ok(result);
                 }
 
+                if let Some(result) = self.emit_string_comparison(block_id, op, left_val, right_val)
+                {
+                    self.settle(started, block_id);
+                    return Ok(result);
+                }
+
                 let result_type = self.convert_type(&expr.ty);
 
                 // First-pass: pick the HIR op from the typed-AST operand
@@ -15810,6 +15816,64 @@ impl SsaBuilder {
         };
 
         Ok(val)
+    }
+
+    /// A comparison of two strings, by content: a call to the runtime's
+    /// comparison, its answer tested against a constant. `None` when the
+    /// operands are not two strings; one that is a null literal is asked
+    /// about by address.
+    fn emit_string_comparison(
+        &mut self,
+        block_id: HirId,
+        op: &zyntax_typed_ast::typed_ast::BinaryOp,
+        left: HirId,
+        right: HirId,
+    ) -> Option<HirId> {
+        use crate::hir::BinaryOp;
+        use zyntax_typed_ast::typed_ast::BinaryOp as FrontendOp;
+        let is_string = |id: &HirId| {
+            self.function.values.get(id).is_some_and(|v| {
+                matches!(&v.ty, HirType::Ptr(inner) if **inner == HirType::I8)
+                    && !matches!(v.kind, HirValueKind::Constant(_))
+            })
+        };
+        if !is_string(&left) || !is_string(&right) {
+            return None;
+        }
+        let (symbol, test) = match op {
+            FrontendOp::Eq => (crate::string_intrinsics::STRING_EQUALS, BinaryOp::Ne),
+            FrontendOp::Ne => (crate::string_intrinsics::STRING_EQUALS, BinaryOp::Eq),
+            FrontendOp::Lt => (crate::string_intrinsics::STRING_COMPARE, BinaryOp::Lt),
+            FrontendOp::Le => (crate::string_intrinsics::STRING_COMPARE, BinaryOp::Le),
+            FrontendOp::Gt => (crate::string_intrinsics::STRING_COMPARE, BinaryOp::Gt),
+            FrontendOp::Ge => (crate::string_intrinsics::STRING_COMPARE, BinaryOp::Ge),
+            _ => return None,
+        };
+        let answer = self.create_value(HirType::I32, HirValueKind::Instruction);
+        self.add_instruction(
+            block_id,
+            HirInstruction::Call {
+                result: Some(answer),
+                callee: crate::hir::HirCallable::Symbol(symbol.to_string()),
+                args: vec![left, right],
+                type_args: vec![],
+                const_args: vec![],
+                is_tail: false,
+            },
+        );
+        let zero = self.create_value(HirType::I32, HirValueKind::Constant(HirConstant::I32(0)));
+        let result = self.create_value(HirType::Bool, HirValueKind::Instruction);
+        self.add_instruction(
+            block_id,
+            HirInstruction::Binary {
+                op: test,
+                result,
+                ty: HirType::I32,
+                left: answer,
+                right: zero,
+            },
+        );
+        Some(result)
     }
 
     /// Test literal pattern match

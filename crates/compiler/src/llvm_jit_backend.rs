@@ -298,6 +298,7 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         // the executable's dynamic symbol table. Handing over the
         // addresses is what makes them findable.
         backend.register_symbols(&crate::pool_alloc::alloc_runtime_symbols());
+        backend.register_symbols(&crate::string_intrinsics::string_runtime_symbols());
 
         backend
     }

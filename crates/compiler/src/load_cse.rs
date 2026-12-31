@@ -416,6 +416,11 @@ fn run_with(func: &mut HirFunction, exact: &crate::licm::AliasNames, across: boo
                                 .insert(canonical_ptr, (value, ty, at, hir_ty_byte_size(ty), true));
                         }
                     }
+                    // Reads its operands and writes nothing.
+                    HirInstruction::Call {
+                        callee: crate::hir::HirCallable::Symbol(name),
+                        ..
+                    } if crate::string_intrinsics::is_string_comparison(name) => {}
                     // Memory-killing ops invalidate everything we
                     // believe about memory contents. Conservative
                     // clearing matches what most early alias-aware CSE

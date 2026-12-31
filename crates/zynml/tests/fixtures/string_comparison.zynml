@@ -1,0 +1,30 @@
+import prelude
+
+def same(a: String, b: String): bool { return a == b }
+def before(a: String, b: String): bool { return a < b }
+
+def main() {
+    let mut i: i64 = 0
+    let mut equal: i64 = 0
+    let mut literal: i64 = 0
+    let mut unequal: i64 = 0
+    let mut ordered: i64 = 0
+    let mut reversed: i64 = 0
+    while i < 200000 {
+        let built = "x" + "y"
+        if same("xy", built) { equal = equal + 1 }
+        if built == "xy" { literal = literal + 1 }
+        if built != "xy" { unequal = unequal + 1 }
+        if before(built, "xz") { ordered = ordered + 1 }
+        if before("xz", built) { reversed = reversed + 1 }
+        i = i + 1
+    }
+    println(equal)
+    println(literal)
+    println(unequal)
+    println(ordered)
+    println(reversed)
+    println("b" < "a")
+    println("ab" > "a")
+    println("ab" <= "ab")
+}

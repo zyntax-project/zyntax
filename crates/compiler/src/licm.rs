@@ -463,7 +463,8 @@ fn hoist_loop(
             HirInstruction::Call { callee, .. } => match callee {
                 HirCallable::Function(id) => !pure.contains(id),
                 HirCallable::Intrinsic(i) => !crate::inline::is_inline_safe_intrinsic(*i),
-                HirCallable::Symbol(_) | HirCallable::Indirect(_) | HirCallable::FuncRef(_) => true,
+                HirCallable::Symbol(name) => !crate::string_intrinsics::is_string_comparison(name),
+                HirCallable::Indirect(_) | HirCallable::FuncRef(_) => true,
             },
             HirInstruction::IndirectCall { .. }
             | HirInstruction::CallClosure { .. }
