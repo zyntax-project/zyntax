@@ -54,7 +54,7 @@ pub enum Commands {
         #[arg(short, long, value_name = "OUTPUT")]
         output: Option<PathBuf>,
 
-        /// Backend to use (cranelift, llvm)
+        /// Backend to use (cranelift, llvm, wasm)
         #[arg(short, long, default_value = "cranelift")]
         backend: String,
 

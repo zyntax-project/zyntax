@@ -260,6 +260,7 @@ pub fn version() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", "Backends:".green().bold());
     println!("  Cranelift JIT - Fast compilation for development");
     println!("  LLVM AOT      - Optimized compilation for production");
+    println!("  Wasm          - A module for a WebAssembly engine");
     println!();
     println!("{}", "Formats:".green().bold());
     println!("  TypedAST JSON   - Language-agnostic IR from frontends");

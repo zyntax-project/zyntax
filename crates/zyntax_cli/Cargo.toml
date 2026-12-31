@@ -55,7 +55,8 @@ inkwell = { version = "0.7.1", default-features = false, features = ["llvm21-1"]
 [features]
 default = []
 llvm-backend = ["zyntax_compiler/llvm-backend", "inkwell"]
-all-backends = ["llvm-backend"]
+wasm-backend = ["zyntax_compiler/wasm-jit"]
+all-backends = ["llvm-backend", "wasm-backend"]
 
 [lints]
 workspace = true

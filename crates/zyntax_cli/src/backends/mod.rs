@@ -1,7 +1,8 @@
-//! Backend compilation (Cranelift and LLVM)
+//! Backend compilation (Cranelift, LLVM and WebAssembly)
 
 pub mod cranelift_jit;
 pub mod llvm_aot;
+pub mod wasm;
 
 use log::info;
 use std::path::PathBuf;
@@ -11,6 +12,10 @@ use zyntax_typed_ast::{EntryPointResolver, ModuleArchitecture};
 
 pub use cranelift_jit::compile_jit;
 pub use llvm_aot::{compile_and_run_llvm, compile_llvm};
+pub use wasm::compile_wasm;
+
+const NOT_RUN_HERE: &str = "The wasm backend writes a module and has no engine to run it. \
+                            Use -o to write one, or the cranelift or llvm backend to run";
 
 /// Backend type (compiler infrastructure)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub enum Backend {
     Cranelift,
     /// LLVM - Maximum optimization, good for production
     Llvm,
+    /// A `.wasm` module, for an engine to run
+    Wasm,
 }
 
 impl Backend {
@@ -26,7 +33,8 @@ impl Backend {
         match s.to_lowercase().as_str() {
             "cranelift" => Ok(Backend::Cranelift),
             "llvm" => Ok(Backend::Llvm),
-            _ => Err(format!("Unknown backend: {}. Use: cranelift, llvm", s).into()),
+            "wasm" => Ok(Backend::Wasm),
+            _ => Err(format!("Unknown backend: {}. Use: cranelift, llvm, wasm", s).into()),
         }
     }
 }
@@ -109,6 +117,17 @@ pub fn compile(
                 verbose,
             )
         }
+        (Backend::Wasm, true) => Err(NOT_RUN_HERE.into()),
+        (Backend::Wasm, false) => {
+            if !static_libs.is_empty() || !packs.is_empty() {
+                return Err(
+                    "A WebAssembly module cannot link native libraries or packs; \
+                            its host supplies the runtime symbols it imports"
+                        .into(),
+                );
+            }
+            compile_wasm(module, output, &candidates, verbose)
+        }
     }
 }
 
@@ -123,5 +142,6 @@ pub fn compile_and_run_repl(
     match backend {
         Backend::Cranelift => cranelift_jit::compile_and_run_repl(module, opt_level, verbose),
         Backend::Llvm => compile_and_run_llvm(module, opt_level, None, &[], verbose),
+        Backend::Wasm => Err(NOT_RUN_HERE.into()),
     }
 }

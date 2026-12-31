@@ -19,7 +19,7 @@ zyntax compile [OPTIONS] <INPUT>...
 ### Options
 
 - `-o, --output <OUTPUT>` - Output file path
-- `-b, --backend <BACKEND>` - Backend to use: `jit` (default), `llvm`
+- `-b, --backend <BACKEND>` - Backend to use: `cranelift` (default), `llvm`, `wasm`
 - `-O, --opt-level <LEVEL>` - Optimization level: 0-3 (default: 2)
 - `-f, --format <FORMAT>` - Input format: `auto` (default), `typed-ast`, `hir-bytecode`, `zyn`
 - `-s, --source <SOURCE>` - Source code file (for ZynPEG grammar-based compilation)
@@ -180,6 +180,29 @@ zyntax compile module.zbc --backend jit --run
 # Compile with LLVM AOT (when implemented)
 zyntax compile module.zbc --backend llvm -o myprogram -O3
 ```
+
+### Compile to WebAssembly
+
+```bash
+cargo build -p zyntax_cli --features wasm-backend
+zyntax compile module.zbc --backend wasm -o program.wasm -v
+```
+
+The module holds the entry point and every function it reaches. It brings its
+own memory, stack, heap and string comparisons, exports the entry point by name
+together with `memory`, and imports every other runtime symbol the program names
+from `env`. With
+`-v` the command lists the exports and imports with their types: `i` and `u`
+are an `i32` to read as signed or unsigned, `I` an `i64`, `f` an `f32` and `F`
+an `f64`, with the result after `>`. An address is `u`, and a pointer stored in
+memory takes eight bytes. A module that imports anything also exports
+`zyntax_alloc` and `zyntax_free`, for a host that hands it memory.
+
+A program that uses vectors, or that adds a float to a product, needs an engine
+with the relaxed SIMD instructions.
+
+A program that uses what has no WebAssembly form, such as fibers and effect
+handlers, is refused with the name of the construct and the function.
 
 ### Verbose Compilation
 
