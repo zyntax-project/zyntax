@@ -119,6 +119,10 @@ enum Commands {
     Check {
         /// Path to the .ml or .zynml file
         file: PathBuf,
+
+        /// Directory containing ZRTL plugins
+        #[arg(long, default_value = "plugins/target/zrtl")]
+        plugins: PathBuf,
     },
 }
 
@@ -161,7 +165,7 @@ fn main() -> Result<()> {
         Commands::Parse { file, format } => parse_and_display(&file, &format),
         Commands::Repl { plugins, verbose } => run_repl(&plugins, verbose),
         Commands::Info => show_info(),
-        Commands::Check { file } => check_program(&file),
+        Commands::Check { file, plugins } => check_program(&file, &plugins),
     }
 }
 
@@ -423,31 +427,19 @@ fn print_ast_tree(json: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check a ZynML program for errors without running it
-fn check_program(file: &PathBuf) -> Result<()> {
-    use zynml::Grammar2;
-
-    // Compile grammar using Grammar2 (direct TypedAST generation)
-    let grammar =
-        Grammar2::from_source(ZYNML_GRAMMAR).context("Failed to compile ZynML grammar")?;
-
-    // Read source
-    let source = std::fs::read_to_string(file)
-        .with_context(|| format!("Failed to read file: {}", file.display()))?;
-
-    // Try to parse with Grammar2
-    match grammar.parse_with_filename(&source, &file.to_string_lossy()) {
-        Ok(program) => {
-            println!(
-                "OK: {} is valid ZynML ({} declarations)",
-                file.display(),
-                program.declarations.len()
-            );
+/// Build a ZynML program without running it, and report what stops it.
+fn check_program(file: &PathBuf, plugins_dir: &PathBuf) -> Result<()> {
+    let mut zynml = ZynML::with_config(ZynMLConfig {
+        plugins_dir: plugins_dir.to_string_lossy().to_string(),
+        ..ZynMLConfig::default()
+    })?;
+    match zynml.load_file(file) {
+        Ok(_) => {
+            println!("OK: {}", file.display());
             Ok(())
         }
         Err(e) => {
-            eprintln!("ERROR in {}:", file.display());
-            eprintln!("{}", e);
+            eprintln!("ERROR in {}:\n{e:#}", file.display());
             std::process::exit(1);
         }
     }
