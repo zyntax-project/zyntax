@@ -78,6 +78,18 @@ pub struct GrammarInterpreter<'g> {
     machine_rules: Vec<&'g RuleIR>,
 }
 
+/// The type a bare integer literal carries until its context refines it:
+/// `i32`, or `i64` when the value does not fit, so no bits are dropped
+/// before the context is known.
+fn integer_literal_type(value: i128) -> Type {
+    let fits = i32::try_from(value).is_ok();
+    Type::Primitive(if fits {
+        PrimitiveType::I32
+    } else {
+        PrimitiveType::I64
+    })
+}
+
 /// Whether the parsing machine runs, read once per process.
 ///
 /// `ZYNPEG_MACHINE=0` puts every parse back on the interpreter, which
@@ -1215,11 +1227,9 @@ impl<'g> GrammarInterpreter<'g> {
         };
 
         // Determine the type based on the expression variant.
-        // Integer literals default to I32; assignment/context-driven inference can refine later.
+        // Assignment/context-driven inference can refine an integer literal later.
         let ty = match &expr {
-            TypedExpression::Literal(TypedLiteral::Integer(_)) => {
-                Type::Primitive(PrimitiveType::I32)
-            }
+            TypedExpression::Literal(TypedLiteral::Integer(value)) => integer_literal_type(*value),
             TypedExpression::Literal(TypedLiteral::Float(_)) => Type::Primitive(PrimitiveType::F64),
             TypedExpression::Literal(TypedLiteral::String(_)) => {
                 Type::Primitive(PrimitiveType::String)
@@ -4462,7 +4472,7 @@ impl<'g> GrammarInterpreter<'g> {
             }
             ParsedValue::Int(i) => Ok(typed_node(
                 TypedExpression::Literal(TypedLiteral::Integer(i as i128)),
-                Type::Primitive(PrimitiveType::I32),
+                integer_literal_type(i as i128),
                 span,
             )),
             ParsedValue::Float(f) => Ok(typed_node(
