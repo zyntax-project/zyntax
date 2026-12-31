@@ -1440,11 +1440,27 @@ impl<'g> GrammarInterpreter<'g> {
             }
             "Enum" => {
                 let name = self.get_field_as_interned("name", fields, state)?;
-                let variants = self.get_field_as_variant_list("variants", fields, state)?;
+                let mut variants = self.get_field_as_variant_list("variants", fields, state)?;
+                let type_params =
+                    self.get_field_as_type_param_list("type_params", fields, state)?;
+                let params: Vec<_> = type_params
+                    .iter()
+                    .filter_map(|param| {
+                        let def = state.type_registry().get_type_by_name(param.name)?;
+                        Some((def.id, param.name))
+                    })
+                    .collect();
+                for variant in &mut variants {
+                    if let TypedVariantFields::Tuple(types) = &mut variant.fields {
+                        for ty in types {
+                            Self::name_type_params(ty, &params);
+                        }
+                    }
+                }
 
                 TypedDeclaration::Enum(zyntax_typed_ast::TypedEnum {
                     name,
-                    type_params: vec![],
+                    type_params,
                     variants,
                     visibility: Visibility::Public,
                     span,
@@ -1734,6 +1750,20 @@ impl<'g> GrammarInterpreter<'g> {
                     if name_str == "Null" || name_str == "Option" {
                         let inner = type_args.into_iter().next().unwrap_or(Type::Any);
                         return Ok(ParsedValue::Type(Type::Optional(Box::new(inner))));
+                    }
+
+                    // The built-in result, laid out as a tagged union with
+                    // Ok=0 and Err=1. A type of the name with another
+                    // number of arguments is the program's own.
+                    if name_str == "Result" && type_args.len() == 2 {
+                        let mut args = type_args.into_iter();
+                        if let (Some(ok), Some(err)) = (args.next(), args.next()) {
+                            return Ok(ParsedValue::Type(Type::Result {
+                                ok_type: Box::new(ok),
+                                err_type: Box::new(err),
+                            }));
+                        }
+                        return Err("a result needs two types".to_string());
                     }
 
                     if name_str == "Fiber" {
@@ -2042,6 +2072,42 @@ impl<'g> GrammarInterpreter<'g> {
         }))
     }
 
+    /// Put a type parameter back where the parser took its name for a
+    /// type of its own. `params` holds the entry each name was given.
+    fn name_type_params(
+        ty: &mut Type,
+        params: &[(
+            zyntax_typed_ast::type_registry::TypeId,
+            zyntax_typed_ast::InternedString,
+        )],
+    ) {
+        match ty {
+            Type::Named { id, type_args, .. } => {
+                match params.iter().find(|(entry, _)| *entry == *id) {
+                    Some((_, name)) if type_args.is_empty() => *ty = Type::Unresolved(*name),
+                    _ => {
+                        for arg in type_args {
+                            Self::name_type_params(arg, params);
+                        }
+                    }
+                }
+            }
+            Type::Optional(inner) | Type::Fiber(inner) => Self::name_type_params(inner, params),
+            Type::Reference { ty, .. } => Self::name_type_params(ty, params),
+            Type::Array { element_type, .. } => Self::name_type_params(element_type, params),
+            Type::Result { ok_type, err_type } => {
+                Self::name_type_params(ok_type, params);
+                Self::name_type_params(err_type, params);
+            }
+            Type::Tuple(types) => {
+                for ty in types {
+                    Self::name_type_params(ty, params);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Construct a TypedVariant (enum variant)
     fn construct_variant<'a>(
         &self,
@@ -2051,18 +2117,26 @@ impl<'g> GrammarInterpreter<'g> {
     ) -> Result<ParsedValue, String> {
         let name = self.get_field_as_interned("name", fields, state)?;
 
-        // Handle fields - could be Unit (no fields), Named, or Tuple
-        let variant_fields = if let Some(expr) = self.get_field("fields", fields) {
-            let val = self.eval_expr(expr, state)?;
-            match val {
+        // `TypedVariantFields::Unit`, or the list of payload types.
+        let variant_fields = match self.get_field("fields", fields) {
+            None => TypedVariantFields::Unit,
+            Some(expr) => match self.eval_expr(expr, state)? {
                 ParsedValue::Text(s) if s == "Unit" || s == "TypedVariantFields::Unit" => {
                     TypedVariantFields::Unit
                 }
-                ParsedValue::None => TypedVariantFields::Unit,
-                _ => TypedVariantFields::Unit, // TODO: handle named and tuple fields
-            }
-        } else {
-            TypedVariantFields::Unit
+                ParsedValue::None | ParsedValue::Optional(None) => TypedVariantFields::Unit,
+                ParsedValue::Type(ty) => TypedVariantFields::Tuple(vec![ty]),
+                ParsedValue::List(items) => TypedVariantFields::Tuple(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            ParsedValue::Type(ty) => Ok(ty),
+                            other => Err(format!("a variant's payload is not a type: {other:?}")),
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                other => return Err(format!("a variant's payload is not a type: {other:?}")),
+            },
         };
 
         Ok(ParsedValue::Variant(TypedVariant {
@@ -2132,6 +2206,7 @@ impl<'g> GrammarInterpreter<'g> {
         span: Span,
     ) -> Result<ParsedValue, String> {
         let pattern = self.get_field_as_pattern("pattern", fields, state)?;
+        let guard = self.get_field_optional_expr("guard", fields, state)?;
         let body = self.get_field_as_block("body", fields, state)?;
 
         // Convert block to expression (Block expression)
@@ -2139,7 +2214,7 @@ impl<'g> GrammarInterpreter<'g> {
 
         Ok(ParsedValue::MatchArm(TypedMatchArm {
             pattern: Box::new(pattern),
-            guard: None,
+            guard: guard.map(Box::new),
             body: Box::new(body_expr),
         }))
     }
@@ -2245,19 +2320,49 @@ impl<'g> GrammarInterpreter<'g> {
             }
             "Constructor" => {
                 let name = self.get_field_as_interned("name", fields, state)?;
-                let fields_list = self.get_field_as_pattern_list("fields", fields, state)?;
-
-                // For patterns like Some(x) or None(), convert to Constructor type
-                let constructor_type = Type::Unresolved(name);
-                let inner_pattern = if fields_list.is_empty() {
-                    typed_node(TypedPattern::Wildcard, Type::Any, span)
-                } else {
-                    fields_list.into_iter().next().unwrap()
+                let mut parts = self.get_field_as_pattern_list("fields", fields, state)?;
+                // One pattern stands for the whole payload; several are
+                // the elements of a tuple. With none, the path form says
+                // the variant holds nothing.
+                match parts.len() {
+                    0 => TypedPattern::Path {
+                        path: vec![name],
+                        args: Some(vec![]),
+                    },
+                    1 => TypedPattern::Constructor {
+                        constructor: Type::Unresolved(name),
+                        pattern: Box::new(parts.remove(0)),
+                    },
+                    _ => TypedPattern::Constructor {
+                        constructor: Type::Unresolved(name),
+                        pattern: Box::new(typed_node(TypedPattern::Tuple(parts), Type::Any, span)),
+                    },
+                }
+            }
+            "Path" => TypedPattern::Path {
+                path: self.get_field_as_interned_list("segments", fields, state)?,
+                args: match self.get_field("args", fields) {
+                    Some(_) => Some(self.get_field_as_pattern_list("args", fields, state)?),
+                    None => None,
+                },
+            },
+            "Or" => {
+                TypedPattern::Or(self.get_field_as_pattern_list("alternatives", fields, state)?)
+            }
+            "Range" => {
+                let mut bound = |name: &str| -> Result<_, String> {
+                    let expr = self
+                        .get_field(name, fields)
+                        .ok_or_else(|| format!("missing field: {}", name))?;
+                    let value = self.eval_expr(expr, state)?;
+                    let literal = self.parsed_value_to_literal_pattern(value, state)?;
+                    Ok(Box::new(typed_node(literal, Type::Any, span)))
                 };
-
-                TypedPattern::Constructor {
-                    constructor: constructor_type,
-                    pattern: Box::new(inner_pattern),
+                let (start, end) = (bound("start")?, bound("end")?);
+                TypedPattern::Range {
+                    start,
+                    end,
+                    inclusive: self.get_field_as_bool("inclusive", fields, state)?,
                 }
             }
             "Struct" => {

@@ -1103,9 +1103,10 @@ enum_def = { decl:enum_def_generic | decl:enum_def_simple }
   -> decl
 
 // enum Option<T> { ... }
-enum_def_generic = { "enum" ~ name:identifier ~ type_params ~ "{" ~ variants:enum_variants ~ "}" }
+enum_def_generic = { "enum" ~ name:identifier ~ tps:type_params ~ "{" ~ variants:enum_variants ~ "}" }
   -> TypedDeclaration::Enum {
       name: intern(name),
+      type_params: tps,
       variants: variants,
   }
 
@@ -1129,11 +1130,14 @@ enum_variant = { v:enum_variant_tuple | v:enum_variant_unit }
   -> v
 
 // Some(T) - tuple variant with associated types
-enum_variant_tuple = { name:identifier ~ "(" ~ type_expr ~ ("," ~ type_expr)* ~ ")" }
+enum_variant_tuple = { name:identifier ~ "(" ~ first:type_expr ~ rest:enum_payload_comma* ~ ","? ~ ")" }
   -> TypedVariant {
       name: intern(name),
-      fields: TypedVariantFields::Unit,
+      fields: prepend_list(first, rest),
   }
+
+enum_payload_comma = { "," ~ ty:type_expr }
+  -> ty
 
 // None - unit variant (no associated data)
 enum_variant_unit = { name:identifier }
@@ -2546,20 +2550,66 @@ match_stmt = { "match" ~ scrutinee:expr ~ "{" ~ arms:match_arm+ ~ "}" }
 
 // case "pattern" { ... }
 // case _ { ... }
-match_arm = { "case" ~ pat:pattern ~ body:block }
+// case Some(v) if v > 0 { ... }
+//
+// `None { x }` reads as a struct pattern with no arm body behind it, so
+// an arm that fails is read again with its last pattern unbraced.
+match_arm = { arm:match_arm_any | arm:match_arm_unbraced }
+  -> arm
+
+match_arm_any = { "case" ~ pat:pattern ~ guard:match_guard? ~ body:block }
   -> TypedMatchArm {
       pattern: pat,
+      guard: guard,
       body: body,
   }
 
-// Pattern: literal, constructor, identifier (binding), or wildcard (_)
-pattern = {
-    pat:pattern_tuple_two |
+match_arm_unbraced = { "case" ~ pat:pattern_unbraced ~ guard:match_guard? ~ body:block }
+  -> TypedMatchArm {
+      pattern: pat,
+      guard: guard,
+      body: body,
+  }
+
+match_guard = { "if" ~ cond:expr }
+  -> cond
+
+// One pattern, or alternatives: 1 | 2 | 3
+pattern = { pat:pattern_alternatives | pat:pattern_single }
+  -> pat
+
+pattern_alternatives = { first:pattern_single ~ rest:pattern_alternative+ }
+  -> TypedPattern::Or {
+      alternatives: prepend_list(first, rest),
+  }
+
+pattern_alternative = { "|" ~ p:pattern_single }
+  -> p
+
+pattern_unbraced = { pat:pattern_alternatives_unbraced | pat:pattern_single_unbraced }
+  -> pat
+
+pattern_alternatives_unbraced = { first:pattern_single_unbraced ~ rest:pattern_alternative_unbraced+ }
+  -> TypedPattern::Or {
+      alternatives: prepend_list(first, rest),
+  }
+
+pattern_alternative_unbraced = { "|" ~ p:pattern_single_unbraced }
+  -> p
+
+pattern_single = { pat:pattern_record | pat:pattern_struct | pat:pattern_single_unbraced }
+  -> pat
+
+pattern_single_unbraced = {
+    pat:pattern_tuple |
+    pat:pattern_grouped |
     pat:pattern_array |
-    pat:pattern_record |
-    pat:pattern_struct |
-    pat:pattern_constructor_with_field |
+    pat:pattern_path_with_fields |
+    pat:pattern_path |
+    pat:pattern_constructor_with_fields |
     pat:pattern_constructor_unit |
+    pat:pattern_range_inclusive |
+    pat:pattern_range |
     pat:pattern_literal |
     pat:pattern_rest |
     pat:pattern_wildcard |
@@ -2567,26 +2617,60 @@ pattern = {
 }
   -> pat
 
+// (pattern), to group alternatives
+pattern_grouped = { "(" ~ pat:pattern ~ ")" }
+  -> pat
+
+// Variant named with its enum: Color::Red, Shape::Rect(w, h)
+pattern_path_with_fields = { ns:identifier ~ "::" ~ name:identifier ~ "(" ~ fields:pattern_list? ~ ")" }
+  -> TypedPattern::Path {
+      segments: [intern(ns), intern(name)],
+      args: fields,
+  }
+
+pattern_path = { ns:identifier ~ "::" ~ name:identifier }
+  -> TypedPattern::Path {
+      segments: [intern(ns), intern(name)],
+  }
+
+// Range pattern: 1..5 leaves 5 out, 1..=5 takes it in
+pattern_range_inclusive = { start:pattern_range_bound ~ "..=" ~ end:pattern_range_bound }
+  -> TypedPattern::Range {
+      start: start,
+      end: end,
+      inclusive: true,
+  }
+
+pattern_range = { start:pattern_range_bound ~ ".." ~ end:pattern_range_bound }
+  -> TypedPattern::Range {
+      start: start,
+      end: end,
+      inclusive: false,
+  }
+
+pattern_range_bound = { bound:float_literal | bound:int_literal }
+  -> bound
+
 // Rest/spread pattern: `..` (ignore remaining)
 pattern_rest = { ".." }
   -> TypedPattern::Rest {}
 
 // Array pattern: [a, b, c] or [a, b, ..] or [a, ..rest]
-pattern_array = { "[" ~ elements:pattern_array_elements? ~ "]" }
+pattern_array = { "[" ~ elements:pattern_list? ~ "]" }
   -> TypedPattern::Array {
       elements: elements,
   }
 
-pattern_array_element_comma = { "," ~ p:pattern }
+pattern_list_comma = { "," ~ p:pattern }
   -> p
 
-pattern_array_elements = { first:pattern ~ rest:pattern_array_element_comma* ~ ","? }
+pattern_list = { first:pattern ~ rest:pattern_list_comma* ~ ","? }
   -> prepend_list(first, rest)
 
-// Tuple pattern for destructuring: (a, b)
-pattern_tuple_two = { "(" ~ p1:pattern ~ "," ~ p2:pattern ~ ")" }
+// Tuple pattern for destructuring: (a, b), (a, (b, c), _)
+pattern_tuple = { "(" ~ first:pattern ~ rest:pattern_list_comma+ ~ ","? ~ ")" }
   -> TypedPattern::Tuple {
-      elements: [p1, p2],
+      elements: prepend_list(first, rest),
   }
 
 // Anonymous record pattern: { x, y } or { x: 0, y: a }
@@ -2628,14 +2712,15 @@ pattern_struct_field_short = { name:identifier }
       pattern: TypedPattern::Identifier { name: intern(name) },
   }
 
-// Constructor pattern with field: Some(x), Ok(v), Err(e)
-pattern_constructor_with_field = { name:identifier ~ "(" ~ inner:pattern ~ ")" }
+// Constructor pattern with its fields: Some(x), Rect(w, h)
+pattern_constructor_with_fields = { name:identifier ~ "(" ~ fields:pattern_list ~ ")" }
   -> TypedPattern::Constructor {
       name: intern(name),
-      fields: [inner],
+      fields: fields,
   }
 
-// Unit constructor: None(), Nil() - requires parens to distinguish from binding
+// Unit constructor with parentheses: None(). A bare name is a variant when
+// the matched type has one of that name, and a binding otherwise.
 pattern_constructor_unit = { name:identifier ~ "(" ~ ")" }
   -> TypedPattern::Constructor {
       name: intern(name),
@@ -2643,7 +2728,7 @@ pattern_constructor_unit = { name:identifier ~ "(" ~ ")" }
   }
 
 // Literal patterns
-pattern_literal = { pat:string_literal | pat:radix_literal | pat:int_literal | pat:bool_literal }
+pattern_literal = { pat:string_literal | pat:float_literal | pat:radix_literal | pat:int_literal | pat:bool_literal }
   -> pat
 
 // Wildcard pattern: _
