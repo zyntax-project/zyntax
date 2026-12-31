@@ -35,6 +35,7 @@ mod class_attrs;
 mod classes;
 mod dataclass;
 mod decorators;
+mod defaults;
 mod diagnostics;
 mod enums;
 mod exceptions;
@@ -652,6 +653,7 @@ fn parse_program_once(
         bigint::rewrite(&mut statements, &origins)?;
     }
     exceptions::rewrite(&mut statements, &mut origins);
+    defaults::rewrite(&mut statements, &mut origins);
     walrus::rewrite(&mut statements, &mut origins)?;
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);
