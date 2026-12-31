@@ -76,6 +76,7 @@ pub mod host_heap; // A host's heap and collector behind the allocation entry po
 #[cfg(unix)]
 pub mod immix_heap; // An Immix-style heap behind the host-heap seam
 pub mod inline;
+pub mod instantiate; // Concrete copies of generic declarations, before lowering
 pub mod interned; // The boxes every program shares
 pub mod jump_thread; // Branches on a phi of constants, taken by the predecessors
 mod known_bits;

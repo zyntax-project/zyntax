@@ -580,6 +580,9 @@ pub(crate) fn resolve_in_declaration(
             }
             // Resolve target type
             resolve_in_type(&mut impl_block.for_type, type_registry);
+            for arg in &mut impl_block.for_type_args {
+                resolve_in_type(arg, type_registry);
+            }
             // Resolve method types
             for method in &mut impl_block.methods {
                 for param in &mut method.params {

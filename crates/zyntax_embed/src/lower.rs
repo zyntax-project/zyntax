@@ -230,6 +230,10 @@ pub(crate) fn lower_typed_program_in_place(
     crate::import_chain::process_extern_declarations_mut(&program, &mut type_registry)?;
     crate::import_chain::resolve_unresolved_types(program, &type_registry);
     program.type_registry = type_registry;
+    if inputs.generics == Generics::Instantiate {
+        zyntax_compiler::instantiate::instantiate_generics(program)
+            .map_err(|e| RuntimeError::Execution(e.to_string()))?;
+    }
     lap("externs+resolve", &mut at);
     let exact_struct_types = marked_struct_types(&program.type_registry, EXACT_STRUCT_KEY);
     let object_struct_types = marked_struct_types(&program.type_registry, OBJECT_STRUCT_KEY);

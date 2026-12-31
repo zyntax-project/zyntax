@@ -1,0 +1,2127 @@
+//! Reading a body: the type of each value in it, as far as the program
+//! says, and the uses of generic declarations rewritten on the way.
+
+use super::types::{Arg, Infer, Param, Subst, adopts, lookup, named, params_of};
+use super::{Expr, Instantiate, Stmt, Work, is_unknown, stated};
+use crate::CompilerResult;
+use rustc_hash::FxHashMap;
+use zyntax_typed_ast::source::Span;
+use zyntax_typed_ast::type_registry::{AsyncKind, CallingConvention};
+use zyntax_typed_ast::typed_ast::{
+    BinaryOp, TypedBlock, TypedCall, TypedDeclaration, TypedExpression, TypedFieldInit,
+    TypedLambda, TypedLambdaBody, TypedLiteral, TypedLoop, TypedMatchArm, TypedMethodCall,
+    TypedMethodParam, TypedNamedArg, TypedNode, TypedPattern, TypedSelectOperation, TypedStatement,
+    UnaryOp,
+};
+use zyntax_typed_ast::{
+    ConstValue, InternedString, NullabilityKind, ParamInfo, PrimitiveType, Type, TypeId, TypeKind,
+};
+
+/// What is known of a value.
+#[derive(Clone, Debug)]
+struct Known {
+    ty: Type,
+    /// Whether it is a literal, which takes the type it is asked to have.
+    weak: bool,
+}
+
+impl Known {
+    fn of(ty: Type) -> Self {
+        Self { ty, weak: false }
+    }
+
+    fn unknown() -> Self {
+        Self::of(Type::Unknown)
+    }
+
+    fn primitive(p: PrimitiveType) -> Self {
+        Self::of(Type::Primitive(p))
+    }
+}
+
+/// The body being read.
+struct Body {
+    scopes: Vec<FxHashMap<InternedString, Known>>,
+    subst: Subst,
+    /// What the function says it returns; unknown when it does not say.
+    returns: Type,
+    returned: Vec<Known>,
+    /// Whether the program itself wrote it, rather than a module.
+    own: bool,
+}
+
+impl Body {
+    fn new(subst: Subst, returns: Type, own: bool) -> Self {
+        Self {
+            scopes: vec![FxHashMap::default()],
+            subst,
+            returns,
+            returned: Vec::new(),
+            own,
+        }
+    }
+
+    fn local(&self, name: InternedString) -> Option<&Known> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(&name))
+    }
+
+    fn bind(&mut self, name: InternedString, known: Known) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, known);
+        }
+    }
+
+    /// The type every return agrees on.
+    fn agreed(&self) -> Type {
+        agreed(&self.returned).ty
+    }
+}
+
+/// The type a set of values has in common; literals give way to the rest,
+/// and whole ones to those with a fraction.
+fn agreed(values: &[Known]) -> Known {
+    let leads = values
+        .iter()
+        .find(|v| !v.weak)
+        .or_else(|| values.iter().find(|v| is_float(&v.ty)))
+        .or(values.first());
+    let Some(first) = leads else {
+        return Known::unknown();
+    };
+    let gives_way = |v: &Known| v.ty == first.ty || (v.weak && adopts(&v.ty, &first.ty));
+    if !values.iter().all(gives_way) {
+        return Known::unknown();
+    }
+    first.clone()
+}
+
+fn is_float(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(p) if p.is_float())
+}
+
+/// What arithmetic on two primitives gives: a whole number beside one with
+/// a fraction is made one too, and the wider of two whole numbers decides.
+fn arithmetic(left: &Known, right: &Known) -> Known {
+    let weak = left.weak && right.weak;
+    let of = |ty: &Type| Known {
+        ty: ty.clone(),
+        weak,
+    };
+    let (Type::Primitive(l), Type::Primitive(r)) = (&left.ty, &right.ty) else {
+        return Known::unknown();
+    };
+    if l.is_float() && r.is_integral() {
+        return of(&left.ty);
+    }
+    if l.is_integral() && r.is_float() {
+        return of(&right.ty);
+    }
+    if !left.weak && !right.weak && l.is_integral() && r.is_integral() {
+        let wider = if l.size_of() >= r.size_of() {
+            &left.ty
+        } else {
+            &right.ty
+        };
+        return of(wider);
+    }
+    Known {
+        weak,
+        ..agreed(&[left.clone(), right.clone()])
+    }
+}
+
+/// The parameters of a call, or fields of a literal, and what is given for
+/// each: a pattern by its position or its name.
+type Patterns = [(InternedString, Type)];
+
+fn integer() -> Type {
+    Type::Primitive(PrimitiveType::I64)
+}
+
+fn boolean() -> Type {
+    Type::Primitive(PrimitiveType::Bool)
+}
+
+fn array(element: Type, size: Option<ConstValue>) -> Type {
+    Type::Array {
+        element_type: Box::new(element),
+        size,
+        nullability: NullabilityKind::NonNull,
+    }
+}
+
+fn function(params: Vec<Type>, result: Type) -> Type {
+    let params = params
+        .into_iter()
+        .map(|ty| ParamInfo {
+            name: None,
+            ty,
+            is_optional: false,
+            is_varargs: false,
+            is_keyword_only: false,
+            is_positional_only: false,
+            is_out: false,
+            is_ref: false,
+            is_inout: false,
+        })
+        .collect();
+    Type::Function {
+        params,
+        return_type: Box::new(result),
+        is_varargs: false,
+        has_named_params: false,
+        has_default_params: false,
+        async_kind: AsyncKind::Sync,
+        calling_convention: CallingConvention::Default,
+        nullability: NullabilityKind::NonNull,
+    }
+}
+
+/// The trait method an operator on a type of the program's own calls.
+fn operator_method(op: BinaryOp) -> Option<&'static str> {
+    Some(match op {
+        BinaryOp::Add => "add",
+        BinaryOp::Sub => "sub",
+        BinaryOp::Mul => "mul",
+        BinaryOp::Div => "div",
+        BinaryOp::Rem => "mod",
+        BinaryOp::MatMul => "matmul",
+        BinaryOp::BitAnd => "bitand",
+        BinaryOp::BitOr => "bitor",
+        BinaryOp::BitXor => "bitxor",
+        _ => return None,
+    })
+}
+
+/// Whether a value is a literal all the way down, so that writing another
+/// type on it changes what is built and nothing else.
+fn is_literal(e: &Expr) -> bool {
+    match &e.node {
+        TypedExpression::Literal(TypedLiteral::Integer(_) | TypedLiteral::Float(_)) => true,
+        TypedExpression::Unary(u) => {
+            matches!(u.op, UnaryOp::Minus | UnaryOp::Plus) && is_literal(&u.operand)
+        }
+        _ => false,
+    }
+}
+
+/// Give a literal the type of where it goes.
+fn fit(e: &mut Expr, ty: &Type) {
+    match (&mut e.node, ty) {
+        (TypedExpression::Array(items), Type::Array { element_type, .. }) => {
+            items.iter_mut().for_each(|item| fit(item, element_type));
+            if let Type::Array {
+                element_type: own, ..
+            } = &mut e.ty
+            {
+                *own = element_type.clone();
+            }
+            return;
+        }
+        (TypedExpression::Tuple(items), Type::Tuple(types)) => {
+            items
+                .iter_mut()
+                .zip(types)
+                .for_each(|(item, ty)| fit(item, ty));
+            return;
+        }
+        _ => {}
+    }
+    let Type::Primitive(p) = ty else {
+        return;
+    };
+    if !p.is_numeric() || !is_literal(e) {
+        return;
+    }
+    match &mut e.node {
+        TypedExpression::Literal(TypedLiteral::Integer(value)) if p.is_float() => {
+            e.node = TypedExpression::Literal(TypedLiteral::Float(*value as f64));
+        }
+        TypedExpression::Unary(u) => fit(&mut u.operand, ty),
+        _ => {}
+    }
+    e.ty = ty.clone();
+}
+
+impl Instantiate {
+    /// Whether `ty` is or holds a copied type.
+    fn holds_copy(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Named { id, type_args, .. } => {
+                self.instances.contains_key(id) || type_args.iter().any(|ty| self.holds_copy(ty))
+            }
+            Type::Optional(ty) | Type::Fiber(ty) | Type::Reference { ty, .. } => {
+                self.holds_copy(ty)
+            }
+            Type::Array { element_type, .. } => self.holds_copy(element_type),
+            Type::Tuple(types) => types.iter().any(|ty| self.holds_copy(ty)),
+            Type::Result { ok_type, err_type } => {
+                self.holds_copy(ok_type) || self.holds_copy(err_type)
+            }
+            Type::Function {
+                params,
+                return_type,
+                ..
+            } => params.iter().any(|p| self.holds_copy(&p.ty)) || self.holds_copy(return_type),
+            _ => false,
+        }
+    }
+
+    /// `ty` as the type of a value, or unknown when a name in it stands
+    /// for no type.
+    fn sure(&self, ty: &Type) -> Type {
+        let ty = stated(ty);
+        let named_only = match &ty {
+            Type::Named { id, .. } => self
+                .registry
+                .get_type_by_id(*id)
+                .is_none_or(|def| matches!(def.kind, TypeKind::Atomic)),
+            Type::Dynamic | Type::Error => true,
+            _ => false,
+        };
+        if named_only { Type::Unknown } else { ty }
+    }
+
+    /// Read a body and rewrite it. The body is out of its declaration
+    /// while that goes on, since reading it adds declarations.
+    pub(super) fn read(&mut self, work: Work) -> CompilerResult<()> {
+        match work {
+            Work::Function { decl, subst } => self.read_function(decl, subst),
+            Work::Method {
+                block,
+                method,
+                subst,
+                this,
+            } => self.read_method_body(block, method, subst, this),
+            Work::TraitMethods { owner, used } => {
+                let applied = &self.owners[&owner][used];
+                let (block, subst) = (applied.block, applied.subst.clone());
+                let span = self.decls[block].span;
+                let (count, own) = self
+                    .block(block)
+                    .map_or((0, false), |b| (b.methods.len(), b.module.is_none()));
+                for method in 0..count {
+                    let generic = self
+                        .block(block)
+                        .is_none_or(|b| !b.methods[method].type_params.is_empty());
+                    if !generic {
+                        self.want_method(owner, used, method, &subst)
+                            .map_err(|e| self.refuse(own, span, e))?;
+                    }
+                }
+                Ok(())
+            }
+            Work::Handler(decl) => {
+                let ops = match &self.decls[decl].node {
+                    TypedDeclaration::EffectHandler(h) => h.handlers.len(),
+                    _ => 0,
+                };
+                for op in 0..ops {
+                    let TypedDeclaration::EffectHandler(h) = &mut self.decls[decl].node else {
+                        break;
+                    };
+                    let op_impl = &mut h.handlers[op];
+                    let Some(mut body) = op_impl.body.take() else {
+                        continue;
+                    };
+                    let mut b = Body::new(Subst::new(), stated(&op_impl.return_type), true);
+                    for param in &op_impl.params {
+                        b.bind(param.name, Known::of(param.ty.clone()));
+                    }
+                    for known in b.scopes[0].values_mut() {
+                        known.ty = self.sure(&known.ty);
+                    }
+                    let done = self.function_body(&mut b, &mut body);
+                    if let TypedDeclaration::EffectHandler(h) = &mut self.decls[decl].node {
+                        h.handlers[op].body = Some(body);
+                    }
+                    done?;
+                }
+                Ok(())
+            }
+            Work::Global(decl) => {
+                let TypedDeclaration::Variable(v) = &mut self.decls[decl].node else {
+                    return Ok(());
+                };
+                let (name, mut ty) = (v.name, v.ty.clone());
+                let Some(mut value) = v.initializer.take() else {
+                    return Ok(());
+                };
+                let span = value.span;
+                let mut b = Body::new(Subst::new(), Type::Unknown, true);
+                let done = self
+                    .make_concrete(&mut ty, &b.subst)
+                    .map_err(|e| self.refuse(true, span, e))
+                    .and_then(|()| {
+                        let want = self.sure(&ty);
+                        self.expr(&mut b, &mut value, &want)
+                    });
+                if let Ok(known) = &done
+                    && is_unknown(&stated(&ty))
+                    && self.holds_copy(&known.ty)
+                {
+                    ty = known.ty.clone();
+                }
+                let known = match &done {
+                    Ok(known) if is_unknown(&stated(&ty)) => known.ty.clone(),
+                    _ => self.sure(&ty),
+                };
+                self.globals.insert(name, known);
+                if let TypedDeclaration::Variable(v) = &mut self.decls[decl].node {
+                    v.ty = ty;
+                    v.initializer = Some(value);
+                }
+                done.map(|_| ())
+            }
+            Work::Initializer(decl) => {
+                let TypedDeclaration::Initializer(i) = &mut self.decls[decl].node else {
+                    return Ok(());
+                };
+                let mut body = std::mem::take(&mut i.body);
+                let own = i.module.is_none();
+                let mut b = Body::new(Subst::new(), Type::Unknown, own);
+                let done = self.block_of(&mut b, &mut body);
+                if let TypedDeclaration::Initializer(i) = &mut self.decls[decl].node {
+                    i.body = body;
+                }
+                done.map(|_| ())
+            }
+        }
+    }
+
+    fn read_function(&mut self, decl: usize, subst: Subst) -> CompilerResult<()> {
+        let TypedDeclaration::Function(f) = &mut self.decls[decl].node else {
+            return Ok(());
+        };
+        let Some(mut body) = f.body.take() else {
+            return Ok(());
+        };
+        let name = f.name;
+        let unstated = crate::return_infer::is_unstated(&f.return_type);
+        let returns = f.return_type.clone();
+        let params: Vec<_> = f.params.iter().map(|p| (p.name, p.ty.clone())).collect();
+        let copied = !subst.is_empty();
+        let mut b = Body::new(subst, returns, f.module.is_none());
+        b.returns = self.sure(&b.returns);
+        for (name, ty) in params {
+            let ty = self.sure(&ty);
+            b.bind(name, Known::of(ty));
+        }
+        let done = self.function_body(&mut b, &mut body);
+        let agreed = b.agreed();
+        if let TypedDeclaration::Function(f) = &mut self.decls[decl].node {
+            f.body = Some(body);
+            if copied && unstated && !is_unknown(&agreed) {
+                f.return_type = agreed.clone();
+            }
+        }
+        if unstated
+            && !is_unknown(&agreed)
+            && let Some(known) = self.functions.get_mut(&name)
+            && known.decl == decl
+            && is_unknown(&known.result)
+        {
+            known.result = agreed;
+        }
+        done
+    }
+
+    fn read_method_body(
+        &mut self,
+        block: usize,
+        method: usize,
+        subst: Subst,
+        this: Type,
+    ) -> CompilerResult<()> {
+        let span = self.decls[block].span;
+        let TypedDeclaration::Impl(i) = &mut self.decls[block].node else {
+            return Ok(());
+        };
+        let own = i.module.is_none();
+        let m = &mut i.methods[method];
+        let mut body = m.body.take();
+        let mut returns = m.return_type.clone();
+        let mut params: Vec<_> = m
+            .params
+            .iter()
+            .map(|p| (p.name, p.is_self, p.ty.clone()))
+            .collect();
+
+        let mut settle = || -> Result<(), String> {
+            for (_, is_self, ty) in &mut params {
+                if !*is_self {
+                    self.make_concrete(ty, &subst)?;
+                }
+            }
+            self.make_concrete(&mut returns, &subst)
+        };
+        let settled = settle();
+        let mut done = settled.map_err(|e| self.refuse(own, span, e));
+        if done.is_ok()
+            && let Some(body) = &mut body
+        {
+            let want = self.sure(&returns);
+            let mut b = Body::new(subst, want, own);
+            for (name, is_self, ty) in &params {
+                let ty = if *is_self {
+                    this.clone()
+                } else {
+                    self.sure(ty)
+                };
+                b.bind(*name, Known::of(ty));
+            }
+            done = self.function_body(&mut b, body);
+        }
+        if let TypedDeclaration::Impl(i) = &mut self.decls[block].node {
+            let m = &mut i.methods[method];
+            m.body = body;
+            m.return_type = returns;
+            for (param, (_, is_self, ty)) in m.params.iter_mut().zip(params) {
+                if !is_self {
+                    param.ty = ty;
+                }
+            }
+        }
+        done
+    }
+
+    /// Read a whole body. A body of one expression returns its value.
+    fn function_body(&mut self, b: &mut Body, body: &mut TypedBlock) -> CompilerResult<()> {
+        if let [only] = body.statements.as_mut_slice()
+            && let TypedStatement::Expression(e) = &mut only.node
+        {
+            let want = b.returns.clone();
+            let known = self.expr(b, e, &want)?;
+            b.returned.push(known);
+            return Ok(());
+        }
+        self.statements(b, &mut body.statements).map(|_| ())
+    }
+
+    fn block_of(&mut self, b: &mut Body, block: &mut TypedBlock) -> CompilerResult<Known> {
+        b.scopes.push(FxHashMap::default());
+        let last = self.statements(b, &mut block.statements);
+        b.scopes.pop();
+        last
+    }
+
+    /// Read statements in order; the value is that of a last expression.
+    fn statements(&mut self, b: &mut Body, statements: &mut [Stmt]) -> CompilerResult<Known> {
+        let mut last = Known::unknown();
+        for statement in statements {
+            last = self.statement(b, statement)?;
+        }
+        Ok(last)
+    }
+
+    fn statement(&mut self, b: &mut Body, s: &mut Stmt) -> CompilerResult<Known> {
+        let anything = Type::Unknown;
+        let span = s.span;
+        match &mut s.node {
+            TypedStatement::Continue | TypedStatement::Label(_) | TypedStatement::Goto(_) => {}
+            TypedStatement::Expression(e) => return self.expr(b, e, &anything),
+            TypedStatement::Let(l) => {
+                let was = l.initializer.as_ref().map(|e| e.ty.clone());
+                // The binding of a value has its type written over an
+                // absent one, which is not a type the program states.
+                let says =
+                    !is_unknown(&stated(&l.ty)) && was.as_ref().is_none_or(|was| *was != l.ty);
+                let mut want = Type::Unknown;
+                if says {
+                    self.make_concrete(&mut l.ty, &b.subst)
+                        .map_err(|e| self.refuse(b.own, span, e))?;
+                    want = self.sure(&l.ty);
+                }
+                let mut known = Known::of(want.clone());
+                if let Some(value) = &mut l.initializer {
+                    let found = self.expr(b, value, &want)?;
+                    if !says {
+                        if !is_unknown(&found.ty) && value.ty == found.ty {
+                            l.ty = found.ty.clone();
+                        } else if was.as_ref() != Some(&value.ty) {
+                            l.ty = value.ty.clone();
+                        }
+                    }
+                    if is_unknown(&want) {
+                        // A list nothing gives a type is laid out as the
+                        // literal says, which no later use can change.
+                        known = match (&value.node, &value.ty) {
+                            (TypedExpression::Array(_), Type::Array { element_type, .. })
+                                if found.weak && matches!(**element_type, Type::Primitive(_)) =>
+                            {
+                                Known::of(value.ty.clone())
+                            }
+                            _ => Known::of(found.ty),
+                        };
+                    }
+                }
+                b.bind(l.name, known);
+            }
+            TypedStatement::LetPattern(l) => {
+                let known = self.expr(b, &mut l.initializer, &anything)?;
+                self.pattern(b, &mut l.pattern, &known.ty)?;
+            }
+            TypedStatement::Return(value) => {
+                if let Some(value) = value {
+                    let want = b.returns.clone();
+                    let known = self.expr(b, value, &want)?;
+                    b.returned.push(known);
+                }
+            }
+            TypedStatement::Yield(e) | TypedStatement::Throw(e) => {
+                self.expr(b, e, &anything)?;
+            }
+            TypedStatement::Break(e) => {
+                if let Some(e) = e {
+                    self.expr(b, e, &anything)?;
+                }
+            }
+            TypedStatement::If(i) => {
+                self.expr(b, &mut i.condition, &boolean())?;
+                self.block_of(b, &mut i.then_block)?;
+                if let Some(otherwise) = &mut i.else_block {
+                    self.block_of(b, otherwise)?;
+                }
+            }
+            TypedStatement::While(w) => {
+                self.expr(b, &mut w.condition, &boolean())?;
+                self.block_of(b, &mut w.body)?;
+            }
+            TypedStatement::Block(block) => return self.block_of(b, block),
+            TypedStatement::For(f) => {
+                self.for_each(b, &mut f.pattern, &mut f.iterator, &mut f.body)?;
+            }
+            TypedStatement::ForCStyle(f) => {
+                b.scopes.push(FxHashMap::default());
+                let done =
+                    self.for_c_style(b, &mut f.init, &mut f.condition, &mut f.update, &mut f.body);
+                b.scopes.pop();
+                done?;
+            }
+            TypedStatement::Loop(l) => match l {
+                TypedLoop::ForEach {
+                    pattern,
+                    iterator,
+                    body,
+                } => self.for_each(b, pattern, iterator, body)?,
+                TypedLoop::ForCStyle {
+                    init,
+                    condition,
+                    update,
+                    body,
+                } => {
+                    b.scopes.push(FxHashMap::default());
+                    let done = self.for_c_style(b, init, condition, update, body);
+                    b.scopes.pop();
+                    done?;
+                }
+                TypedLoop::While { condition, body } | TypedLoop::DoWhile { body, condition } => {
+                    self.expr(b, condition, &boolean())?;
+                    self.block_of(b, body)?;
+                }
+                TypedLoop::Infinite { body } => {
+                    self.block_of(b, body)?;
+                }
+            },
+            TypedStatement::Match(m) => {
+                let subject = self.expr(b, &mut m.scrutinee, &anything)?;
+                self.arms(b, &subject.ty, &mut m.arms, &anything)?;
+            }
+            TypedStatement::Try(t) => {
+                self.block_of(b, &mut t.body)?;
+                for catch in &mut t.catch_clauses {
+                    b.scopes.push(FxHashMap::default());
+                    let done = match self.pattern(b, &mut catch.pattern, &anything) {
+                        Ok(()) => self.block_of(b, &mut catch.body).map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    b.scopes.pop();
+                    done?;
+                }
+                if let Some(finally) = &mut t.finally_block {
+                    self.block_of(b, finally)?;
+                }
+            }
+            TypedStatement::Coroutine(c) => {
+                self.exprs(b, &mut c.params)?;
+                self.expr(b, &mut c.body, &anything)?;
+            }
+            TypedStatement::Defer(d) => {
+                self.expr(b, &mut d.body, &anything)?;
+            }
+            TypedStatement::Select(select) => {
+                for arm in &mut select.arms {
+                    b.scopes.push(FxHashMap::default());
+                    match &mut arm.operation {
+                        TypedSelectOperation::Receive { channel, pattern } => {
+                            self.expr(b, channel, &anything)?;
+                            if let Some(pattern) = pattern {
+                                self.pattern(b, pattern, &anything)?;
+                            }
+                        }
+                        TypedSelectOperation::Send { channel, value } => {
+                            self.expr(b, channel, &anything)?;
+                            self.expr(b, value, &anything)?;
+                        }
+                        TypedSelectOperation::Timeout { duration } => {
+                            self.expr(b, duration, &anything)?;
+                        }
+                    }
+                    self.block_of(b, &mut arm.body)?;
+                    b.scopes.pop();
+                }
+                if let Some(default) = &mut select.default {
+                    self.block_of(b, default)?;
+                }
+            }
+            TypedStatement::With(w) => {
+                for handler in &mut w.handlers {
+                    self.exprs(b, &mut handler.args)?;
+                }
+                self.block_of(b, &mut w.body)?;
+            }
+        }
+        Ok(Known::unknown())
+    }
+
+    fn for_each(
+        &mut self,
+        b: &mut Body,
+        pattern: &mut TypedNode<TypedPattern>,
+        iterator: &mut Expr,
+        body: &mut TypedBlock,
+    ) -> CompilerResult<()> {
+        let element = self.element_of(b, iterator)?;
+        b.scopes.push(FxHashMap::default());
+        let done = match self.pattern(b, pattern, &element) {
+            Ok(()) => self.block_of(b, body).map(|_| ()),
+            Err(e) => Err(e),
+        };
+        b.scopes.pop();
+        done
+    }
+
+    fn for_c_style(
+        &mut self,
+        b: &mut Body,
+        init: &mut Option<Box<Stmt>>,
+        condition: &mut Option<Box<Expr>>,
+        update: &mut Option<Box<Expr>>,
+        body: &mut TypedBlock,
+    ) -> CompilerResult<()> {
+        if let Some(init) = init {
+            self.statement(b, init)?;
+        }
+        self.maybe(b, condition, &boolean())?;
+        self.block_of(b, body)?;
+        self.maybe(b, update, &Type::Unknown)
+    }
+
+    /// Read what a loop goes over, and give the type of what it yields.
+    fn element_of(&mut self, b: &mut Body, iterator: &mut Expr) -> CompilerResult<Type> {
+        if let TypedExpression::Range(range) = &mut iterator.node {
+            let start = match &mut range.start {
+                Some(start) => self.expr(b, start, &Type::Unknown)?,
+                None => Known::unknown(),
+            };
+            let end = match &mut range.end {
+                Some(end) => self.expr(b, end, &Type::Unknown)?,
+                None => Known::unknown(),
+            };
+            return Ok(match (start, end) {
+                (Known { ty, weak: false }, _) if !is_unknown(&ty) => ty,
+                (_, Known { ty, weak: false }) if !is_unknown(&ty) => ty,
+                _ => integer(),
+            });
+        }
+        let known = self.expr(b, iterator, &Type::Unknown)?;
+        if let Some(element) = self.item_of(&known.ty) {
+            return Ok(element);
+        }
+        let next = InternedString::new_global("next");
+        let span = iterator.span;
+        let given = self.method_result(b, &known.ty, next, span)?;
+        Ok(self.held_by(&given).unwrap_or(Type::Unknown))
+    }
+
+    /// The type of an element of a list, an array or a fiber.
+    fn item_of(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Array { element_type, .. } => Some(self.sure(element_type)),
+            Type::Fiber(ty) => Some(self.sure(ty)),
+            Type::Named { id, type_args, .. } => {
+                let def = self.registry.get_type_by_id(*id)?;
+                match type_args.as_slice() {
+                    [element] if matches!(def.name.as_str(), Some("List" | "Array")) => {
+                        Some(self.sure(element))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Bind the names a pattern gives to parts of a value of type `ty`.
+    fn pattern(
+        &mut self,
+        b: &mut Body,
+        p: &mut TypedNode<TypedPattern>,
+        ty: &Type,
+    ) -> CompilerResult<()> {
+        let anything = Type::Unknown;
+        match &mut p.node {
+            TypedPattern::Wildcard
+            | TypedPattern::Literal(_)
+            | TypedPattern::Range { .. }
+            | TypedPattern::Constant(_)
+            | TypedPattern::Regex { .. } => {}
+            TypedPattern::Identifier { name, .. } => b.bind(*name, Known::of(ty.clone())),
+            TypedPattern::Rest { name, .. } => {
+                if let Some(name) = name {
+                    b.bind(*name, Known::unknown());
+                }
+            }
+            TypedPattern::At { name, pattern, .. } => {
+                b.bind(*name, Known::of(ty.clone()));
+                self.pattern(b, pattern, ty)?;
+            }
+            TypedPattern::Tuple(parts) => {
+                let types = match ty {
+                    Type::Tuple(types) if types.len() == parts.len() => types.as_slice(),
+                    _ => &[],
+                };
+                for (at, part) in parts.iter_mut().enumerate() {
+                    self.pattern(b, part, types.get(at).unwrap_or(&anything))?;
+                }
+            }
+            TypedPattern::Struct { name, fields } => {
+                if let Type::Named { id, .. } = ty
+                    && self.instances.contains_key(id)
+                    && let Some(def) = self.registry.get_type_by_id(*id)
+                {
+                    *name = def.name;
+                }
+                for field in fields {
+                    let part = self.field_type(ty, field.name);
+                    self.pattern(b, &mut field.pattern, &part)?;
+                }
+            }
+            TypedPattern::Enum {
+                variant, fields, ..
+            } => {
+                let part = self.payload_of(ty, *variant);
+                for field in fields {
+                    self.pattern(b, field, &part)?;
+                }
+            }
+            TypedPattern::Path { path, args } => {
+                let part = path
+                    .last()
+                    .map_or(Type::Unknown, |variant| self.payload_of(ty, *variant));
+                for arg in args.iter_mut().flatten() {
+                    self.pattern(b, arg, &part)?;
+                }
+            }
+            TypedPattern::Constructor {
+                constructor,
+                pattern,
+            } => {
+                let part = match self.bare_name(constructor) {
+                    Some(variant) => self.payload_of(ty, variant),
+                    None => Type::Unknown,
+                };
+                self.pattern(b, pattern, &part)?;
+            }
+            TypedPattern::Or(parts) => {
+                for each in parts {
+                    self.pattern(b, each, ty)?;
+                }
+            }
+            TypedPattern::Array(parts) => {
+                let part = self.item_of(ty).unwrap_or(Type::Unknown);
+                for each in parts {
+                    self.pattern(b, each, &part)?;
+                }
+            }
+            TypedPattern::Slice {
+                prefix,
+                middle,
+                suffix,
+            } => {
+                let part = self.item_of(ty).unwrap_or(Type::Unknown);
+                for each in prefix.iter_mut().chain(suffix) {
+                    self.pattern(b, each, &part)?;
+                }
+                if let Some(middle) = middle {
+                    self.pattern(b, middle, &anything)?;
+                }
+            }
+            TypedPattern::Reference { pattern, .. }
+            | TypedPattern::Box(pattern)
+            | TypedPattern::Lazy(pattern)
+            | TypedPattern::Async(pattern)
+            | TypedPattern::Error { pattern, .. } => self.pattern(b, pattern, &anything)?,
+            TypedPattern::Guard { pattern, condition }
+            | TypedPattern::When { pattern, condition } => {
+                self.pattern(b, pattern, ty)?;
+                self.expr(b, condition, &boolean())?;
+            }
+            TypedPattern::Typed {
+                pattern,
+                ty: stated,
+            } => {
+                self.make_concrete(stated, &b.subst)
+                    .map_err(|e| self.refuse(b.own, p.span, e))?;
+                let ty = self.sure(stated);
+                self.pattern(b, pattern, &ty)?;
+            }
+            TypedPattern::Macro { args, .. } => {
+                for arg in args {
+                    self.pattern(b, arg, &anything)?;
+                }
+            }
+            TypedPattern::Map(map) => {
+                use zyntax_typed_ast::typed_ast::TypedMapPatternEntry;
+                for entry in &mut map.entries {
+                    match entry {
+                        TypedMapPatternEntry::KeyValue { pattern, .. } => {
+                            self.pattern(b, pattern, &anything)?;
+                        }
+                        TypedMapPatternEntry::Rest { name, .. } => {
+                            if let Some(name) = name {
+                                b.bind(*name, Known::unknown());
+                            }
+                        }
+                    }
+                }
+            }
+            TypedPattern::View {
+                view_function,
+                pattern,
+            } => {
+                self.expr(b, view_function, &anything)?;
+                self.pattern(b, pattern, &anything)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn arms(
+        &mut self,
+        b: &mut Body,
+        subject: &Type,
+        arms: &mut [TypedMatchArm],
+        want: &Type,
+    ) -> CompilerResult<Known> {
+        let mut values = Vec::with_capacity(arms.len());
+        for arm in arms {
+            b.scopes.push(FxHashMap::default());
+            self.pattern(b, &mut arm.pattern, subject)?;
+            self.maybe(b, &mut arm.guard, &boolean())?;
+            values.push(self.expr(b, &mut arm.body, want)?);
+            b.scopes.pop();
+        }
+        Ok(agreed(&values))
+    }
+
+    fn maybe(
+        &mut self,
+        b: &mut Body,
+        e: &mut Option<Box<Expr>>,
+        want: &Type,
+    ) -> CompilerResult<()> {
+        match e {
+            Some(e) => self.expr(b, e, want).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    fn exprs(&mut self, b: &mut Body, exprs: &mut [Expr]) -> CompilerResult<()> {
+        for e in exprs {
+            self.expr(b, e, &Type::Unknown)?;
+        }
+        Ok(())
+    }
+
+    fn named_exprs(&mut self, b: &mut Body, args: &mut [TypedNamedArg]) -> CompilerResult<()> {
+        for arg in args {
+            self.expr(b, &mut arg.value, &Type::Unknown)?;
+        }
+        Ok(())
+    }
+
+    /// Read a value going where a `want` is, as far as that is known.
+    fn expr(&mut self, b: &mut Body, e: &mut Expr, want: &Type) -> CompilerResult<Known> {
+        let anything = Type::Unknown;
+        let span = e.span;
+        let known = match &mut e.node {
+            TypedExpression::Literal(literal) => match literal {
+                TypedLiteral::Integer(_) | TypedLiteral::Float(_) => {
+                    let float = matches!(literal, TypedLiteral::Float(_));
+                    let ty = match (want, &e.ty) {
+                        (Type::Primitive(p), _) if p.is_float() || (!float && p.is_numeric()) => {
+                            want.clone()
+                        }
+                        // The width of a plain integer literal is the
+                        // parser's stand-in.
+                        (_, Type::Primitive(PrimitiveType::I32)) if !float => integer(),
+                        (_, Type::Primitive(p)) if p.is_numeric() => e.ty.clone(),
+                        _ if float => Type::Primitive(PrimitiveType::F64),
+                        _ => integer(),
+                    };
+                    Known { ty, weak: true }
+                }
+                TypedLiteral::Bool(_) => Known::of(boolean()),
+                TypedLiteral::String(_) => Known::primitive(PrimitiveType::String),
+                TypedLiteral::Char(_) => Known::primitive(PrimitiveType::Char),
+                TypedLiteral::Unit => Known::primitive(PrimitiveType::Unit),
+                TypedLiteral::Null | TypedLiteral::Undefined => Known::of(want.clone()),
+            },
+            TypedExpression::Variable(name) => {
+                let name = *name;
+                if let Some(known) = b.local(name) {
+                    match (want, &known.ty) {
+                        (Type::Primitive(to), Type::Primitive(is))
+                            if known.weak && to.is_integral() && is.is_integral() =>
+                        {
+                            Known {
+                                ty: want.clone(),
+                                weak: true,
+                            }
+                        }
+                        _ => known.clone(),
+                    }
+                } else if let Some(Arg::Const { value, ty }) = lookup(&b.subst, name) {
+                    let ty = match want {
+                        Type::Primitive(p) if p.is_integral() => want,
+                        _ => ty,
+                    };
+                    let (literal, ty) = match value {
+                        ConstValue::Int(v) => (TypedLiteral::Integer(i128::from(*v)), ty.clone()),
+                        ConstValue::UInt(v) => (TypedLiteral::Integer(i128::from(*v)), ty.clone()),
+                        ConstValue::Bool(v) => (TypedLiteral::Bool(*v), boolean()),
+                        ConstValue::Char(v) => (TypedLiteral::Char(*v), ty.clone()),
+                        ConstValue::String(v) => (TypedLiteral::String(*v), ty.clone()),
+                        _ => {
+                            let message = "a constant of this kind cannot be used as a value";
+                            return Err(self.refuse(b.own, span, message.to_string()));
+                        }
+                    };
+                    e.node = TypedExpression::Literal(literal);
+                    e.ty = ty.clone();
+                    Known::of(ty)
+                } else if let Some(ty) = self.globals.get(&name) {
+                    Known::of(self.sure(ty))
+                } else {
+                    self.function_value(b, e, name, want)?
+                }
+            }
+            TypedExpression::Binary(binary) => self.binary(b, binary, want, span)?,
+            TypedExpression::Unary(u) => {
+                let known = self.expr(b, &mut u.operand, want)?;
+                match u.op {
+                    UnaryOp::Not => Known::of(boolean()),
+                    UnaryOp::Minus | UnaryOp::Plus => known,
+                    UnaryOp::BitNot => Known::of(known.ty),
+                }
+            }
+            TypedExpression::Call(call) => {
+                let (known, ty) = self.call(b, call, want, span)?;
+                if let Some(ty) = ty {
+                    e.ty = ty;
+                }
+                known
+            }
+            TypedExpression::MethodCall(m) => {
+                if let Some(name) = self.static_receiver(b, &m.receiver) {
+                    return self.static_method_call(b, e, name, want);
+                }
+                let (known, ty) = self.method_call(b, m, want, span)?;
+                if let Some(ty) = ty {
+                    e.ty = ty;
+                }
+                known
+            }
+            TypedExpression::Field(f) => {
+                let object = self.expr(b, &mut f.object, &anything)?;
+                let ty = self.field_type(&object.ty, f.field);
+                if is_unknown(&ty) {
+                    Known::of(self.sure(&e.ty))
+                } else {
+                    if self.holds_copy(&object.ty) {
+                        e.ty = ty.clone();
+                    }
+                    Known::of(ty)
+                }
+            }
+            TypedExpression::Index(i) => {
+                let object = self.expr(b, &mut i.object, &anything)?;
+                self.expr(b, &mut i.index, &anything)?;
+                match &object.ty {
+                    Type::Fiber(_) => Known::unknown(),
+                    ty => Known::of(self.item_of(ty).unwrap_or(Type::Unknown)),
+                }
+            }
+            TypedExpression::Array(items) => {
+                let mut element = self.item_of(want).unwrap_or(Type::Unknown);
+                let mut values = Vec::with_capacity(items.len());
+                for item in items.iter_mut() {
+                    let known = self.expr(b, item, &element)?;
+                    if is_unknown(&element) && !known.weak {
+                        element = known.ty.clone();
+                    }
+                    values.push(known);
+                }
+                let known = agreed(&values);
+                let size = i64::try_from(items.len()).unwrap_or(i64::MAX);
+                Known {
+                    ty: array(known.ty, Some(ConstValue::Int(size))),
+                    weak: known.weak,
+                }
+            }
+            TypedExpression::Tuple(items) => {
+                let wants = match want {
+                    Type::Tuple(types) if types.len() == items.len() => types.as_slice(),
+                    _ => &[],
+                };
+                let mut types = Vec::with_capacity(items.len());
+                let mut weak = !items.is_empty();
+                for (at, item) in items.iter_mut().enumerate() {
+                    let known = self.expr(b, item, wants.get(at).unwrap_or(&anything))?;
+                    weak &= known.weak;
+                    types.push(known.ty);
+                }
+                Known {
+                    ty: Type::Tuple(types),
+                    weak,
+                }
+            }
+            TypedExpression::Struct(literal) => {
+                let (name, fields) = (literal.name, &mut literal.fields);
+                let made = self.struct_literal(b, name, fields, want, span)?;
+                match made {
+                    Made::Copy(id) => {
+                        if let Some(def) = self.registry.get_type_by_id(id) {
+                            literal.name = def.name;
+                        }
+                        e.ty = named(id);
+                        Known::of(named(id))
+                    }
+                    Made::Plain(ty) => Known::of(ty),
+                }
+            }
+            TypedExpression::Lambda(lambda) => self.lambda(b, lambda, want, span)?,
+            TypedExpression::Match(m) => {
+                let subject = self.expr(b, &mut m.scrutinee, &anything)?;
+                let known = self.arms(b, &subject.ty, &mut m.arms, want)?;
+                Known::of(known.ty)
+            }
+            TypedExpression::If(i) => {
+                self.expr(b, &mut i.condition, &boolean())?;
+                let then = self.expr(b, &mut i.then_branch, want)?;
+                let otherwise = self.expr(b, &mut i.else_branch, want)?;
+                Known::of(agreed(&[then, otherwise]).ty)
+            }
+            TypedExpression::Cast(c) => {
+                self.expr(b, &mut c.expr, &anything)?;
+                let same = e.ty == c.target_type;
+                self.make_concrete(&mut c.target_type, &b.subst)
+                    .map_err(|e| self.refuse(b.own, span, e))?;
+                if same {
+                    e.ty = c.target_type.clone();
+                }
+                Known::of(self.sure(&c.target_type))
+            }
+            TypedExpression::Await(inner) => {
+                let known = self.expr(b, inner, want)?;
+                Known::of(known.ty)
+            }
+            TypedExpression::Try(inner) => match self.expr(b, inner, &anything)?.ty {
+                Type::Optional(ty) => Known::of(*ty),
+                Type::Result { ok_type, .. } => Known::of(*ok_type),
+                _ => Known::unknown(),
+            },
+            TypedExpression::Reference(r) => {
+                let known = self.expr(b, &mut r.expr, &anything)?;
+                if is_unknown(&known.ty) {
+                    Known::unknown()
+                } else {
+                    Known::of(Type::Reference {
+                        ty: Box::new(known.ty),
+                        mutability: r.mutability,
+                        lifetime: None,
+                        nullability: NullabilityKind::NonNull,
+                    })
+                }
+            }
+            TypedExpression::Dereference(inner) => match self.expr(b, inner, &anything)?.ty {
+                Type::Reference { ty, .. } => Known::of(*ty),
+                _ => Known::unknown(),
+            },
+            TypedExpression::Range(range) => {
+                self.maybe(b, &mut range.start, &anything)?;
+                self.maybe(b, &mut range.end, &anything)?;
+                Known::unknown()
+            }
+            TypedExpression::Block(block) => {
+                let known = self.block_of(b, block)?;
+                Known::of(known.ty)
+            }
+            TypedExpression::ListComprehension(l) => {
+                let element = self.element_of(b, &mut l.iterator)?;
+                b.scopes.push(FxHashMap::default());
+                b.bind(l.variable, Known::of(element));
+                self.maybe(b, &mut l.condition, &boolean())?;
+                let known = self.expr(b, &mut l.output_expr, &anything)?;
+                b.scopes.pop();
+                Known::of(array(known.ty, None))
+            }
+            TypedExpression::Slice(s) => {
+                let object = self.expr(b, &mut s.object, &anything)?;
+                self.maybe(b, &mut s.start, &anything)?;
+                self.maybe(b, &mut s.end, &anything)?;
+                self.maybe(b, &mut s.step, &anything)?;
+                match object.ty {
+                    Type::Array { element_type, .. } => Known::of(array(*element_type, None)),
+                    ty => Known::of(ty),
+                }
+            }
+            TypedExpression::ImportModifier(_) | TypedExpression::Path(_) => {
+                Known::of(self.sure(&e.ty))
+            }
+            TypedExpression::Compute(c) => {
+                self.exprs(b, &mut c.args)?;
+                for modifier in &mut c.modifiers {
+                    self.exprs(b, &mut modifier.positional_args)?;
+                    self.named_exprs(b, &mut modifier.named_args)?;
+                }
+                for attr in &mut c.kernel_attrs {
+                    self.exprs(b, &mut attr.positional_args)?;
+                    self.named_exprs(b, &mut attr.named_args)?;
+                }
+                self.block_of(b, &mut c.body)?;
+                Known::of(self.sure(&e.ty))
+            }
+        };
+        if !known.weak && self.holds_copy(&known.ty) && !matches!(known.ty, Type::Fiber(_)) {
+            e.ty = known.ty.clone();
+        }
+        Ok(known)
+    }
+
+    fn binary(
+        &mut self,
+        b: &mut Body,
+        binary: &mut zyntax_typed_ast::typed_ast::TypedBinary,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<Known> {
+        let op = binary.op;
+        let compares = matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        );
+        let hint = match op {
+            BinaryOp::And | BinaryOp::Or => boolean(),
+            BinaryOp::Assign => Type::Unknown,
+            _ if compares => Type::Unknown,
+            _ => want.clone(),
+        };
+        let left = self.expr(b, &mut binary.left, &hint)?;
+        let hint = if left.weak { hint } else { left.ty.clone() };
+        let right = self.expr(b, &mut binary.right, &hint)?;
+        if op == BinaryOp::Assign {
+            return Ok(Known::primitive(PrimitiveType::Unit));
+        }
+        if compares || matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return Ok(Known::of(boolean()));
+        }
+        if matches!(op, BinaryOp::Orelse | BinaryOp::Catch) {
+            return Ok(match left.ty {
+                Type::Optional(ty) => Known::of(*ty),
+                Type::Result { ok_type, .. } => Known::of(*ok_type),
+                _ => Known::unknown(),
+            });
+        }
+        Ok(Known::of(match (&left.ty, &right.ty) {
+            (Type::Primitive(_), Type::Primitive(_)) => return Ok(arithmetic(&left, &right)),
+            (Type::Vector(..), _) => left.ty.clone(),
+            (Type::Named { .. }, _) => match operator_method(op) {
+                Some(method) => {
+                    self.method_result(b, &left.ty, InternedString::new_global(method), span)?
+                }
+                None => Type::Unknown,
+            },
+            _ => Type::Unknown,
+        }))
+    }
+
+    /// The type of a value that may be absent, the way the program spells
+    /// it.
+    fn optional(&self, ty: Type) -> Type {
+        let name = InternedString::new_global("Option");
+        match self.registry.get_type_by_name(name) {
+            Some(def) => Type::Named {
+                id: def.id,
+                type_args: vec![ty],
+                const_args: Vec::new(),
+                variance: Vec::new(),
+                nullability: NullabilityKind::NonNull,
+            },
+            None => Type::Optional(Box::new(ty)),
+        }
+    }
+
+    /// What an optional holds, however it is spelled.
+    fn held_by(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Optional(ty) | Type::Nullable(ty) => Some(self.sure(ty)),
+            Type::Named { id, type_args, .. } => {
+                let def = self.registry.get_type_by_id(*id)?;
+                match type_args.as_slice() {
+                    [ty] if def.name.as_str() == Some("Option") => Some(self.sure(ty)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What a variant of a type the compiler knows carries.
+    fn payload_of(&self, ty: &Type, variant: InternedString) -> Type {
+        let held = match (ty, variant.as_str()) {
+            (Type::Result { ok_type, .. }, Some("Ok")) => Some(self.sure(ok_type)),
+            (Type::Result { err_type, .. }, Some("Err")) => Some(self.sure(err_type)),
+            (_, Some("Some")) => self.held_by(ty),
+            _ => None,
+        };
+        held.unwrap_or(Type::Unknown)
+    }
+
+    /// The type of a field of a value of type `ty`.
+    fn field_type(&self, ty: &Type, field: InternedString) -> Type {
+        match ty {
+            Type::Named { id, .. } => self
+                .registry
+                .get_type_by_id(*id)
+                .filter(|def| def.type_params.is_empty())
+                .and_then(|def| def.fields.iter().find(|f| f.name == field))
+                .map_or(Type::Unknown, |f| self.sure(&f.ty)),
+            Type::Tuple(types) => field
+                .as_str()
+                .and_then(|at| at.parse::<usize>().ok())
+                .and_then(|at| types.get(at).cloned())
+                .unwrap_or(Type::Unknown),
+            _ => Type::Unknown,
+        }
+    }
+
+    /// A name that is no variable: a function used as a value.
+    fn function_value(
+        &mut self,
+        b: &mut Body,
+        e: &mut Expr,
+        name: InternedString,
+        want: &Type,
+    ) -> CompilerResult<Known> {
+        let Some(known) = self.functions.get(&name) else {
+            return Ok(Known::unknown());
+        };
+        if known.type_params.is_empty() {
+            self.reach(name)?;
+            let known = &self.functions[&name];
+            let params = known.params.iter().map(|(_, ty)| self.sure(ty)).collect();
+            return Ok(Known::of(function(params, self.sure(&known.result))));
+        }
+        // Any name may be read here, one of a module's functions by chance
+        // among them, so only a function that is asked for is one.
+        if !matches!(want, Type::Function { .. }) {
+            return Ok(Known::unknown());
+        }
+        let known = known.clone();
+        let own = b.own;
+        let span = e.span;
+        let types = known.params.iter().map(|(_, ty)| ty.clone()).collect();
+        let pattern = function(types, known.result);
+        let mut infer = Infer::new(known.type_params);
+        let what = name.as_str().unwrap_or("?");
+        let subst = self
+            .unify(&pattern, want, false, &mut infer)
+            .and_then(|()| infer.finish(what))
+            .map_err(|e| self.refuse(own, span, e))?;
+        let made = self
+            .copy_function(name, &subst)
+            .map_err(|e| self.refuse(own, span, e))?;
+        e.node = TypedExpression::Variable(made);
+        let mut ty = pattern;
+        self.make_concrete(&mut ty, &subst)
+            .map_err(|e| self.refuse(own, span, e))?;
+        Ok(Known::of(ty))
+    }
+
+    /// Read a lambda whose parameters take the types `want` gives them.
+    fn lambda(
+        &mut self,
+        b: &mut Body,
+        lambda: &mut TypedLambda,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<Known> {
+        let (wants, result): (&[ParamInfo], Type) = match want {
+            Type::Function {
+                params,
+                return_type,
+                ..
+            } => (params.as_slice(), (**return_type).clone()),
+            _ => (&[], Type::Unknown),
+        };
+        b.scopes.push(FxHashMap::default());
+        let mut types = Vec::with_capacity(lambda.params.len());
+        for (at, param) in lambda.params.iter_mut().enumerate() {
+            let given = wants
+                .get(at)
+                .map(|p| p.ty.clone())
+                .filter(|ty| !is_unknown(ty));
+            let says = param.ty.as_ref().is_some_and(|ty| !is_unknown(&stated(ty)));
+            let ty = match (&mut param.ty, given) {
+                (Some(ty), _) if says => {
+                    self.make_concrete(ty, &b.subst)
+                        .map_err(|e| self.refuse(b.own, span, e))?;
+                    self.sure(ty)
+                }
+                (own, Some(given)) => {
+                    *own = Some(given.clone());
+                    given
+                }
+                // What a parameter nothing gives a type is built as.
+                _ => integer(),
+            };
+            b.bind(param.name, Known::of(ty.clone()));
+            types.push(ty);
+        }
+        let returns = std::mem::replace(&mut b.returns, result.clone());
+        let returned = std::mem::take(&mut b.returned);
+        let done = match &mut lambda.body {
+            TypedLambdaBody::Expression(e) => self.expr(b, e, &result),
+            TypedLambdaBody::Block(block) => self.function_body(b, block).map(|()| {
+                // No return at all, which a last expression may stand for.
+                agreed(&b.returned)
+            }),
+        };
+        b.returns = returns;
+        b.returned = returned;
+        b.scopes.pop();
+        let known = done?;
+        Ok(Known::of(function(types, known.ty)))
+    }
+
+    /// Whether an argument needs the others read first to know its types.
+    fn waits(&self, b: &Body, e: &Expr) -> bool {
+        match &e.node {
+            TypedExpression::Lambda(_) => true,
+            TypedExpression::Variable(name) => {
+                b.local(*name).is_none()
+                    && !self.globals.contains_key(name)
+                    && self
+                        .functions
+                        .get(name)
+                        .is_some_and(|f| !f.type_params.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Read what a use of something generic is given and work out its
+    /// parameters. `result` is the type of the use, compared to `want`
+    /// where the values given leave a choice.
+    #[allow(clippy::too_many_arguments)]
+    fn infer(
+        &mut self,
+        b: &mut Body,
+        mut infer: Infer,
+        patterns: &Patterns,
+        mut given: Vec<(Option<InternedString>, &mut Expr)>,
+        result: &Type,
+        want: &Type,
+        what: &str,
+        span: Span,
+    ) -> CompilerResult<Subst> {
+        let mut expected = infer.blank();
+        // A result that cannot be what is wanted is reported by the check
+        // of where it goes, which names both.
+        let _ = self.unify(result, want, false, &mut expected);
+        let pattern_of = |at: usize, name: &Option<InternedString>| match name {
+            Some(name) => patterns.iter().find(|(n, _)| n == name),
+            None => patterns.get(at),
+        };
+        for late in [false, true] {
+            for (at, (name, value)) in given.iter_mut().enumerate() {
+                if self.waits(b, value) != late {
+                    continue;
+                }
+                let at_span = value.span;
+                let Some((_, pattern)) = pattern_of(at, name) else {
+                    self.expr(b, value, &Type::Unknown)?;
+                    continue;
+                };
+                let mut hints = infer.clone();
+                hints.fill_from(&expected);
+                let hint = self
+                    .so_far(pattern, &hints)
+                    .map_err(|e| self.refuse(b.own, at_span, e))?;
+                let hint = if matches!(hint, Type::Function { .. }) {
+                    hint
+                } else {
+                    self.sure(&hint)
+                };
+                let known = self.expr(b, value, &hint)?;
+                self.unify(pattern, &known.ty, known.weak, &mut infer)
+                    .map_err(|e| self.refuse(b.own, at_span, format!("{e} by '{what}'")))?;
+            }
+            if !late {
+                infer.fill_from(&expected);
+            }
+        }
+        let subst = infer
+            .finish(what)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        for (at, (name, value)) in given.iter_mut().enumerate() {
+            if let Some((_, pattern)) = pattern_of(at, name) {
+                let mut ty = pattern.clone();
+                self.make_concrete(&mut ty, &subst)
+                    .map_err(|e| self.refuse(b.own, span, e))?;
+                fit(value, &ty);
+            }
+        }
+        Ok(subst)
+    }
+
+    /// Read the arguments of a call whose types are all stated.
+    fn arguments(
+        &mut self,
+        b: &mut Body,
+        patterns: &Patterns,
+        given: Vec<(Option<InternedString>, &mut Expr)>,
+    ) -> CompilerResult<()> {
+        for (at, (name, value)) in given.into_iter().enumerate() {
+            let pattern = match name {
+                Some(name) => patterns.iter().find(|(n, _)| *n == name),
+                None => patterns.get(at),
+            };
+            let want = pattern.map_or(Type::Unknown, |(_, ty)| self.sure(ty));
+            self.expr(b, value, &want)?;
+        }
+        Ok(())
+    }
+
+    /// Read a call. The second part is the type to write on it, when what
+    /// it carries names a parameter.
+    fn call(
+        &mut self,
+        b: &mut Body,
+        call: &mut TypedCall,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<(Known, Option<Type>)> {
+        let name = match &call.callee.node {
+            TypedExpression::Variable(name) => *name,
+            TypedExpression::Path(path) => match path.segments.as_slice() {
+                [ty, method] => {
+                    let (ty, method) = (*ty, *method);
+                    return self.static_call(b, call, ty, method, want, span);
+                }
+                _ => {
+                    self.arguments(b, &[], given(call))?;
+                    return Ok((Known::unknown(), None));
+                }
+            },
+            _ => {
+                let callee = self.expr(b, &mut call.callee, &Type::Unknown)?;
+                return self.value_call(b, call, &callee.ty);
+            }
+        };
+        if let Some(local) = b.local(name) {
+            let ty = local.ty.clone();
+            return self.value_call(b, call, &ty);
+        }
+        if let Some(ty) = self.globals.get(&name) {
+            let ty = ty.clone();
+            return self.value_call(b, call, &ty);
+        }
+        let Some(known) = self.functions.get(&name) else {
+            if let Some((ty, method)) = name.as_str().and_then(|n| n.split_once('$')) {
+                let ty = InternedString::new_global(ty);
+                let method = InternedString::new_global(method);
+                return self.static_call(b, call, ty, method, want, span);
+            }
+            let some = name.as_str() == Some("Some") && call.positional_args.len() == 1;
+            if !some {
+                self.arguments(b, &[], given(call))?;
+                return Ok((Known::unknown(), None));
+            }
+            let inner = self.held_by(want).unwrap_or(Type::Unknown);
+            let known = self.expr(b, &mut call.positional_args[0], &inner)?;
+            let ty = match known.ty {
+                Type::Unknown => Type::Unknown,
+                ty => self.optional(ty),
+            };
+            return Ok((Known::of(ty), None));
+        };
+        if known.type_params.is_empty() {
+            self.reach(name)?;
+            let known = self.functions[&name].clone();
+            self.arguments(b, &known.params, given(call))?;
+            let result = self.sure(&known.result);
+            let own = self.holds_copy(&result).then(|| result.clone());
+            return Ok((self.returned_by(known.decl, result), own));
+        }
+
+        let template = known.clone();
+        let mut infer = Infer::new(template.type_params.clone());
+        self.take_given(b, &template.type_params, &call.type_args, &mut infer, span)?;
+        let what = name.as_str().unwrap_or("?");
+        let subst = self.infer(
+            b,
+            infer,
+            &template.params,
+            given(call),
+            &template.result,
+            want,
+            what,
+            span,
+        )?;
+        let waiting = self.queue.len();
+        let made = self
+            .copy_function(name, &subst)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        // What a function without a return type returns is in its body.
+        if is_unknown(&self.functions[&made].result)
+            && self.queue.len() > waiting
+            && let Some(work) = self.queue.pop_back()
+        {
+            self.read(work)?;
+        }
+        call.callee.node = TypedExpression::Variable(made);
+        call.type_args.clear();
+        let result = self.functions[&made].result.clone();
+        let known = self.sure(&result);
+        Ok((self.returned_by(template.decl, known), Some(result)))
+    }
+
+    /// Bind the parameters a use names the arguments of.
+    fn take_given(
+        &mut self,
+        b: &Body,
+        params: &[Param],
+        type_args: &[Type],
+        infer: &mut Infer,
+        span: Span,
+    ) -> CompilerResult<()> {
+        for (param, ty) in params.iter().zip(type_args) {
+            let mut ty = ty.clone();
+            self.make_concrete(&mut ty, &b.subst)
+                .and_then(|()| self.unify(&Type::Unresolved(param.name), &ty, false, infer))
+                .map_err(|e| self.refuse(b.own, span, e))?;
+        }
+        Ok(())
+    }
+
+    /// What calling the function at `decl` gives: a fiber function gives
+    /// the fiber that yields its result.
+    fn returned_by(&self, decl: usize, result: Type) -> Known {
+        match &self.decls[decl].node {
+            TypedDeclaration::Function(f) if f.is_fiber => Known::of(Type::Fiber(Box::new(result))),
+            _ => Known::of(result),
+        }
+    }
+
+    /// Read a call of a function value.
+    fn value_call(
+        &mut self,
+        b: &mut Body,
+        call: &mut TypedCall,
+        ty: &Type,
+    ) -> CompilerResult<(Known, Option<Type>)> {
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = ty
+        else {
+            self.arguments(b, &[], given(call))?;
+            return Ok((Known::unknown(), None));
+        };
+        let unnamed = InternedString::new_global("");
+        let params: Vec<_> = params.iter().map(|p| (unnamed, p.ty.clone())).collect();
+        self.arguments(b, &params, given(call))?;
+        Ok((Known::of(self.sure(return_type)), None))
+    }
+
+    /// The type a method call is made on, when it is a name for one.
+    fn static_receiver(&self, b: &Body, receiver: &Expr) -> Option<InternedString> {
+        let TypedExpression::Variable(name) = &receiver.node else {
+            return None;
+        };
+        let is_type = b.local(*name).is_none()
+            && !self.globals.contains_key(name)
+            && self
+                .registry
+                .get_type_by_name(*name)
+                .is_some_and(|def| !matches!(def.kind, TypeKind::Atomic));
+        is_type.then_some(*name)
+    }
+
+    /// `Type.method(...)`, which is a call of the type's function.
+    fn static_method_call(
+        &mut self,
+        b: &mut Body,
+        e: &mut Expr,
+        ty: InternedString,
+        want: &Type,
+    ) -> CompilerResult<Known> {
+        let span = e.span;
+        let TypedExpression::MethodCall(m) = &mut e.node else {
+            return Ok(Known::unknown());
+        };
+        let method = m.method;
+        let mut call = TypedCall {
+            callee: m.receiver.clone(),
+            positional_args: std::mem::take(&mut m.positional_args),
+            named_args: std::mem::take(&mut m.named_args),
+            type_args: std::mem::take(&mut m.type_args),
+        };
+        let before = call.callee.node.clone();
+        let (known, written) = self.static_call(b, &mut call, ty, method, want, span)?;
+        if call.callee.node == before {
+            m.positional_args = call.positional_args;
+            m.named_args = call.named_args;
+            m.type_args = call.type_args;
+        } else {
+            e.node = TypedExpression::Call(call);
+        }
+        if let Some(ty) = written {
+            e.ty = ty;
+        }
+        Ok(known)
+    }
+
+    /// Read a call of a function that belongs to a type.
+    fn static_call(
+        &mut self,
+        b: &mut Body,
+        call: &mut TypedCall,
+        ty: InternedString,
+        method: InternedString,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<(Known, Option<Type>)> {
+        // `Self` in a copied body, or the parameter it is a copy for.
+        let on = match lookup(&b.subst, ty) {
+            Some(Arg::Type(Type::Named { id, .. })) => Some(*id),
+            _ => self.registry.get_type_by_name(ty).map(|def| def.id),
+        };
+        let what = format!(
+            "{}.{}",
+            ty.as_str().unwrap_or("?"),
+            method.as_str().unwrap_or("?")
+        );
+        if let Some(class) = on
+            && self.classes.contains_key(&class)
+        {
+            return self.generic_static_call(b, call, class, method, want, &what, span);
+        }
+        let owned = match on {
+            Some(id) => self
+                .owner(id)
+                .map_err(|e| self.refuse(b.own, span, e))?
+                .then_some(id),
+            None => None,
+        };
+        if let Some(id) = owned
+            && let Some((used, at)) = self.find_method(id, method)
+        {
+            let args = given_to(&mut call.positional_args, &mut call.named_args);
+            let of = named(id);
+            let type_args = std::mem::take(&mut call.type_args);
+            let (made, result) =
+                self.use_method(b, id, used, at, args, &type_args, want, &what, span)?;
+            let known = self.result_on(&result, &of);
+            let copied = self.instances.contains_key(&id) || made != method;
+            if copied {
+                if let Some(symbol) = self.method_symbol(id, used, made) {
+                    call.callee.node = TypedExpression::Variable(symbol);
+                }
+            } else {
+                call.type_args = type_args;
+            }
+            return Ok((Known::of(known.clone()), copied.then_some(known)));
+        }
+        let sig = self.loose_method(ty, method);
+        let params = sig
+            .as_ref()
+            .map_or_else(Vec::new, |(params, _)| params.clone());
+        self.arguments(b, &params, given(call))?;
+        let result = sig.map_or(Type::Unknown, |(_, result)| self.sure(&result));
+        Ok((Known::of(result), None))
+    }
+
+    /// A call of a function of a generic type, whose arguments are in what
+    /// the function is given or what its result goes into.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_static_call(
+        &mut self,
+        b: &mut Body,
+        call: &mut TypedCall,
+        class: TypeId,
+        method: InternedString,
+        want: &Type,
+        what: &str,
+        span: Span,
+    ) -> CompilerResult<(Known, Option<Type>)> {
+        let own = b.own;
+        let name = self.registry.get_type_by_id(class).map(|def| def.name);
+        let blocks = name
+            .and_then(|name| self.blocks.get(&name))
+            .cloned()
+            .unwrap_or_default();
+        let found = blocks.into_iter().find_map(|index| {
+            let block = self.block(index)?;
+            let at = block.methods.iter().position(|m| m.name == method)?;
+            Some((index, at))
+        });
+        let Some((index, at)) = found else {
+            self.arguments(b, &[], given(call))?;
+            return Err(self.refuse(own, span, format!("there is no '{what}'")));
+        };
+        let Some(block) = self.block(index) else {
+            return Ok((Known::unknown(), None));
+        };
+        let class_params = self.classes[&class].params.clone();
+        let mut for_types = block.for_type_args.clone();
+        let for_consts = block.for_const_args.clone();
+        let mut params = params_of(&block.type_params);
+        if for_types.is_empty() && for_consts.is_empty() {
+            // `impl Type`, whose parameters go by the names of the type's.
+            for_types = class_params
+                .iter()
+                .map(|p| Type::Unresolved(p.name))
+                .collect();
+            params.clone_from(&class_params);
+        }
+        let of = &block.methods[at];
+        params.extend(params_of(&of.type_params));
+        let patterns: Vec<_> = of.params.iter().map(|p| (p.name, p.ty.clone())).collect();
+        let applied = Type::Named {
+            id: class,
+            type_args: for_types.clone(),
+            const_args: for_consts.clone(),
+            variance: Vec::new(),
+            nullability: NullabilityKind::NonNull,
+        };
+        let result = match &of.return_type {
+            Type::Any | Type::SelfType => applied.clone(),
+            ty if self.bare_name(ty).and_then(|n| n.as_str()) == Some("Self") => applied.clone(),
+            ty => ty.clone(),
+        };
+        let subst = self.infer(
+            b,
+            Infer::new(params),
+            &patterns,
+            given(call),
+            &result,
+            want,
+            what,
+            span,
+        )?;
+        let mut on = applied;
+        self.make_concrete(&mut on, &subst)
+            .map_err(|e| self.refuse(own, span, e))?;
+        let Type::Named { id, .. } = on else {
+            return Ok((Known::unknown(), None));
+        };
+        let Some(used) = self.owners[&id].iter().position(|u| u.block == index) else {
+            let message = format!("'{what}' is not declared for '{}'", self.spell(&on));
+            return Err(self.refuse(own, span, message));
+        };
+        let mut all = self.owners[&id][used].subst.clone();
+        all.extend(subst);
+        let made = self
+            .want_method(id, used, at, &all)
+            .map_err(|e| self.refuse(own, span, e))?;
+        if let Some(symbol) = self.method_symbol(id, used, made) {
+            call.callee.node = TypedExpression::Variable(symbol);
+        }
+        call.type_args.clear();
+        let mut result = result;
+        self.make_concrete(&mut result, &all)
+            .map_err(|e| self.refuse(own, span, e))?;
+        Ok((Known::of(self.sure(&result)), Some(result)))
+    }
+
+    /// Read the arguments of a method found on a type, have it built, and
+    /// give the name it is built under and what it returns.
+    #[allow(clippy::too_many_arguments)]
+    fn use_method(
+        &mut self,
+        b: &mut Body,
+        owner: TypeId,
+        used: usize,
+        method: usize,
+        args: Vec<(Option<InternedString>, &mut Expr)>,
+        type_args: &[Type],
+        want: &Type,
+        what: &str,
+        span: Span,
+    ) -> CompilerResult<(InternedString, Type)> {
+        let applied = &self.owners[&owner][used];
+        let (block, subst) = (applied.block, applied.subst.clone());
+        let Some(source) = self.block(block) else {
+            return Ok((InternedString::new_global(what), Type::Unknown));
+        };
+        let m = &source.methods[method];
+        let own = params_of(&m.type_params);
+        let result = m.return_type.clone();
+        let is_param = |p: &&TypedMethodParam| !p.is_self;
+        let patterns: Vec<_> = m
+            .params
+            .iter()
+            .filter(is_param)
+            .map(|p| (p.name, p.ty.clone()))
+            .collect();
+        let mut infer = Infer::with(&subst, own.clone());
+        self.take_given(b, &own, type_args, &mut infer, span)?;
+        let subst = self.infer(b, infer, &patterns, args, &result, want, what, span)?;
+        let made = self
+            .want_method(owner, used, method, &subst)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        let mut result = result;
+        self.make_concrete(&mut result, &subst)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        Ok((made, result))
+    }
+
+    /// Read a method call on a value.
+    fn method_call(
+        &mut self,
+        b: &mut Body,
+        m: &mut TypedMethodCall,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<(Known, Option<Type>)> {
+        let receiver = self.expr(b, &mut m.receiver, &Type::Unknown)?.ty;
+        let owned = match &receiver {
+            Type::Named { id, .. } => self
+                .owner(*id)
+                .map_err(|e| self.refuse(b.own, span, e))?
+                .then_some(*id),
+            _ => None,
+        };
+        if let Some(id) = owned
+            && let Some((used, at)) = self.find_method(id, m.method)
+        {
+            let what = m.method.as_str().unwrap_or("?");
+            let args = given_to(&mut m.positional_args, &mut m.named_args);
+            let type_args = std::mem::take(&mut m.type_args);
+            let (made, result) =
+                self.use_method(b, id, used, at, args, &type_args, want, what, span)?;
+            let known = self.result_on(&result, &receiver);
+            let copied = self.instances.contains_key(&id) || made != m.method;
+            if copied {
+                m.method = made;
+            } else {
+                m.type_args = type_args;
+            }
+            return Ok((Known::of(known.clone()), copied.then_some(known)));
+        }
+
+        // What a list is given says nothing of the list, but the list says
+        // what a literal given to it is.
+        let element = match &receiver {
+            Type::Fiber(_) => None,
+            ty => self.item_of(ty),
+        };
+        let method = m.method.as_str().unwrap_or_default();
+        let result = match (&receiver, method) {
+            (_, "len" | "length" | "count") if element.is_some() => Some(integer()),
+            (Type::Fiber(ty), "next") => Some(self.optional((**ty).clone())),
+            _ => None,
+        };
+        let sig = self
+            .target_name(&receiver)
+            .and_then(|ty| self.loose_method(ty, m.method));
+        let mut params = sig
+            .as_ref()
+            .map_or_else(Vec::new, |(params, _)| params.clone());
+        if let Some(element) = element
+            && matches!(method, "push" | "append")
+        {
+            params = vec![(m.method, element)];
+        }
+        let args = given_to(&mut m.positional_args, &mut m.named_args);
+        self.arguments(b, &params, args)?;
+        let result = match (result, sig) {
+            (Some(ty), _) => ty,
+            (None, Some((_, ty))) => self.result_on(&ty, &receiver),
+            (None, None) => Type::Unknown,
+        };
+        Ok((Known::of(result), None))
+    }
+
+    /// What a method declared to return `result` gives on a `receiver`. An
+    /// `Any` is how the type itself is spelled.
+    fn result_on(&self, result: &Type, receiver: &Type) -> Type {
+        match result {
+            Type::Any | Type::SelfType => receiver.clone(),
+            ty => self.sure(ty),
+        }
+    }
+
+    /// What `method` gives on a value of type `ty`, when nothing is passed
+    /// to it that could say more.
+    fn method_result(
+        &mut self,
+        b: &Body,
+        ty: &Type,
+        method: InternedString,
+        span: Span,
+    ) -> CompilerResult<Type> {
+        let Type::Named { id, .. } = ty else {
+            return Ok(Type::Unknown);
+        };
+        let owned = self.owner(*id).map_err(|e| self.refuse(b.own, span, e))?;
+        let found = if owned {
+            self.find_method(*id, method)
+        } else {
+            None
+        };
+        let Some((used, at)) = found else {
+            return Ok(Type::Unknown);
+        };
+        let applied = &self.owners[id][used];
+        let subst = applied.subst.clone();
+        let Some(source) = self.block(applied.block) else {
+            return Ok(Type::Unknown);
+        };
+        let m = &source.methods[at];
+        if !m.type_params.is_empty() {
+            return Ok(Type::Unknown);
+        }
+        let mut result = m.return_type.clone();
+        self.want_method(*id, used, at, &subst)
+            .and_then(|_| self.make_concrete(&mut result, &subst))
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        Ok(self.result_on(&result, ty))
+    }
+
+    /// The parameters and result of a method of a type the compiler or a
+    /// library lays out, where they name no parameter of the type.
+    fn loose_method(
+        &self,
+        ty: InternedString,
+        method: InternedString,
+    ) -> Option<(Vec<(InternedString, Type)>, Type)> {
+        let blocks = self.blocks.get(&ty)?;
+        blocks.iter().find_map(|index| {
+            let m = self
+                .block(*index)?
+                .methods
+                .iter()
+                .find(|m| m.name == method)?;
+            let params = m
+                .params
+                .iter()
+                .filter(|p| !p.is_self)
+                .map(|p| (p.name, self.sure(&p.ty)))
+                .collect();
+            Some((params, m.return_type.clone()))
+        })
+    }
+
+    /// Read a struct literal, and say which type it is of.
+    fn struct_literal(
+        &mut self,
+        b: &mut Body,
+        name: InternedString,
+        fields: &mut [TypedFieldInit],
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<Made> {
+        let id = match lookup(&b.subst, name) {
+            Some(Arg::Type(Type::Named { id, .. })) => Some(*id),
+            _ => self.registry.get_type_by_name(name).map(|def| def.id),
+        };
+        let given = fields
+            .iter_mut()
+            .map(|f| (Some(f.name), &mut *f.value))
+            .collect();
+        let Some(id) = id else {
+            self.arguments(b, &[], given)?;
+            return Ok(Made::Plain(Type::Unknown));
+        };
+        let Some(class) = self.classes.get(&id).cloned() else {
+            let types: Vec<_> = self
+                .registry
+                .get_type_by_id(id)
+                .map_or_else(Vec::new, |def| {
+                    let plain = def.type_params.is_empty();
+                    let fields = def.fields.iter().filter(|_| plain);
+                    fields.map(|f| (f.name, f.ty.clone())).collect()
+                });
+            self.arguments(b, &types, given)?;
+            return Ok(if self.instances.contains_key(&id) {
+                Made::Copy(id)
+            } else {
+                Made::Plain(self.sure(&named(id)))
+            });
+        };
+        let patterns: Vec<_> = match &self.decls[class.decl].node {
+            TypedDeclaration::Class(c) => c.fields.iter().map(|f| (f.name, f.ty.clone())).collect(),
+            _ => Vec::new(),
+        };
+        let mut type_args = Vec::new();
+        for param in &class.params {
+            type_args.push(Type::Unresolved(param.name));
+        }
+        let mut applied = Type::Named {
+            id,
+            type_args,
+            const_args: Vec::new(),
+            variance: Vec::new(),
+            nullability: NullabilityKind::NonNull,
+        };
+        let what = name.as_str().unwrap_or("?");
+        let infer = Infer::new(class.params);
+        let result = applied.clone();
+        let subst = self.infer(b, infer, &patterns, given, &result, want, what, span)?;
+        self.make_concrete(&mut applied, &subst)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        Ok(match applied {
+            Type::Named { id, .. } => Made::Copy(id),
+            ty => Made::Plain(ty),
+        })
+    }
+}
+
+/// The type of a struct literal.
+enum Made {
+    Copy(TypeId),
+    Plain(Type),
+}
+
+/// The arguments of a call, positional ones first.
+fn given(call: &mut TypedCall) -> Vec<(Option<InternedString>, &mut Expr)> {
+    given_to(&mut call.positional_args, &mut call.named_args)
+}
+
+fn given_to<'a>(
+    positional: &'a mut [Expr],
+    named: &'a mut [TypedNamedArg],
+) -> Vec<(Option<InternedString>, &'a mut Expr)> {
+    let named = named.iter_mut().map(|a| (Some(a.name), &mut *a.value));
+    positional
+        .iter_mut()
+        .map(|e| (None, e))
+        .chain(named)
+        .collect()
+}
