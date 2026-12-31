@@ -1956,6 +1956,7 @@ pub(crate) fn escaping_jumps(block: &TypedBasicBlock) -> (bool, bool) {
                     visit_nested_expression(init, &mut f);
                 }
             }
+            TypedStatement::LetPattern(l) => visit_nested_expression(&l.initializer, &mut f),
             TypedStatement::Expression(e) | TypedStatement::Yield(e) => {
                 visit_nested_expression(e, &mut f)
             }

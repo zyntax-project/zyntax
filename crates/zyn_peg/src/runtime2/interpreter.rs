@@ -1260,6 +1260,8 @@ impl<'g> GrammarInterpreter<'g> {
             // Path expressions (Type::method, Enum::Variant) — use Any so the
             // resolver can infer the type from context
             TypedExpression::Path(_) => Type::Any,
+            // A tuple has the types of its elements, which are not known here
+            TypedExpression::Tuple(_) => Type::Any,
             // Struct literal gets its type from the struct name - use Unresolved for compiler to resolve
             TypedExpression::Struct(lit) => Type::Unresolved(lit.name),
             // Unary operations (negation, not) have the same type as their operand

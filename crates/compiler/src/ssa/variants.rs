@@ -25,11 +25,15 @@ pub(super) struct VariantUse<'a> {
 
 impl SsaBuilder {
     /// The type an expression is evaluated into, when it can decide how
-    /// an enum value is built.
+    /// an enum value or a tuple is built.
     pub(super) fn enum_context(ty: &Type) -> Option<Type> {
         matches!(
             ty,
-            Type::Optional(_) | Type::Result { .. } | Type::Named { .. } | Type::Unresolved(_)
+            Type::Optional(_)
+                | Type::Result { .. }
+                | Type::Tuple(_)
+                | Type::Named { .. }
+                | Type::Unresolved(_)
         )
         .then(|| ty.clone())
     }
@@ -379,12 +383,69 @@ impl SsaBuilder {
             return Ok(value);
         };
         if !matches!(declared, Type::Result { .. } | Type::Optional(_)) {
-            return Ok(self.coerce_for_transfer(block, value, expr, &declared));
+            let value = self.coerce_for_transfer(block, value, expr, &declared);
+            return self.meet_declared_tuple(block, value, &declared, expr.span);
         }
         self.meet_declared_enum(block, value, expr, &declared)
     }
 
-    /// Bring `value` to the optional or result type `declared`.
+    /// Bring a tuple to the type declared for it, field by field, as an
+    /// assignment of each field would.
+    pub(super) fn meet_declared_tuple(
+        &mut self,
+        block: HirId,
+        value: HirId,
+        declared: &Type,
+        span: Span,
+    ) -> CompilerResult<HirId> {
+        let Type::Tuple(types) = declared else {
+            return Ok(value);
+        };
+        let lowered = self.convert_type(declared);
+        let actual = self.hir_type_of(value);
+        let (HirType::Struct(from), HirType::Struct(to)) = (&actual, &lowered) else {
+            return Ok(value);
+        };
+        if from.fields == to.fields || from.name.is_some() || from.fields.len() != to.fields.len() {
+            return Ok(value);
+        }
+        let mut fields = Vec::with_capacity(types.len());
+        for (index, (ty, (from, to))) in types
+            .iter()
+            .zip(from.fields.iter().zip(to.fields.iter()))
+            .enumerate()
+        {
+            let field = self.create_value(from.clone(), HirValueKind::Instruction);
+            self.add_instruction(
+                block,
+                HirInstruction::ExtractValue {
+                    result: field,
+                    ty: from.clone(),
+                    aggregate: value,
+                    indices: vec![index as u32],
+                },
+            );
+            let field = self.meet_declared_tuple(block, field, ty, span)?;
+            let field = self.coerce_scalar_to(block, field, to);
+            if crate::value_layout::size_of_hir_ty(&self.hir_type_of(field))
+                != crate::value_layout::size_of_hir_ty(to)
+            {
+                let found = self.type_from_value(&Type::Any, &actual);
+                return Err(refuse(
+                    span,
+                    format_args!(
+                        "a value of type {} is used where {} is declared",
+                        self.type_text(&found),
+                        self.type_text(declared)
+                    ),
+                ));
+            }
+            fields.push(field);
+        }
+        Ok(self.emit_aggregate(block, &lowered, &fields))
+    }
+
+    /// Bring `value` to the optional, result or tuple type `declared`.
     pub(super) fn meet_declared_enum(
         &mut self,
         block: HirId,
@@ -395,7 +456,7 @@ impl SsaBuilder {
         let (index, payload) = match declared {
             Type::Result { ok_type, .. } => (0, &**ok_type),
             Type::Optional(inner) => (1, &**inner),
-            _ => return Ok(value),
+            _ => return self.meet_declared_tuple(block, value, declared, expr.span),
         };
         let lowered = self.convert_type(declared);
         let HirType::Union(declared_union) = &lowered else {

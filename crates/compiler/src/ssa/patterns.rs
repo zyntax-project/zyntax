@@ -100,7 +100,7 @@ pub(super) fn refuse(span: Span, what: impl std::fmt::Display) -> crate::Compile
 
 /// The names a pattern may bind. One that turns out to be a variant is
 /// listed too: which it is depends on the value's type.
-pub(super) fn pattern_names(pattern: &Pattern, names: &mut indexmap::IndexSet<InternedString>) {
+pub(crate) fn pattern_names(pattern: &Pattern, names: &mut indexmap::IndexSet<InternedString>) {
     match &pattern.node {
         TypedPattern::Identifier { name, .. } => {
             if text(*name) != "_" {
@@ -1100,48 +1100,16 @@ impl SsaBuilder {
                 let inside = self.create_pattern_block();
                 self.set_pattern_cond_branch(block, is_variant, inside, missed);
                 self.sealed_blocks.insert(inside);
-                let payload = self.create_value(variant.ty.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    inside,
-                    HirInstruction::ExtractUnionValue {
-                        result: payload,
-                        ty: variant.ty.clone(),
-                        union_val: value,
-                        variant_index: *index as u32,
-                    },
-                );
-                // Named fields are held as a struct even when there is one.
-                let single = !matches!(
-                    &variant.ty,
-                    HirType::Struct(s) if s.name == Some(variant.name) && s.fields.len() == 1
-                );
-                if let ([part], true) = (parts.as_slice(), single) {
-                    let ty = self.type_from_value(&part.ty, &variant.ty);
-                    self.test_shape(inside, &part.shape, payload, &ty, span, targets, bound)?;
-                } else {
-                    self.test_fields(inside, payload, parts, span, targets, bound)?;
-                }
+                let read = self.read_payload(inside, value, variant, *index, parts, span)?;
+                self.test_parts(inside, read, span, targets, bound)?;
             }
-            Shape::Tuple(parts) => self.test_fields(block, value, parts, span, targets, bound)?,
+            Shape::Tuple(parts) => {
+                let read = self.read_fields(block, value, parts, span)?;
+                self.test_parts(block, read, span, targets, bound)?;
+            }
             Shape::Struct(fields) => {
-                let object = self.hold(block, value, ty, span);
                 let mut block = block;
-                let mut read = Vec::new();
-                for (name, part) in fields {
-                    if matches!(part.shape, Shape::Any) {
-                        continue;
-                    }
-                    let access = typed_node(
-                        TypedExpression::Field(TypedFieldAccess {
-                            object: Box::new(object.clone()),
-                            field: *name,
-                        }),
-                        Type::Unknown,
-                        span,
-                    );
-                    let field = self.translate_operand(&mut block, &access)?;
-                    read.push((part, field));
-                }
+                let read = self.read_named_fields(&mut block, value, ty, fields, span)?;
                 self.test_parts(block, read, span, targets, bound)?;
             }
             Shape::Literal(literal) => {
@@ -1218,18 +1186,7 @@ impl SsaBuilder {
                 self.test_parts(inside, read, span, targets, bound)?;
             }
             Shape::Deref(part) => {
-                let lowered = self.convert_type(&part.ty);
-                let pointee = self.create_value(lowered.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    block,
-                    HirInstruction::Load {
-                        result: pointee,
-                        ptr: value,
-                        align: crate::value_layout::align_of_hir_ty(&lowered) as u32,
-                        ty: lowered,
-                        volatile: false,
-                    },
-                );
+                let pointee = self.read_pointee(block, value, &part.ty);
                 self.test_shape(block, &part.shape, pointee, &part.ty, span, targets, bound)?;
             }
             Shape::Or(alternatives) => {
@@ -1279,17 +1236,156 @@ impl SsaBuilder {
         Ok(())
     }
 
-    /// Test the fields of a value held as a struct without field names:
-    /// a tuple, or a payload of several fields.
-    fn test_fields(
+    /// Bind the names of a pattern that takes every value of its type.
+    /// One that may not match is refused: nothing says what happens then.
+    pub(super) fn bind_pattern(
+        &mut self,
+        block: &mut HirId,
+        pattern: &Pattern,
+        value: HirId,
+        ty: &Type,
+    ) -> CompilerResult<()> {
+        let shape = self.arm_shape(pattern, ty)?;
+        if let Some(missed) = self.missed_by(&shape, ty) {
+            return Err(refuse(
+                pattern.span,
+                format_args!(
+                    "this pattern does not take every value, such as `{missed}`; match on the \
+                     value instead"
+                ),
+            ));
+        }
+        self.bind_shape(block, &shape, value, ty, pattern.span)
+    }
+
+    fn bind_shape(
+        &mut self,
+        block: &mut HirId,
+        shape: &Shape,
+        value: HirId,
+        ty: &Type,
+        span: Span,
+    ) -> CompilerResult<()> {
+        let read = match shape {
+            Shape::Any | Shape::Literal(_) => return Ok(()),
+            Shape::Bind(name, inner) => {
+                self.bind_name(*block, *name, value, ty);
+                return self.bind_shape(block, inner, value, ty, span);
+            }
+            Shape::Tuple(parts) => self.read_fields(*block, value, parts, span)?,
+            Shape::Struct(fields) => self.read_named_fields(block, value, ty, fields, span)?,
+            Shape::Variant(index, parts) => {
+                let HirType::Union(union) = self.hir_type_of(value) else {
+                    return Err(refuse(span, "the value is not held as an enum here"));
+                };
+                let Some(variant) = union.variants.get(*index) else {
+                    return Err(refuse(span, "an enum value lacks the variant matched"));
+                };
+                self.read_payload(*block, value, variant, *index, parts, span)?
+            }
+            Shape::Deref(part) => vec![(&**part, self.read_pointee(*block, value, &part.ty))],
+            Shape::Range { .. } | Shape::Sequence { .. } | Shape::Or(_) | Shape::Guarded(..) => {
+                return Err(refuse(
+                    span,
+                    "a pattern of this kind binds names only in a match",
+                ));
+            }
+        };
+        for (part, value) in read {
+            let ty = self.type_from_value(&part.ty, &self.hir_type_of(value));
+            self.bind_shape(block, &part.shape, value, &ty, span)?;
+        }
+        Ok(())
+    }
+
+    fn read_pointee(&mut self, block: HirId, value: HirId, ty: &Type) -> HirId {
+        let lowered = self.convert_type(ty);
+        let pointee = self.create_value(lowered.clone(), HirValueKind::Instruction);
+        self.add_instruction(
+            block,
+            HirInstruction::Load {
+                result: pointee,
+                ptr: value,
+                align: crate::value_layout::align_of_hir_ty(&lowered) as u32,
+                ty: lowered,
+                volatile: false,
+            },
+        );
+        pointee
+    }
+
+    /// The payload fields of `variant` that a pattern looks at. The
+    /// caller knows `value` holds that variant.
+    fn read_payload<'p, 'a>(
         &mut self,
         block: HirId,
         value: HirId,
-        parts: &[Part],
+        variant: &crate::hir::HirUnionVariant,
+        index: usize,
+        parts: &'p [Part<'a>],
         span: Span,
-        targets: (HirId, HirId),
-        bound: &mut Vec<(InternedString, HirId)>,
-    ) -> CompilerResult<()> {
+    ) -> CompilerResult<Vec<(&'p Part<'a>, HirId)>> {
+        if parts.iter().all(|p| matches!(p.shape, Shape::Any)) {
+            return Ok(vec![]);
+        }
+        let payload = self.create_value(variant.ty.clone(), HirValueKind::Instruction);
+        self.add_instruction(
+            block,
+            HirInstruction::ExtractUnionValue {
+                result: payload,
+                ty: variant.ty.clone(),
+                union_val: value,
+                variant_index: index as u32,
+            },
+        );
+        // Named fields are held as a struct even when there is one.
+        let single = !matches!(
+            &variant.ty,
+            HirType::Struct(s) if s.name == Some(variant.name) && s.fields.len() == 1
+        );
+        match parts {
+            [part] if single => Ok(vec![(part, payload)]),
+            _ => self.read_fields(block, payload, parts, span),
+        }
+    }
+
+    /// The fields of a struct that a pattern looks at, read by name.
+    fn read_named_fields<'p, 'a>(
+        &mut self,
+        block: &mut HirId,
+        value: HirId,
+        ty: &Type,
+        fields: &'p [(InternedString, Part<'a>)],
+        span: Span,
+    ) -> CompilerResult<Vec<(&'p Part<'a>, HirId)>> {
+        let object = self.hold(*block, value, ty, span);
+        let mut read = Vec::new();
+        for (name, part) in fields {
+            if matches!(part.shape, Shape::Any) {
+                continue;
+            }
+            let access = typed_node(
+                TypedExpression::Field(TypedFieldAccess {
+                    object: Box::new(object.clone()),
+                    field: *name,
+                }),
+                Type::Unknown,
+                span,
+            );
+            read.push((part, self.translate_operand(block, &access)?));
+        }
+        Ok(read)
+    }
+
+    /// The fields a pattern looks at of a value held as a struct without
+    /// field names: a tuple, or a payload of several fields.
+    fn read_fields<'p, 'a>(
+        &mut self,
+        block: HirId,
+        value: HirId,
+        parts: &'p [Part<'a>],
+        span: Span,
+    ) -> CompilerResult<Vec<(&'p Part<'a>, HirId)>> {
         let HirType::Struct(aggregate) = self.hir_type_of(value) else {
             return Err(refuse(span, "the value matched is not held as a tuple"));
         };
@@ -1316,7 +1412,7 @@ impl SsaBuilder {
             );
             read.push((part, field));
         }
-        self.test_parts(block, read, span, targets, bound)
+        Ok(read)
     }
 
     /// Test components already read, in order; one miss is a miss.

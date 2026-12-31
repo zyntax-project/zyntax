@@ -2285,43 +2285,24 @@ let_stmt = { let_pattern_stmt | legacy_let | let_typed | let_mut_typed | let_mut
 // Pattern Destructuring
 // ============================================================================
 
-// let (x, y) = expr or let (x, y, z) = point3d
-let_pattern_stmt = { "let" ~ pat:tuple_pattern ~ "=" ~ init:expr }
+// let (x, y) = expr, let (a, (b, _)) = expr, let Point { x, y } = expr
+//
+// The pattern has to take every value of the type. One that may not match,
+// such as Some(x), parses so that the compiler can say so.
+let_pattern_stmt = { "let" ~ pat:let_pattern ~ "=" ~ init:expr }
   -> TypedStatement::LetPattern {
       pattern: pat,
       initializer: init,
   }
 
-// Tuple pattern: (x, y) or (x, y, z)
-// Explicitly handle different arities for now
-tuple_pattern = { tuple_pattern_four | tuple_pattern_three | tuple_pattern_two }
-
-tuple_pattern_two = { "(" ~ p1:pattern_element ~ "," ~ p2:pattern_element ~ ")" }
-  -> TypedPattern::Tuple {
-      elements: [p1, p2],
-  }
-
-tuple_pattern_three = { "(" ~ p1:pattern_element ~ "," ~ p2:pattern_element ~ "," ~ p3:pattern_element ~ ")" }
-  -> TypedPattern::Tuple {
-      elements: [p1, p2, p3],
-  }
-
-tuple_pattern_four = { "(" ~ p1:pattern_element ~ "," ~ p2:pattern_element ~ "," ~ p3:pattern_element ~ "," ~ p4:pattern_element ~ ")" }
-  -> TypedPattern::Tuple {
-      elements: [p1, p2, p3, p4],
-  }
-
-// Pattern element: identifier or wildcard
-pattern_element = { pattern_identifier | pattern_wildcard }
-
-pattern_identifier = { name:identifier }
-  -> TypedPattern::Identifier {
-      name: intern(name),
-      is_mutable: false,
-  }
-
-pattern_wildcard = { "_" }
-  -> TypedPattern::Wildcard {}
+let_pattern = {
+    pat:pattern_tuple |
+    pat:pattern_record |
+    pat:pattern_struct |
+    pat:pattern_path_with_fields |
+    pat:pattern_constructor_with_fields
+}
+  -> pat
 
 // let x = expr (standard syntax, mutable for backwards compatibility)
 legacy_let = { "let" ~ name:identifier ~ "=" ~ init:expr }

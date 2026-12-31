@@ -657,6 +657,9 @@ pub(crate) fn resolve_in_stmt(
                 }
             }
         }
+        TypedStatement::LetPattern(l) => {
+            resolve_in_expr(&mut l.initializer, type_registry, function_returns);
+        }
         TypedStatement::Match(match_stmt) => {
             resolve_in_expr(&mut match_stmt.scrutinee, type_registry, function_returns);
             for arm in &mut match_stmt.arms {

@@ -2030,6 +2030,12 @@ impl LoweringContext {
                     var_types,
                     function_param_specs,
                 )?;
+                // The names no longer have the types they had before.
+                let mut names = indexmap::IndexSet::new();
+                crate::ssa::pattern_names(&let_pattern.pattern, &mut names);
+                for name in names {
+                    var_types.remove(&name);
+                }
             }
             TypedStatement::Coroutine(coroutine) => {
                 self.resolve_method_calls_in_expression(
@@ -3052,6 +3058,7 @@ impl LoweringContext {
                         }
                     }
                 }
+                TypedStatement::LetPattern(l) => rewrite_expr(&mut l.initializer, fns),
                 TypedStatement::Return(Some(e)) => rewrite_expr(e, fns),
                 TypedStatement::Yield(e) => rewrite_expr(e, fns),
                 TypedStatement::If(if_stmt) => {
@@ -6005,6 +6012,15 @@ impl LoweringContext {
                     .map(|init| Box::new(self.retype_expression_node_with_self(init, self_params))),
                 span: let_stmt.span,
             }),
+            TypedStatement::LetPattern(l) => {
+                TypedStatement::LetPattern(zyntax_typed_ast::typed_ast::TypedLetPattern {
+                    pattern: l.pattern.clone(),
+                    initializer: Box::new(
+                        self.retype_expression_node_with_self(&l.initializer, self_params),
+                    ),
+                    span: l.span,
+                })
+            }
             TypedStatement::Return(opt_expr) => TypedStatement::Return(
                 opt_expr
                     .as_ref()

@@ -8,6 +8,8 @@ mod closures;
 mod patterns;
 mod variants;
 
+pub(crate) use patterns::pattern_names;
+
 use crate::CompilerResult;
 use crate::cfg::{BasicBlock, ControlFlowGraph};
 use crate::hir::{
@@ -2221,14 +2223,17 @@ impl SsaBuilder {
                     };
                     // An enum value says which enum it is.
                     let held = self.hir_type_of(value_id);
-                    let effective_ty = if matches!(held, HirType::Union(_)) {
+                    // So does a tuple of its fields.
+                    let shown_by_value = matches!(held, HirType::Union(_))
+                        || (needs_resolve && matches!(effective_ty, Type::Tuple(_)));
+                    let effective_ty = if shown_by_value {
                         self.type_from_value(&effective_ty, &held)
                     } else {
                         effective_ty
                     };
                     // A binding with no annotation and no resolvable
                     // typed-AST type has the type of the value it holds.
-                    let hir_type = if needs_resolve && matches!(held, HirType::Union(_)) {
+                    let hir_type = if needs_resolve && shown_by_value {
                         held
                     } else if matches!(effective_ty, Type::Any | Type::Unknown) {
                         self.function
@@ -2245,6 +2250,14 @@ impl SsaBuilder {
                     self.var_typed_ast_types.insert(let_stmt.name, effective_ty);
                     self.define_local(let_stmt.name, write_block, value_id, hir_type);
                 }
+            }
+
+            TypedStatement::LetPattern(let_pattern) => {
+                let mut block = block_id;
+                let value = self.translate_operand(&mut block, &let_pattern.initializer)?;
+                let ty = self.matched_type(&let_pattern.initializer, value);
+                self.bind_pattern(&mut block, &let_pattern.pattern, value, &ty)?;
+                self.settle(block_id, block);
             }
 
             TypedStatement::Expression(expr) => {
@@ -4873,7 +4886,7 @@ impl SsaBuilder {
                                 if matches!(target, Type::Primitive(_)) {
                                     self.bind_at_declared_width(block_id, value, &target)
                                 } else {
-                                    value
+                                    self.meet_declared_enum(block_id, value, arg, &target)?
                                 }
                             }
                             None if prints => self.printable(block_id, value, arg.span)?,
@@ -6388,22 +6401,18 @@ impl SsaBuilder {
             TypedExpression::Tuple(elements) => {
                 // The struct has the fields the tuple's own type names,
                 // and each element is brought to its field's type; an
-                // expression typed as something else takes its fields
-                // from the elements.
-                let declared: Option<Vec<Type>> = match &expr.ty {
-                    Type::Tuple(fields) if fields.len() == elements.len() => Some(fields.clone()),
-                    _ => None,
-                };
-                let field_types: Vec<Type> =
-                    declared.unwrap_or_else(|| elements.iter().map(|e| e.ty.clone()).collect());
-                let field_hir: Vec<HirType> =
-                    field_types.iter().map(|t| self.convert_type(t)).collect();
-
-                let tuple_ty = HirType::Struct(crate::hir::HirStructType {
-                    name: None,
-                    fields: field_hir.clone().into(),
-                    packed: false,
-                });
+                // expression typed as something else takes them from the
+                // type it is evaluated into, or from the elements.
+                let declared: Option<Vec<Type>> = [Some(&expr.ty), expected.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|ty| match ty {
+                        Type::Tuple(fields) if fields.len() == elements.len() => {
+                            Some(fields.clone())
+                        }
+                        _ => None,
+                    });
+                let mut field_hir: Vec<HirType> = Vec::with_capacity(elements.len());
 
                 // Every element is evaluated before the first insertion,
                 // so an element reading a tuple this one replaces sees it
@@ -6414,10 +6423,36 @@ impl SsaBuilder {
                 let mut cur = block_id;
                 let mut elems = Vec::with_capacity(elements.len());
                 for (i, elem_expr) in elements.iter().enumerate() {
+                    let field_ty = declared.as_ref().map(|fields| &fields[i]);
+                    self.expected_ty = field_ty.and_then(Self::enum_context);
                     let raw = self.translate_operand(&mut cur, elem_expr)?;
-                    let raw = self.coerce_for_transfer(cur, raw, elem_expr, &field_types[i]);
-                    elems.push(self.coerce_scalar_to(cur, raw, &field_hir[i]));
+                    // An element that says nothing of its type is held as
+                    // the value it is.
+                    let says_nothing = self.is_undetermined(&elem_expr.ty)
+                        || matches!(
+                            elem_expr.ty,
+                            Type::Primitive(zyntax_typed_ast::PrimitiveType::Unit)
+                        );
+                    let field_ty = match field_ty {
+                        Some(ty) => ty,
+                        None if says_nothing => {
+                            field_hir.push(self.hir_type_of(raw));
+                            elems.push(raw);
+                            continue;
+                        }
+                        None => &elem_expr.ty,
+                    };
+                    let raw = self.coerce_for_transfer(cur, raw, elem_expr, field_ty);
+                    let raw = self.meet_declared_enum(cur, raw, elem_expr, field_ty)?;
+                    let lowered = self.convert_type(field_ty);
+                    elems.push(self.coerce_scalar_to(cur, raw, &lowered));
+                    field_hir.push(lowered);
                 }
+                let tuple_ty = HirType::Struct(crate::hir::HirStructType {
+                    name: None,
+                    fields: field_hir.into(),
+                    packed: false,
+                });
 
                 // The value is built from an undefined struct, the way a
                 // struct literal is; the last insertion is the tuple.
@@ -8467,6 +8502,11 @@ impl SsaBuilder {
                         let hir_type = self.convert_type(&effective_ty);
                         self.var_types.insert(let_stmt.name, hir_type);
                     }
+                    TypedStatement::LetPattern(l) => {
+                        let mut names = indexmap::IndexSet::new();
+                        patterns::pattern_names(&l.pattern, &mut names);
+                        self.let_names.extend(names);
+                    }
                     _ => {}
                 }
             }
@@ -8508,6 +8548,10 @@ impl SsaBuilder {
                     TypedStatement::Expression(expr) => {
                         self.collect_assigned_vars(expr, &mut block_writes);
                         nested.push((block_id, expr));
+                    }
+                    TypedStatement::LetPattern(l) => {
+                        patterns::pattern_names(&l.pattern, &mut block_writes);
+                        nested.push((block_id, &l.initializer));
                     }
                     TypedStatement::Match(m) => nested.push((block_id, &m.scrutinee)),
                     TypedStatement::Yield(expr) => nested.push((block_id, expr)),
@@ -8583,6 +8627,7 @@ impl SsaBuilder {
                 TypedStatement::Let(l) if l.initializer.is_some() => {
                     bound.insert(l.name);
                 }
+                TypedStatement::LetPattern(l) => patterns::pattern_names(&l.pattern, bound),
                 TypedStatement::For(f) => {
                     if let TypedPattern::Identifier { name, .. } = &f.pattern.node {
                         bound.insert(*name);
@@ -8613,6 +8658,9 @@ impl SsaBuilder {
                     }
                     TypedStatement::Expression(expr) => {
                         self.collect_address_taken_vars_from_expr(expr);
+                    }
+                    TypedStatement::LetPattern(l) => {
+                        self.collect_address_taken_vars_from_expr(&l.initializer);
                     }
                     TypedStatement::Match(matched) => {
                         self.collect_address_taken_vars_from_expr(&matched.scrutinee);
@@ -8851,6 +8899,9 @@ impl SsaBuilder {
                         TypedStatement::Let(let_stmt) => {
                             // Variable declaration
                             vars.insert(let_stmt.name);
+                        }
+                        TypedStatement::LetPattern(l) => {
+                            patterns::pattern_names(&l.pattern, vars);
                         }
                         TypedStatement::Expression(expr) => {
                             // Check for assignment expressions
@@ -13635,6 +13686,9 @@ impl SsaBuilder {
                     nullability: zyntax_typed_ast::type_registry::NullabilityKind::NonNull,
                 }
             }
+            TypedExpression::Tuple(elements) => {
+                Type::Tuple(elements.iter().map(|e| self.resolve_expr_type(e)).collect())
+            }
             // `+` with a string operand is a concatenation, so its value
             // is a string whatever the parser recorded for the node.
             TypedExpression::Binary(bin)
@@ -13999,6 +14053,7 @@ impl SsaBuilder {
             value
         } else {
             let coerced = self.coerce_for_transfer(block_id, value, value_expr, &target_ty);
+            let coerced = self.meet_declared_enum(block_id, coerced, value_expr, &target_ty)?;
             // An assignment is the same declared boundary a binding is:
             // `t = -30.0` into an `f32` slot must narrow here, or the
             // join phi downstream sees two widths for one variable.

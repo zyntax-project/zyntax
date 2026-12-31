@@ -91,6 +91,18 @@ impl SsaBuilder {
         }
     }
 
+    /// A value of type `ty` that `shape` alone does not take.
+    pub(super) fn missed_by(&self, shape: &Shape, ty: &Type) -> Option<String> {
+        let any = Shape::Any;
+        let rows: Vec<Row> = if shape.is_guarded() {
+            vec![]
+        } else {
+            vec![vec![shape]]
+        };
+        self.uncovered(&rows, std::slice::from_ref(ty), &any)
+            .map(|missed| missed.join(", "))
+    }
+
     /// Values for the columns, of types `types`, that no row takes.
     fn uncovered<'s, 'a>(
         &self,
