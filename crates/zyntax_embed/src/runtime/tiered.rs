@@ -155,6 +155,9 @@ pub struct TieredRuntime {
     /// Whether programs go through the pattern rewrites before
     /// lowering. See [`Self::set_pattern_rewrites`].
     pattern_rewrites: bool,
+    /// Whether a function value may carry an environment. See
+    /// [`Self::set_function_environments`].
+    function_environments: bool,
     /// Whether this runtime turned the collector on, and so turns it
     /// off again when it goes.
     collecting: bool,
@@ -525,6 +528,7 @@ impl TieredRuntime {
             error_flags_mark: std::sync::Mutex::new(None),
             type_descriptors: std::sync::Mutex::new(TypeDescriptors::default()),
             pattern_rewrites: true,
+            function_environments: true,
             collecting: false,
             import_resolvers: Vec::new(),
             compiled_import_resolvers: Vec::new(),
@@ -1445,6 +1449,17 @@ impl TieredRuntime {
         self.pattern_rewrites = on;
     }
 
+    /// Whether a function value may carry an environment, so that a
+    /// nested function can read the locals around it. On by default. A
+    /// call through a function value then tests which kind it has. A
+    /// language whose frontend builds its own closures, and whose
+    /// library modules were lowered without environments, turns it off.
+    /// Off too while a collector runs, which cannot tell a marked
+    /// environment address from a number and would free what it holds.
+    pub fn set_function_environments(&mut self, on: bool) {
+        self.function_environments = on;
+    }
+
     /// What reclaims the storage the compiler cannot prove dead. The
     /// collector runs on the thread this is called from, and the
     /// program's code must run natively on it: see
@@ -1815,6 +1830,7 @@ impl TieredRuntime {
                 linked: Arc::clone(&self.installed),
                 selective: true,
                 pattern_rewrites: self.pattern_rewrites,
+                function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
             },
         )?;
@@ -1906,6 +1922,7 @@ impl TieredRuntime {
                 linked: Arc::default(),
                 selective: false,
                 pattern_rewrites: self.pattern_rewrites,
+                function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
             },
         )?;
@@ -3166,6 +3183,7 @@ impl TieredRuntime {
                 linked: Arc::default(),
                 selective: true,
                 pattern_rewrites: self.pattern_rewrites,
+                function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
             },
         )?;

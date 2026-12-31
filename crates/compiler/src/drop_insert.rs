@@ -1618,6 +1618,16 @@ fn returns_owned_storage(func: &HirFunction, index: &FnIndex, facts: &ModuleFact
         if sites.is_empty() {
             return false;
         }
+        // A function value is a code address or a marked environment
+        // address, and neither is one the caller can release.
+        if func
+            .signature
+            .returns
+            .iter()
+            .any(|ty| matches!(ty, HirType::Function(_)))
+        {
+            return false;
+        }
         // More than one allocation transfers only under automatic
         // release. Off, a constructor with a branch stays untransferred,
         // which is what a program releasing by hand depends on.
@@ -4964,5 +4974,29 @@ mod tests {
             "the box owns the string now, got {:?}",
             block.instructions
         );
+    }
+
+    /// What a function value holds is not an address the caller can give
+    /// back, though it is made from one.
+    #[test]
+    fn a_caller_does_not_release_a_function_it_was_returned() {
+        let ty = HirType::Function(Box::new(crate::hir::HirFunctionType {
+            params: vec![HirType::I64],
+            returns: vec![HirType::I64],
+            lifetime_params: vec![],
+            is_variadic: false,
+        }));
+        let mut ctor = build_constructor();
+        ctor.signature.returns = vec![ty];
+        let ctor_key = HirId::new();
+        let caller = build_caller(ctor_key);
+        let caller_key = HirId::new();
+
+        let mut m = HirModule::new(InternedString::new_global("m"));
+        m.functions.insert(ctor_key, ctor);
+        m.functions.insert(caller_key, caller);
+
+        let stats = run_module(&mut m);
+        assert_eq!(stats.frees_inserted, 0);
     }
 }

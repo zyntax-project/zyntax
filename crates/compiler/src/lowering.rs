@@ -546,6 +546,10 @@ pub struct LoweringConfig {
     /// installed where this module is going: calls and reads reach them
     /// there, and they are not brought into this module again.
     pub linked: Arc<std::collections::HashSet<crate::hir::HirId>>,
+    /// Whether a function value may carry an environment, so that a
+    /// nested function can read the locals around it; see
+    /// `SsaBuilder::with_function_environments`.
+    pub function_environments: bool,
     /// The global that holds the language's pending error, if it keeps
     /// one; lowered with `HirGlobal::error_flag` set.
     pub error_flag_global: Option<InternedString>,
@@ -589,6 +593,7 @@ impl Default for LoweringConfig {
             defer_prelowered_bodies: false,
             linked: Arc::default(),
             use_krio_async: false,
+            function_environments: true,
             error_flag_global: None,
             exact_struct_types: std::collections::HashSet::new(),
             object_struct_types: std::collections::HashSet::new(),
@@ -3972,6 +3977,7 @@ impl LoweringContext {
         .with_param_typed_ast_types(param_typed_ast_types)
         .with_fiber_fn_names(Arc::clone(&self.symbols.fiber_fn_names))
         .with_body_fn_names(Arc::clone(&self.symbols.body_fn_names))
+        .with_function_environments(self.config.function_environments)
         .with_module_globals(self.module_globals());
         BodyJob {
             builder,

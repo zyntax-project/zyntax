@@ -4,6 +4,8 @@
 //! Uses the efficient algorithm from "Simple and Efficient Construction of SSA Form"
 //! by Braun et al.
 
+mod closures;
+
 use crate::CompilerResult;
 use crate::cfg::{BasicBlock, ControlFlowGraph};
 use crate::hir::{
@@ -527,6 +529,19 @@ pub struct SsaBuilder {
     /// target, exit): what a `break` or `continue` in a nested statement
     /// list with no loop of its own acts on.
     enclosing_loop: Option<(HirId, HirId)>,
+    /// Whether a function value may carry an environment; see
+    /// [`Self::with_function_environments`].
+    function_environments: bool,
+    /// The function type of the place the lambda translated next goes to.
+    expected_fn_ty: Option<Type>,
+    /// The function values made in this function that calls of them reach
+    /// directly.
+    made_functions: IdHashMap<HirId, crate::closure_calls::MadeValue>,
+    /// The function type of each lambda's value made in this function.
+    function_value_types: IdHashMap<HirId, Type>,
+    /// The variables of the function around this one that this one reads
+    /// a copy of.
+    captured: IdHashSet<InternedString>,
 }
 
 /// Context for pattern matching
@@ -1031,6 +1046,11 @@ impl SsaBuilder {
             nested_splits: 0,
             nested_with_scopes: Vec::new(),
             enclosing_loop: None,
+            function_environments: false,
+            expected_fn_ty: None,
+            made_functions: IdHashMap::default(),
+            function_value_types: IdHashMap::default(),
+            captured: IdHashSet::default(),
         }
     }
 
@@ -1095,6 +1115,11 @@ impl SsaBuilder {
             nested_splits: 0,
             nested_with_scopes: Vec::new(),
             enclosing_loop: None,
+            function_environments: false,
+            expected_fn_ty: None,
+            made_functions: IdHashMap::default(),
+            function_value_types: IdHashMap::default(),
+            captured: IdHashSet::default(),
             function,
         };
         // Pre-register all existing blocks in the definitions map
@@ -1501,15 +1526,7 @@ impl SsaBuilder {
             }
         }
 
-        // Fill remaining incomplete phis (from IDF placement)
-        self.recompute_cfg_edges();
-        self.remove_unreachable_blocks();
-        self.fill_incomplete_phis();
-        self.collapse_trivial_phis();
-        // Only now is every value named that will be: a phi filled above
-        // reads a variable's current definition, which nothing else may
-        // have named yet.
-        self.function.sweep_unreferenced_values();
+        self.finish_body();
 
         // NOTE: verify_and_fix_phi_incoming() is DISABLED because it can create new phis
         // via read_variable(), which breaks Cranelift block parameter mapping.
@@ -1522,6 +1539,20 @@ impl SsaBuilder {
             string_globals: self.string_globals,
             with_scopes: self.nested_with_scopes,
         })
+    }
+
+    /// Complete a body whose blocks are all lowered: its edges, the phis
+    /// left open, its calls through function values.
+    fn finish_body(&mut self) {
+        self.recompute_cfg_edges();
+        self.remove_unreachable_blocks();
+        self.fill_incomplete_phis();
+        self.collapse_trivial_phis();
+        self.resolve_function_calls();
+        // Only now is every value named that will be: a phi filled above
+        // reads a variable's current definition, which nothing else may
+        // have named yet.
+        self.function.sweep_unreferenced_values();
     }
 
     /// Lower one block of a typed CFG: its match-arm bindings, its
@@ -1786,7 +1817,12 @@ impl SsaBuilder {
         let hir_terminator = match terminator {
             TypedTerminator::Return(expr_opt) => {
                 if let Some(expr) = expr_opt {
+                    let declared = self.declared_result_function();
+                    self.expect_function(expr, declared.as_ref());
                     let mut value_id = self.translate_expression(block_id, expr)?;
+                    if let Some(declared) = &declared {
+                        self.check_function(value_id, declared)?;
+                    }
                     if expr.ty == Type::Never {
                         let target = self.continuation_block.take().unwrap_or(block_id);
                         self.term_dirty.push(target);
@@ -2830,10 +2866,13 @@ impl SsaBuilder {
                     let saved_growable = self.expected_growable;
                     self.expected_elem_ty = self.declared_element_type(&let_stmt.ty);
                     self.expected_growable = self.declares_list(&let_stmt.ty);
+                    self.expect_function(value, Some(&let_stmt.ty));
                     let translated = self.translate_expression(block_id, value);
                     self.expected_elem_ty = saved_expected;
                     self.expected_growable = saved_growable;
                     let value_id = translated?;
+                    self.check_function(value_id, &let_stmt.ty)?;
+                    self.captured.remove(&let_stmt.name);
 
                     // Check if a try expression set a continuation block
                     // If so, subsequent writes should go to that block
@@ -2872,7 +2911,10 @@ impl SsaBuilder {
                                 if matches!(**element_type, Type::Any | Type::Unknown)
                         );
                     let effective_ty = if needs_resolve {
-                        self.resolve_expr_type(value)
+                        match self.function_value_types.get(&value_id) {
+                            Some(function) => function.clone(),
+                            None => self.resolve_expr_type(value),
+                        }
                     } else {
                         let_stmt.ty.clone()
                     };
@@ -3129,9 +3171,14 @@ impl SsaBuilder {
                 .original_return_type
                 .as_ref()
                 .is_some_and(|t| self.declares_list(t));
+            let declared = self.declared_result_function();
+            self.expect_function(expr, declared.as_ref());
             let value = self.translate_expression(block_id, expr);
             self.expected_growable = saved_growable;
             let value = value?;
+            if let Some(declared) = &declared {
+                self.check_function(value, declared)?;
+            }
             if expr.ty == Type::Never {
                 let target = self.continuation_block.take().unwrap_or(block_id);
                 self.term_dirty.push(target);
@@ -4202,12 +4249,17 @@ impl SsaBuilder {
                                 name_str
                             );
                             // Preserve the callable signature on the code address.
-                            let ty = if matches!(expr.ty, Type::Function { .. }) {
-                                self.convert_type(&expr.ty)
-                            } else {
-                                HirType::USize
+                            let declared = match &expr.ty {
+                                Type::Function { .. } => Some(expr.ty.clone()),
+                                _ => self.declared_function_type(*name),
                             };
+                            let ty = declared
+                                .as_ref()
+                                .map_or(HirType::USize, |ty| self.convert_type(ty));
                             let addr = self.create_value(ty, HirValueKind::Instruction);
+                            if let Some(declared) = declared {
+                                self.function_value_types.insert(addr, declared);
+                            }
                             self.add_instruction(
                                 block_id,
                                 HirInstruction::Call {
@@ -5213,7 +5265,9 @@ impl SsaBuilder {
                 // Check if callee is a function name (direct call) vs expression (indirect call)
                 // Path expressions should be resolved to Variable during lowering/type resolution
                 let (hir_callable, indirect_callee_val, callee_func_key) =
-                    if let TypedExpression::Variable(func_name) = &callee.node {
+                    if let TypedExpression::Variable(func_name) = &callee.node
+                        && !self.holds_function(*func_name)
+                    {
                         // Resolve the function name string using global interner
                         // (InternedString.resolve_global() returns the actual string value)
                         let name_str = func_name.resolve_global().unwrap_or_else(|| {
@@ -5406,7 +5460,14 @@ impl SsaBuilder {
                                 .get(&callee_val)
                                 .map(|v| matches!(v.kind, HirValueKind::Undef))
                                 .unwrap_or(true);
-                            if callee_is_undef {
+                            // In a loop, a name bound nowhere reads as a
+                            // phi rather than as undefined.
+                            let bound = self.is_local(*func_name)
+                                || self
+                                    .module_globals
+                                    .as_ref()
+                                    .is_some_and(|globals| globals.contains_key(func_name));
+                            if callee_is_undef || !bound {
                                 return Err(crate::CompilerError::Lowering(format!(
                                     "Call to undefined function '{name}'. \
                                      Declare it as `extern fn {name}(...)` if it's \
@@ -5425,7 +5486,8 @@ impl SsaBuilder {
                             )
                         }
                     } else {
-                        // General expression (e.g., field access, method call result)
+                        // General expression (e.g., field access, method call
+                        // result), or a local holding a function
                         let callee_val = self.translate_expression(block_id, callee)?;
                         (
                             crate::hir::HirCallable::Indirect(callee_val),
@@ -5480,6 +5542,11 @@ impl SsaBuilder {
                     hir_callable
                 };
 
+                let through_value = match indirect_callee_val {
+                    Some(value) => self.call_through_value(callee, value, args.len())?,
+                    None => None,
+                };
+
                 // Translate arguments — flatten array literals for arity-dispatched calls
                 let started = block_id;
                 let mut block_id = block_id;
@@ -5521,6 +5588,10 @@ impl SsaBuilder {
                         .filter(|_| !takes_raw_dynamic)
                         .and_then(|key| self.function_param_types.get(&key).cloned())
                         .filter(|params| params.len() == args.len());
+                    let declared_params = through_value
+                        .as_ref()
+                        .map(|call| call.params.clone())
+                        .or(declared_params);
                     for (i, arg) in args.iter().enumerate() {
                         // A list literal is laid out as it is translated, so
                         // what it is being passed into has to be known
@@ -5534,7 +5605,8 @@ impl SsaBuilder {
                             self.expected_elem_ty = self.declared_element_type(&params[i]);
                             self.expected_growable = self.declares_list(&params[i]);
                         }
-                        let value = self.translate_operand(&mut block_id, arg);
+                        let wanted = declared_params.as_ref().map(|params| &params[i]);
+                        let value = self.translate_wanted(&mut block_id, arg, wanted);
                         self.expected_elem_ty = saved_expected;
                         self.expected_growable = saved_growable;
                         let value = value?;
@@ -5542,6 +5614,12 @@ impl SsaBuilder {
                             Some(params) => {
                                 let target = params[i].clone();
                                 let value = self.coerce_for_transfer(block_id, value, arg, &target);
+                                let value = if through_value.is_some() {
+                                    self.argument_through_value(block_id, value, i, &target)?
+                                } else {
+                                    self.check_function(value, &target)?;
+                                    value
+                                };
                                 // And at the width the parameter declares.
                                 // LLVM refuses a call whose argument is not
                                 // as wide as its callee takes.
@@ -5588,9 +5666,13 @@ impl SsaBuilder {
                     .map(|ty| self.convert_type(ty))
                     .collect();
 
+                self.check_symbol_arguments(&hir_callable, callee_func_key, &arg_vals)?;
+
                 // Create call instruction — resolve return type from function table
                 // when the parser hasn't propagated it (expr.ty is Unit/Unknown/Any)
-                let result_type = {
+                let result_type = if let Some(call) = &through_value {
+                    self.convert_type(&call.result)
+                } else {
                     let raw = self.convert_type(&expr.ty);
                     if matches!(raw, HirType::Void) || matches!(&expr.ty, Type::Unknown | Type::Any)
                     {
@@ -7328,10 +7410,18 @@ impl SsaBuilder {
                             self.expected_growable = self.declares_list(param_ty);
                         }
                     }
+                    let declared = declared_method_params
+                        .as_ref()
+                        .and_then(|params| params.get(i + self_offset));
+                    self.expect_function(arg, declared);
                     let arg_val = self.translate_expression(block_id, arg);
                     self.expected_elem_ty = saved_expected;
                     self.expected_growable = saved_growable;
-                    arg_vals.push(arg_val?);
+                    let arg_val = arg_val?;
+                    if let Some(declared) = declared {
+                        self.check_function(arg_val, declared)?;
+                    }
+                    arg_vals.push(arg_val);
                 }
 
                 // Look up the function by mangled name - first in function_symbols, then extern_link_names
@@ -7741,10 +7831,20 @@ impl SsaBuilder {
                         }
                         zyntax_typed_ast::typed_ast::TypedStatement::Let(let_stmt) => {
                             if let Some(init) = &let_stmt.initializer {
+                                self.expect_function(init, Some(&let_stmt.ty));
                                 let val = self.translate_expression(current, init)?;
+                                self.check_function(val, &let_stmt.ty)?;
+                                self.captured.remove(&let_stmt.name);
                                 self.write_variable(let_stmt.name, current, val);
-                                self.var_types
-                                    .insert(let_stmt.name, self.convert_type(&let_stmt.ty));
+                                let ty = match self.function_value_types.get(&val) {
+                                    Some(function) => {
+                                        self.var_typed_ast_types
+                                            .insert(let_stmt.name, function.clone());
+                                        self.convert_type(function)
+                                    }
+                                    None => self.convert_type(&let_stmt.ty),
+                                };
+                                self.var_types.insert(let_stmt.name, ty);
                             }
                         }
                         zyntax_typed_ast::typed_ast::TypedStatement::Return(ret_expr) => {
@@ -14077,6 +14177,7 @@ impl SsaBuilder {
                 .var_typed_ast_types
                 .get(name)
                 .cloned()
+                .or_else(|| self.declared_function_type(*name))
                 .unwrap_or_else(|| node.ty.clone()),
             TypedExpression::Field(field_access) => {
                 // A binding with no annotation carries the type its
@@ -14137,6 +14238,16 @@ impl SsaBuilder {
             // what downstream method dispatch (`.next()`) needs to
             // see for the receiver type.
             TypedExpression::Call(call) => {
+                let named = match &call.callee.node {
+                    TypedExpression::Variable(name) => !self.holds_function(*name),
+                    _ => false,
+                };
+                if self.function_environments
+                    && !named
+                    && let Type::Function { return_type, .. } = self.resolve_expr_type(&call.callee)
+                {
+                    return *return_type;
+                }
                 if let TypedExpression::Variable(func_name) = &call.callee.node {
                     if let Some(ret_ty) = self
                         .function_return_types
@@ -14536,13 +14647,16 @@ impl SsaBuilder {
         // follows go there.
         let started = block_id;
         let mut block_id = block_id;
-        let value = self.translate_operand(&mut block_id, value_expr)?;
+        let wanted = matches!(value_expr.node, TypedExpression::Lambda(_))
+            .then(|| self.resolve_expr_type(target));
+        let value = self.translate_wanted(&mut block_id, value_expr, wanted.as_ref())?;
         self.settle(started, block_id);
 
         // The slot being written has a declared type just as a binding
         // does, so a dynamically typed value assigned into a concrete
         // one unboxes here rather than storing the box pointer.
         let target_ty = self.resolve_expr_type(target);
+        self.check_function(value, &target_ty)?;
         let value = if matches!(target_ty, Type::Any | Type::Unknown) {
             value
         } else {
@@ -14586,6 +14700,7 @@ impl SsaBuilder {
                         stack_slot
                     );
                 } else {
+                    self.check_captured_write(*name)?;
                     // Every definition of a variable has the variable's
                     // type, or the join phis downstream see two widths.
                     let value = match self.var_types.get(name).cloned() {
@@ -14770,6 +14885,7 @@ impl SsaBuilder {
                 // any depth.
                 match &object.node {
                     TypedExpression::Variable(var_name) => {
+                        self.check_captured_write(*var_name)?;
                         self.write_variable(*var_name, block_id, result);
                     }
                     TypedExpression::Field(_) | TypedExpression::Index(_) => {
@@ -16553,642 +16669,6 @@ impl SsaBuilder {
         } else {
             Ok(tag_matches)
         }
-    }
-
-    // ========== CLOSURE LOWERING ==========
-
-    /// Translate a lambda/closure expression to HIR
-    ///
-    /// Current implementation: Basic infrastructure for closures
-    /// - Detects captures vs. no captures
-    /// - Creates environment struct for capturing closures
-    /// - Allocates and initializes environment with captured values
-    ///
-    /// TODO (Gap 6 Phase 2 - requires architectural changes):
-    /// - Generate separate HIR function for lambda body
-    /// - Create thunk function with environment parameter
-    /// - Return proper closure object {function_ptr, environment}
-    /// - Implement indirect call for closure invocation
-    ///
-    /// Estimated remaining effort: 15-20 hours
-    /// Requires: Separate SSA builder context for nested functions
-    fn translate_closure(
-        &mut self,
-        block_id: HirId,
-        lambda: &zyntax_typed_ast::typed_ast::TypedLambda,
-        closure_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::TypedLambdaBody;
-
-        // Build function signature from lambda type or infer from params
-        let (param_types, return_type) = match closure_ty {
-            Type::Function {
-                params,
-                return_type,
-                ..
-            } => {
-                let hir_params: Vec<HirType> =
-                    params.iter().map(|p| self.convert_type(&p.ty)).collect();
-                let hir_return = self.convert_type(return_type);
-                (hir_params, hir_return)
-            }
-            _ => {
-                // Infer from lambda params — each untyped param becomes I64
-                let hir_params: Vec<HirType> = lambda
-                    .params
-                    .iter()
-                    .map(|p| {
-                        p.ty.as_ref()
-                            .map(|t| self.convert_type(t))
-                            .unwrap_or(HirType::I64)
-                    })
-                    .collect();
-                // A lambda never writes a return type, so it comes from the
-                // body — `def(x): x * 0.5` returns a float, not a machine
-                // word. Anything the body doesn't settle keeps the I64 the
-                // closure ABI has always used.
-                let inferred = match &lambda.body {
-                    TypedLambdaBody::Expression(expr) => {
-                        crate::return_infer::returned_type_of(expr)
-                    }
-                    TypedLambdaBody::Block(block) => {
-                        crate::return_infer::infer_from_body("", block)
-                    }
-                };
-                let hir_return = if crate::return_infer::is_statically_settled(&inferred) {
-                    self.convert_type(&inferred)
-                } else {
-                    HirType::I64
-                };
-                (hir_params, hir_return)
-            }
-        };
-
-        // Generate a unique function ID for the lambda
-        let lambda_func_id = HirId::new();
-        let lambda_name = {
-            let mut arena = self.arena.lock().unwrap();
-            // Use Debug format since HirId inner field is private
-            arena.intern_string(
-                &format!("__lambda_{:?}", lambda_func_id)
-                    .replace("-", "")
-                    .chars()
-                    .take(20)
-                    .collect::<String>(),
-            )
-        };
-
-        // Create HIR params for signature
-        let hir_params: Vec<crate::hir::HirParam> = param_types
-            .iter()
-            .enumerate()
-            .map(|(idx, ty)| {
-                let param_name = {
-                    let mut arena = self.arena.lock().unwrap();
-                    arena.intern_string(&format!("arg{}", idx))
-                };
-                crate::hir::HirParam {
-                    id: HirId::new(),
-                    name: param_name,
-                    ty: ty.clone(),
-                    attributes: crate::hir::ParamAttributes::default(),
-                    ownership: crate::hir::ParamOwnership::default(),
-                }
-            })
-            .collect();
-
-        // Create the lambda function signature
-        let signature = crate::hir::HirFunctionSignature {
-            params: hir_params.clone(),
-            returns: vec![return_type.clone()],
-            type_params: vec![],
-            const_params: vec![],
-            lifetime_params: vec![],
-            is_variadic: false,
-            is_async: false,
-            is_fiber: false,
-            effects: vec![],
-            is_pure: false,
-        };
-
-        // Create entry block for lambda
-        let entry_block_id = HirId::new();
-        let mut entry_block = crate::hir::HirBlock {
-            id: entry_block_id,
-            label: None,
-            phis: vec![],
-            instructions: Vec::new(),
-            terminator: crate::hir::HirTerminator::Unreachable,
-            dominance_frontier: HashSet::new(),
-            predecessors: Vec::new(),
-            successors: Vec::new(),
-        };
-
-        // Create parameter values
-        let param_values: Vec<(HirId, HirType)> =
-            hir_params.iter().map(|p| (p.id, p.ty.clone())).collect();
-
-        // Create the lambda HirFunction
-        let mut lambda_func = HirFunction {
-            id: lambda_func_id,
-            name: lambda_name,
-            signature,
-            entry_block: entry_block_id,
-            blocks: Default::default(),
-            locals: Default::default(),
-            values: Default::default(),
-            previous_version: None,
-            is_external: false,
-            calling_convention: crate::hir::CallingConvention::C,
-            attributes: crate::hir::FunctionAttributes::default(),
-            link_name: None,
-        };
-
-        // Add parameter values to function
-        for (idx, (param_id, param_ty)) in param_values.iter().enumerate() {
-            lambda_func.values.insert(
-                *param_id,
-                crate::hir::HirValue {
-                    id: *param_id,
-                    ty: param_ty.clone(),
-                    kind: crate::hir::HirValueKind::Parameter(idx as u32),
-                    span: None,
-                },
-            );
-        }
-
-        // Collect outer scope variables for capture support
-        // Get all variables defined in the current block that can be captured
-        let outer_captures: IdMap<InternedString, HirId> =
-            self.definitions.get(&block_id).cloned().unwrap_or_default();
-
-        // Translate the lambda body through the REAL translator
-        // (`translate_expression` / `process_statement`) rather than the
-        // historic `translate_lambda_expr` mini-translator. The
-        // mini-translator handled only `Literal` / `Variable` / `Binary`
-        // and silently zeroed every other expression variant — including
-        // `Call`, `MethodCall`, `Block`, `Field`, `If`, `Index` — so any
-        // closure that actually did work compiled to a no-op `return 0`.
-        //
-        // The real translator operates on `self.function` and the per-
-        // function context fields (`definitions`, `var_types`,
-        // `sealed_blocks`, …). To run it against the lambda we
-        // temporarily swap those fields, seed the lambda's entry-block
-        // context with its params + outer captures, run the translation,
-        // then pull the populated `HirFunction` back out and restore the
-        // outer-function context — guarded by `swap`s so a translation
-        // failure can't leak the lambda's state into the outer build.
-        let result_val = {
-            // Precompute the TypedAst-form return type before the swap —
-            // `hir_type_to_typed_ast_type` borrows `self` immutably and
-            // wouldn't fit inside the `std::mem::replace` below.
-            let typed_ast_return_type = self.hir_type_to_typed_ast_type(&return_type);
-
-            // Stash the lambda's entry block inside the function-being-
-            // built so `add_instruction` / `create_value` can reach it.
-            lambda_func.blocks.insert(entry_block_id, entry_block);
-
-            // Swap the lambda into `self.function` and save the outer.
-            let saved_function = std::mem::replace(&mut self.function, lambda_func);
-            self.term_index = None;
-            self.term_dirty.clear();
-            let saved_definitions = std::mem::take(&mut self.definitions);
-            let saved_incomplete_phis = std::mem::take(&mut self.incomplete_phis);
-            let saved_var_counter = std::mem::take(&mut self.var_counter);
-            let saved_var_types = std::mem::take(&mut self.var_types);
-            let saved_var_typed_ast_types = std::mem::take(&mut self.var_typed_ast_types);
-            let saved_sealed_blocks = std::mem::take(&mut self.sealed_blocks);
-            let saved_filled_blocks = std::mem::take(&mut self.filled_blocks);
-            let saved_variable_writes = std::mem::take(&mut self.variable_writes);
-            let saved_idf_placement_done = std::mem::replace(&mut self.idf_placement_done, false);
-            let saved_match_context = std::mem::take(&mut self.match_context);
-            let saved_continuation_block = std::mem::take(&mut self.continuation_block);
-            // A loop around the closure is not one its body can leave.
-            let saved_enclosing_loop = self.enclosing_loop.take();
-            let saved_original_return_type =
-                std::mem::replace(&mut self.original_return_type, Some(typed_ast_return_type));
-            let saved_address_taken_vars = std::mem::take(&mut self.address_taken_vars);
-            let saved_stack_slots = std::mem::take(&mut self.stack_slots);
-            let saved_compute_yield_stack = std::mem::take(&mut self.compute_yield_stack);
-            let saved_simd_continue_block = std::mem::take(&mut self.simd_continue_block);
-            let saved_effect_op_map = std::mem::take(&mut self.effect_op_map);
-            let saved_resume_param_names = std::mem::take(&mut self.resume_param_names);
-
-            // Seed the lambda's entry-block context: lambda params first
-            // (so the body can reference them by name), then outer
-            // captures (copied as fresh value-id entries inside the
-            // lambda's function — same shape `translate_lambda_expr`
-            // used to do for the `Variable` arm).
-            let mut entry_defs: IdMap<InternedString, HirId> = IdMap::default();
-            for (idx, param) in lambda.params.iter().enumerate() {
-                if let Some((param_id, param_ty)) = param_values.get(idx) {
-                    entry_defs.insert(param.name, *param_id);
-                    self.var_types.insert(param.name, param_ty.clone());
-                    // Mirror the TypedAST-side type so resolvers that read
-                    // `var_typed_ast_types` (match lowering for string-eq,
-                    // f-string desugaring, `.field` / `.method()` access)
-                    // see the param's nominal type instead of falling back
-                    // to `Type::Any` (which downstream paths treat as Int).
-                    if let Some(ref typed_ty) = param.ty {
-                        self.var_typed_ast_types
-                            .insert(param.name, typed_ty.clone());
-                    }
-                }
-            }
-            for (name, outer_val_id) in &outer_captures {
-                if let Some(outer_value) = saved_function.values.get(outer_val_id).cloned() {
-                    // Clone the captured value into the lambda's function
-                    // so the inner translator sees a local definition.
-                    // No environment-struct plumbing — that's the larger
-                    // capture story called out as out-of-scope in
-                    // still parked.
-                    let new_id = HirId::new();
-                    self.function.values.insert(
-                        new_id,
-                        crate::hir::HirValue {
-                            id: new_id,
-                            ty: outer_value.ty.clone(),
-                            kind: outer_value.kind.clone(),
-                            span: None,
-                        },
-                    );
-                    entry_defs.insert(*name, new_id);
-                    self.var_types.insert(*name, outer_value.ty.clone());
-                    // ALSO mirror the TypedAST-side type. Field /
-                    // method resolution in `process_statement`
-                    // reads `var_typed_ast_types` to look up the
-                    // receiver's nominal type — without this entry
-                    // it defaults to `Type::Any` and `.field` /
-                    // `.method()` access bails with `Cannot access
-                    // fields on non-struct type: Any`. That's
-                    // exactly the path a `count.set(...)` pattern hits.
-                    if let Some(outer_typed_ast_ty) = saved_var_typed_ast_types.get(name).cloned() {
-                        self.var_typed_ast_types.insert(*name, outer_typed_ast_ty);
-                    }
-                }
-            }
-            self.definitions.insert(entry_block_id, entry_defs);
-            self.sealed_blocks.insert(entry_block_id);
-
-            // Translate the body. `Expression` → one expression yielding
-            // the lambda's return value. `Block` → run every statement
-            // through `process_statement`; if the trailing item is a bare
-            // `TypedStatement::Expression`, that's the implicit return,
-            // otherwise default to a zero of the return type so the
-            // terminator below has something well-typed to return.
-            let body_result = match &lambda.body {
-                TypedLambdaBody::Expression(expr) => {
-                    self.translate_expression(entry_block_id, expr)
-                }
-                TypedLambdaBody::Block(block) => {
-                    // A trailing expression statement is the lambda's
-                    // value. An error is held, not returned, so the
-                    // context restoration below runs before it
-                    // propagates.
-                    let (body, tail) = match block.statements.split_last() {
-                        Some((last, rest)) => match &last.node {
-                            TypedStatement::Expression(expr) => (rest, Some(expr)),
-                            _ => (&block.statements[..], None),
-                        },
-                        None => (&block.statements[..], None),
-                    };
-                    let mut last_expr_val: Option<HirId> = None;
-                    let mut errored: Option<crate::CompilerError> = None;
-                    match self.lower_nested_statements(entry_block_id, body) {
-                        Ok(current_block) => {
-                            if let Some(expr) = tail {
-                                match self.translate_expression(current_block, expr) {
-                                    Ok(v) => last_expr_val = Some(v),
-                                    Err(e) => errored = Some(e),
-                                }
-                            }
-                        }
-                        Err(e) => errored = Some(e),
-                    }
-                    if let Some(e) = errored {
-                        Err(e)
-                    } else {
-                        Ok(last_expr_val.unwrap_or_else(|| {
-                            // Synthesise a zero return value of the declared
-                            // return type so the entry block has a well-typed
-                            // `Return` operand even when the body has no
-                            // trailing expression.
-                            let val_id = HirId::new();
-                            self.function.values.insert(
-                                val_id,
-                                crate::hir::HirValue {
-                                    id: val_id,
-                                    ty: return_type.clone(),
-                                    kind: crate::hir::HirValueKind::Constant(default_const_for(
-                                        &return_type,
-                                    )),
-                                    span: None,
-                                },
-                            );
-                            val_id
-                        }))
-                    }
-                }
-            };
-
-            // Pull our populated lambda function back out + restore the
-            // outer-function context, regardless of whether translation
-            // succeeded or returned an error.
-            lambda_func = std::mem::replace(&mut self.function, saved_function);
-            self.term_index = None;
-            self.term_dirty.clear();
-            self.definitions = saved_definitions;
-            self.incomplete_phis = saved_incomplete_phis;
-            self.var_counter = saved_var_counter;
-            self.var_types = saved_var_types;
-            self.var_typed_ast_types = saved_var_typed_ast_types;
-            self.sealed_blocks = saved_sealed_blocks;
-            self.filled_blocks = saved_filled_blocks;
-            self.variable_writes = saved_variable_writes;
-            self.idf_placement_done = saved_idf_placement_done;
-            self.match_context = saved_match_context;
-            self.continuation_block = saved_continuation_block;
-            self.enclosing_loop = saved_enclosing_loop;
-            self.original_return_type = saved_original_return_type;
-            self.address_taken_vars = saved_address_taken_vars;
-            self.stack_slots = saved_stack_slots;
-            self.compute_yield_stack = saved_compute_yield_stack;
-            self.simd_continue_block = saved_simd_continue_block;
-            self.effect_op_map = saved_effect_op_map;
-            self.resume_param_names = saved_resume_param_names;
-
-            body_result?
-        };
-
-        // Wire the Return terminator onto every block whose terminator
-        // is still `Unreachable`. Pre-fix this only touched
-        // `entry_block_id`, which clobbered any CondBranch a top-level
-        // if-statement set there and stranded the if-branches as
-        // unreachable code. Now if/match-lowered bodies leave a
-        // continuation block at the tail with Unreachable; those get
-        // Return. Blocks whose terminator was already set (Branch /
-        // CondBranch into a nested cont-block) stay untouched.
-        let return_values = vec![result_val];
-        let tail_ids: Vec<HirId> = lambda_func
-            .blocks
-            .iter()
-            .filter_map(|(id, blk)| {
-                matches!(blk.terminator, crate::hir::HirTerminator::Unreachable).then_some(*id)
-            })
-            .collect();
-        for id in tail_ids {
-            if let Some(blk) = lambda_func.blocks.get_mut(&id) {
-                blk.terminator = crate::hir::HirTerminator::Return {
-                    values: return_values.clone(),
-                };
-            }
-        }
-
-        // Store the lambda function for later compilation
-        self.closure_functions.push(lambda_func);
-
-        // Create closure type using proper structure
-        let func_type = crate::hir::HirFunctionType {
-            params: param_types.clone(),
-            returns: vec![return_type.clone()],
-            lifetime_params: vec![],
-            is_variadic: false,
-        };
-
-        let closure_ty_hir = HirType::Closure(Box::new(crate::hir::HirClosureType {
-            function_type: func_type,
-            captures: vec![],
-            call_mode: crate::hir::HirClosureCallMode::Fn,
-        }));
-
-        let closure_result = self.create_value(closure_ty_hir.clone(), HirValueKind::Instruction);
-
-        // Generate CreateClosure instruction
-        let create_closure_inst = HirInstruction::CreateClosure {
-            result: closure_result,
-            closure_ty: closure_ty_hir,
-            function: lambda_func_id, // Use HirId, not name
-            captures: vec![],
-        };
-
-        self.add_instruction(block_id, create_closure_inst);
-
-        Ok(closure_result)
-    }
-
-    /// Translate a lambda expression body
-    fn translate_lambda_expr(
-        &self,
-        func: &mut HirFunction,
-        block: &mut crate::hir::HirBlock,
-        param_values: &[(HirId, HirType)],
-        lambda_params: &[zyntax_typed_ast::typed_ast::TypedLambdaParam],
-        outer_captures: &IndexMap<InternedString, HirId>,
-        expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        result_ty: &HirType,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::TypedExpression;
-
-        match &expr.node {
-            TypedExpression::Literal(lit) => {
-                let constant = self.translate_literal(lit);
-                let val_id = HirId::new();
-                func.values.insert(
-                    val_id,
-                    crate::hir::HirValue {
-                        id: val_id,
-                        ty: result_ty.clone(),
-                        kind: crate::hir::HirValueKind::Constant(constant),
-                        span: None,
-                    },
-                );
-                Ok(val_id)
-            }
-            TypedExpression::Variable(name) => {
-                // Look up in lambda params first
-                for (idx, param) in lambda_params.iter().enumerate() {
-                    if param.name == *name {
-                        if let Some((id, _)) = param_values.get(idx) {
-                            return Ok(*id);
-                        }
-                    }
-                }
-
-                // Look up in captured variables from outer scope
-                if let Some(&outer_val_id) = outer_captures.get(name) {
-                    // Found in captures - copy the value's constant into the lambda
-                    if let Some(outer_value) = self.function.values.get(&outer_val_id) {
-                        // Clone the captured value into the lambda function
-                        let val_id = HirId::new();
-                        func.values.insert(
-                            val_id,
-                            crate::hir::HirValue {
-                                id: val_id,
-                                ty: outer_value.ty.clone(),
-                                kind: outer_value.kind.clone(),
-                                span: None,
-                            },
-                        );
-                        return Ok(val_id);
-                    }
-                }
-
-                // Not found - return undef
-                let val_id = HirId::new();
-                func.values.insert(
-                    val_id,
-                    crate::hir::HirValue {
-                        id: val_id,
-                        ty: result_ty.clone(),
-                        kind: crate::hir::HirValueKind::Undef,
-                        span: None,
-                    },
-                );
-                Ok(val_id)
-            }
-            TypedExpression::Binary(bin) => {
-                // Translate binary expression
-                let left_id = self.translate_lambda_expr(
-                    func,
-                    block,
-                    param_values,
-                    lambda_params,
-                    outer_captures,
-                    &bin.left,
-                    result_ty,
-                )?;
-                let right_id = self.translate_lambda_expr(
-                    func,
-                    block,
-                    param_values,
-                    lambda_params,
-                    outer_captures,
-                    &bin.right,
-                    result_ty,
-                )?;
-
-                if matches!(bin.op, zyntax_typed_ast::typed_ast::BinaryOp::MatMul) {
-                    return Err(crate::CompilerError::Lowering(
-                        "matrix multiplication '@' requires trait dispatch and is not supported in lambda const lowering".to_string(),
-                    ));
-                }
-
-                let hir_op = self.convert_binary_op(&bin.op, &bin.left.ty);
-                let result_id = HirId::new();
-                func.values.insert(
-                    result_id,
-                    crate::hir::HirValue {
-                        id: result_id,
-                        ty: result_ty.clone(),
-                        kind: crate::hir::HirValueKind::Instruction,
-                        span: None,
-                    },
-                );
-
-                let binary_inst = HirInstruction::Binary {
-                    op: hir_op,
-                    result: result_id,
-                    ty: result_ty.clone(),
-                    left: left_id,
-                    right: right_id,
-                };
-                block.instructions.push(binary_inst);
-
-                Ok(result_id)
-            }
-            _ => {
-                // Fallback - return constant 0
-                let val_id = HirId::new();
-                func.values.insert(
-                    val_id,
-                    crate::hir::HirValue {
-                        id: val_id,
-                        ty: result_ty.clone(),
-                        kind: crate::hir::HirValueKind::Constant(crate::hir::HirConstant::I32(0)),
-                        span: None,
-                    },
-                );
-                Ok(val_id)
-            }
-        }
-    }
-
-    /// Create and initialize environment struct for a capturing closure
-    ///
-    /// This generates HIR instructions to:
-    /// 1. Define environment struct type with fields for each capture
-    /// 2. Allocate environment struct on stack
-    /// 3. Initialize each field with captured variable values
-    /// 4. Return pointer to initialized environment
-    fn translate_closure_environment(
-        &mut self,
-        block_id: HirId,
-        lambda: &zyntax_typed_ast::typed_ast::TypedLambda,
-    ) -> CompilerResult<HirId> {
-        // Step 1: Create environment struct type
-        let mut env_field_types = Vec::new();
-        for capture in &lambda.captures {
-            let capture_ty = self.convert_type(&capture.ty);
-            let field_ty = if capture.by_ref {
-                // Capture by reference: use pointer
-                HirType::Ptr(std::sync::Arc::new(capture_ty))
-            } else {
-                // Capture by value
-                capture_ty
-            };
-            env_field_types.push(field_ty);
-        }
-
-        let env_struct_ty = HirType::Struct(crate::hir::HirStructType {
-            name: None, // Anonymous environment struct
-            fields: env_field_types.clone().into(),
-            packed: false,
-        });
-
-        // Step 2: Allocate environment struct
-        let env_ptr_result = self.create_value(
-            HirType::Ptr(std::sync::Arc::new(env_struct_ty.clone())),
-            HirValueKind::Instruction,
-        );
-
-        let alloca_inst = HirInstruction::Alloca {
-            result: env_ptr_result,
-            ty: env_struct_ty.clone(),
-            count: None,
-            align: 8,
-        };
-
-        self.add_instruction(block_id, alloca_inst);
-
-        // Step 3: Initialize environment struct with captured values
-        for (idx, capture) in lambda.captures.iter().enumerate() {
-            // Read captured variable value
-            let captured_val = self.read_variable(capture.name, block_id);
-
-            // If capturing by reference, take address
-            let value_to_store = if capture.by_ref {
-                // TODO: Take address of captured variable
-                captured_val
-            } else {
-                captured_val
-            };
-
-            // Store into environment struct field
-            // Use InsertValue to update the struct
-            let updated_env = self.create_value(env_struct_ty.clone(), HirValueKind::Instruction);
-            let insert_inst = HirInstruction::InsertValue {
-                result: updated_env,
-                aggregate: env_ptr_result,
-                value: value_to_store,
-                indices: vec![idx as u32],
-                ty: env_struct_ty.clone(),
-            };
-
-            self.add_instruction(block_id, insert_inst);
-        }
-
-        // Return environment pointer
-        Ok(env_ptr_result)
     }
 }
 

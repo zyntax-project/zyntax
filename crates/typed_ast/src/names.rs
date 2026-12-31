@@ -37,6 +37,12 @@ pub fn for_each_name_in_statement(
     Walk { note }.statement(statement);
 }
 
+/// Call `note` with every name in `lambda`: its parameters, and what its
+/// body holds, nested functions included.
+pub fn for_each_name_in_lambda(lambda: &TypedLambda, note: &mut impl FnMut(InternedString)) {
+    Walk { note }.lambda(lambda);
+}
+
 struct Walk<'a, F: FnMut(InternedString)> {
     note: &'a mut F,
 }
@@ -413,6 +419,19 @@ impl<F: FnMut(InternedString)> Walk<'_, F> {
         }
     }
 
+    fn lambda(&mut self, l: &TypedLambda) {
+        for param in &l.params {
+            self.name(param.name);
+        }
+        for capture in &l.captures {
+            self.name(capture.name);
+        }
+        match &l.body {
+            TypedLambdaBody::Expression(e) => self.expr(e),
+            TypedLambdaBody::Block(b) => self.block(b),
+        }
+    }
+
     fn expr(&mut self, e: &TypedNode<TypedExpression>) {
         match &e.node {
             TypedExpression::Literal(TypedLiteral::String(text)) => self.name(*text),
@@ -444,18 +463,7 @@ impl<F: FnMut(InternedString)> Walk<'_, F> {
                     self.expr(&field.value);
                 }
             }
-            TypedExpression::Lambda(l) => {
-                for param in &l.params {
-                    self.name(param.name);
-                }
-                for capture in &l.captures {
-                    self.name(capture.name);
-                }
-                match &l.body {
-                    TypedLambdaBody::Expression(e) => self.expr(e),
-                    TypedLambdaBody::Block(b) => self.block(b),
-                }
-            }
+            TypedExpression::Lambda(l) => self.lambda(l),
             TypedExpression::Match(m) => {
                 self.expr(&m.scrutinee);
                 self.arms(&m.arms);

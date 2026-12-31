@@ -194,6 +194,7 @@ fn the_tables_run() {
     let mut rt = TieredRuntime::new(config).expect("runtime");
     rt.set_automatic_release(true);
     rt.set_pattern_rewrites(false);
+    rt.set_function_environments(false);
     rt.declare_entry_points(cases.iter().map(|c| c.entry));
     rt.register_static_plugins([
         zrtl_io::static_plugin(),

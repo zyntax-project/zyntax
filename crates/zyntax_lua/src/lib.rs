@@ -344,6 +344,8 @@ pub fn register_runtime(
     // Programs declare no effects or handlers, and lower the same
     // without the structural cleanup.
     runtime.set_pattern_rewrites(false);
+    // Closures are built by the frontend.
+    runtime.set_function_environments(false);
     let snapshot = snapshot().map_err(|e| zyntax_embed::RuntimeError::Execution(e.to_string()))?;
     runtime.install_snapshot(snapshot)?;
     runtime.declare_entry_points([ENTRY]);

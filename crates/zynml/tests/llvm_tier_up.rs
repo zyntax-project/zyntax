@@ -148,3 +148,37 @@ fn a_clamp_assigning_a_wide_literal_reaches_llvm() {
     let r = rt.call_function_raw("main", vec![]).unwrap();
     assert_eq!(r.as_i64(), Some(-3000), "LLVM-tier dispatch broke value");
 }
+
+/// Function values, with an environment and without one, reach the LLVM
+/// tier and are called there.
+#[test]
+fn function_values_are_called_in_the_llvm_tier() {
+    let rt = compile_with_jit(
+        r#"
+        def adder(k: i64): (i64) => i64 { return def(x): x + k }
+        def triple(x: i64): i64 { return x * 3 }
+        def apply(f: (i64) => i64, x: i64): i64 { return f(x) }
+        def main(): i64 { return apply(adder(5), 1) * 100 + apply(triple, 4) }
+        "#,
+        1,
+        1,
+    );
+
+    for _ in 0..30 {
+        let r = rt.call_function_raw("main", vec![]).unwrap();
+        assert_eq!(r.as_i64(), Some(612), "value broken: {:?}", r);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let func_ids = rt.interp_registered_function_ids();
+    assert!(!func_ids.is_empty());
+    let reached_llvm = poll_until(Duration::from_millis(3000), || {
+        func_ids
+            .iter()
+            .any(|fid| rt.interp_function_generation(*fid) >= 1)
+    });
+    assert!(reached_llvm, "LLVM tier never fired");
+
+    let r = rt.call_function_raw("main", vec![]).unwrap();
+    assert_eq!(r.as_i64(), Some(612), "LLVM-tier dispatch broke value");
+}

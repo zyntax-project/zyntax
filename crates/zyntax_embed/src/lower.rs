@@ -52,6 +52,9 @@ pub(crate) struct Inputs<'a> {
     /// Whether the pattern rewrites run on a program that declares no
     /// effects; see `TieredRuntime::set_pattern_rewrites`.
     pub pattern_rewrites: bool,
+    /// Whether a function value may carry an environment; see
+    /// `TieredRuntime::set_function_environments`.
+    pub function_environments: bool,
     /// The language's pending-error global; see
     /// `TieredRuntime::set_error_flag_global`.
     pub error_flag_global: Option<InternedString>,
@@ -240,6 +243,7 @@ pub(crate) fn lower_typed_program_in_place(
     let lowering_config = LoweringConfig {
         builtins,
         use_krio_async: cfg!(feature = "krio-async-backend"),
+        function_environments: inputs.function_environments,
         entry_names: inputs.entry_names,
         closed: inputs.closed,
         prelowered,

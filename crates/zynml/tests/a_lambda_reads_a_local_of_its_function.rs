@@ -20,7 +20,6 @@ fn run(src: &str) -> i64 {
 
 /// Each of the ten steps adds `(i + 3) % 8`: 3+4+5+6+7+0+1+2+3+4.
 #[test]
-#[ignore = "the lambda body names the local's SSA value instead of a capture; git-bug 091519d"]
 fn a_lambda_adds_a_captured_local() {
     assert_eq!(
         run(r#"
@@ -44,7 +43,6 @@ def main(): i64 {
 
 /// A parameter of the function is captured the same way.
 #[test]
-#[ignore = "the lambda body names the local's SSA value instead of a capture; git-bug 091519d"]
 fn a_lambda_adds_a_captured_parameter() {
     assert_eq!(
         run(r#"

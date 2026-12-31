@@ -851,6 +851,70 @@ fn block_bodied_closure_runs_each_statement() {
     );
 }
 
+fn return_statement(
+    value: TypedLiteral,
+    ty: PrimitiveType,
+) -> zyntax_typed_ast::TypedNode<TypedStatement> {
+    typed_node(
+        TypedStatement::Return(Some(Box::new(typed_node(
+            TypedExpression::Literal(value),
+            Type::Primitive(ty),
+            span(),
+        )))),
+        Type::Primitive(PrimitiveType::Unit),
+        span(),
+    )
+}
+
+/// `{ if true { return <early> } return 2.5 }`
+fn returns_early(early: zyntax_typed_ast::TypedNode<TypedStatement>) -> TypedLambdaBody {
+    let branch = TypedStatement::If(zyntax_typed_ast::typed_ast::TypedIf {
+        condition: Box::new(typed_node(
+            TypedExpression::Literal(TypedLiteral::Bool(true)),
+            Type::Primitive(PrimitiveType::Bool),
+            span(),
+        )),
+        then_block: TypedBlock {
+            statements: vec![early],
+            span: span(),
+        },
+        else_block: None,
+        span: span(),
+    });
+    TypedLambdaBody::Block(TypedBlock {
+        statements: vec![
+            typed_node(branch, Type::Primitive(PrimitiveType::Unit), span()),
+            return_statement(TypedLiteral::Float(2.5), PrimitiveType::F64),
+        ],
+        span: span(),
+    })
+}
+
+#[test]
+fn every_return_of_a_closure_has_the_type_of_its_result() {
+    let mut arena = AstArena::new();
+    let body = returns_early(return_statement(
+        TypedLiteral::Integer(1),
+        PrimitiveType::I32,
+    ));
+    let program = build_program(body, &mut arena);
+    let module = lower(program, arena);
+
+    let closure_fn = find_closure_fn(&module);
+    let mut returns = 0;
+    for block in closure_fn.blocks.values() {
+        if let zyntax_compiler::hir::HirTerminator::Return { values } = &block.terminator {
+            let given: Vec<_> = values
+                .iter()
+                .map(|v| closure_fn.values[v].ty.clone())
+                .collect();
+            assert_eq!(given, closure_fn.signature.returns);
+            returns += 1;
+        }
+    }
+    assert_eq!(returns, 2);
+}
+
 /// Regression: when a lambda body
 /// calls a function name that resolves to NOTHING in scope —
 /// undeclared as extern, undefined as a local — the SSA Call lowering

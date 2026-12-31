@@ -253,6 +253,8 @@ pub fn register_runtime(
     runtime.set_collector(zyntax_embed::Collector::None);
     runtime.set_automatic_release(true);
     runtime.set_pattern_rewrites(false);
+    // Closures are built by the frontend.
+    runtime.set_function_environments(false);
     runtime.register_static_plugins([
         zrtl_io::static_plugin(),
         zrtl_string::static_plugin(),

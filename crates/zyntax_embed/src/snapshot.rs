@@ -1004,6 +1004,9 @@ pub fn lower_for_snapshot_releasing(
             linked: Arc::default(),
             selective: false,
             pattern_rewrites: true,
+            // Library modules are lowered ahead for the languages that
+            // build closures of their own.
+            function_environments: false,
             error_flag_global: None,
         },
     )
