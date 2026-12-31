@@ -327,3 +327,108 @@ fn a_tuple_handed_to_a_callee_is_rebuilt_there() {
     assert_eq!(run_cranelift(&module, id), CALL_EXPECTED);
     assert_eq!(run_interp(&module), CALL_EXPECTED);
 }
+
+/// `p = (p.1, p.0 + p.1); acc += p.0`: the last read is of a field that
+/// is itself a read of the tuple before, so it stands for a phi two
+/// steps away.
+#[test]
+fn a_read_of_a_field_that_was_read_names_the_value() {
+    let (mut module, id) = loop_module();
+    let main = module.functions.get_mut(&id).unwrap();
+    let read = value(main, HirType::I64);
+    let acc = main
+        .blocks
+        .values()
+        .flat_map(|b| &b.phis)
+        .filter(|p| p.ty == HirType::I64)
+        .nth(1)
+        .map(|p| (p.result, p.incoming[1]))
+        .expect("the accumulator");
+    let (acc, (acc2, body)) = acc;
+    let block = main.blocks.get_mut(&body).unwrap();
+    let next = block
+        .instructions
+        .iter()
+        .filter_map(|i| match i {
+            HirInstruction::InsertValue { result, .. } => Some(*result),
+            _ => None,
+        })
+        .last()
+        .expect("the next tuple");
+    block.instructions.retain(|i| i.result_id() != Some(acc2));
+    block.instructions.push(extract(read, next, 0));
+    block
+        .instructions
+        .push(arith(BinaryOp::Add, acc2, acc, read));
+    for block in main.blocks.values_mut() {
+        if let HirTerminator::Return { values } = &mut block.terminator {
+            *values = vec![acc];
+        }
+    }
+
+    // 10 + 11 + 21 + 32 + 53.
+    let stats = aggregate_scalarize::run_module(&mut module);
+    assert!(stats.webs >= 1, "{stats:?}");
+    assert_eq!(run_cranelift(&module, id), 127);
+    assert_eq!(run_interp(&module), 127);
+}
+
+/// A null tuple merged on a path that never reads it has no fields to
+/// read: taking the web apart must not go through its address.
+#[test]
+fn a_null_tuple_is_never_read() {
+    let mut f = HirFunction::new(
+        InternedString::new_global("main"),
+        sig(vec![], vec![HirType::I64]),
+    );
+    let absent = add_value(
+        &mut f,
+        pair_ty(),
+        HirValueKind::Constant(HirConstant::Null(HirType::Ptr(std::sync::Arc::new(
+            HirType::U8,
+        )))),
+    );
+    let [one, four, two] = [1, 4, 2].map(|n| konst(&mut f, n));
+    let undef = add_value(&mut f, pair_ty(), HirValueKind::Undef);
+    let [half, built, merged] = std::array::from_fn(|_| value(&mut f, pair_ty()));
+    let taken = value(&mut f, HirType::Bool);
+    let read = value(&mut f, HirType::I64);
+    let entry = f.entry_block;
+    let [skip, make, join] = std::array::from_fn(|_| f.create_block());
+
+    let block = f.blocks.get_mut(&entry).unwrap();
+    block.instructions.push(HirInstruction::Binary {
+        op: BinaryOp::Lt,
+        result: taken,
+        ty: HirType::Bool,
+        left: four,
+        right: two,
+    });
+    block.terminator = HirTerminator::CondBranch {
+        condition: taken,
+        true_target: skip,
+        false_target: make,
+    };
+    let block = f.blocks.get_mut(&make).unwrap();
+    block.instructions.push(insert(half, undef, one, 0));
+    block.instructions.push(insert(built, half, four, 1));
+    for from in [skip, make] {
+        f.blocks.get_mut(&from).unwrap().terminator = HirTerminator::Branch { target: join };
+    }
+    let block = f.blocks.get_mut(&join).unwrap();
+    block.phis.push(HirPhi {
+        result: merged,
+        ty: pair_ty(),
+        incoming: vec![(absent, skip), (built, make)],
+    });
+    block.instructions.push(extract(read, merged, 1));
+    block.terminator = HirTerminator::Return { values: vec![read] };
+
+    let id = f.id;
+    let mut module = HirModule::new(InternedString::new_global("scalarize_null"));
+    module.functions.insert(id, f);
+    let stats = aggregate_scalarize::run_module(&mut module);
+    assert_eq!(stats.webs, 1, "{stats:?}");
+    assert_eq!(run_cranelift(&module, id), 4);
+    assert_eq!(run_interp(&module), 4);
+}

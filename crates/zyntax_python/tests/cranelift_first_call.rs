@@ -88,3 +88,17 @@ fn one_object_passed_as_two_parameters() {
     run("one_object_passed_twice", false);
     run("one_object_passed_twice", true);
 }
+
+/// A tuple rebuilt from its own fields each time round a loop.
+#[test]
+fn a_tuple_rebuilt_from_its_own_fields() {
+    run("rebuilt_tuple", false);
+    run("rebuilt_tuple", true);
+}
+
+/// A tuple popped from a list, merged with none on the failing path.
+#[test]
+fn a_tuple_popped_in_a_loop() {
+    run("popped_tuple", false);
+    run("popped_tuple", true);
+}

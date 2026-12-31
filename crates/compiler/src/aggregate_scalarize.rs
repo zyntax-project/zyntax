@@ -23,9 +23,9 @@
 //!
 //! A use as an address (a load or store through the value, a GEP, a cast)
 //! is not a value use, and a web with one is left alone. The roots of a
-//! web are what starts an aggregate: an undefined value, an alloca or a
-//! heap allocation typed as the struct (whose fields start undefined), or
-//! a parameter, a call result, a load or a field read of a wider aggregate
+//! web are what starts an aggregate: an undefined or null value, an alloca
+//! or a heap allocation typed as the struct (whose fields start undefined),
+//! or a parameter, a call result, a load or a field read of a wider aggregate
 //! (whose fields are read once where it is defined).
 //!
 //! Turned off with `ZYNTAX_DISABLE_AGGREGATE_SCALARIZE=1`;
@@ -36,8 +36,8 @@ use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 use indexmap::IndexMap;
 
 use crate::hir::{
-    HirBlock, HirCallable, HirFunction, HirId, HirInstruction, HirModule, HirPhi, HirTerminator,
-    HirType, HirValue, HirValueKind, Intrinsic,
+    HirBlock, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule, HirPhi,
+    HirTerminator, HirType, HirValue, HirValueKind, Intrinsic,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +219,16 @@ fn definitions(func: &HirFunction) -> HashMap<HirId, Def> {
         }
     }
     for value in func.values.values() {
-        if matches!(value.kind, HirValueKind::Undef) {
+        // A null aggregate stands in on a path that never builds the value.
+        // It has no bytes, so its fields are as undefined as an undef's.
+        let absent = match &value.kind {
+            HirValueKind::Undef => true,
+            HirValueKind::Constant(c) => {
+                matches!(value.ty, HirType::Struct(_)) && !matches!(c, HirConstant::Struct(_))
+            }
+            _ => false,
+        };
+        if absent {
             defs.insert(value.id, Def::Fresh { alloc: None });
         }
     }
@@ -714,6 +723,12 @@ fn apply(func: &mut HirFunction, web: &Web, plan: Plan) -> (usize, usize) {
             *id = canon(*id);
         }
     }
+    // Uses are renamed in one step, so each read names the end of its
+    // chain: what lies between is deleted too.
+    let replacements: IndexMap<HirId, HirId> = replacements
+        .keys()
+        .map(|read| (*read, canon(*read)))
+        .collect();
     for (block, at, inst) in deeper {
         if let Some(slot) = func
             .blocks
@@ -759,6 +774,8 @@ fn apply(func: &mut HirFunction, web: &Web, plan: Plan) -> (usize, usize) {
                 false_val,
             } => {
                 let at = position_of(func, block, *m);
+                // Placed after the renames, so it takes the new name here.
+                let condition = replacements.get(&condition).copied().unwrap_or(condition);
                 for i in 0..n {
                     inserts.push((
                         block,
