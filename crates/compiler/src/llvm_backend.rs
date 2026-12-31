@@ -3160,132 +3160,24 @@ impl<'ctx> LLVMBackend<'ctx> {
             // ========== Closure Operations ==========
             HirInstruction::CreateClosure {
                 result,
-                closure_ty: _,
+                closure_ty,
                 function,
                 captures,
             } => {
-                // Create a closure with function pointer and captured environment
-                // Closure layout: { fn_ptr: *(), captures... }
-                // Simplified: 8 bytes for fn_ptr + 8 bytes per capture
-
-                let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-                let i64_type = self.context.i64_type();
-
-                // Create closure type as array of i64s for simplicity
-                let num_slots = 1 + captures.len() as u32; // fn_ptr + captures
-                let closure_type = i64_type.array_type(num_slots);
-
-                // Allocate closure on stack
-                let closure_alloca = self.builder.build_alloca(closure_type, "closure")?;
-
-                // Store function pointer at offset 0
-                // Try to get function from functions map first
-                let cross_tier_entry = if self.functions.contains_key(function) {
-                    None
-                } else {
-                    self.cross_tier.get(function).map(|c| c.cell)
+                // The code's address. What a function reads besides its
+                // arguments is lowered to an environment before this.
+                if !captures.is_empty() {
+                    return Err(CompilerError::CodeGen(format!(
+                        "{function:?} is made a value with captures that were not lowered"
+                    )));
+                }
+                let address = self.function_address(*function)?;
+                let want = match closure_ty {
+                    HirType::Closure(_) => self.context.ptr_type(AddressSpace::default()).into(),
+                    ty => self.translate_type(ty)?,
                 };
-                if let Some(cell) = cross_tier_entry {
-                    // The callee's current entry, read from its cell.
-                    let cell_ptr = self.builder.build_int_to_ptr(
-                        i64_type.const_int(cell as u64, false),
-                        ptr_type,
-                        "cell",
-                    )?;
-                    let entry = self
-                        .builder
-                        .build_load(i64_type, cell_ptr, "entry")?
-                        .into_int_value();
-                    let fn_slot_ptr = unsafe {
-                        self.builder.build_in_bounds_gep(
-                            closure_type,
-                            closure_alloca,
-                            &[
-                                self.context.i32_type().const_zero(),
-                                self.context.i32_type().const_zero(),
-                            ],
-                            "fn_slot",
-                        )?
-                    };
-                    self.builder.build_store(fn_slot_ptr, entry)?;
-                } else if let Some(&llvm_func) = self.functions.get(function) {
-                    // Get function pointer
-                    let func_ptr = llvm_func.as_global_value().as_pointer_value();
-                    let func_ptr_as_i64 =
-                        self.builder
-                            .build_ptr_to_int(func_ptr, i64_type, "fn_ptr_int")?;
-
-                    // Store at slot 0 using GEP
-                    let fn_slot_ptr = unsafe {
-                        self.builder.build_in_bounds_gep(
-                            closure_type,
-                            closure_alloca,
-                            &[
-                                self.context.i32_type().const_zero(),
-                                self.context.i32_type().const_zero(),
-                            ],
-                            "fn_slot",
-                        )?
-                    };
-                    self.builder.build_store(fn_slot_ptr, func_ptr_as_i64)?;
-                } else {
-                    // Function not found - store null
-                    let null_i64 = i64_type.const_zero();
-                    let fn_slot_ptr = unsafe {
-                        self.builder.build_in_bounds_gep(
-                            closure_type,
-                            closure_alloca,
-                            &[
-                                self.context.i32_type().const_zero(),
-                                self.context.i32_type().const_zero(),
-                            ],
-                            "fn_slot",
-                        )?
-                    };
-                    self.builder.build_store(fn_slot_ptr, null_i64)?;
-                }
-
-                // Store captured values
-                for (i, capture_id) in captures.iter().enumerate() {
-                    if let Ok(capture_val) = self.get_value(*capture_id) {
-                        // Convert to i64 for storage (simplified - assumes 64-bit values)
-                        let capture_as_i64 = if capture_val.is_int_value() {
-                            let int_val = capture_val.into_int_value();
-                            if int_val.get_type().get_bit_width() < 64 {
-                                self.builder
-                                    .build_int_z_extend(int_val, i64_type, "capture_ext")?
-                            } else {
-                                int_val
-                            }
-                        } else if capture_val.is_pointer_value() {
-                            self.builder.build_ptr_to_int(
-                                capture_val.into_pointer_value(),
-                                i64_type,
-                                "capture_ptr_int",
-                            )?
-                        } else {
-                            // For other types, store as bitcast (simplified)
-                            i64_type.const_zero()
-                        };
-
-                        // Store at slot i+1 (after function pointer)
-                        let capture_slot_ptr = unsafe {
-                            self.builder.build_in_bounds_gep(
-                                closure_type,
-                                closure_alloca,
-                                &[
-                                    self.context.i32_type().const_zero(),
-                                    self.context.i32_type().const_int((i + 1) as u64, false),
-                                ],
-                                &format!("capture_slot_{}", i),
-                            )?
-                        };
-                        self.builder.build_store(capture_slot_ptr, capture_as_i64)?;
-                    }
-                }
-
-                // Return closure pointer
-                self.value_map.insert(*result, closure_alloca.into());
+                let value = self.reinterpret_int_ptr(address, want)?.unwrap_or(address);
+                self.value_map.insert(*result, value);
             }
 
             HirInstruction::CallClosure {
@@ -4723,15 +4615,20 @@ impl<'ctx> LLVMBackend<'ctx> {
                 )?
                 .into(),
 
-            // Pointer to integer
-            PtrToInt => self
-                .builder
-                .build_ptr_to_int(
-                    operand.into_pointer_value(),
-                    target_ty.into_int_type(),
-                    "ptrtoint",
-                )?
-                .into(),
+            // Pointer to integer. A pointer-typed value may already be held
+            // as its address.
+            PtrToInt => match self.reinterpret_int_ptr(operand, target_ty)? {
+                Some(word) => word,
+                None if operand.is_pointer_value() => self
+                    .builder
+                    .build_ptr_to_int(
+                        operand.into_pointer_value(),
+                        target_ty.into_int_type(),
+                        "ptrtoint",
+                    )?
+                    .into(),
+                None => operand,
+            },
 
             // Integer to pointer.
             //
@@ -5588,33 +5485,45 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 }
             }
-            // A function's address as a value: the function's own when
-            // it is in this module, else its current entry read from
-            // its cell, as a call across tiers reads it.
             HirCallable::FuncRef(func_id) => {
-                let i64t = self.context.i64_type();
-                if let Some(function) = self.functions.get(func_id) {
-                    let address = function.as_global_value().as_pointer_value();
-                    return Ok(self
-                        .builder
-                        .build_ptr_to_int(address, i64t, "func_addr")?
-                        .into());
-                }
-                let Some(callee) = self.cross_tier.get(func_id) else {
-                    return Err(CompilerError::CodeGen(format!(
-                        "the address of {:?} is taken, but it is neither in this module nor reachable across tiers",
-                        func_id
-                    )));
+                let address = self.function_address(*func_id)?;
+                let as_function = match result_ty {
+                    Some(HirType::Function(_)) => self.reinterpret_int_ptr(
+                        address,
+                        self.context.ptr_type(AddressSpace::default()).into(),
+                    )?,
+                    _ => None,
                 };
-                let ptr_ty = self.context.i8_type().ptr_type(AddressSpace::default());
-                let cell = self.builder.build_int_to_ptr(
-                    i64t.const_int(callee.cell as u64, false),
-                    ptr_ty,
-                    "cell",
-                )?;
-                Ok(self.builder.build_load(i64t, cell, "entry")?)
+                Ok(as_function.unwrap_or(address))
             }
         }
+    }
+
+    /// A function's address as a value: the function's own when it is in
+    /// this module, else its current entry read from its cell, as a call
+    /// across tiers reads it.
+    fn function_address(&self, func_id: HirId) -> CompilerResult<BasicValueEnum<'ctx>> {
+        let i64t = self.context.i64_type();
+        if let Some(function) = self.functions.get(&func_id) {
+            let address = function.as_global_value().as_pointer_value();
+            return Ok(self
+                .builder
+                .build_ptr_to_int(address, i64t, "func_addr")?
+                .into());
+        }
+        let Some(callee) = self.cross_tier.get(&func_id) else {
+            return Err(CompilerError::CodeGen(format!(
+                "the address of {:?} is taken, but it is neither in this module nor reachable across tiers",
+                func_id
+            )));
+        };
+        let ptr_ty = self.context.i8_type().ptr_type(AddressSpace::default());
+        let cell = self.builder.build_int_to_ptr(
+            i64t.const_int(callee.cell as u64, false),
+            ptr_ty,
+            "cell",
+        )?;
+        Ok(self.builder.build_load(i64t, cell, "entry")?)
     }
 
     /// Compile an intrinsic function call
