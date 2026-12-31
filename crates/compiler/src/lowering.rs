@@ -1551,6 +1551,7 @@ impl AstLowering for LoweringContext {
 
         // Checked here because only now is every call in the module
         // present, and because every backend is downstream of it.
+        self.report_reached_functions_without_a_body()?;
         self.report_calls_with_wrong_arity()?;
         for id in &self.module.initializers {
             if !self.module.functions.contains_key(id) {
@@ -3144,7 +3145,7 @@ impl LoweringContext {
                             func_name,
                             e,
                         );
-                        Arc::make_mut(&mut self.symbols.functions).remove(&func.name);
+                        self.drop_function(func.name, e.to_string());
                     }
                 } else if let Err(e) = self.lower_function(func) {
                     // Two error classes from lower_function:
@@ -3179,10 +3180,7 @@ impl LoweringContext {
                         if std::env::var("ZYNTAX_TRACE_LOWERING_DROP").is_ok() {
                             eprintln!("[LOWERING-DROP] '{func_name}': {e}");
                         }
-                        if let Some(id) = self.symbols.functions.get(&func.name).copied() {
-                            self.dropped_for.insert(id, (func.name, e.to_string()));
-                        }
-                        Arc::make_mut(&mut self.symbols.functions).remove(&func.name);
+                        self.drop_function(func.name, e.to_string());
                     } else {
                         return Err(e);
                     }
@@ -3513,6 +3511,96 @@ impl LoweringContext {
             // that dropped the body where there is one.
             return Ok(());
         }
+    }
+
+    /// Leave a function out of the module, and keep why.
+    fn drop_function(&mut self, name: InternedString, why: String) {
+        if let Some(id) = Arc::make_mut(&mut self.symbols.functions).remove(&name) {
+            self.dropped_for.insert(id, (name, why));
+        }
+    }
+
+    /// Refuse a program that gets to a function whose body could not be
+    /// built, starting from its entry points and initializers.
+    ///
+    /// Without an entry point a host may never call what is missing, and
+    /// it is told which functions there are.
+    fn report_reached_functions_without_a_body(&self) -> CompilerResult<()> {
+        use crate::hir::{HirCallable, HirInstruction};
+
+        if !self.entered || self.dropped_for.is_empty() {
+            return Ok(());
+        }
+        let missing = |id: &crate::hir::HirId| {
+            let built = self.module.functions.get(id);
+            let built = built.is_some_and(|f| !f.blocks.is_empty());
+            self.dropped_for.get(id).filter(|_| !built)
+        };
+        let is_entry = |name: InternedString| {
+            name.as_str()
+                .is_some_and(|name| self.config.entry_names.iter().any(|entry| entry == name))
+        };
+        let mut left: Vec<crate::hir::HirId> = self.module.initializers.clone();
+        left.extend(
+            self.dropped_for
+                .iter()
+                .filter(|(_, (name, _))| is_entry(*name))
+                .map(|(id, _)| *id),
+        );
+        left.extend(
+            self.module
+                .functions
+                .iter()
+                .filter(|(_, f)| is_entry(f.name))
+                .map(|(id, _)| *id),
+        );
+        let mut seen = crate::hir::IdHashSet::default();
+        while let Some(id) = left.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some((name, why)) = missing(&id) {
+                let (name, why) = self.first_cause(*name, why);
+                return Err(crate::CompilerError::Analysis(format!(
+                    "'{}' cannot be built: {why}",
+                    name.as_str().unwrap_or("?")
+                )));
+            }
+            let Some(function) = self.module.functions.get(&id) else {
+                continue;
+            };
+            for inst in function.blocks.values().flat_map(|b| &b.instructions) {
+                match inst {
+                    HirInstruction::Call {
+                        callee: HirCallable::Function(target) | HirCallable::FuncRef(target),
+                        ..
+                    } => left.push(*target),
+                    HirInstruction::CreateClosure { function, .. } => left.push(*function),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The function that made others go missing: one whose own error does
+    /// not name a further missing one.
+    fn first_cause<'a>(
+        &'a self,
+        mut name: InternedString,
+        mut why: &'a str,
+    ) -> (InternedString, &'a str) {
+        let mut seen = std::collections::HashSet::from([name]);
+        while let Some((next, next_why)) = self.dropped_for.values().find(|(other, _)| {
+            !seen.contains(other)
+                && other
+                    .as_str()
+                    .is_some_and(|other| why.contains(&format!("'{other}'")))
+        }) {
+            seen.insert(*next);
+            (name, why) = (*next, next_why.as_str());
+        }
+        (name, why)
     }
 
     /// Fail on a call whose argument count its callee cannot accept.
@@ -6578,7 +6666,7 @@ impl LoweringContext {
                     e
                 );
                 // Remove the function from the symbols table so SSA doesn't try to process it
-                Arc::make_mut(&mut self.symbols.functions).remove(&mangled_name);
+                self.drop_function(mangled_name, e.to_string());
                 continue;
             }
         }
