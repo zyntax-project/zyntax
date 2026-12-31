@@ -35,6 +35,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret_void(),
         ]
     };
+    let status = local("status", i32());
     let mut out = vec![
         extern_fn(
             "zb_println",
@@ -66,7 +67,26 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             string(),
             Some("$IO$format_dynamic"),
         ),
-        extern_fn("zb_exit", &[("code", i32())], unit(), Some("exit")),
+        extern_fn("zb_exit_now", &[("code", i32())], unit(), Some("exit")),
+        extern_fn("zb_flush_stdout", &[], i32(), Some("$IO$flush")),
+        define(
+            "zb_flush",
+            &[],
+            unit(),
+            vec![expr(call("zb_flush_stdout", vec![], i32())), ret_void()],
+        ),
+        // The program ends. Text after the last line break is still in
+        // the stream's buffer, which the C library's exit does not know.
+        define_cold(
+            "zb_exit",
+            &[&status],
+            unit(),
+            vec![
+                expr(call("zb_flush", vec![], unit())),
+                expr(call("zb_exit_now", vec![status.e()], unit())),
+                ret_void(),
+            ],
+        ),
         // One line of text to stdout, and text with no line break.
         // A redirected stdout (`sys.stdout = f`) takes the text instead.
         define(

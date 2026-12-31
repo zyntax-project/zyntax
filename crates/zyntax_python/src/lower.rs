@@ -13103,7 +13103,7 @@ impl<'m> Lowerer<'m> {
             return self.str_format(&template, args, keywords, span);
         }
         // `sys.stdout.write(s)` and `.flush()`: print's own path, which
-        // follows a redirection; flushing is the host's business.
+        // follows a redirection.
         if let py::Expr::Attribute(a) = &*c.func
             && let py::Expr::Attribute(inner) = &*a.value
             && matches!(&*inner.value, py::Expr::Name(m) if m.id.as_str() == "sys" && !self.is_variable("sys"))
@@ -13116,7 +13116,7 @@ impl<'m> Lowerer<'m> {
                     let text = self.expr_as(text, Ty::Str)?;
                     call("zb_print_text", vec![text], Ty::None, span)
                 }
-                None => node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+                None => call("zb_flush", vec![], Ty::None, span),
             };
             return Ok(Val { node, ty: Ty::None });
         }
@@ -20166,6 +20166,7 @@ impl<'m> Lowerer<'m> {
         let mut sep = str_lit(" ", span);
         let mut end: Option<Node> = None;
         let mut file: Option<Val> = None;
+        let mut flush = false;
         for k in keywords {
             match k.arg.as_ref().map(|a| a.as_str()) {
                 Some("sep") => sep = self.expr_as(&k.value, Ty::Str)?,
@@ -20185,9 +20186,9 @@ impl<'m> Lowerer<'m> {
                     file = Some(self.hold(f, &mut pre, span));
                     self.hoisted.extend(pre);
                 }
-                // Text reaches the stream as it is written.
                 Some("flush") => {
                     let v = self.expr(&k.value)?;
+                    flush = matches!(&k.value, py::Expr::BooleanLiteral(b) if b.value);
                     if !matches!(k.value, py::Expr::BooleanLiteral(_)) {
                         let mut pre = Vec::new();
                         self.hold(v, &mut pre, span);
@@ -20275,6 +20276,17 @@ impl<'m> Lowerer<'m> {
                     .unwrap_or_else(|| str_lit("", span));
                 call("zb_print_text", vec![text], Ty::None, span)
             }
+        };
+        let node = if flush {
+            let written = vec![expression_stmt(node, span)];
+            Self::block_value(
+                written,
+                call("zb_flush", vec![], Ty::None, span),
+                Ty::None,
+                span,
+            )
+        } else {
+            node
         };
         Ok(Val { node, ty: Ty::None })
     }
