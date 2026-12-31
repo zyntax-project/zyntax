@@ -53,6 +53,7 @@ mod name;
 mod namedtuple;
 mod patterns;
 mod prelude;
+mod protocol;
 mod prune;
 mod rebind;
 mod records;
@@ -592,6 +593,7 @@ fn parse_program_once(
     types::reset_tuple_shapes();
     scope::reset_cache();
     unbound::reset();
+    protocol::reset();
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
     let big = bigint::requested(source);
@@ -654,6 +656,9 @@ fn parse_program_once(
     if big {
         bigint::rewrite(&mut statements, &origins)?;
     }
+    protocol::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    })?;
     exceptions::rewrite(&mut statements, &mut origins);
     defaults::rewrite(&mut statements, &mut origins)?;
     walrus::rewrite(&mut statements, &mut origins)?;
@@ -677,6 +682,7 @@ fn parse_program_once(
     spreads::rewrite(&mut statements, &mut origins);
     kwargs::rewrite(&mut statements)?;
     sugar::rewrite(&mut statements, &mut origins);
+    protocol::note_declines(&statements);
     rebind::rebound_defs(&mut statements, &mut origins);
     rebind::rewrite(&mut statements);
     // A host may call any method of a value the program hands it.
@@ -1265,6 +1271,13 @@ fn parse_program_once(
             _ => None,
         })
         .collect();
+    for item in &items {
+        if item.class.is_some()
+            && let Some(sig) = inferred.funcs.get(&item.name)
+        {
+            protocol::answers_truth(item.def, sig.ret)?;
+        }
+    }
     records::watch(true);
     lower_all(&inferred, &mut dropped)?;
     records::watch(false);
@@ -1275,6 +1288,7 @@ fn parse_program_once(
     inferred.adapters.take();
     inferred.attr_reads.take();
     inferred.attr_writes.take();
+    inferred.raw_writes.take();
     inferred.attr_probes.take();
     inferred.dyn_methods.take();
     inferred.abstract_calls.take();

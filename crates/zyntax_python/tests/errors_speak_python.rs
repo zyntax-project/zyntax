@@ -78,3 +78,52 @@ fn a_statement_is_labelled_as_python_names_it() {
     let shown = render("def f():\n    pass\n\ntype T = int\n");
     assert!(shown.contains("type alias"), "got: {shown}");
 }
+
+/// A special method nothing would call is refused by name, where running
+/// the program without it would print a wrong answer.
+#[test]
+fn a_special_method_nothing_calls_is_named() {
+    for (method, params) in [
+        ("__getattr__", "self, name"),
+        ("__getattribute__", "self, name"),
+        ("__delattr__", "self, name"),
+        ("__del__", "self"),
+        ("__new__", "cls"),
+        ("__divmod__", "self, other"),
+        ("__missing__", "self, key"),
+        ("__get__", "self, obj, kind"),
+        ("__set_name__", "self, owner, name"),
+        ("__class_getitem__", "cls, item"),
+        ("__instancecheck__", "cls, item"),
+    ] {
+        let shown = render(&format!(
+            "class A:\n    def {method}({params}):\n        print(1)\nprint(A())\n"
+        ));
+        assert!(shown.contains(&format!("`{method}`")), "got: {shown}");
+    }
+}
+
+#[test]
+fn a_comparison_method_returning_more_than_a_truth_is_named() {
+    let shown = render(
+        "class A:\n    def __eq__(self, other):\n        return 'yes'\nprint(A() == 1)\n",
+    );
+    assert!(
+        shown.contains("`__eq__` returning something other than a bool"),
+        "got: {shown}"
+    );
+}
+
+#[test]
+fn a_second_class_of_one_name_is_named() {
+    let shown = render(
+        "class A:\n    x = 1\na = A()\nclass A:\n    x = 2\nprint(a.x, A().x)\n",
+    );
+    assert!(shown.contains("a second class named `A`"), "got: {shown}");
+}
+
+#[test]
+fn a_builtin_record_taken_as_a_value_is_named() {
+    let shown = render("x = Ellipsis\nprint(x)\n");
+    assert!(shown.contains("Ellipsis"), "got: {shown}");
+}

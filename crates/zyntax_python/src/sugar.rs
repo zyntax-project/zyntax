@@ -49,11 +49,25 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     // The fields of the dataclasses so far, which one derived from them
     // starts with.
     let mut dataclass_fields: HashMap<String, Vec<crate::dataclass::Field>> = HashMap::default();
+    // The classes another derives from.
+    let extended: HashSet<String> = body
+        .iter()
+        .filter_map(|s| match s {
+            py::Stmt::ClassDef(c) => Some(c.bases()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|b| match b {
+            py::Expr::Name(n) => Some(n.id.to_string()),
+            _ => None,
+        })
+        .collect();
     for (i, s) in body.iter_mut().enumerate() {
         let py::Stmt::ClassDef(c) = s else {
             continue;
         };
-        if let Some(fields) = crate::dataclass::rewrite_class(c, &dataclass_fields) {
+        let derived = extended.contains(c.name.as_str());
+        if let Some(fields) = crate::dataclass::rewrite_class(c, &dataclass_fields, derived) {
             dataclass_fields.insert(c.name.to_string(), fields);
         }
         let origin = origins.get(i).cloned().flatten();
@@ -152,6 +166,29 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
                 }
                 other => kept.push(other),
             }
+        }
+        // A store to a property with no setter raises.
+        for name in &info.props {
+            let set = format!("{name}$set");
+            let has = |of: &str| {
+                kept.iter()
+                    .any(|m| matches!(m, py::Stmt::FunctionDef(f) if f.name.as_str() == of))
+            };
+            if has(&set) || !has(&format!("{name}$get")) {
+                continue;
+            }
+            let source = format!(
+                "def setter(self, value):\n    raise AttributeError(\"property '{name}' of '\" + type(self).__name__ + \"' object has no setter\")\n"
+            );
+            if let Ok(parsed) = ruff_python_parser::parse_module(&source) {
+                for mut m in parsed.into_syntax().body {
+                    if let py::Stmt::FunctionDef(f) = &mut m {
+                        f.name = py::Identifier::new(set.clone(), f.name.range());
+                    }
+                    kept.push(m);
+                }
+            }
+            setters.insert(name.clone());
         }
         for m in &kept {
             if let py::Stmt::FunctionDef(f) = m
@@ -385,6 +422,14 @@ fn method_call(
             keywords: Default::default(),
         },
     })
+}
+
+/// The text of a string literal.
+fn name_of(e: &py::Expr) -> &str {
+    match e {
+        py::Expr::StringLiteral(s) => s.value.to_str(),
+        _ => "",
+    }
 }
 
 /// Whether `e` reads the same twice: names and attributes of names.
@@ -938,7 +983,9 @@ impl Transformer for Rewriter {
                     if let py::Stmt::FunctionDef(f) = m {
                         bind_none_defaults(f);
                         narrow_isinstance_branches(f, &self.classes);
-                        if f.name.as_str() == "__iter__" && self.iter_is_builtin {
+                        if matches!(f.name.as_str(), "__iter__" | "__reversed__")
+                            && self.iter_is_builtin
+                        {
                             unwrap_iter_returns(&mut f.body);
                         }
                         let this = f
@@ -1091,6 +1138,20 @@ impl Transformer for Rewriter {
                 if let Some(builtin) = self.aliases.get(n.id.as_str()) {
                     n.id = py::name::Name::new(builtin);
                 }
+            }
+            // `setattr(obj, "p", v)` of such a property.
+            py::Expr::Call(c)
+                if is_name(&c.func, "setattr")
+                    && let [object, py::Expr::StringLiteral(name), _] = &*c.arguments.args
+                    && self.setters.contains(name.value.to_str())
+                    && !self.names_module_or_class(object) =>
+            {
+                let range = c.range();
+                let set = format!("{}$set", name_of(&c.arguments.args[1]));
+                let mut args = std::mem::take(&mut c.arguments.args).into_vec();
+                let value = args.pop().expect("three arguments");
+                *e = method_call(args.swap_remove(0), &set, vec![value], range);
+                walk_expr(self, e);
             }
             // `super(C, self)` is `super()`.
             py::Expr::Call(c) if is_name(&c.func, "super") && !c.arguments.args.is_empty() => {

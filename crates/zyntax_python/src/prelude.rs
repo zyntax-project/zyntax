@@ -179,6 +179,7 @@ const NAMED: &[(&str, &str, &[&str])] = &[
     ("UnicodeDecodeError", "UnicodeError", &["decode"]),
     ("UnicodeEncodeError", "UnicodeError", &[]),
     ("UnboundLocalError", "NameError", &[]),
+    ("FrozenInstanceError", "AttributeError", &["frozen"]),
     ("Warning", "Exception", &[]),
     ("UserWarning", "Warning", &[]),
     ("DeprecationWarning", "Warning", &[]),

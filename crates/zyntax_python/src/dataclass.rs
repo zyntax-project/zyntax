@@ -16,6 +16,11 @@ pub(crate) struct Field {
     default: Option<py::Expr>,
     /// The call that makes the value of a `default_factory` field.
     factory: Option<py::Expr>,
+    /// What `field(...)` leaves the field out of.
+    init: bool,
+    repr: bool,
+    compare: bool,
+    hash: Option<bool>,
 }
 
 #[derive(Default)]
@@ -25,6 +30,7 @@ struct Options {
     eq: bool,
     order: bool,
     frozen: bool,
+    unsafe_hash: bool,
 }
 
 /// Whether `e` names the decorator: `dataclass` or `dataclasses.dataclass`.
@@ -65,8 +71,10 @@ fn options(c: &py::StmtClassDef) -> Option<Options> {
                     "eq" => o.eq = b.value,
                     "order" => o.order = b.value,
                     "frozen" => o.frozen = b.value,
+                    "unsafe_hash" => o.unsafe_hash = b.value,
                     // Other options change nothing this generates.
-                    "unsafe_hash" | "match_args" | "kw_only" | "slots" | "weakref_slot" => {}
+                    "match_args" | "slots" | "weakref_slot" => {}
+                    "kw_only" if !b.value => {}
                     _ => return None,
                 }
             }
@@ -122,9 +130,11 @@ impl Transformer for Fill {
 /// drop its decorator and field declarations. `known` has the fields of
 /// the dataclasses defined before it, which a derived one starts with.
 /// The fields are returned for the classes derived from this one.
+/// `extended` says whether another class derives from it.
 pub(crate) fn rewrite_class(
     c: &mut py::StmtClassDef,
     known: &HashMap<String, Vec<Field>>,
+    extended: bool,
 ) -> Option<Vec<Field>> {
     let options = options(c)?;
     let class = c.name.to_string();
@@ -152,12 +162,24 @@ pub(crate) fn rewrite_class(
                     name: target.id.to_string(),
                     default: None,
                     factory: None,
+                    init: true,
+                    repr: true,
+                    compare: true,
+                    hash: None,
                 };
                 if let Some(v) = a.value.as_deref() {
                     match field_call(v) {
                         Some(call) => {
                             for k in &call.arguments.keywords {
+                                let given = match &k.value {
+                                    py::Expr::BooleanLiteral(b) => Some(b.value),
+                                    _ => None,
+                                };
                                 match k.arg.as_ref().map(|a| a.as_str()) {
+                                    Some("init") => field.init = given != Some(false),
+                                    Some("repr") => field.repr = given != Some(false),
+                                    Some("compare") => field.compare = given != Some(false),
+                                    Some("hash") => field.hash = given,
                                     Some("default") => field.default = Some(k.value.clone()),
                                     Some("default_factory") => {
                                         field.factory = Some(k.value.clone())
@@ -185,12 +207,22 @@ pub(crate) fn rewrite_class(
     };
     let mut methods: Vec<py::Stmt> = Vec::new();
     let mut fill: HashMap<String, py::Expr> = HashMap::default();
-    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
 
     if options.init && !defines("__init__") {
         let mut params = String::new();
         let mut assigns = String::new();
         for (i, f) in fields.iter().enumerate() {
+            if !f.init {
+                // Made here, and no parameter.
+                if let Some(d) = &f.default {
+                    assigns.push_str(&format!("    self.{} = __dc_default_{i}\n", f.name));
+                    fill.insert(format!("__dc_default_{i}"), d.clone());
+                } else if let Some(factory) = &f.factory {
+                    assigns.push_str(&format!("    self.{} = __dc_factory_{i}()\n", f.name));
+                    fill.insert(format!("__dc_factory_{i}"), factory.clone());
+                }
+                continue;
+            }
             params.push_str(", ");
             params.push_str(&f.name);
             if let Some(d) = &f.default {
@@ -211,40 +243,61 @@ pub(crate) fn rewrite_class(
         } else {
             ""
         };
-        methods.push(parse(&format!(
+        let mut init = parse(&format!(
             "def __init__(self{params}):\n{assigns}{post}    pass\n"
-        )));
+        ));
+        if options.frozen {
+            crate::protocol::mark_stores(std::slice::from_mut(&mut init), "self");
+        }
+        methods.push(init);
     }
     if options.repr && !defines("__repr__") {
-        let shown: Vec<String> = names
+        let shown: Vec<String> = fields
             .iter()
-            .map(|n| format!("{n}={{self.{n}!r}}"))
+            .filter(|f| f.repr)
+            .map(|f| format!("{n}={{self.{n}!r}}", n = f.name))
             .collect();
         methods.push(parse(&format!(
             "def __repr__(self):\n    return f\"{class}({})\"\n",
             shown.join(", ")
         )));
     }
-    let tuple = |who: &str| {
-        let items: Vec<String> = names.iter().map(|n| format!("{who}.{n}")).collect();
+    let tuple_of = |who: &str, of: &dyn Fn(&Field) -> bool| {
+        let items: Vec<String> = fields
+            .iter()
+            .filter(|f| of(f))
+            .map(|f| format!("{who}.{}", f.name))
+            .collect();
         match items.len() {
             0 => "()".to_string(),
             1 => format!("({},)", items[0]),
             _ => format!("({})", items.join(", ")),
         }
     };
+    let tuple = |who: &str| tuple_of(who, &|f| f.compare);
     if options.eq && !defines("__eq__") {
+        // One of another class is never equal, a derived one's included.
+        let exact = if extended {
+            " or type(other) is not type(self)"
+        } else {
+            ""
+        };
         methods.push(parse(&format!(
-            "def __eq__(self, other):\n    if not isinstance(other, {class}):\n        return False\n    return {} == {}\n",
+            "def __eq__(self, other):\n    if not isinstance(other, {class}){exact}:\n        return False\n    return {} == {}\n",
             tuple("self"),
             tuple("other")
         )));
-        if options.frozen && !defines("__hash__") {
-            methods.push(parse(&format!(
-                "def __hash__(self):\n    return hash({})\n",
-                tuple("self")
-            )));
-        }
+    }
+    if (options.unsafe_hash || options.eq && options.frozen) && !defines("__hash__") {
+        methods.push(parse(&format!(
+            "def __hash__(self):\n    return hash({})\n",
+            tuple_of("self", &|f| f.hash.unwrap_or(f.compare))
+        )));
+    }
+    if options.frozen {
+        methods.push(parse(
+            "def __setattr__(self, name, value):\n    raise FrozenInstanceError(\"cannot assign to field \" + repr(name))\n",
+        ));
     }
     if options.order {
         for (name, op) in [

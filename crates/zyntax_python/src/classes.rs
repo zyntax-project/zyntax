@@ -593,8 +593,19 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     for attr in module.attr_reads.borrow().iter() {
         out.push(getattr(module, attr, span));
     }
+    if module.raw_named.get() {
+        for class in &module.classes {
+            for (attr, _) in &class.fields {
+                module.raw_writes.borrow_mut().insert(attr.to_string());
+            }
+        }
+        out.push(named_attribute(module, "rawset", 3, span));
+    }
     for attr in module.attr_writes.borrow().iter() {
-        out.push(setattr(module, attr, span));
+        out.push(setattr(module, attr, false, span));
+    }
+    for attr in module.raw_writes.borrow().iter() {
+        out.push(setattr(module, attr, true, span));
     }
     for attr in module.attr_probes.borrow().iter() {
         out.push(hasattr(module, attr, span));
@@ -1320,6 +1331,43 @@ fn function_attribute(
     when(is_function(x, span), then, span)
 }
 
+/// The statements that hand a store of `v` as `name` to the
+/// `__setattr__` of the class of the instance `x`, when it has one.
+fn set_by_method(
+    module: &Module,
+    x: &Node,
+    name: Node,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    per_class(
+        module,
+        x.clone(),
+        |c| module.method_sig(c, "__setattr__").is_some(),
+        |lowerer, c, obj| {
+            let name = Val {
+                node: name.clone(),
+                ty: Ty::Str,
+            };
+            let value = Val {
+                node: var(intern("v"), Ty::Object, span),
+                ty: Ty::Object,
+            };
+            let Some(done) = lowerer.dunder(c, "__setattr__", obj, vec![name, value], span) else {
+                return Vec::new();
+            };
+            let mut out = std::mem::take(&mut lowerer.hoisted);
+            out.push(stmt(done.node, span));
+            out.push(TypedNode::new(
+                TypedStatement::Return(None),
+                Type::Unknown,
+                span,
+            ));
+            out
+        },
+        span,
+    )
+}
+
 /// `getattr`, `hasattr` or `setattr` by a name known when it runs: the
 /// dispatcher of each attribute there is, picked by the name.
 fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> TypedFunction {
@@ -1336,6 +1384,7 @@ fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> 
     let attrs = match builtin {
         "getattr" if count == 2 => module.attr_reads.borrow().clone(),
         "setattr" => module.attr_writes.borrow().clone(),
+        "rawset" => module.raw_writes.borrow().clone(),
         _ => module.attr_probes.borrow().clone(),
     };
     let reads = module.attr_reads.borrow().clone();
@@ -1354,7 +1403,7 @@ fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> 
             _ => vec![
                 stmt(
                     call(
-                        &setattr_name(attr),
+                        &setattr_name(attr, builtin == "rawset"),
                         vec![x.clone(), last.clone()],
                         Ty::None,
                         span,
@@ -1394,7 +1443,16 @@ fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> 
             statements.push(of_function(vec![own, ret(is_given(held, span), span)]));
             statements.push(ret(truth(false), span));
         }
-        ("setattr", _) => {
+        ("setattr" | "rawset", _) => {
+            // Any other name is for the class's own method to take.
+            if builtin == "setattr" && module.any_has("__setattr__") {
+                statements.extend(set_by_method(
+                    module,
+                    &x,
+                    var(intern("name"), Ty::Str, span),
+                    span,
+                ));
+            }
             statements.push(of_function(vec![
                 stmt(
                     call(
@@ -1431,7 +1489,7 @@ fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> 
         params,
         match builtin {
             "hasattr" => Ty::Bool,
-            "setattr" => Ty::None,
+            "setattr" | "rawset" => Ty::None,
             _ => Ty::Object,
         },
         statements,
@@ -2137,9 +2195,13 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
     )
 }
 
-fn setattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
+fn setattr(module: &Module, attr: &str, raw: bool, span: Span) -> TypedFunction {
     let x = var(intern("x"), Ty::Object, span);
-    let mut statements = per_class(
+    let mut statements = Vec::new();
+    if !raw && module.any_has("__setattr__") {
+        statements.extend(set_by_method(module, &x, str_lit(attr, span), span));
+    }
+    statements.extend(per_class(
         module,
         x.clone(),
         |c| module.field(c, attr).is_some(),
@@ -2207,7 +2269,7 @@ fn setattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
             out
         },
         span,
-    );
+    ));
     statements.push(when(
         is_function(x.clone(), span),
         vec![
@@ -2250,7 +2312,7 @@ fn setattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
     ));
     statements.push(attribute_error(x, attr, span));
     function(
-        &setattr_name(attr),
+        &setattr_name(attr, raw),
         vec![param("x", Ty::Object, span), param("v", Ty::Object, span)],
         Ty::None,
         statements,

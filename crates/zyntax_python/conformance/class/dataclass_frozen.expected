@@ -1,0 +1,7 @@
+P(x=1, y=2, z=[1]) 1
+FrozenInstanceError cannot assign to field 'x'
+FrozenInstanceError cannot assign to field 'q'
+P(x=1, y=2, z=[1])
+cannot assign to field 'y'
+True 3 1
+T(a=8)

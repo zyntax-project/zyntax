@@ -1824,6 +1824,10 @@ pub(crate) struct Module {
     /// dispatcher over the classes that have it.
     pub(crate) attr_reads: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) attr_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Those stored past a class's `__setattr__`, and whether one is by a
+    /// name known when it runs.
+    pub(crate) raw_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pub(crate) raw_named: std::cell::Cell<bool>,
     /// Attribute names `hasattr` asks of dynamic receivers.
     pub(crate) attr_probes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) dyn_methods: std::cell::RefCell<std::collections::BTreeSet<(String, usize)>>,
@@ -3195,6 +3199,19 @@ impl Module {
         deps::read(Dep::Params(key));
         deps::read_specs(key);
         Some((sig, name))
+    }
+
+    /// Whether an instance typed as class `k` may have a method called
+    /// `method`: its own, or one a derived class adds.
+    pub(crate) fn reaches(&self, k: usize, method: &str) -> bool {
+        self.method_owner(k, method).is_some() || !self.overriders(k, method).is_empty()
+    }
+
+    /// Whether any class has a method called `method`.
+    pub(crate) fn any_has(&self, method: &str) -> bool {
+        self.classes
+            .iter()
+            .any(|c| c.methods.iter().any(|m| m == method))
     }
 
     /// [`Self::method_sig`] for a caller that reads only what inference
@@ -10387,6 +10404,7 @@ impl Typer<'_> {
         match name {
             "print" => Ty::None,
             "__absent__" => Ty::Bool,
+            crate::protocol::RAW_SET => Ty::None,
             "__missing__" | "__variadic__" | "__signature__" | "__call_packed__"
             | "__class_of__" => Ty::Object,
             // A module of the embedding program's.
@@ -10531,6 +10549,12 @@ impl Typer<'_> {
                 Ty::Unknown => Ty::Unknown,
                 _ => Ty::Object,
             },
+            "round"
+                if let Ty::Class(k) = arg(0)
+                    && let Some((sig, _)) = self.module.method_sig(k as usize, "__round__") =>
+            {
+                sig.ret
+            }
             "round" if args.len() == 1 => match arg(0) {
                 Ty::Int | Ty::Float | Ty::Bool => Ty::Int,
                 Ty::Unknown => Ty::Unknown,

@@ -969,8 +969,9 @@ enum Presence {
 pub(crate) fn hasattr_name(attr: &str) -> String {
     format!("py$hasattr${attr}")
 }
-pub(crate) fn setattr_name(attr: &str) -> String {
-    format!("py$setattr${attr}")
+pub(crate) fn setattr_name(attr: &str, raw: bool) -> String {
+    let kind = if raw { "rawset" } else { "setattr" };
+    format!("py${kind}${attr}")
 }
 pub(crate) fn callm_name(method: &str, arity: usize) -> String {
     format!("py$call${method}${arity}")
@@ -1556,6 +1557,8 @@ pub(crate) struct Lowerer<'m> {
     /// Cleared with `nonnull`, at any call (which may store to the
     /// field), and at a store to a field of that name.
     nonnull_fields: HashSet<(InternedString, String)>,
+    /// Whether the attribute store being lowered goes past `__setattr__`.
+    raw_store: bool,
     /// Whether this is the variant of the function that takes its
     /// instance-typed parameters to be instances; see
     /// [`types::trusted_name`].
@@ -1719,6 +1722,7 @@ impl<'m> Lowerer<'m> {
             reassigned_params,
             always_instance: HashSet::default(),
             nonnull_fields: HashSet::default(),
+            raw_store: false,
             trusted: false,
             defaults_after_cells: 0,
             guards: true,
@@ -6049,6 +6053,7 @@ impl<'m> Lowerer<'m> {
             py::Expr::Attribute(a) => {
                 let object = self.expr(&a.value)?;
                 let set = self.receiver_set_of(&a.value, object.ty);
+                self.raw_store = crate::protocol::is_raw_store(a);
                 let stmt = self.set_attribute_via(object, a.attr.as_str(), value, set, span)?;
                 out.push(TypedNode::new(
                     TypedStatement::Expression(Box::new(stmt)),
@@ -13563,6 +13568,19 @@ impl<'m> Lowerer<'m> {
                         ty: Ty::Bool,
                     });
                 }
+                crate::protocol::RAW_SET => {
+                    self.module.raw_named.set(true);
+                    let given = vec![
+                        self.expr_as(&args[0], Ty::Object)?,
+                        self.expr_as(&args[1], Ty::Str)?,
+                        self.expr_as(&args[2], Ty::Object)?,
+                    ];
+                    let v = Val {
+                        node: call(&named_attr_hook("rawset", 3), given, Ty::None, span),
+                        ty: Ty::None,
+                    };
+                    return Ok(self.guard(v, span));
+                }
                 "__variadic__" => {
                     let v = self.expr_as(&args[0], Ty::Object)?;
                     return Ok(Val {
@@ -13653,7 +13671,8 @@ impl<'m> Lowerer<'m> {
                         Ty::Str => call("zb_int_of_str", vec![v.node], Ty::Int, span),
                         // An instance answers through `__int__`.
                         Ty::Class(k) => {
-                            match self.dunder(k as usize, "__int__", v.node, vec![], span) {
+                            let method = self.number_method(k as usize, "__int__");
+                            match self.dunder(k as usize, method, v.node, vec![], span) {
                                 Some(r) => self.coerce(r, Ty::Int),
                                 None => {
                                     return Err(crate::diagnostics::no_protocol(
@@ -13688,7 +13707,8 @@ impl<'m> Lowerer<'m> {
                         Ty::Bool | Ty::Int => cast(v.node, Ty::Float, span),
                         Ty::Str => call("zb_float_of_str", vec![v.node], Ty::Float, span),
                         Ty::Class(k) => {
-                            match self.dunder(k as usize, "__float__", v.node, vec![], span) {
+                            let method = self.number_method(k as usize, "__float__");
+                            match self.dunder(k as usize, method, v.node, vec![], span) {
                                 Some(r) => self.coerce(r, Ty::Float),
                                 None => {
                                     return Err(crate::diagnostics::no_protocol(
@@ -14544,6 +14564,23 @@ impl<'m> Lowerer<'m> {
                     let a = self.expr(&args[0])?;
                     let b = self.expr(&args[1])?;
                     return self.arithmetic(py::Operator::Pow, a, b, &args[1], span);
+                }
+                "round"
+                    if let Ty::Class(k) = self.ty_of(&args[0])
+                        && self.module.method_owner(k as usize, "__round__").is_some() =>
+                {
+                    // As the method call it is, which fills in defaults.
+                    let mut asked = c.clone();
+                    let mut given = std::mem::take(&mut asked.arguments.args).into_iter();
+                    asked.func = Box::new(py::Expr::Attribute(py::ExprAttribute {
+                        node_index: Default::default(),
+                        range: c.range(),
+                        value: Box::new(given.next().expect("an argument to round")),
+                        attr: py::Identifier::new("__round__", c.range()),
+                        ctx: py::ExprContext::Load,
+                    }));
+                    asked.arguments.args = given.collect();
+                    return self.expr_unchecked(&py::Expr::Call(asked));
                 }
                 "round" => {
                     let v = self.expr(&args[0])?;
@@ -17491,6 +17528,7 @@ impl<'m> Lowerer<'m> {
         set: Option<Vec<usize>>,
         span: Span,
     ) -> Result<Node> {
+        let raw = std::mem::take(&mut self.raw_store);
         // The field may now hold anything, on this object or another
         // that aliases it.
         self.nonnull_fields.retain(|(_, field)| field != attr);
@@ -17509,6 +17547,7 @@ impl<'m> Lowerer<'m> {
                     node: cast(object.node, Ty::Class(first), span),
                     ty: Ty::Class(first),
                 };
+                self.raw_store = raw;
                 return self.set_attribute_via(receiver, attr, value, None, span);
             }
             let mut pre = Vec::new();
@@ -17516,6 +17555,7 @@ impl<'m> Lowerer<'m> {
             self.hoisted.extend(pre);
             let done =
                 self.class_set_dispatch(object, &members, attr, span, |this, receiver| {
+                    this.raw_store = raw;
                     let write =
                         this.set_attribute_via(receiver, attr, value.clone(), None, span)?;
                     Ok(Some(Val {
@@ -17539,6 +17579,38 @@ impl<'m> Lowerer<'m> {
                 if crate::records::is_record(k as usize) {
                     crate::records::demote_reached(self.module, object.ty);
                 }
+                if !raw && self.module.reaches(k as usize, "__setattr__") {
+                    let object = self.checked_instance(object, attr, span);
+                    if self
+                        .module
+                        .method_owner(k as usize, "__setattr__")
+                        .is_some()
+                    {
+                        let name = Val {
+                            node: str_lit(attr, span),
+                            ty: Ty::Str,
+                        };
+                        let given = vec![name, value];
+                        return match self.dunder(
+                            k as usize,
+                            "__setattr__",
+                            object.node,
+                            given,
+                            span,
+                        ) {
+                            Some(done) => Ok(done.node),
+                            None => Err(Error::unsupported_span(
+                                "a `__setattr__` that takes anything but a name and a value",
+                                span,
+                            )),
+                        };
+                    }
+                    let boxed = Val {
+                        node: self.coerce(object, Ty::Object),
+                        ty: Ty::Object,
+                    };
+                    return self.set_attribute_via(boxed, attr, value, None, span);
+                }
                 let set = set.unwrap_or_else(|| self.module.class_range(k as usize).collect());
                 if self.module.field_mixed(set.iter().copied(), attr) {
                     let object = self.checked_instance(object, attr, span);
@@ -17546,6 +17618,7 @@ impl<'m> Lowerer<'m> {
                         node: self.coerce(object, Ty::Object),
                         ty: Ty::Object,
                     };
+                    self.raw_store = raw;
                     return self.set_attribute_via(boxed, attr, value, None, span);
                 }
                 let object = self.checked_instance(object, attr, span);
@@ -17571,13 +17644,15 @@ impl<'m> Lowerer<'m> {
                 Ok(binary(BinaryOp::Assign, field, value, Ty::None, span))
             }
             Ty::Object => {
-                self.module
-                    .attr_writes
-                    .borrow_mut()
-                    .insert(attr.to_string());
+                let writes = if raw {
+                    &self.module.raw_writes
+                } else {
+                    &self.module.attr_writes
+                };
+                writes.borrow_mut().insert(attr.to_string());
                 let v = self.coerce(value, Ty::Object);
                 Ok(call(
-                    &setattr_name(attr),
+                    &setattr_name(attr, raw),
                     vec![object.node, v],
                     Ty::None,
                     span,
@@ -17651,7 +17726,7 @@ impl<'m> Lowerer<'m> {
                 }
                 let value = self.coerce(Val { node: value, ty }, Ty::Object);
                 Ok(call(
-                    &setattr_name(attr),
+                    &setattr_name(attr, false),
                     vec![self.coerce(object, Ty::Object), value],
                     Ty::None,
                     span,
@@ -17764,6 +17839,17 @@ impl<'m> Lowerer<'m> {
             },
             target,
         ))
+    }
+
+    /// The method `int()` or `float()` asks an instance of class `k` for:
+    /// its own, or `__index__` in a class without it.
+    fn number_method(&self, k: usize, own: &'static str) -> &'static str {
+        let has = |m: &str| self.module.method_sig(k, m).is_some();
+        if !has(own) && has("__index__") {
+            "__index__"
+        } else {
+            own
+        }
     }
 
     /// A dunder method call on typed operands, when the class chain

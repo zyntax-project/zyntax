@@ -1,0 +1,8 @@
+1
+1.0
+('rounded', None)
+('rounded', 2)
+TypeError type Plain doesn't define __round__ method
+caught
+ValueError first
+caught
