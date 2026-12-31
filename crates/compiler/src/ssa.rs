@@ -2309,9 +2309,24 @@ impl SsaBuilder {
             // a statement of no effect.
             TypedStatement::Break(_) | TypedStatement::Continue => {}
 
-            // Note: TypedStatement doesn't have Assign variant - assignments are expressions
-            _ => {
-                // Other statements handled by terminator processing
+            // Nothing lowers these. Every kind is named, so a new one is
+            // a decision here and not a statement that does nothing.
+            TypedStatement::Try(_)
+            | TypedStatement::Throw(_)
+            | TypedStatement::Coroutine(_)
+            | TypedStatement::Defer(_)
+            | TypedStatement::Select(_) => {
+                let what = match &stmt.node {
+                    TypedStatement::Try(_) => {
+                        "catching errors with a try statement is not supported; \
+                         match on the result instead"
+                    }
+                    TypedStatement::Throw(_) => "a throw statement is not supported",
+                    TypedStatement::Coroutine(_) => "a coroutine statement is not supported",
+                    TypedStatement::Defer(_) => "a defer statement is not supported",
+                    _ => "a select statement is not supported",
+                };
+                return Err(patterns::refuse(stmt.span, what));
             }
         }
 
@@ -3787,7 +3802,7 @@ impl SsaBuilder {
                 // f64, and `convert_binary_op` would pick the integer
                 // opcode in that case. Promote to the float opcode when
                 // the operand register is actually f32 / f64.
-                let mut hir_op = self.convert_binary_op(op, &left_with_type.ty);
+                let mut hir_op = self.convert_binary_op(op, &left_with_type.ty, expr.span)?;
                 let lhs_hir_ty = self.function.values.get(&left_val).map(|v| v.ty.clone());
                 let rhs_hir_ty = self.function.values.get(&right_val).map(|v| v.ty.clone());
                 let lhs_is_float =
@@ -7205,10 +7220,20 @@ impl SsaBuilder {
                 Ok(last_val)
             }
 
-            _ => {
-                // Fallback for any remaining unhandled expressions
-                Ok(self.create_undef(self.convert_type(&expr.ty)))
-            }
+            // Nothing lowers these. Every kind is named, so a new one is
+            // a decision here and not an undefined value.
+            TypedExpression::ListComprehension(_) => Err(patterns::refuse(
+                expr.span,
+                "a list comprehension is not supported; fill the list in a loop",
+            )),
+            TypedExpression::Slice(_) => Err(patterns::refuse(
+                expr.span,
+                "a slice expression is not supported; copy the elements in a loop",
+            )),
+            TypedExpression::ImportModifier(_) => Err(patterns::refuse(
+                expr.span,
+                "an import used as a value is not supported",
+            )),
         }
     }
 
@@ -13051,7 +13076,8 @@ impl SsaBuilder {
         &self,
         op: &zyntax_typed_ast::typed_ast::BinaryOp,
         operand_ty: &Type,
-    ) -> crate::hir::BinaryOp {
+        span: zyntax_typed_ast::Span,
+    ) -> CompilerResult<crate::hir::BinaryOp> {
         use crate::hir::BinaryOp as HirOp;
         use zyntax_typed_ast::typed_ast::BinaryOp as FrontendOp;
 
@@ -13062,7 +13088,7 @@ impl SsaBuilder {
             _ => false,
         };
 
-        match op {
+        Ok(match op {
             FrontendOp::Add => {
                 if is_float_like {
                     HirOp::FAdd
@@ -13146,8 +13172,22 @@ impl SsaBuilder {
                     HirOp::Ge
                 }
             }
-            _ => HirOp::Add, // Default
-        }
+            // Each of these is more than one instruction, or control
+            // flow, and is lowered before this is asked.
+            FrontendOp::FloorDiv
+            | FrontendOp::FloorRem
+            | FrontendOp::Pow
+            | FrontendOp::And
+            | FrontendOp::Or
+            | FrontendOp::Assign
+            | FrontendOp::Orelse
+            | FrontendOp::Catch => {
+                return Err(patterns::refuse(
+                    span,
+                    format_args!("the operator {op:?} is not supported here"),
+                ));
+            }
+        })
     }
 
     /// Convert a unary operator that keeps its operand's type. Logical
