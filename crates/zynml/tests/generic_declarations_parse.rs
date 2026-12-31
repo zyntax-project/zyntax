@@ -2,7 +2,9 @@
 //! lists, and what an impl block's type is applied to.
 
 use zynml::{Grammar2, ZYNML_GRAMMAR};
-use zyntax_typed_ast::typed_ast::{TypedDeclaration, TypedStatement, TypedTraitImpl};
+use zyntax_typed_ast::typed_ast::{
+    TypedDeclaration, TypedExpression, TypedStatement, TypedTraitImpl,
+};
 use zyntax_typed_ast::{Type, TypedProgram, TypedTypeParam};
 
 fn parse(src: &str) -> TypedProgram {
@@ -62,6 +64,24 @@ fn every_parameter_of_a_function_type_is_kept() {
         panic!("expected a function type, got {:?}", function.params[0].ty);
     };
     assert_eq!(params.len(), 3);
+}
+
+#[test]
+fn every_parameter_of_a_lambda_is_kept() {
+    let program = parse("def main() { let f = def(a, b, c): a }");
+    let TypedDeclaration::Function(function) = &program.declarations[0].node else {
+        panic!("expected a function");
+    };
+    let body = function.body.as_ref().expect("a body");
+    let TypedStatement::Let(binding) = &body.statements[0].node else {
+        panic!("expected a binding");
+    };
+    let value = binding.initializer.as_ref().expect("a value");
+    let TypedExpression::Lambda(lambda) = &value.node else {
+        panic!("expected a lambda, got {:?}", value.node);
+    };
+    let names: Vec<_> = lambda.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, [Some("a"), Some("b"), Some("c")]);
 }
 
 #[test]

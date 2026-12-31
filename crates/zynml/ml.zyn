@@ -3119,8 +3119,11 @@ lambda_no_params = { "def" ~ "(" ~ ")" ~ ":" ~ body:expr }
   }
 
 // Lambda parameters (simple identifiers)
-lambda_params = { first:lambda_param ~ ("," ~ rest:lambda_param)* }
+lambda_params = { first:lambda_param ~ rest:lambda_param_comma* }
   -> prepend_list(first, rest)
+
+lambda_param_comma = { "," ~ param:lambda_param }
+  -> param
 
 lambda_param = { name:identifier }
   -> TypedLambdaParam {

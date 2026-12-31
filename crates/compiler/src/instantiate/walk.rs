@@ -48,6 +48,9 @@ struct Body {
     returned: Vec<Known>,
     /// Whether the program itself wrote it, rather than a module.
     own: bool,
+    /// Whether every name a body can read is one this pass has bound. A
+    /// handler and a kernel are given others.
+    closed: bool,
 }
 
 impl Body {
@@ -58,6 +61,7 @@ impl Body {
             returns,
             returned: Vec::new(),
             own,
+            closed: true,
         }
     }
 
@@ -177,18 +181,19 @@ fn function(params: Vec<Type>, result: Type) -> Type {
     }
 }
 
-/// The trait method an operator on a type of the program's own calls.
-fn operator_method(op: BinaryOp) -> Option<&'static str> {
+/// How an operator is written, and the trait method it calls on a type of
+/// the program's own.
+fn operator_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
     Some(match op {
-        BinaryOp::Add => "add",
-        BinaryOp::Sub => "sub",
-        BinaryOp::Mul => "mul",
-        BinaryOp::Div => "div",
-        BinaryOp::Rem => "mod",
-        BinaryOp::MatMul => "matmul",
-        BinaryOp::BitAnd => "bitand",
-        BinaryOp::BitOr => "bitor",
-        BinaryOp::BitXor => "bitxor",
+        BinaryOp::Add => ("+", "add"),
+        BinaryOp::Sub => ("-", "sub"),
+        BinaryOp::Mul => ("*", "mul"),
+        BinaryOp::Div => ("/", "div"),
+        BinaryOp::Rem => ("%", "mod"),
+        BinaryOp::MatMul => ("@", "matmul"),
+        BinaryOp::BitAnd => ("&", "bitand"),
+        BinaryOp::BitOr => ("|", "bitor"),
+        BinaryOp::BitXor => ("^", "bitxor"),
         _ => return None,
     })
 }
@@ -325,6 +330,7 @@ impl Instantiate {
                         continue;
                     };
                     let mut b = Body::new(Subst::new(), stated(&op_impl.return_type), true);
+                    b.closed = false;
                     for param in &op_impl.params {
                         b.bind(param.name, Known::of(param.ty.clone()));
                     }
@@ -535,6 +541,11 @@ impl Instantiate {
                 let mut known = Known::of(want.clone());
                 if let Some(value) = &mut l.initializer {
                     let found = self.expr(b, value, &want)?;
+                    if b.own {
+                        let place = format!("'{}'", l.name.as_str().unwrap_or("?"));
+                        self.goes(&found.ty, &want, &place)
+                            .map_err(|e| self.refuse(b.own, value.span, e))?;
+                    }
                     if !says {
                         if !is_unknown(&found.ty) && value.ty == found.ty {
                             l.ty = found.ty.clone();
@@ -565,6 +576,10 @@ impl Instantiate {
                 if let Some(value) = value {
                     let want = b.returns.clone();
                     let known = self.expr(b, value, &want)?;
+                    if b.own {
+                        self.goes(&known.ty, &want, "what the function returns")
+                            .map_err(|e| self.refuse(b.own, value.span, e))?;
+                    }
                     b.returned.push(known);
                 }
             }
@@ -1017,7 +1032,15 @@ impl Instantiate {
                     self.function_value(b, e, name, want)?
                 }
             }
-            TypedExpression::Binary(binary) => self.binary(b, binary, want, span)?,
+            TypedExpression::Binary(binary) => {
+                let known = self.binary(b, binary, want, span)?;
+                // What an operator of the program's own makes is not
+                // readable from its operands.
+                if matches!(known.ty, Type::Named { .. }) && is_unknown(&stated(&e.ty)) {
+                    e.ty = known.ty.clone();
+                }
+                known
+            }
             TypedExpression::Unary(u) => {
                 let known = self.expr(b, &mut u.operand, want)?;
                 match u.op {
@@ -1192,6 +1215,7 @@ impl Instantiate {
             }
             TypedExpression::Compute(c) => {
                 self.exprs(b, &mut c.args)?;
+                let closed = std::mem::replace(&mut b.closed, false);
                 for modifier in &mut c.modifiers {
                     self.exprs(b, &mut modifier.positional_args)?;
                     self.named_exprs(b, &mut modifier.named_args)?;
@@ -1201,6 +1225,7 @@ impl Instantiate {
                     self.named_exprs(b, &mut attr.named_args)?;
                 }
                 self.block_of(b, &mut c.body)?;
+                b.closed = closed;
                 Known::of(self.sure(&e.ty))
             }
         };
@@ -1232,6 +1257,10 @@ impl Instantiate {
         let hint = if left.weak { hint } else { left.ty.clone() };
         let right = self.expr(b, &mut binary.right, &hint)?;
         if op == BinaryOp::Assign {
+            if b.own {
+                self.goes(&right.ty, &left.ty, "what is assigned to")
+                    .map_err(|e| self.refuse(b.own, span, e))?;
+            }
             return Ok(Known::primitive(PrimitiveType::Unit));
         }
         if compares || matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -1248,8 +1277,14 @@ impl Instantiate {
             (Type::Primitive(_), Type::Primitive(_)) => return Ok(arithmetic(&left, &right)),
             (Type::Vector(..), _) => left.ty.clone(),
             (Type::Named { .. }, _) => match operator_method(op) {
-                Some(method) => {
-                    self.method_result(b, &left.ty, InternedString::new_global(method), span)?
+                Some((symbol, method)) => {
+                    let method = InternedString::new_global(method);
+                    let result = self.method_result(b, &left.ty, method, span)?;
+                    if b.own {
+                        self.operator_applies(symbol, method, &left.ty)
+                            .map_err(|e| self.refuse(b.own, span, e))?;
+                    }
+                    result
                 }
                 None => Type::Unknown,
             },
@@ -1326,6 +1361,10 @@ impl Instantiate {
         want: &Type,
     ) -> CompilerResult<Known> {
         let Some(known) = self.functions.get(&name) else {
+            if b.own && b.closed && !self.is_declared(name) {
+                let message = format!("'{}' is not defined", name.as_str().unwrap_or("?"));
+                return Err(self.refuse(b.own, e.span, message));
+            }
             return Ok(Known::unknown());
         };
         if known.type_params.is_empty() {
@@ -1455,6 +1494,7 @@ impl Instantiate {
             Some(name) => patterns.iter().find(|(n, _)| n == name),
             None => patterns.get(at),
         };
+        let mut found = vec![Type::Unknown; given.len()];
         for late in [false, true] {
             for (at, (name, value)) in given.iter_mut().enumerate() {
                 if self.waits(b, value) != late {
@@ -1478,6 +1518,7 @@ impl Instantiate {
                 let known = self.expr(b, value, &hint)?;
                 self.unify(pattern, &known.ty, known.weak, &mut infer)
                     .map_err(|e| self.refuse(b.own, at_span, format!("{e} by '{what}'")))?;
+                found[at] = known.ty;
             }
             if !late {
                 infer.fill_from(&expected);
@@ -1487,20 +1528,27 @@ impl Instantiate {
             .finish(what)
             .map_err(|e| self.refuse(b.own, span, e))?;
         for (at, (name, value)) in given.iter_mut().enumerate() {
-            if let Some((_, pattern)) = pattern_of(at, name) {
+            if let Some((param, pattern)) = pattern_of(at, name) {
                 let mut ty = pattern.clone();
                 self.make_concrete(&mut ty, &subst)
                     .map_err(|e| self.refuse(b.own, span, e))?;
+                if b.own {
+                    let place = format!("'{}' of '{what}'", param.as_str().unwrap_or("?"));
+                    self.goes(&found[at], &self.sure(&ty), &place)
+                        .map_err(|e| self.refuse(b.own, value.span, e))?;
+                }
                 fit(value, &ty);
             }
         }
         Ok(subst)
     }
 
-    /// Read the arguments of a call whose types are all stated.
+    /// Read the arguments of a call whose types are all stated. `to` names
+    /// what takes them, when they have to be of those types.
     fn arguments(
         &mut self,
         b: &mut Body,
+        to: Option<InternedString>,
         patterns: &Patterns,
         given: Vec<(Option<InternedString>, &mut Expr)>,
     ) -> CompilerResult<()> {
@@ -1510,9 +1558,57 @@ impl Instantiate {
                 None => patterns.get(at),
             };
             let want = pattern.map_or(Type::Unknown, |(_, ty)| self.sure(ty));
-            self.expr(b, value, &want)?;
+            let known = self.expr(b, value, &want)?;
+            if b.own
+                && let Some(to) = to
+                && let Some((name, _)) = pattern
+            {
+                let name = name.as_str().unwrap_or("?");
+                let to = to.as_str().unwrap_or("?");
+                self.goes(&known.ty, &want, &format!("'{name}' of '{to}'"))
+                    .map_err(|e| self.refuse(b.own, value.span, e))?;
+            }
         }
         Ok(())
+    }
+
+    /// Whether a function's arguments have to be of the types it declares.
+    /// One without a body is the runtime's, which reads some of them its
+    /// own way.
+    fn takes_what_it_says(&self, decl: usize) -> bool {
+        matches!(&self.decls[decl].node,
+            TypedDeclaration::Function(f) if !f.is_external && f.link_name.is_none())
+    }
+
+    /// Refuse a literal that leaves a field of its struct out or gives one
+    /// it does not have, and name the struct.
+    fn declares_fields(
+        &self,
+        b: &Body,
+        id: TypeId,
+        given: &[(Option<InternedString>, &mut Expr)],
+        span: Span,
+    ) -> CompilerResult<Option<InternedString>> {
+        let Some(def) = self.registry.get_type_by_id(id) else {
+            return Ok(None);
+        };
+        if !b.own || !matches!(def.kind, TypeKind::Struct { .. }) {
+            return Ok(None);
+        }
+        let of = def.name.as_str().unwrap_or("?");
+        let has = |name: InternedString| given.iter().any(|(n, _)| *n == Some(name));
+        let known = |name: InternedString| def.fields.iter().any(|f| f.name == name);
+        let extra = given.iter().filter_map(|(n, _)| *n).find(|n| !known(*n));
+        if let Some(extra) = extra {
+            let message = format!("'{of}' has no field '{}'", extra.as_str().unwrap_or("?"));
+            return Err(self.refuse(b.own, span, message));
+        }
+        if let Some(left_out) = def.fields.iter().find(|f| !f.is_static && !has(f.name)) {
+            let field = left_out.name.as_str().unwrap_or("?");
+            let message = format!("'{of}' is made without its field '{field}'");
+            return Err(self.refuse(b.own, span, message));
+        }
+        Ok(Some(def.name))
     }
 
     /// Read a call. The second part is the type to write on it, when what
@@ -1532,7 +1628,7 @@ impl Instantiate {
                     return self.static_call(b, call, ty, method, want, span);
                 }
                 _ => {
-                    self.arguments(b, &[], given(call))?;
+                    self.arguments(b, None, &[], given(call))?;
                     return Ok((Known::unknown(), None));
                 }
             },
@@ -1557,7 +1653,7 @@ impl Instantiate {
             }
             let some = name.as_str() == Some("Some") && call.positional_args.len() == 1;
             if !some {
-                self.arguments(b, &[], given(call))?;
+                self.arguments(b, None, &[], given(call))?;
                 return Ok((Known::unknown(), None));
             }
             let inner = self.held_by(want).unwrap_or(Type::Unknown);
@@ -1571,7 +1667,8 @@ impl Instantiate {
         if known.type_params.is_empty() {
             self.reach(name)?;
             let known = self.functions[&name].clone();
-            self.arguments(b, &known.params, given(call))?;
+            let callee = self.takes_what_it_says(known.decl).then_some(name);
+            self.arguments(b, callee, &known.params, given(call))?;
             let result = self.sure(&known.result);
             let own = self.holds_copy(&result).then(|| result.clone());
             return Ok((self.returned_by(known.decl, result), own));
@@ -1649,12 +1746,12 @@ impl Instantiate {
             ..
         } = ty
         else {
-            self.arguments(b, &[], given(call))?;
+            self.arguments(b, None, &[], given(call))?;
             return Ok((Known::unknown(), None));
         };
         let unnamed = InternedString::new_global("");
         let params: Vec<_> = params.iter().map(|p| (unnamed, p.ty.clone())).collect();
-        self.arguments(b, &params, given(call))?;
+        self.arguments(b, None, &params, given(call))?;
         Ok((Known::of(self.sure(return_type)), None))
     }
 
@@ -1761,7 +1858,7 @@ impl Instantiate {
         let params = sig
             .as_ref()
             .map_or_else(Vec::new, |(params, _)| params.clone());
-        self.arguments(b, &params, given(call))?;
+        self.arguments(b, None, &params, given(call))?;
         let result = sig.map_or(Type::Unknown, |(_, result)| self.sure(&result));
         Ok((Known::of(result), None))
     }
@@ -1791,7 +1888,7 @@ impl Instantiate {
             Some((index, at))
         });
         let Some((index, at)) = found else {
-            self.arguments(b, &[], given(call))?;
+            self.arguments(b, None, &[], given(call))?;
             return Err(self.refuse(own, span, format!("there is no '{what}'")));
         };
         let Some(block) = self.block(index) else {
@@ -1959,7 +2056,7 @@ impl Instantiate {
             params = vec![(m.method, element)];
         }
         let args = given_to(&mut m.positional_args, &mut m.named_args);
-        self.arguments(b, &params, args)?;
+        self.arguments(b, None, &params, args)?;
         let result = match (result, sig) {
             (Some(ty), _) => ty,
             (None, Some((_, ty))) => self.result_on(&ty, &receiver),
@@ -2056,7 +2153,7 @@ impl Instantiate {
             .map(|f| (Some(f.name), &mut *f.value))
             .collect();
         let Some(id) = id else {
-            self.arguments(b, &[], given)?;
+            self.arguments(b, None, &[], given)?;
             return Ok(Made::Plain(Type::Unknown));
         };
         let Some(class) = self.classes.get(&id).cloned() else {
@@ -2068,7 +2165,8 @@ impl Instantiate {
                     let fields = def.fields.iter().filter(|_| plain);
                     fields.map(|f| (f.name, f.ty.clone())).collect()
                 });
-            self.arguments(b, &types, given)?;
+            let declared = self.declares_fields(b, id, &given, span)?;
+            self.arguments(b, declared, &types, given)?;
             return Ok(if self.instances.contains_key(&id) {
                 Made::Copy(id)
             } else {

@@ -20,6 +20,7 @@
 //! gives its declarations a type; both are left to
 //! [`crate::monomorphize`].
 
+mod check;
 mod types;
 mod walk;
 
@@ -29,7 +30,7 @@ use std::collections::VecDeque;
 use types::{Arg, Args, Param, Subst, named, params_of};
 use zyntax_typed_ast::source::SourceFile;
 use zyntax_typed_ast::typed_ast::{
-    TypedDeclaration, TypedExpression, TypedNode, TypedStatement, TypedTraitImpl,
+    TypedDeclaration, TypedExpression, TypedImportItem, TypedNode, TypedStatement, TypedTraitImpl,
     TypedVariantFields,
 };
 use zyntax_typed_ast::{
@@ -120,6 +121,8 @@ struct Instantiate {
     made_methods: FxHashSet<(TypeId, usize, InternedString)>,
     read_methods: FxHashSet<(usize, usize)>,
     traits: FxHashSet<InternedString>,
+    /// Names of declarations that are neither functions nor globals.
+    others: FxHashSet<InternedString>,
     globals: FxHashMap<InternedString, Type>,
     queue: VecDeque<Work>,
 }
@@ -131,19 +134,10 @@ fn is_parsed(decl: &Decl) -> bool {
 }
 
 /// Rewrite the uses of generic declarations in `program` to concrete
-/// copies of them.
+/// copies of them, and refuse what the program itself puts where it cannot
+/// go.
 pub fn instantiate_generics(program: &mut TypedProgram) -> CompilerResult<()> {
-    let generic = program.declarations.iter().any(|decl| {
-        is_parsed(decl)
-            && match &decl.node {
-                TypedDeclaration::Function(f) => f.body.is_some() && !f.type_params.is_empty(),
-                TypedDeclaration::Class(c) => !c.type_params.is_empty(),
-                TypedDeclaration::Impl(i) => i.methods.iter().any(|m| !m.type_params.is_empty()),
-                TypedDeclaration::Interface(_) => true,
-                _ => false,
-            }
-    });
-    if !generic {
+    if !program.declarations.iter().any(is_parsed) {
         return Ok(());
     }
     let mut pass = Instantiate::new(program);
@@ -182,6 +176,7 @@ impl Instantiate {
             made_methods: FxHashSet::default(),
             read_methods: FxHashSet::default(),
             traits: FxHashSet::default(),
+            others: FxHashSet::default(),
             globals: FxHashMap::default(),
             queue: VecDeque::new(),
         };
@@ -190,6 +185,44 @@ impl Instantiate {
     }
 
     fn collect(&mut self) {
+        for decl in &self.decls {
+            let others = &mut self.others;
+            match &decl.node {
+                TypedDeclaration::Enum(e) => {
+                    others.extend(e.variants.iter().map(|variant| variant.name));
+                }
+                TypedDeclaration::Effect(e) => {
+                    others.insert(e.name);
+                    others.extend(e.operations.iter().map(|op| op.name));
+                }
+                TypedDeclaration::EffectHandler(h) => {
+                    others.insert(h.name);
+                }
+                TypedDeclaration::Interface(i) => {
+                    others.insert(i.name);
+                }
+                TypedDeclaration::TypeAlias(a) => {
+                    others.insert(a.name);
+                }
+                TypedDeclaration::Module(m) => {
+                    others.insert(m.name);
+                }
+                TypedDeclaration::Import(i) => {
+                    others.extend(i.module_path.iter().copied());
+                    others.extend(i.items.iter().filter_map(|item| match item {
+                        TypedImportItem::Named { name, alias } => Some(alias.unwrap_or(*name)),
+                        TypedImportItem::Default(name) => Some(*name),
+                        TypedImportItem::Glob => None,
+                    }));
+                }
+                TypedDeclaration::Function(_)
+                | TypedDeclaration::Variable(_)
+                | TypedDeclaration::Class(_)
+                | TypedDeclaration::Impl(_)
+                | TypedDeclaration::Extern(_)
+                | TypedDeclaration::Initializer(_) => {}
+            }
+        }
         for decl in &self.decls {
             if let TypedDeclaration::Interface(t) = &decl.node
                 && is_parsed(decl)
@@ -275,6 +308,14 @@ impl Instantiate {
                 _ => {}
             }
         }
+    }
+
+    /// Whether `name` is something other than a variable or a function. The
+    /// absent value is one in any program.
+    fn is_declared(&self, name: InternedString) -> bool {
+        self.others.contains(&name)
+            || name.as_str() == Some("None")
+            || self.registry.get_type_by_name(name).is_some()
     }
 
     /// The trait `ty` names, when no type is declared under that name.
