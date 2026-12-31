@@ -5908,7 +5908,16 @@ impl<'m> Lowerer<'m> {
                 (py::Operator::Add | py::Operator::Mult, Ty::Object) => {
                     self.object_pair_arith(op, held, value, "zb_any_arith_inplace", span)
                 }
-                (py::Operator::Add, Ty::List(_) | Ty::Tuple(_)) => {
+                (
+                    py::Operator::Add,
+                    Ty::List(_)
+                    | Ty::Tuple(_)
+                    | Ty::Str
+                    | Ty::Bytes
+                    | Ty::Dict(_)
+                    | Ty::Set(_)
+                    | Ty::Gen(_),
+                ) => {
                     let other = self.coerce(value, Ty::Object);
                     call(
                         "zb_any_arith_inplace",
@@ -5937,6 +5946,30 @@ impl<'m> Lowerer<'m> {
             return self.arithmetic(op, held, value, value_expr, span);
         };
         let list_ty = held.ty;
+        if op == py::Operator::Add && matches!(value.ty, Ty::Int | Ty::Float | Ty::Bool | Ty::None)
+        {
+            let message = format!("'{}' object is not iterable", self.type_name(value.ty));
+            let node = self.raised_value(
+                vec![held.node, value.node],
+                "TypeError",
+                &message,
+                list_ty,
+                span,
+            );
+            return Ok(Val { node, ty: list_ty });
+        }
+        // `+=` takes the items of anything iterable.
+        let value = match (op, value.ty) {
+            (py::Operator::Add, Ty::Str | Ty::Bytes | Ty::Dict(_) | Ty::Set(_) | Ty::Gen(_))
+                if e.code().is_none() =>
+            {
+                Val {
+                    node: self.iterable(value, span),
+                    ty: Ty::List(Elem::Object),
+                }
+            }
+            _ => value,
+        };
         let statement =
             |n: Node| TypedNode::new(TypedStatement::Expression(Box::new(n)), Type::Unknown, span);
         match op {
@@ -10341,6 +10374,24 @@ impl<'m> Lowerer<'m> {
                     (Some(_), None) => "can only append array (not \"list\") to array".to_string(),
                     _ => "can only concatenate list (not \"array.array\") to list".to_string(),
                 };
+                let node =
+                    self.raised_value(vec![left.node, right.node], "TypeError", &message, ty, span);
+                return Ok(Val { node, ty });
+            }
+            (py::Operator::Add, Ty::List(_), Ty::Tuple(_))
+            | (py::Operator::Add, Ty::Tuple(_), Ty::List(_)) => {
+                let name = |t: Ty| {
+                    if matches!(t, Ty::List(_)) {
+                        "list"
+                    } else {
+                        "tuple"
+                    }
+                };
+                let message = format!(
+                    "can only concatenate {0} (not \"{1}\") to {0}",
+                    name(left.ty),
+                    name(right.ty)
+                );
                 let node =
                     self.raised_value(vec![left.node, right.node], "TypeError", &message, ty, span);
                 return Ok(Val { node, ty });

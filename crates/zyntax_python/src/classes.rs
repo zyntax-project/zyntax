@@ -3779,7 +3779,18 @@ fn set_operation_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             "zb_fatal",
             vec![
                 str_lit("TypeError", span),
-                str_lit("unsupported operand type(s) for a set", span),
+                [
+                    str_lit("unsupported operand type(s) for ", span),
+                    call("zb_arith_op_text", vec![code.clone()], Ty::Str, span),
+                    str_lit(": '", span),
+                    call("zb_any_type", vec![a.clone()], Ty::Str, span),
+                    str_lit("' and '", span),
+                    call("zb_any_type", vec![b.clone()], Ty::Str, span),
+                    str_lit("'", span),
+                ]
+                .into_iter()
+                .reduce(|l, r| binary(BinaryOp::Add, l, r, Ty::Str, span))
+                .expect("the parts"),
             ],
             Ty::None,
             span,

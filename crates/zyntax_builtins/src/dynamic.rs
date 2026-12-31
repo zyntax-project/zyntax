@@ -2568,15 +2568,21 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             any(),
                         ))],
                     ),
-                    ret(call(
-                        "zb_list_box_any",
-                        vec![call(
-                            "zb_list_concat_any",
-                            vec![iter(a.e()), iter(b.e())],
-                            anys.clone(),
-                        )],
-                        any(),
-                    )),
+                    when(
+                        and(
+                            str_eq(type_name(a.e()), text(names.list)),
+                            str_eq(type_name(b.e()), text(names.list)),
+                        ),
+                        vec![ret(call(
+                            "zb_list_box_any",
+                            vec![call(
+                                "zb_list_concat_any",
+                                vec![iter(a.e()), iter(b.e())],
+                                anys.clone(),
+                            )],
+                            any(),
+                        ))],
+                    ),
                 ],
             ),
             when(
@@ -2603,6 +2609,34 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         ],
                         any(),
                     )),
+                ],
+            ),
+            when(
+                and(
+                    eq(code.e(), int(0)),
+                    or(
+                        is(&ca, STR),
+                        and(
+                            is(&ca, CUSTOM),
+                            or(is_tuple(a.e()), str_eq(type_name(a.e()), text(names.list))),
+                        ),
+                    ),
+                ),
+                vec![
+                    type_error(
+                        [
+                            text("can only concatenate "),
+                            type_name(a.e()),
+                            text(" (not \""),
+                            type_name(b.e()),
+                            text("\") to "),
+                            type_name(a.e()),
+                        ]
+                        .into_iter()
+                        .reduce(add)
+                        .expect("the parts"),
+                    ),
+                    ret(null(any())),
                 ],
             ),
             type_error(add(
@@ -3005,6 +3039,15 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     when(eq(code.e(), int(0)), {
                         let mut s = vec![items.decl(iter(b.e()))];
                         s.extend(in_place.iter().map(|k| extend(*k)));
+                        s.push(ret(call(
+                            "zb_list_box_any",
+                            vec![call(
+                                "zb_list_concat_any",
+                                vec![iter(a.e()), items.e()],
+                                anys.clone(),
+                            )],
+                            any(),
+                        )));
                         s
                     }),
                     when(and(eq(code.e(), int(2)), is_integral(&cb)), {

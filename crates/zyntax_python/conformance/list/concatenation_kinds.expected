@@ -1,0 +1,9 @@
+can only concatenate list (not "tuple") to list
+([1, 2], True) ([1, 2], True) ((1, 2), False) ([1, 3], True) ('ab', False) ([1.5, 0, 1], True)
+unsupported operand type(s) for +: 'dict' and 'dict' unsupported operand type(s) for +: 'set' and 'set' unsupported operand type(s) for +: 'NoneType' and 'int' [1.5, 2] ['a', 1]
+[1, 2, 3]
+[1, 5, 'a', 'b']
+[1, 'x', 'y', 'k', 7, 1, 'q', 1, 2.5, 0, 1, 65] True
+['a', 'b', 'c']
+ab 3 [1, 'z', 'z'] [1, 3] (1, 2)
+['h', 'i', 1, 2]
