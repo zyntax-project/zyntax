@@ -7244,7 +7244,7 @@ impl<'m> Lowerer<'m> {
         // list of pairs is built.
         if let py::Expr::Call(c) = &*f.iter
             && types::is_name(&c.func, "enumerate")
-            && !self.is_variable("enumerate")
+            && self.names_builtin("enumerate")
             && matches!(c.arguments.args.len(), 1 | 2)
             && c.arguments
                 .keywords
@@ -7265,7 +7265,7 @@ impl<'m> Lowerer<'m> {
         // list of pairs is built.
         if let py::Expr::Call(c) = &*f.iter
             && types::is_name(&c.func, "zip")
-            && !self.is_variable("zip")
+            && self.names_builtin("zip")
             && c.arguments.keywords.is_empty()
             && (2..=4).contains(&c.arguments.args.len())
             && c.arguments
@@ -7308,7 +7308,10 @@ impl<'m> Lowerer<'m> {
             }
             _ => None,
         };
-        let range = is_range(&f.iter).or(reversed);
+        let reversed = reversed.filter(|_| self.names_builtin("reversed"));
+        let range = is_range(&f.iter)
+            .or(reversed)
+            .filter(|_| self.names_builtin("range"));
         let (Some(c), py::Expr::Name(target)) = (range, &*f.target) else {
             return self.for_sequence(f, extra, span);
         };
@@ -11413,9 +11416,44 @@ impl<'m> Lowerer<'m> {
             bind_names(&mut names, &g.target, Ty::Object);
             target_names.extend(names.into_keys());
         }
+        // A target a nested function reads is shared with it through one
+        // cell for the whole comprehension, as Python shares it.
+        let saved_cells = self.cells.clone();
+        let read = match produce {
+            Produce::List(_, e) | Produce::Set(_, e) | Produce::Yield(e) => vec![e],
+            Produce::Dict(_, k, v) => vec![k, v],
+        };
+        let inner_parts = generators
+            .iter()
+            .flat_map(|g| std::iter::once(&g.iter).chain(&g.ifs))
+            .chain(read);
+        let shared = crate::scope::read_later(inner_parts, &target_names);
+        let mut cells = Vec::new();
         for name in target_names {
             let symbol = self.temp();
-            self.comp_symbols.insert(name, symbol);
+            self.comp_symbols.insert(name.clone(), symbol);
+            if shared.contains(&name) {
+                let cell = self.temp();
+                let none = Val {
+                    node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+                    ty: Ty::None,
+                };
+                let made = self.list_of(vec![none], Elem::Object, span);
+                cells.push(TypedNode::new(
+                    TypedStatement::Let(TypedLet {
+                        name: cell,
+                        ty: ir(Ty::List(Elem::Object)),
+                        mutability: Mutability::Mutable,
+                        initializer: Some(Box::new(made)),
+                        span,
+                    }),
+                    Type::Unknown,
+                    span,
+                ));
+                self.cells.insert(name, cell);
+            } else {
+                self.cells.remove(&name);
+            }
         }
         let mut statements = if matches!(produce, Produce::Yield(_)) {
             Vec::new()
@@ -11522,6 +11560,40 @@ impl<'m> Lowerer<'m> {
                 ));
                 inner = with_test;
             }
+            let mut names = HashMap::default();
+            bind_names(&mut names, &g.target, Ty::Object);
+            let mut names: Vec<String> = names.into_keys().filter(|n| shared.contains(n)).collect();
+            names.sort();
+            let mut stores = Vec::new();
+            for name in names {
+                let ty = self.var_ty(&name);
+                self.in_env += 1;
+                let boxed = self.coerce(
+                    Val {
+                        node: var(self.local_symbol(&name), ty, span),
+                        ty,
+                    },
+                    Ty::Object,
+                );
+                self.in_env -= 1;
+                stores.append(&mut self.hoisted);
+                let cell = var(self.cells[&name], Ty::List(Elem::Object), span);
+                stores.push(TypedNode::new(
+                    TypedStatement::Expression(Box::new(binary(
+                        BinaryOp::Assign,
+                        slot(cell, 0, Ty::Object, span),
+                        boxed,
+                        Ty::None,
+                        span,
+                    ))),
+                    Type::Unknown,
+                    span,
+                ));
+            }
+            if !stores.is_empty() {
+                stores.append(&mut inner);
+                inner = stores;
+            }
             let for_stmt = py::StmtFor {
                 node_index: Default::default(),
                 range: g.range,
@@ -11539,6 +11611,8 @@ impl<'m> Lowerer<'m> {
         }
         self.locals.vars = saved_vars;
         self.comp_symbols = saved_symbols;
+        self.cells = saved_cells;
+        statements.extend(cells);
         statements.extend(inner);
         // A check inside the loop left the loop; where leaving is a
         // break, the value must not be used before the check is made
@@ -15398,26 +15472,66 @@ impl<'m> Lowerer<'m> {
         let scope = Scope::of_generator(g);
         let (captured, seeds) = self.captures_for(&scope);
         let lifted = self.lifted_name("genexpr");
+        // The first iterable is evaluated here; the fiber gets its value.
+        let mut generators = g.generators.clone();
+        let mut given = Vec::new();
+        self.take_iterable(&mut generators[0].iter, &mut given);
+        let mut args = Vec::new();
+        let mut params = Vec::new();
+        for (name, e) in given {
+            let v = self.expr(&e)?;
+            let v = self.hold_ahead(v, span);
+            // A generator is held as the value any fiber is.
+            let v = if matches!(v.ty, Ty::Gen(_)) {
+                Val {
+                    node: self.coerce(v, Ty::Object),
+                    ty: Ty::Object,
+                }
+            } else {
+                v
+            };
+            params.push((name, v.ty));
+            args.push(v.node);
+        }
         let sig = Sig {
             none_params: Vec::new(),
-            params: Vec::new(),
+            params,
             ret: Ty::Gen(0),
             defaults: Vec::new(),
+        };
+        let locals = Locals {
+            vars: sig.params.iter().cloned().collect(),
+            ..Locals::default()
         };
         let mut child = Lowerer::new(
             self.module,
             &lifted,
-            sig,
-            Locals::default(),
+            sig.clone(),
+            locals,
             &scope,
             captured.clone(),
             seeds,
         );
         let mut body = child.generator_prologue(span);
+        for (i, (name, ty)) in sig.params.iter().enumerate() {
+            let value = child.fiber_argument(i, *ty, span);
+            body.append(&mut child.hoisted);
+            body.push(TypedNode::new(
+                TypedStatement::Let(TypedLet {
+                    name: intern(name),
+                    ty: ir(*ty),
+                    mutability: Mutability::Mutable,
+                    initializer: Some(Box::new(value)),
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            ));
+        }
         body.extend(child.cell_prologue(span));
         // The loop yields each element; the comprehension machinery
         // leaves it in the child's hoisted statements.
-        child.comprehension(&g.generators, Produce::Yield(&g.elt), span)?;
+        child.comprehension(&generators, Produce::Yield(&g.elt), span)?;
         body.append(&mut child.hoisted);
         let function = TypedFunction {
             name: intern(&lifted),
@@ -15441,14 +15555,90 @@ impl<'m> Lowerer<'m> {
             module: None,
         };
         self.module.lifted.borrow_mut().push(function);
-        let sig = Sig {
-            none_params: Vec::new(),
-            params: Vec::new(),
-            ret: Ty::Gen(0),
-            defaults: Vec::new(),
-        };
         let cells = self.cells_of(&captured, span);
-        Ok(self.start_generator(&lifted, &sig, Vec::new(), cells, span))
+        Ok(self.start_generator(&lifted, &sig, args, cells, span))
+    }
+
+    /// Replace what the first loop of a generator expression iterates by
+    /// names for values the body around evaluates, each with its
+    /// expression. A builtin the loop reads without making its list, and
+    /// a dict's view, stay as written, over the values they take.
+    fn take_iterable(&self, iter: &mut py::Expr, given: &mut Vec<(String, py::Expr)>) {
+        fn take(e: &mut py::Expr, given: &mut Vec<(String, py::Expr)>) {
+            if e.is_literal_expr() {
+                return;
+            }
+            let name = format!("iter${}", given.len());
+            let held = py::Expr::Name(py::ExprName {
+                node_index: Default::default(),
+                range: e.range(),
+                id: py::name::Name::new(&name),
+                ctx: py::ExprContext::Load,
+            });
+            given.push((name, std::mem::replace(e, held)));
+        }
+        if let py::Expr::Call(c) = iter {
+            let plain = !c
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, py::Expr::Starred(_)))
+                && c.arguments.keywords.iter().all(|k| k.arg.is_some());
+            match &mut *c.func {
+                py::Expr::Name(n)
+                    if plain
+                        && matches!(n.id.as_str(), "range" | "enumerate" | "zip" | "reversed")
+                        && self.names_builtin(n.id.as_str()) =>
+                {
+                    for a in c.arguments.args.iter_mut() {
+                        take(a, given);
+                    }
+                    for k in c.arguments.keywords.iter_mut() {
+                        take(&mut k.value, given);
+                    }
+                    return;
+                }
+                py::Expr::Attribute(a)
+                    if c.arguments.args.is_empty()
+                        && c.arguments.keywords.is_empty()
+                        && matches!(a.attr.as_str(), "keys" | "values" | "items")
+                        && matches!(self.ty_of(&a.value), Ty::Dict(_)) =>
+                {
+                    take(&mut a.value, given);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        take(iter, given);
+    }
+
+    /// Whether the builtin's name still means the builtin here.
+    fn names_builtin(&self, name: &str) -> bool {
+        !self.is_variable(name)
+            && !self.module.funcs.contains_key(name)
+            && !self.module.class_index.contains_key(name)
+    }
+
+    /// Argument `i` of a fiber's body, out of its environment, after the
+    /// record slots and the captured cells.
+    fn fiber_argument(&mut self, i: usize, ty: Ty, span: Span) -> Node {
+        let value = call(
+            "zb_list_get_any",
+            vec![
+                var(intern("env"), Ty::List(Elem::Object), span),
+                int_lit((RECORD_CELLS_AT + self.captured.len() + i) as i64, span),
+            ],
+            Ty::Object,
+            span,
+        );
+        self.trusted(
+            Val {
+                node: value,
+                ty: Ty::Object,
+            },
+            ty,
+        )
     }
 
     /// What this generator body's steps carry.

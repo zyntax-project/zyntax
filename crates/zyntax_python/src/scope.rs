@@ -79,16 +79,24 @@ impl Scope {
         collector.finish(params)
     }
 
-    /// A generator expression: its loop variables are its own.
+    /// A generator expression: its loop variables are its own. The first
+    /// iterable is evaluated where the expression is, by the body around.
     pub(crate) fn of_generator(g: &py::ExprGenerator) -> Scope {
-        Self::of_comprehension(&g.generators, &[&g.elt])
+        Self::of_loops(&g.generators, &[&g.elt], 1)
     }
 
     fn of_comprehension(generators: &[py::Comprehension], values: &[&py::Expr]) -> Scope {
+        Self::of_loops(generators, values, 0)
+    }
+
+    /// The scope of comprehension clauses, less the first `skip` iterables.
+    fn of_loops(generators: &[py::Comprehension], values: &[&py::Expr], skip: usize) -> Scope {
         let mut collector = Collector::default();
-        for comp in generators {
+        for (at, comp) in generators.iter().enumerate() {
             collector.visit_expr(&comp.target);
-            collector.visit_expr(&comp.iter);
+            if at >= skip {
+                collector.visit_expr(&comp.iter);
+            }
             for cond in &comp.ifs {
                 collector.visit_expr(cond);
             }
@@ -247,10 +255,12 @@ impl<'a> Visitor<'a> for Collector {
             py::Expr::Call(c) if consumed_inline(c) => {
                 self.visit_expr(&c.func);
                 if let [py::Expr::Generator(g)] = c.arguments.args.as_ref() {
+                    self.visit_expr(&g.generators[0].iter);
                     self.loads.extend(Scope::of_generator(g).free);
                 }
             }
             py::Expr::Generator(g) => {
+                self.visit_expr(&g.generators[0].iter);
                 self.children.push((String::new(), Scope::of_generator(g)));
             }
             py::Expr::ListComp(c) => self
@@ -271,6 +281,47 @@ impl<'a> Visitor<'a> for Collector {
             _ => walk_expr(self, expr),
         }
     }
+}
+
+/// The names of `names` that a function or generator expression nested in
+/// one of `exprs` reads.
+pub(crate) fn read_later<'e>(
+    exprs: impl IntoIterator<Item = &'e py::Expr>,
+    names: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    struct Later<'n> {
+        names: &'n std::collections::BTreeSet<String>,
+        found: std::collections::BTreeSet<String>,
+    }
+    impl Later<'_> {
+        fn note(&mut self, scope: &Scope) {
+            self.found.extend(
+                scope
+                    .free
+                    .iter()
+                    .filter(|n| self.names.contains(*n))
+                    .cloned(),
+            );
+        }
+    }
+    impl<'a> Visitor<'a> for Later<'_> {
+        fn visit_expr(&mut self, e: &'a py::Expr) {
+            match e {
+                py::Expr::Lambda(l) => self.note(&Scope::of_lambda(l)),
+                py::Expr::Generator(g) => self.note(&Scope::of_generator(g)),
+                _ => {}
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut later = Later {
+        names,
+        found: Default::default(),
+    };
+    for e in exprs {
+        later.visit_expr(e);
+    }
+    later.found
 }
 
 /// Whether `c` is a call of a builtin the lowering builds its one
@@ -369,6 +420,7 @@ impl<'a> Visitor<'a> for Keeps<'_> {
                 }
             }
             py::Expr::Generator(g) => {
+                self.visit_expr(&g.generators[0].iter);
                 if self
                     .name
                     .is_some_and(|n| Scope::of_generator(g).free.contains(n))

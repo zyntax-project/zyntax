@@ -2447,8 +2447,20 @@ pub(crate) fn collect_closures(
         /// The variables of the enclosing functions, innermost last.
         visible: Vec<HashSet<String>>,
         file: u32,
+        /// The targets of the comprehensions around, in the closure being
+        /// entered.
+        targets: Vec<HashSet<String>>,
     }
     impl Finder<'_, '_> {
+        /// Enter a body that is no closure inference knows.
+        fn within(&mut self, own: HashSet<String>, walk: impl FnOnce(&mut Self)) {
+            let mut inner = self.visible.last().expect("an enclosing scope").clone();
+            inner.extend(own);
+            self.visible.push(inner);
+            walk(self);
+            self.visible.pop();
+        }
+
         /// Register the closure and enter it.
         fn enter(
             &mut self,
@@ -2532,11 +2544,32 @@ pub(crate) fn collect_closures(
                     self.leave();
                 }
                 py::Stmt::ClassDef(_) => {}
+                py::Stmt::FunctionDef(f) => {
+                    let mut own = crate::scope::Scope::of_function(f).bound;
+                    own.extend(f.parameters.iter().map(|p| p.name().to_string()));
+                    self.within(own, |this| walk_stmt(this, stmt));
+                }
                 _ => walk_stmt(self, stmt),
             }
         }
         fn visit_expr(&mut self, expr: &'a py::Expr) {
+            if let py::Expr::ListComp(py::ExprListComp { generators, .. })
+            | py::Expr::SetComp(py::ExprSetComp { generators, .. })
+            | py::Expr::DictComp(py::ExprDictComp { generators, .. })
+            | py::Expr::Generator(py::ExprGenerator { generators, .. }) = expr
+            {
+                let mut names = Vec::new();
+                for g in generators {
+                    collect_names(&g.target, &mut names);
+                }
+                let names: HashSet<String> = names.into_iter().map(str::to_string).collect();
+                self.targets.push(names.clone());
+                self.within(names, |this| walk_expr(this, expr));
+                self.targets.pop();
+                return;
+            }
             if let py::Expr::Lambda(l) = expr {
+                let scope = crate::scope::Scope::of_lambda(l);
                 let params: Vec<(String, Ty)> = l
                     .parameters
                     .as_ref()
@@ -2554,7 +2587,16 @@ pub(crate) fn collect_closures(
                     .parameters
                     .as_ref()
                     .is_some_and(|ps| ps.iter_non_variadic_params().any(|p| p.default.is_some()));
-                if !variadic && !with_default {
+                // What a comprehension binds is typed only where the
+                // comprehension is, so a lambda reading it is not.
+                let reads_target = self.targets.iter().any(|t| !t.is_disjoint(&scope.free));
+                if variadic || with_default || reads_target {
+                    let mut own = scope.bound.clone();
+                    own.extend(params.into_iter().map(|(n, _)| n));
+                    self.within(own, |this| walk_expr(this, expr));
+                    return;
+                }
+                {
                     let n = params.len();
                     let sig = Sig {
                         none_params: Vec::new(),
@@ -2568,9 +2610,11 @@ pub(crate) fn collect_closures(
                         sig,
                         vec![true; n],
                         true,
-                        &crate::scope::Scope::of_lambda(l),
+                        &scope,
                     );
+                    let around = std::mem::take(&mut self.targets);
                     walk_expr(self, expr);
+                    self.targets = around;
                     self.leave();
                     return;
                 }
@@ -2584,6 +2628,7 @@ pub(crate) fn collect_closures(
         owner: vec![owner.to_string()],
         visible: vec![visible],
         file,
+        targets: Vec::new(),
     };
     for s in body {
         finder.visit_stmt(s);
