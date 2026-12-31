@@ -140,10 +140,16 @@ pub(crate) fn lower_typed_program_in_place(
         if let TypedDeclaration::Class(class) = &decl_node.node
             && decl_node.ty != zyntax_typed_ast::Type::Never
         {
+            // A use that comes before the declaration left an entry with no
+            // fields; the declaration keeps its id.
             let type_id = if let zyntax_typed_ast::Type::Named { id, .. } = &decl_node.ty {
                 *id
             } else {
-                TypeId::next()
+                program
+                    .type_registry
+                    .get_type_by_name(class.name)
+                    .filter(|existing| existing.fields.is_empty())
+                    .map_or_else(TypeId::next, |existing| existing.id)
             };
 
             let field_defs: Vec<FieldDef> = class

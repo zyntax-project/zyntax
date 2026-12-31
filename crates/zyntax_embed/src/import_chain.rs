@@ -1373,9 +1373,9 @@ pub(crate) fn register_struct_declarations(
 /// Register enum types from `TypedDeclaration::Enum` declarations.
 /// Symmetric to [`register_struct_declarations`].
 ///
-/// Only registers an enum if the registry doesn't already contain a
-/// type under that name (so pre-registered placeholders from the
-/// parser aren't clobbered).
+/// A use that comes before the declaration leaves a placeholder under
+/// the name. The declaration fills that entry in and keeps its id, so
+/// every earlier use names the enum. Any other type of the name stays.
 pub(crate) fn register_enum_declarations(
     program: &zyntax_typed_ast::TypedProgram,
     type_registry: &mut zyntax_typed_ast::TypeRegistry,
@@ -1389,13 +1389,15 @@ pub(crate) fn register_enum_declarations(
 
     for decl in &program.declarations {
         if let TypedDeclaration::Enum(enum_decl) = &decl.node {
-            if type_registry.get_type_by_name(enum_decl.name).is_some() {
-                continue;
-            }
-            let type_id = if let zyntax_typed_ast::Type::Named { id, .. } = &decl.ty {
-                *id
-            } else {
-                TypeId::next()
+            let placeholder = match type_registry.get_type_by_name(enum_decl.name) {
+                Some(existing) if matches!(existing.kind, TypeKind::Atomic) => Some(existing.id),
+                Some(_) => continue,
+                None => None,
+            };
+            let type_id = match (&decl.ty, placeholder) {
+                (_, Some(id)) => id,
+                (zyntax_typed_ast::Type::Named { id, .. }, None) => *id,
+                _ => TypeId::next(),
             };
 
             let variants: Vec<VariantDef> = enum_decl
@@ -1495,6 +1497,50 @@ mod tests {
             modules.insert((language.to_string(), "prelude".to_string()), snapshot);
         }
         modules
+    }
+
+    #[test]
+    fn an_enum_declaration_fills_in_the_entry_an_earlier_use_made() {
+        use zyntax_typed_ast::type_registry::{TypeKind, TypeMetadata, VariantFields};
+        use zyntax_typed_ast::typed_ast::{
+            TypedDeclaration, TypedEnum, TypedVariant, TypedVariantFields,
+        };
+        use zyntax_typed_ast::{
+            InternedString, PrimitiveType, Span, Type, TypeRegistry, TypedNode, TypedProgram,
+            Visibility,
+        };
+
+        let span = Span::new(0, 0);
+        let name = InternedString::new_global("Shape");
+        let payload = Type::Primitive(PrimitiveType::I64);
+        let mut registry = TypeRegistry::new();
+        let used_as = registry.register_atomic_type(name, TypeMetadata::default(), span);
+        let mut program = TypedProgram::default();
+        program.declarations.push(TypedNode::new(
+            TypedDeclaration::Enum(TypedEnum {
+                name,
+                type_params: vec![],
+                variants: vec![TypedVariant {
+                    name: InternedString::new_global("Square"),
+                    fields: TypedVariantFields::Tuple(vec![payload.clone()]),
+                    discriminant: None,
+                    span,
+                }],
+                visibility: Visibility::Public,
+                span,
+            }),
+            Type::Never,
+            span,
+        ));
+
+        register_enum_declarations(&program, &mut registry).expect("register");
+
+        let declared = registry.get_type_by_name(name).expect("declared");
+        assert_eq!(declared.id, used_as, "earlier uses keep naming the enum");
+        let TypeKind::Enum { variants } = &declared.kind else {
+            panic!("the declaration should replace the placeholder");
+        };
+        assert_eq!(variants[0].fields, VariantFields::Tuple(vec![payload]));
     }
 
     #[test]
