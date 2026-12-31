@@ -23,18 +23,17 @@
 //!
 //! Current coverage: primitive i64/f64 arithmetic; multi-block
 //! control flow (`Return` / `Branch` / `CondBranch` / `Switch` over
-//! integer constants) lowered via a universal dispatch-loop pattern;
-//! phi nodes resolved out-of-SSA via predecessor-edge moves
-//! (`local.set` on the matching incoming value before `br` to the
-//! loop header); extern-symbol calls (`HirCallable::Symbol`)
+//! integer constants) as structured `block` / `loop` / `if`, see
+//! `control_flow`; phi nodes resolved out-of-SSA by a parallel copy
+//! on each incoming edge; extern-symbol calls (`HirCallable::Symbol`)
 //! lowered to wasm imports under module `"extern"` with an
 //! `<name>@<arity>` suffix that lets the JS host pick the matching
 //! per-arity dispatcher without parsing the wasm type section;
 //! 8-byte `Load` / `Store` (i64 / u64 / f64) against the host's
 //! linear memory imported as `(import "host" "memory")`. Internal
 //! HIR-function calls, indirect calls, intrinsics, `Alloca` /
-//! `GetElementPtr`, sub-i64 memory widths, effects, and inter-phi
-//! cycles still stub out to a clear `WasmEmitError::Unsupported`.
+//! `GetElementPtr`, sub-i64 memory widths and effects still stub out
+//! to a clear `WasmEmitError::Unsupported`.
 //! The emitter is intentionally conservative — any HIR shape it
 //! can't handle bails so the interpreter keeps that function in BC.
 //!
@@ -51,6 +50,9 @@ use crate::hir::{
 };
 use std::collections::HashMap;
 
+mod control_flow;
+
+use control_flow::{Code, Exit};
 use wasm_encoder::{
     CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
     Instruction as WasmInst, MemArg, MemoryType, Module, RefType, TableType, TypeSection, ValType,
@@ -259,27 +261,6 @@ struct FunctionEmitter<'a> {
     /// `host.stack_restore@1`. None when there's no Alloca — no
     /// prologue, no per-Return cleanup needed.
     stack_mark_local: Option<u32>,
-}
-
-/// Per-block state threaded through `emit_terminator` so jumps
-/// can translate HIR `Branch` / `CondBranch` targets into the right
-/// wasm `br` relative-depth + `$next_block` assignment for the
-/// dispatch-loop lowering. `None` in single-block functions — the
-/// terminator never `br`s, only `return`s.
-struct DispatchCtx<'b> {
-    /// HIR block id of the predecessor whose terminator is being
-    /// emitted. Phi resolution needs this to pick the right
-    /// incoming edge — each `HirPhi.incoming` is a list of
-    /// `(value, predecessor_block_id)` pairs.
-    from_block: HirId,
-    /// Local index of the i32 "next block" dispatch variable.
-    next_block_local: u32,
-    /// Relative depth from the terminator's emission site outward
-    /// to the enclosing `loop`. `br loop_depth` re-enters the
-    /// dispatch table for the next block.
-    loop_depth: u32,
-    /// HIR block id → 0-based dispatch index.
-    block_indices: &'b HashMap<HirId, u32>,
 }
 
 impl<'a> FunctionEmitter<'a> {
@@ -776,213 +757,8 @@ impl<'a> FunctionEmitter<'a> {
             }
         }
 
-        // Single-block fast path — straight-line code with one
-        // terminator, no dispatch infrastructure needed.
-        if self.func.blocks.len() == 1 {
-            let (_, block) = self
-                .func
-                .blocks
-                .iter()
-                .next()
-                .ok_or_else(|| WasmEmitError::Unsupported("function with no blocks".into()))?;
-            if !block.phis.is_empty() {
-                return Err(WasmEmitError::Unsupported(
-                    "phi node in single-block function (should be impossible)".into(),
-                ));
-            }
-            for inst in &block.instructions {
-                self.emit_instruction(&mut out, inst)?;
-            }
-            self.emit_terminator(&mut out, &block.terminator, None)?;
-            return Ok(out);
-        }
-
-        // Multi-block path — dispatch-loop lowering.
-        //
-        // Wasm only has structured control flow (`block`/`loop`/`if`
-        // with `br` to enclosing labels). HIR is an arbitrary CFG.
-        // The universal correct lowering: a `loop` wrapping a stack
-        // of `block`s with a `br_table` at the start that dispatches
-        // on a single i32 "next block" local. Each terminator either:
-        //   * sets `$next = <succ_idx>` and `br` to the loop header,
-        //   * or returns directly out of the function.
-        //
-        //   (loop $dispatch
-        //     (block $b_N-1
-        //       ...
-        //       (block $b_1
-        //         (block $b_0
-        //           (br_table 0 1 ... N-1 (local.get $next)))
-        //         ;; block 0 body + terminator
-        //       )
-        //       ;; block 1 body + terminator
-        //     )
-        //     ;; block N-1 body + terminator
-        //   )
-        //
-        // The dispatching label-stack depth equals the number of
-        // blocks. `br $dispatch` from inside (depth N) re-enters the
-        // loop and the `br_table` jumps to the right block on the
-        // next iteration. `Return` terminators don't `br` at all —
-        // they emit operands and `return`, leaving the entire loop
-        // structure intact.
-        //
-        // Phi nodes are NOT yet handled. A function with any
-        // `block.phis` non-empty bails to `Unsupported` so the
-        // interpreter keeps it in BC. Out-of-SSA via predecessor-
-        // edge moves lands in a follow-up (Phase E.3.1).
-        self.emit_multi_block(&mut out)?;
+        control_flow::Shape::of(self.func)?.emit(&mut out, self)?;
         Ok(out)
-    }
-
-    fn emit_multi_block(&mut self, out: &mut Vec<WasmInst<'static>>) -> Result<()> {
-        // Inter-phi conflict check: if a phi's incoming value is
-        // another phi's result in the SAME block, we'd need parallel-
-        // copy resolution (with temporaries) to avoid stomping on the
-        // value before reading it. Bail rather than emit incorrect
-        // code; a follow-up can implement the parallel-copy split. A
-        // phi that passes its own value along a back edge copies it
-        // onto itself, which no order of the copies disturbs.
-        for block in self.func.blocks.values() {
-            let phi_results: std::collections::HashSet<HirId> =
-                block.phis.iter().map(|p| p.result).collect();
-            for phi in &block.phis {
-                for (val, _pred) in &phi.incoming {
-                    if *val != phi.result && phi_results.contains(val) {
-                        return Err(WasmEmitError::Unsupported(format!(
-                            "phi cycle in block {:?}: phi result {:?} \
-                             references another phi in the same block",
-                            block.id, phi.result
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Assign a 0-based index to each block. Entry must be index
-        // 0 so the dispatch-loop falls into it on the first
-        // iteration (we initialise `$next = 0` implicitly via the
-        // default-zero of the local).
-        let entry = self.func.entry_block;
-        let mut block_indices: HashMap<HirId, u32> = HashMap::new();
-        let mut block_order: Vec<HirId> = Vec::new();
-        block_indices.insert(entry, 0);
-        block_order.push(entry);
-        for id in self.func.blocks.keys() {
-            if *id == entry {
-                continue;
-            }
-            block_indices.insert(*id, block_order.len() as u32);
-            block_order.push(*id);
-        }
-        let n_blocks = block_order.len() as u32;
-
-        // Allocate the "next block" dispatch local (i32). Its
-        // default-zero value picks `entry` (block 0) on first entry.
-        let next_block_local = self.n_params + self.locals.len() as u32;
-        self.locals.push(ValType::I32);
-
-        // Emit the loop + nested blocks. Walk depth from N-1 down
-        // to 0, opening a `block` at each step. The innermost
-        // `block` (depth 0, i.e. closest to the `br_table`) holds
-        // the dispatch; bodies fan out as we close blocks.
-        out.push(WasmInst::Loop(wasm_encoder::BlockType::Empty));
-
-        // Open one wasm `block` per HIR block.
-        for _ in 0..n_blocks {
-            out.push(WasmInst::Block(wasm_encoder::BlockType::Empty));
-        }
-
-        // br_table for dispatch. Targets are relative-depth indices
-        // from the br_table location outward:
-        //   depth 0 → innermost block → block 0 body
-        //   depth 1 → next block → block 1 body
-        //   ...
-        //   depth N-1 → outermost block → block N-1 body
-        //
-        // br_table's "default" target uses the same relative-depth
-        // scheme. We use depth 0 as the safe default — if a
-        // mis-set `$next` somehow falls through, it just executes
-        // the entry block again rather than corrupting control
-        // flow.
-        out.push(WasmInst::LocalGet(next_block_local));
-        out.push(WasmInst::BrTable(
-            (0..n_blocks).collect::<Vec<u32>>().into(),
-            0,
-        ));
-
-        // Emit each block's body followed by its `End` (closing the
-        // wasm `block` we opened above). Loop runs in `block_order`
-        // (entry first) so the textual emission order matches the
-        // index numbering.
-        for (depth_from_inside, block_id) in block_order.iter().enumerate() {
-            let block = &self.func.blocks[block_id];
-
-            // Close the surrounding `block` for THIS HIR block.
-            out.push(WasmInst::End);
-
-            // Instructions in this block.
-            for inst in &block.instructions {
-                self.emit_instruction(out, inst)?;
-            }
-
-            // Terminator. `dispatch_ctx` lets the terminator emit
-            // `br $dispatch` jumps via the right relative depth.
-            //
-            // After closing the `end` for THIS HIR block (just
-            // pushed above), we're sitting inside `n_blocks -
-            // depth_from_inside - 1` remaining wasm `block`s, which
-            // themselves sit inside the `loop`. Relative depth 0
-            // from this emission point is the nearest enclosing
-            // block (or the loop if all blocks have been closed).
-            //
-            // The `loop` label sits at relative depth equal to the
-            // count of enclosing wasm `block`s — NOT +1 — because
-            // br-to-loop counts the loop itself as one of the
-            // labels in scope.
-            //
-            //   for n_blocks = 2:
-            //     after closing inner block (depth_from_inside=0):
-            //       remaining outer blocks = 1, loop_depth = 1
-            //     after closing outer block (depth_from_inside=1):
-            //       remaining outer blocks = 0, loop_depth = 0
-            //
-            // CondBranch additionally opens an `if` block inside
-            // this scope, so depths emitted from inside the if/else
-            // body need +1 — handled at the terminator emit site.
-            let outer_blocks_remaining = (n_blocks as usize) - depth_from_inside - 1;
-            let loop_depth = outer_blocks_remaining as u32;
-            let dispatch_ctx = DispatchCtx {
-                from_block: *block_id,
-                next_block_local,
-                loop_depth,
-                block_indices: &block_indices,
-            };
-            self.emit_terminator(out, &block.terminator, Some(&dispatch_ctx))?;
-        }
-
-        // Close the outer `loop`, then emit `unreachable` at the
-        // function level. Two purposes:
-        //
-        // 1. **Trap on bug.** Every well-formed HIR terminator
-        //    either `return`s out of the function or `br`s back to
-        //    the loop header — control should never structurally
-        //    fall off the loop. `unreachable` makes "fell off" a
-        //    clean trap rather than executing into whatever
-        //    follows in the code section.
-        //
-        // 2. **Satisfy the function's return type.** The loop has
-        //    `BlockType::Empty`, so after its `end` the stack is
-        //    empty. The function's signature may demand an i64 /
-        //    f64; `unreachable` after the loop end makes the stack
-        //    polymorphic-bottom, which satisfies any expected
-        //    result type at the function end. Putting `unreachable`
-        //    *inside* the loop would leave an empty stack after the
-        //    loop closes and trip the wasm validator with "expected
-        //    i64 but nothing on stack".
-        out.push(WasmInst::End);
-        out.push(WasmInst::Unreachable);
-        Ok(())
     }
 
     fn emit_constant(
@@ -1860,21 +1636,12 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
-    fn emit_terminator(
-        &self,
-        out: &mut Vec<WasmInst<'static>>,
-        term: &HirTerminator,
-        dispatch: Option<&DispatchCtx<'_>>,
-    ) -> Result<()> {
+    /// The operands of `term` and how control leaves the block.
+    fn emit_terminator(&self, out: &mut Code, term: &HirTerminator) -> Result<Exit> {
         match term {
             HirTerminator::Return { values } => {
-                // Stack-frame epilogue. If the function used Alloca
-                // (prologue captured a stack mark), restore the mark
-                // before returning so all per-frame Alloca'd regions
-                // get released. Returning the result value is unaffected
-                // — its bits are already in a wasm local; the
-                // `host.stack_restore@1` call only touches the
-                // host-managed stack pointer.
+                // Release every region this frame took from the host's
+                // stack.
                 if let Some(mark_local) = self.stack_mark_local {
                     let restore_idx =
                         *self
@@ -1888,130 +1655,70 @@ impl<'a> FunctionEmitter<'a> {
                             })?;
                     out.push(WasmInst::LocalGet(mark_local));
                     out.push(WasmInst::Call(restore_idx));
-                    // `host.stack_restore@1` returns i64 (uniform funnel);
-                    // drop it.
                     out.push(WasmInst::Drop);
                 }
                 for v in values {
                     out.push(self.local_get(*v)?);
                 }
                 out.push(WasmInst::Return);
-                Ok(())
+                Ok(Exit::Leaves)
             }
-            HirTerminator::Branch { target } => {
-                let ctx = dispatch.ok_or_else(|| {
-                    WasmEmitError::Unsupported(
-                        "unconditional Branch in single-block function (should be unreachable)"
-                            .into(),
-                    )
-                })?;
-                // Out-of-SSA: write each of `target`'s phi results
-                // BEFORE we jump, so the destination block sees the
-                // value matching the edge we came from. Then set
-                // `$next = target_idx; br loop_depth` so the next
-                // dispatch iteration enters the target block.
-                self.emit_phi_moves(out, *target, ctx.from_block)?;
-                let idx = *ctx
-                    .block_indices
-                    .get(target)
-                    .ok_or(WasmEmitError::UnknownValue(*target))?;
-                out.push(WasmInst::I32Const(idx as i32));
-                out.push(WasmInst::LocalSet(ctx.next_block_local));
-                out.push(WasmInst::Br(ctx.loop_depth));
-                Ok(())
-            }
+            HirTerminator::Branch { target } => Ok(Exit::Goto(*target)),
             HirTerminator::Switch {
                 value,
                 default,
                 cases,
             } => {
-                let ctx = dispatch.ok_or_else(|| {
-                    WasmEmitError::Unsupported(
-                        "Switch in single-block function (should be unreachable)".into(),
-                    )
-                })?;
-                // Lower to a sequence of `if`/`end` blocks — one per
-                // case. Each `if` tests `value == case_constant` and
-                // conditionally jumps to that case's target; the
-                // default fires if none of the cases matched (fall-
-                // through after the last `end`).
-                //
-                // Wasm depth math: each `if` adds 1 to the relative
-                // depth needed to reach the surrounding `loop`. Since
-                // each case's `br` lives INSIDE its own `if`, the
-                // depth is `loop_depth + 1`. The default `br` sits
-                // OUTSIDE all the `if`s, so its depth is just
-                // `loop_depth`.
-                for (case_const, case_target) in cases {
-                    // Emit the case-constant + equality test.
-                    out.push(self.local_get(*value)?);
-                    let case_i64 = case_constant_to_i64(case_const)?;
-                    out.push(WasmInst::I64Const(case_i64));
-                    out.push(WasmInst::I64Eq);
-                    out.push(WasmInst::If(wasm_encoder::BlockType::Empty));
-                    // Match: phi moves + dispatch.
-                    self.emit_phi_moves(out, *case_target, ctx.from_block)?;
-                    let case_idx = *ctx
-                        .block_indices
-                        .get(case_target)
-                        .ok_or(WasmEmitError::UnknownValue(*case_target))?;
-                    out.push(WasmInst::I32Const(case_idx as i32));
-                    out.push(WasmInst::LocalSet(ctx.next_block_local));
-                    out.push(WasmInst::Br(ctx.loop_depth + 1));
-                    out.push(WasmInst::End);
+                let cases: Vec<(i64, HirId)> = cases
+                    .iter()
+                    .map(|(constant, target)| Ok((case_constant_to_i64(constant)?, *target)))
+                    .collect::<Result<_>>()?;
+                let value = self.local_get(*value)?;
+                if let Some((low, targets)) = control_flow::dense_cases(&cases, *default) {
+                    // An index past the table is the default, so one that
+                    // does not fit an i32 becomes the largest.
+                    let from_low = [value, WasmInst::I64Const(low), WasmInst::I64Sub];
+                    let mut index: Code = from_low.to_vec();
+                    index.push(WasmInst::I32WrapI64);
+                    index.push(WasmInst::I32Const(-1));
+                    index.extend(from_low);
+                    index.push(WasmInst::I64Const(targets.len() as i64));
+                    index.push(WasmInst::I64LtU);
+                    index.push(WasmInst::Select);
+                    return Ok(Exit::Table {
+                        index,
+                        targets,
+                        default: *default,
+                    });
                 }
-                // Default — reached only if no case matched.
-                self.emit_phi_moves(out, *default, ctx.from_block)?;
-                let default_idx = *ctx
-                    .block_indices
-                    .get(default)
-                    .ok_or(WasmEmitError::UnknownValue(*default))?;
-                out.push(WasmInst::I32Const(default_idx as i32));
-                out.push(WasmInst::LocalSet(ctx.next_block_local));
-                out.push(WasmInst::Br(ctx.loop_depth));
-                Ok(())
+                let tests = cases
+                    .into_iter()
+                    .map(|(case, target)| {
+                        let test = vec![value.clone(), WasmInst::I64Const(case), WasmInst::I64Eq];
+                        (test, target)
+                    })
+                    .collect();
+                Ok(Exit::Tests {
+                    tests,
+                    default: *default,
+                })
             }
             HirTerminator::CondBranch {
                 condition,
                 true_target,
                 false_target,
             } => {
-                let ctx = dispatch.ok_or_else(|| {
-                    WasmEmitError::Unsupported(
-                        "CondBranch in single-block function (should be unreachable)".into(),
-                    )
-                })?;
-                let true_idx = *ctx
-                    .block_indices
-                    .get(true_target)
-                    .ok_or(WasmEmitError::UnknownValue(*true_target))?;
-                let false_idx = *ctx
-                    .block_indices
-                    .get(false_target)
-                    .ok_or(WasmEmitError::UnknownValue(*false_target))?;
-                // Wasm `if`/`else` consumes an i32; HIR conditions
-                // are bool widened to i64 in our representation, so
-                // narrow it to i32 here. `i32.wrap_i64` truncates
-                // the low 32 bits which is exactly the right
-                // boolean check (any non-zero → true).
+                // A condition is a bool held in an i64.
                 out.push(self.local_get(*condition)?);
                 out.push(WasmInst::I32WrapI64);
-                out.push(WasmInst::If(wasm_encoder::BlockType::Empty));
-                // True arm: phi moves for `true_target` from this
-                // predecessor, then dispatch.
-                self.emit_phi_moves(out, *true_target, ctx.from_block)?;
-                out.push(WasmInst::I32Const(true_idx as i32));
-                out.push(WasmInst::LocalSet(ctx.next_block_local));
-                out.push(WasmInst::Br(ctx.loop_depth + 1));
-                out.push(WasmInst::Else);
-                // False arm: phi moves for `false_target` from this
-                // predecessor, then dispatch.
-                self.emit_phi_moves(out, *false_target, ctx.from_block)?;
-                out.push(WasmInst::I32Const(false_idx as i32));
-                out.push(WasmInst::LocalSet(ctx.next_block_local));
-                out.push(WasmInst::Br(ctx.loop_depth + 1));
-                out.push(WasmInst::End);
-                Ok(())
+                Ok(Exit::If {
+                    then: *true_target,
+                    otherwise: *false_target,
+                })
+            }
+            HirTerminator::Unreachable => {
+                out.push(WasmInst::Unreachable);
+                Ok(Exit::Leaves)
             }
             other => Err(WasmEmitError::Unsupported(format!(
                 "terminator {:?}",
@@ -2051,52 +1758,40 @@ impl<'a> FunctionEmitter<'a> {
             .ok_or(WasmEmitError::UnknownValue(id))?;
         Ok(WasmInst::LocalSet(idx))
     }
+}
 
-    /// Emit `local.set` moves for each phi in `target` block whose
-    /// incoming edge matches `from_block`. This is the out-of-SSA
-    /// step — the wasm-side equivalent of inserting predecessor-edge
-    /// copies. Each phi result has a pre-allocated local; the
-    /// matching incoming value's local is `local.get`'d and pushed
-    /// into the result local right before the `br` to the dispatch
-    /// loop.
-    ///
-    /// If a phi has no incoming edge from `from_block` (shouldn't
-    /// happen for well-formed SSA but defensive) the phi is left
-    /// unchanged on this edge.
-    ///
-    /// Phi cycles (one phi's result referenced by another phi's
-    /// incoming in the same target) are rejected by
-    /// `emit_multi_block`'s up-front check, so this loop emits the
-    /// moves in declaration order without parallel-copy resolution.
-    fn emit_phi_moves(
-        &self,
-        out: &mut Vec<WasmInst<'static>>,
-        target: HirId,
-        from_block: HirId,
-    ) -> Result<()> {
-        let block = self
-            .func
-            .blocks
-            .get(&target)
-            .ok_or(WasmEmitError::UnknownValue(target))?;
-        for phi in &block.phis {
-            let incoming_val = phi.incoming.iter().find_map(|(value, pred)| {
-                if *pred == from_block {
-                    Some(*value)
-                } else {
-                    None
-                }
-            });
-            if let Some(value_id) = incoming_val {
-                let dst = *self
-                    .local_map
-                    .get(&phi.result)
-                    .ok_or(WasmEmitError::UnknownValue(phi.result))?;
-                out.push(self.local_get(value_id)?);
-                out.push(WasmInst::LocalSet(dst));
-            }
+impl control_flow::BlockCode for FunctionEmitter<'_> {
+    fn block(&mut self, out: &mut Code, block: HirId) -> Result<Exit> {
+        let func = self.func;
+        let block = &func.blocks[&block];
+        for inst in &block.instructions {
+            self.emit_instruction(out, inst)?;
         }
+        self.emit_terminator(out, &block.terminator)
+    }
+
+    fn edge(&mut self, out: &mut Code, from: HirId, to: HirId) -> Result<()> {
+        // Every source is on the stack before the first phi is written, so
+        // phis that read each other keep their old values.
+        let mut written = Vec::new();
+        for phi in &self.func.blocks[&to].phis {
+            let Some((value, _)) = phi.incoming.iter().find(|(_, pred)| *pred == from) else {
+                continue;
+            };
+            if *value == phi.result {
+                continue;
+            }
+            out.push(self.local_get(*value)?);
+            written.push(self.local_set(phi.result)?);
+        }
+        out.extend(written.into_iter().rev());
         Ok(())
+    }
+
+    fn new_index_local(&mut self) -> u32 {
+        let index = self.n_params + self.locals.len() as u32;
+        self.locals.push(ValType::I32);
+        index
     }
 }
 
@@ -2623,8 +2318,7 @@ mod tests {
 
     /// `def chained(): i64 { goto B; B: return 13 }` — entry block
     /// unconditionally branches to a successor that returns. Tests
-    /// the dispatch-loop lowering with two blocks linked by a
-    /// `Branch` terminator and no phis.
+    /// two blocks linked by a `Branch` terminator and no phis.
     #[test]
     fn emits_two_block_branch_chain() {
         let sig = HirFunctionSignature {
@@ -2925,9 +2619,8 @@ mod tests {
     /// bb_other: return 999
     /// ```
     ///
-    /// Validates the `Switch` lowering: three `if cmp; phi+set+br;
-    /// end` blocks for the explicit cases, plus a default that fires
-    /// when none match.
+    /// Validates the `Switch` lowering: a test per case, then the
+    /// default.
     #[test]
     fn emits_switch_three_way() {
         let tag_id = HirId::new();
@@ -3467,13 +3160,10 @@ mod tests {
         );
     }
 
-    /// Inter-phi cycle (one phi's result feeds another phi's
-    /// incoming in the SAME block) still bails — that case needs
-    /// parallel-copy resolution with temporaries and isn't
-    /// implemented. The bail keeps the interpreter-fallback contract
-    /// documented in code.
+    /// Two phis that trade values on the way round a loop are written from
+    /// the values both had before.
     #[test]
-    fn phi_cycle_bails_cleanly() {
+    fn emits_phis_that_read_each_other() {
         use crate::hir::HirPhi;
         let sig = HirFunctionSignature {
             params: vec![],
@@ -3487,62 +3177,49 @@ mod tests {
             effects: vec![],
             is_pure: false,
         };
-        let mut func = HirFunction::new(InternedString::new_global("phi_cycle"), sig);
+        let mut func = HirFunction::new(InternedString::new_global("swap"), sig);
         let one = add_value(
             &mut func,
             HirType::I64,
             HirValueKind::Constant(HirConstant::I64(1)),
         );
-        let pred = HirId::new();
+        let two = add_value(
+            &mut func,
+            HirType::I64,
+            HirValueKind::Constant(HirConstant::I64(2)),
+        );
+        let a = add_value(&mut func, HirType::I64, HirValueKind::Instruction);
+        let b = add_value(&mut func, HirType::I64, HirValueKind::Instruction);
+        let entry = func.entry_block;
+        let header = HirId::new();
         add_block(
             &mut func,
-            pred,
+            header,
             Vec::new(),
-            HirTerminator::Return { values: vec![one] },
+            HirTerminator::Branch { target: header },
         );
-
-        let phi_a = HirId::new();
-        let phi_b = HirId::new();
-        let join_id = HirId::new();
-        let join_block = crate::hir::HirBlock {
-            id: join_id,
-            label: None,
-            phis: vec![
-                HirPhi {
-                    result: phi_a,
-                    ty: HirType::I64,
-                    // phi_a's incoming references phi_b's result —
-                    // forms a cycle.
-                    incoming: vec![(phi_b, pred)],
-                },
-                HirPhi {
-                    result: phi_b,
-                    ty: HirType::I64,
-                    incoming: vec![(one, pred)],
-                },
-            ],
-            instructions: Vec::new(),
-            terminator: HirTerminator::Return {
-                values: vec![phi_a],
-            },
-            dominance_frontier: HashSet::new(),
-            predecessors: Vec::new(),
-            successors: Vec::new(),
-        };
-        func.blocks.insert(join_id, join_block);
-
-        let entry = func.blocks.get_mut(&func.entry_block).unwrap();
-        entry.terminator = HirTerminator::Branch { target: join_id };
-
-        match WasmBackend::new().compile_function(&func) {
-            Err(WasmEmitError::Unsupported(msg)) => {
-                assert!(
-                    msg.contains("phi cycle"),
-                    "expected phi-cycle bail, got: {msg}"
-                );
-            }
-            other => panic!("expected Unsupported(phi cycle), got {:?}", other),
+        let block = func.blocks.get_mut(&header).unwrap();
+        for (result, first, next) in [(a, one, b), (b, two, a)] {
+            block.phis.push(HirPhi {
+                result,
+                ty: HirType::I64,
+                incoming: vec![(first, entry), (next, header)],
+            });
         }
+        func.blocks.get_mut(&entry).unwrap().terminator = HirTerminator::Branch { target: header };
+
+        let module = WasmBackend::new()
+            .compile_function(&func)
+            .expect("emit phis that read each other");
+        module.validate_full().expect("module structurally valid");
+        let wat = wasmprinter::print_bytes(&module.bytes).expect("print");
+        let wat: Vec<&str> = wat.split_whitespace().collect();
+        let copy = "local.get 3 local.get 2 local.set 3 local.set 2";
+        assert!(
+            wat.join(" ").contains(copy),
+            "both reads come before both writes: {}",
+            wat.join(" ")
+        );
     }
 
     /// Build a 1-param 1-return function whose only body op is a Cast
