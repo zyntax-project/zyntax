@@ -1107,10 +1107,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         ),
                         vec![ret(and(
                             eq(kind(a.e()), kind(b.e())),
-                            eq(
-                                call("zb_unbox_instance_raw", vec![a.e()], i64()),
-                                call("zb_unbox_instance_raw", vec![b.e()], i64()),
-                            ),
+                            call("zb_func_eq", vec![a.e(), b.e()], boolean()),
                         ))],
                     ),
                     when(
@@ -1316,7 +1313,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             when(
                 eq(kind(x.e()), int(FUNC_TAG >> 8)),
-                vec![ret(call("zb_unbox_instance_raw", vec![x.e()], i64()))],
+                vec![ret(call("zb_func_hash", vec![x.e()], i64()))],
             ),
             // A frozenset hashes by its contents; a set is not told
             // apart from one.

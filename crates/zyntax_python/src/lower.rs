@@ -814,6 +814,10 @@ fn held_name(code: &str) -> String {
     format!("{code}$held")
 }
 
+/// What the name of a builtin follows where the code of its record would
+/// stand.
+const BUILTIN_CODE: &str = "builtin$";
+
 /// The variable holding the record of `code`, and the function reading it.
 pub(crate) fn held_record(
     module: &Module,
@@ -844,10 +848,15 @@ pub(crate) fn held_record(
             .get(code)
             .is_some_and(|s| s.params.is_none());
     let held = || var(intern(&format!("{code}$record")), Ty::Object, span);
-    let defaults = lowerer.default_values(sig)?;
-    let mut made = lowerer
-        .record(code, sig.params.len(), Vec::new(), defaults, span)
-        .node;
+    let mut made = match code.strip_prefix(BUILTIN_CODE) {
+        Some(name) => lowerer.builtin_record(name, span),
+        None => {
+            let defaults = lowerer.default_values(sig)?;
+            lowerer
+                .record(code, sig.params.len(), Vec::new(), defaults, span)
+                .node
+        }
+    };
     if variadic {
         made = call("zb_func_variadic", vec![made], Ty::Object, span);
     }
@@ -2922,25 +2931,8 @@ impl<'m> Lowerer<'m> {
         {
             let name = intern(p.parameter.name.as_str());
             if self.is_generator {
-                // The argument arrives in the environment, after the
-                // record slots and the captured cells.
-                let index = RECORD_CELLS_AT + self.captured.len() + params.len();
+                let value = self.fiber_argument(params.len(), declared, span_of(p));
                 params.push(parameter(p.parameter.name.as_str(), declared, span_of(p)));
-                let value = self.trusted(
-                    Val {
-                        node: call(
-                            "zb_list_get_any",
-                            vec![
-                                var(intern("env"), Ty::List(Elem::Object), span_of(p)),
-                                int_lit(index as i64, span_of(p)),
-                            ],
-                            Ty::Object,
-                            span_of(p),
-                        ),
-                        ty: Ty::Object,
-                    },
-                    declared,
-                );
                 let local = self.var_ty(p.parameter.name.as_str());
                 let value = self.coerce(
                     Val {
@@ -9501,38 +9493,14 @@ impl<'m> Lowerer<'m> {
                     && !self.is_variable("range")
                     && !self.module.class_index.contains_key("range") =>
             {
-                Val {
-                    node: call(
-                        "zb_func_new",
-                        vec![
-                            code_of("zb_range_call", span),
-                            int_lit(zyntax_builtins::functions::VARIADIC_ARITY, span),
-                            self.list_of(Vec::new(), Elem::Object, span),
-                        ],
-                        Ty::Object,
-                        span,
-                    ),
-                    ty: Ty::Object,
-                }
+                self.held_builtin("range", span)
             }
             py::Expr::Name(n)
                 if n.id.as_str() == "frozenset"
                     && !self.is_variable("frozenset")
                     && !self.module.class_index.contains_key("frozenset") =>
             {
-                Val {
-                    node: call(
-                        "zb_func_new",
-                        vec![
-                            code_of("zb_frozenset_call", span),
-                            int_lit(zyntax_builtins::functions::VARIADIC_ARITY, span),
-                            self.list_of(Vec::new(), Elem::Object, span),
-                        ],
-                        Ty::Object,
-                        span,
-                    ),
-                    ty: Ty::Object,
-                }
+                self.held_builtin("frozenset", span)
             }
             // Any other builtin as a value: the name it is bound to is
             // typed as the builtin, so a call through the name is the
@@ -9542,23 +9510,9 @@ impl<'m> Lowerer<'m> {
                     && !self.module.class_index.contains_key(n.id.as_str())
                     && let Some(k) = types::builtin_index(n.id.as_str()) =>
             {
-                let held = Val {
-                    node: str_lit(n.id.as_str(), span),
-                    ty: Ty::Str,
-                };
-                let env = self.list_of(vec![held], Elem::Object, span);
                 Val {
-                    node: call(
-                        "zb_func_new",
-                        vec![
-                            code_of("zb_builtin_value_call", span),
-                            int_lit(zyntax_builtins::functions::VARIADIC_ARITY, span),
-                            env,
-                        ],
-                        Ty::Object,
-                        span,
-                    ),
                     ty: Ty::Builtin(k),
+                    ..self.held_builtin(n.id.as_str(), span)
                 }
             }
             // A module class named as a value constructs when called.
@@ -17475,7 +17429,11 @@ impl<'m> Lowerer<'m> {
             arity
         } else {
             let most = arity as usize;
-            zyntax_builtins::functions::arity_word(most - default_cells.len(), most)
+            let word = zyntax_builtins::functions::arity_word(most - default_cells.len(), most);
+            let mut names = self.module.bound_names.borrow_mut();
+            let next = names.len() as u16;
+            let number = *names.entry(method.to_string()).or_insert(next);
+            zyntax_builtins::functions::bound_word(word, number)
         };
         let cell = self.coerce(receiver, Ty::Object);
         let mut cells = vec![Val {
@@ -19226,6 +19184,44 @@ impl<'m> Lowerer<'m> {
             node: call(&held_name(code), Vec::new(), Ty::Object, span),
             ty: Ty::Object,
         }
+    }
+
+    /// A builtin function as a value: the one record of its name.
+    fn held_builtin(&mut self, name: &str, span: Span) -> Val {
+        let sig = Sig {
+            none_params: Vec::new(),
+            params: Vec::new(),
+            ret: Ty::Object,
+            defaults: Vec::new(),
+        };
+        self.held_value(&format!("{BUILTIN_CODE}{name}"), sig, span)
+    }
+
+    /// The record of the builtin `name`, which takes the list of its
+    /// arguments.
+    fn builtin_record(&mut self, name: &str, span: Span) -> Node {
+        let (code, cells) = match name {
+            "range" => ("zb_range_call", Vec::new()),
+            "frozenset" => ("zb_frozenset_call", Vec::new()),
+            _ => (
+                "zb_builtin_value_call",
+                vec![Val {
+                    node: str_lit(name, span),
+                    ty: Ty::Str,
+                }],
+            ),
+        };
+        let cells = self.list_of(cells, Elem::Object, span);
+        call(
+            "zb_func_new",
+            vec![
+                code_of(code, span),
+                int_lit(zyntax_builtins::functions::VARIADIC_ARITY, span),
+                cells,
+            ],
+            Ty::Object,
+            span,
+        )
     }
 
     /// `struct.unpack(fmt, data)`: the buffer checked for the format's

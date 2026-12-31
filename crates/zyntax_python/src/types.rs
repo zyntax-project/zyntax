@@ -1785,6 +1785,8 @@ pub(crate) struct Module {
     pub(crate) lifted: std::cell::RefCell<Vec<TypedFunction>>,
     /// Module functions used as values, which need an adapter.
     pub(crate) adapters: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// A number for each method the program binds, by name.
+    pub(crate) bound_names: std::cell::RefCell<HashMap<String, u16>>,
     /// What a call by keyword needs of the functions made values, by the
     /// name of the code their records hold; see [`Signature`].
     pub(crate) signatures: std::cell::RefCell<std::collections::BTreeMap<String, Signature>>,
@@ -3730,6 +3732,21 @@ pub(crate) fn annotated_empty_list(
     }
 }
 
+/// A parameter annotated `ty` whose default is the literal `default`,
+/// which the annotation need not admit: `x: int = None`.
+fn with_default(ty: Ty, default: &py::Expr) -> Ty {
+    let of = match default {
+        py::Expr::NoneLiteral(_) => Ty::None,
+        py::Expr::StringLiteral(_) => Ty::Str,
+        py::Expr::NumberLiteral(n) => match &n.value {
+            py::Number::Float(_) => Ty::Float,
+            _ => return ty,
+        },
+        _ => return ty,
+    };
+    ty.join(of)
+}
+
 /// Signature from the annotations alone; an unannotated return is
 /// `Unknown` until the body says.
 pub(crate) fn declared_sig(f: &py::StmtFunctionDef) -> Sig {
@@ -3750,7 +3767,13 @@ pub(crate) fn declared_sig_in(
         .map(|(i, p)| {
             let ty = match (i, class, &p.parameter.annotation) {
                 (0, Some(k), None) => Ty::Class(k as u16),
-                (_, _, Some(a)) => annotation_in(classes, a),
+                (_, _, Some(a)) => {
+                    let ty = annotation_in(classes, a);
+                    match p.default.as_deref() {
+                        Some(d) => with_default(ty, d),
+                        None => ty,
+                    }
+                }
                 _ => Ty::Object,
             };
             (p.parameter.name.to_string(), ty)

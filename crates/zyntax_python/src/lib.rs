@@ -655,7 +655,7 @@ fn parse_program_once(
         bigint::rewrite(&mut statements, &origins)?;
     }
     exceptions::rewrite(&mut statements, &mut origins);
-    defaults::rewrite(&mut statements, &mut origins);
+    defaults::rewrite(&mut statements, &mut origins)?;
     walrus::rewrite(&mut statements, &mut origins)?;
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);

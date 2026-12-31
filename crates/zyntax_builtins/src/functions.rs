@@ -29,6 +29,14 @@ pub fn arity_word(min: usize, max: usize) -> i64 {
     }
 }
 
+/// The word of a method bound to the receiver its record holds first:
+/// `word`, with the program's number for the method above bit 32. Two
+/// such records are equal when their words and their receivers are the
+/// same.
+pub fn bound_word(word: i64, method: u16) -> i64 {
+    word | ((i64::from(method) + 1) << 32)
+}
+
 /// The type of a function value's code: the record, then `arity`
 /// dynamic arguments, to a dynamic result.
 pub fn code_type(list_type: TypeId, arity: usize) -> Type {
@@ -169,6 +177,47 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 vec![rec.e(), int32(FUNC_TAG as i32)],
                 any(),
             )),
+        ],
+    ));
+
+    // `a == b` of two functions: one record, or one method of one receiver.
+    let a = local("a", any());
+    let b = local("b", any());
+    let other = local("other", anys.clone());
+    let word = local("word", i64());
+    let word_of = |rec: &Local| call("zb_box_get_i64", vec![idx(rec.e(), int(1), any())], i64());
+    let address = |x: &Local| call("zb_unbox_instance_raw", vec![x.e()], i64());
+    let held = |x: &Local| call("zb_unbox_list_raw_any", vec![x.e()], anys.clone());
+    d.push(define(
+        "zb_func_eq",
+        &[&a, &b],
+        boolean(),
+        vec![
+            when(eq(address(&a), address(&b)), vec![ret(bool(true))]),
+            rec.decl(held(&a)),
+            other.decl(held(&b)),
+            word.decl(word_of(&rec)),
+            when(
+                or(ne(word.e(), word_of(&other)), lt(word.e(), int(1 << 32))),
+                vec![ret(bool(false))],
+            ),
+            ret(call(
+                "zb_any_same",
+                vec![idx(rec.e(), int(2), any()), idx(other.e(), int(2), any())],
+                boolean(),
+            )),
+        ],
+    ));
+    d.push(define(
+        "zb_func_hash",
+        &[&a],
+        i64(),
+        vec![
+            rec.decl(held(&a)),
+            word.decl(word_of(&rec)),
+            when(lt(word.e(), int(1 << 32)), vec![ret(address(&a))]),
+            b.decl(idx(rec.e(), int(2), any())),
+            ret(add(word.e(), address(&b))),
         ],
     ));
 
@@ -435,7 +484,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 // The word is `max`, with `min + 1` above bit 16 when
                 // the function has defaults.
                 most.decl(bitand(arity.e(), int(0xFFFF))),
-                least.decl(shr(arity.e(), int(16))),
+                least.decl(bitand(shr(arity.e(), int(16)), int(0xFFFF))),
                 if_(
                     eq(least.e(), int(0)),
                     vec![least.set(most.e())],

@@ -619,13 +619,23 @@ pub(crate) fn rewrite(
         docs: &docs,
         shadowed: RefCell::new(Vec::new()),
         values: RefCell::new(HashSet::default()),
+        unbound: Default::default(),
     };
     for s in out.iter_mut() {
         user.visit_stmt(s);
     }
     let values = user.values.into_inner();
+    let unbound = user.unbound.into_inner();
     for (s, origin) in out.into_iter().zip(kept) {
-        let binder = match &s {
+        let of_class: Vec<py::Stmt> = match &s {
+            py::Stmt::ClassDef(c) => unbound
+                .values()
+                .filter(|(owner, _)| owner == c.name.as_str())
+                .map(|(_, f)| py::Stmt::FunctionDef(f.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut binder = match &s {
             py::Stmt::FunctionDef(f) if values.contains(f.name.as_str()) => {
                 binder(f.name.as_str(), &functions[f.name.as_str()], f.range)
             }
@@ -642,6 +652,7 @@ pub(crate) fn rewrite(
             }
             _ => Vec::new(),
         };
+        binder.extend(of_class);
         origins.extend(std::iter::repeat_n(origin, binder.len() + 1));
         body.push(s);
         body.extend(binder);
@@ -763,9 +774,10 @@ impl Statics {
         }
     }
 
-    /// `class.method` of an instance's method: a function of the instance
-    /// and the arguments.
-    fn unbound(&self, class: &str, method: &str, at: TextRange) -> Option<py::Expr> {
+    /// `class.method` of an instance's method, as a value: the class it is
+    /// of, and the module function of the instance and the arguments that
+    /// every such read is.
+    fn unbound(&self, class: &str, method: &str, at: TextRange) -> Option<(String, py::Stmt)> {
         let (owner, Method::Instance(ps)) = self.method(class, method, 0)? else {
             return None;
         };
@@ -784,14 +796,15 @@ impl Statics {
             });
         }
         let source = format!(
-            "lambda {}: {owner}.{method}({})\n",
+            "def {method}({}):\n    return {owner}.{method}({})\n",
             params.join(", "),
             ps.names.join(", ")
         );
-        match parse_at(&source, at, fill).pop() {
-            Some(py::Stmt::Expr(e)) => Some(*e.value),
-            _ => None,
+        let mut made = parse_at(&source, at, fill).pop()?;
+        if let py::Stmt::FunctionDef(f) = &mut made {
+            f.name.id = py::name::Name::new(format!("{owner}$unbound${method}"));
         }
+        Some((owner.to_string(), made))
     }
 }
 
@@ -1954,6 +1967,9 @@ struct Uses<'f> {
     shadowed: RefCell<Vec<HashSet<String>>>,
     /// The functions that need a binder and were used as values.
     values: RefCell<HashSet<String>>,
+    /// The functions made for `class.method` read as a value, by name,
+    /// each with its class.
+    unbound: RefCell<std::collections::BTreeMap<String, (String, py::StmtFunctionDef)>>,
 }
 
 impl Uses<'_> {
@@ -2270,11 +2286,20 @@ impl Transformer for Uses<'_> {
                 if a.ctx == py::ExprContext::Load
                     && let py::Expr::Name(class) = &*a.value
                     && !self.is_shadowed(class.id.as_str())
-                    && let Some(function) =
-                        self.statics
-                            .unbound(class.id.as_str(), a.attr.as_str(), a.range) =>
+                    && let Some((owner, py::Stmt::FunctionDef(function))) = self
+                        .statics
+                        .unbound(class.id.as_str(), a.attr.as_str(), a.range) =>
             {
-                *e = function;
+                *e = py::Expr::Name(py::ExprName {
+                    node_index: Default::default(),
+                    range: a.range,
+                    id: function.name.id.clone(),
+                    ctx: py::ExprContext::Load,
+                });
+                self.unbound
+                    .borrow_mut()
+                    .entry(function.name.to_string())
+                    .or_insert((owner, function));
                 return;
             }
             py::Expr::Attribute(a) if crate::varargs::is_chain_from_iterable(a) => return,

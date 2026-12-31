@@ -8,27 +8,95 @@
 //! ```
 //!
 //! Only a default whose value can tell the calls apart is moved: one that
-//! makes a list, dict, set or generator, or calls something. A method's go
-//! before its class.
+//! makes a list, dict, set or generator, calls something, or reads a name
+//! the program binds more than once. A method's go before its class.
 
+use crate::{Error, Result};
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::transformer::{self, Transformer};
-use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::Ranged;
 use std::collections::HashSet;
 
 const MARK: &str = "$default";
 
-pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) {
+pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) -> Result<()> {
+    let mut stores = Stores::default();
+    for s in body.iter() {
+        stores.visit_stmt(s);
+    }
+    let rebound = stores.rebound;
     let mut made = 0;
+    let mut error = None;
     crate::walk::expand_module(body, origins, &mut |s| match s {
-        py::Stmt::FunctionDef(f) => function(f, &mut made),
-        py::Stmt::ClassDef(c) => class(c),
+        py::Stmt::FunctionDef(f) => function(f, &rebound, &mut made),
+        py::Stmt::ClassDef(c) => class(c, &rebound, &mut error),
         other => vec![other],
     });
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
-fn function(mut f: py::StmtFunctionDef, made: &mut usize) -> Vec<py::Stmt> {
+/// The names the program binds more than once, wherever it does.
+#[derive(Default)]
+struct Stores {
+    once: HashSet<String>,
+    rebound: HashSet<String>,
+    loops: usize,
+}
+
+impl Stores {
+    fn note(&mut self, name: &str) {
+        if self.loops > 0 || !self.once.insert(name.to_string()) {
+            self.rebound.insert(name.to_string());
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Stores {
+    fn visit_stmt(&mut self, s: &'a py::Stmt) {
+        match s {
+            py::Stmt::For(_) | py::Stmt::While(_) => {
+                self.loops += 1;
+                walk_stmt(self, s);
+                self.loops -= 1;
+                return;
+            }
+            py::Stmt::FunctionDef(f) => {
+                self.note(f.name.as_str());
+                let loops = std::mem::take(&mut self.loops);
+                walk_stmt(self, s);
+                self.loops = loops;
+                return;
+            }
+            py::Stmt::Global(g) => self.rebound.extend(g.names.iter().map(|n| n.to_string())),
+            py::Stmt::Nonlocal(g) => self.rebound.extend(g.names.iter().map(|n| n.to_string())),
+            _ => {}
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_expr(&mut self, e: &'a py::Expr) {
+        match e {
+            py::Expr::Name(n) if !matches!(n.ctx, py::ExprContext::Load) => {
+                self.note(n.id.as_str());
+            }
+            py::Expr::Attribute(a) if !matches!(a.ctx, py::ExprContext::Load) => {
+                self.note(a.attr.as_str());
+            }
+            _ => {}
+        }
+        walk_expr(self, e);
+    }
+}
+
+fn function(
+    mut f: py::StmtFunctionDef,
+    rebound: &HashSet<String>,
+    made: &mut usize,
+) -> Vec<py::Stmt> {
     let mut out = Vec::new();
     let ps = &mut *f.parameters;
     for p in ps
@@ -40,7 +108,7 @@ fn function(mut f: py::StmtFunctionDef, made: &mut usize) -> Vec<py::Stmt> {
         let Some(default) = &mut p.default else {
             continue;
         };
-        if !makes_a_value(default) {
+        if !makes_a_value(default) && !reads_any(default, rebound) {
             continue;
         }
         let range = default.range();
@@ -69,7 +137,11 @@ fn function(mut f: py::StmtFunctionDef, made: &mut usize) -> Vec<py::Stmt> {
 /// The class, after the defaults its methods moved out. One that reads a
 /// variable of the class body goes back to its parameter, reading it as
 /// the class's attribute.
-fn class(mut c: py::StmtClassDef) -> Vec<py::Stmt> {
+fn class(
+    mut c: py::StmtClassDef,
+    rebound: &HashSet<String>,
+    error: &mut Option<Error>,
+) -> Vec<py::Stmt> {
     let mut out = Vec::new();
     let mut own: HashSet<String> = HashSet::new();
     let mut back = Vec::new();
@@ -78,6 +150,13 @@ fn class(mut c: py::StmtClassDef) -> Vec<py::Stmt> {
         match s {
             py::Stmt::Assign(a) if moved(&a).is_some() => {
                 if reads_any(&a.value, &own) {
+                    let again: HashSet<String> = own.intersection(rebound).cloned().collect();
+                    if reads_any(&a.value, &again) {
+                        error.get_or_insert(Error::unsupported(
+                            "a default that reads a class variable assigned more than once",
+                            &*a.value,
+                        ));
+                    }
                     back.push((moved(&a).unwrap().to_string(), *a.value));
                 } else {
                     out.push(py::Stmt::Assign(a));
