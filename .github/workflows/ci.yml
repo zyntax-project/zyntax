@@ -258,6 +258,44 @@ jobs:
           RUST_MIN_STACK=134217728 cargo test -p zynml --test e2e_tests runtime::test_runtime_profile_tiered_development -- --nocapture
           RUST_MIN_STACK=134217728 cargo test -p zynml --test e2e_tests runtime::test_runtime_event_capture_render_and_stream -- --nocapture
 
+  wasm-backend:
+    name: wasm backend
+    runs-on: ubuntu-latest
+    env:
+      # Without node the tests skip the runs; here that is a failure.
+      ZYNTAX_REQUIRE_WASM_ENGINE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-backend
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Runs the relaxed SIMD instructions the backend emits.
+          node-version: "24"
+
+      - name: Test the emitter
+        run: cargo test -p zyntax_compiler --features wasm-jit --lib wasm_backend
+
+      - name: Run emitted modules and compare with the interpreter
+        run: >-
+          cargo test -p zyntax_compiler --features wasm-jit
+          --test wasm_control_flow --test wasm_program --test aggregate_storage
+          --test wasm_simd_verify
+          --test block_value_control_flow
+          --test interpreter_pointers --test interpreter_wasm_tier
+
+      - name: Compile programs to .wasm files and run them
+        run: cargo test -p zyntax_cli --features wasm-backend --test wasm_aot
+
   wasm-headless-chrome:
     name: wasm headless-chrome smoke
     runs-on: ubuntu-latest
