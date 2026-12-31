@@ -5,6 +5,8 @@
 //! by Braun et al.
 
 mod closures;
+mod patterns;
+mod variants;
 
 use crate::CompilerResult;
 use crate::cfg::{BasicBlock, ControlFlowGraph};
@@ -123,6 +125,8 @@ fn int_const_for(ty: &HirType, n: i128) -> crate::hir::HirConstant {
         HirType::I8 => HirConstant::I8(n as i8),
         HirType::I16 => HirConstant::I16(n as i16),
         HirType::I32 => HirConstant::I32(n as i32),
+        HirType::I128 => HirConstant::I128(n),
+        HirType::U128 => HirConstant::U128(n as u128),
         HirType::U8 => HirConstant::U8(n as u8),
         HirType::U16 => HirConstant::U16(n as u16),
         HirType::U32 => HirConstant::U32(n as u32),
@@ -366,8 +370,17 @@ pub struct SsaBuilder {
     /// The dominator tree while the CFG stands still, for the back-edge
     /// test each self-referencing phi incoming asks.
     dominators: Option<crate::osr::Dominators>,
-    /// Current match context (scrutinee and discriminant for pattern matching)
-    match_context: Option<MatchContext>,
+    /// The match statements whose arms are being lowered, by the typed
+    /// block that evaluated the value.
+    matches: IdHashMap<HirId, patterns::ActiveMatch>,
+    /// Names whose last binding was a match arm that is over: they mean
+    /// what they do outside the function again.
+    ended_bindings: IdHashSet<InternedString>,
+    /// Counts the hidden names given to parts of a matched value.
+    pattern_temps: u32,
+    /// Blocks reached when no arm of a match applies. They have no
+    /// value to return.
+    unmatched_blocks: IdHashSet<HirId>,
     /// Element type a list/array literal is being assigned INTO.
     ///
     /// A literal types itself from its elements, so `[10, 20, 30]` is a
@@ -376,6 +389,9 @@ pub struct SsaBuilder {
     /// then reads it back 8 bytes at a time. The annotation is the
     /// authority, so the binding pushes it down here.
     expected_elem_ty: Option<Type>,
+    /// The type the next expression is evaluated into, for an enum value
+    /// to be built at. Taken by that expression.
+    expected_ty: Option<Type>,
     /// Whether the literal being translated is bound to a growable list
     /// (`let xs: List<T> = [...]`, or a `List<T>` parameter), and so
     /// belongs on the heap.
@@ -544,24 +560,6 @@ pub struct SsaBuilder {
     captured: IdHashSet<InternedString>,
 }
 
-/// Context for pattern matching
-#[derive(Debug, Clone)]
-struct MatchContext {
-    /// The scrutinee value being matched
-    scrutinee_value: HirId,
-    /// The extracted discriminant (for union types)
-    discriminant_value: Option<HirId>,
-    /// The union type being matched (if applicable)
-    union_type: Option<Box<crate::hir::HirUnionType>>,
-    /// The scrutinee's typed-AST type — used by pattern binders to
-    /// recover the typed-AST type of an extracted variant payload
-    /// (e.g. `case Some(e) { e.method() }`: the HIR `e.ty` is the
-    /// variant's HirType, but downstream method dispatch needs the
-    /// typed-AST type, which only the scrutinee's `Type::Optional`
-    /// / `Type::Result` carries).
-    scrutinee_typed_ast_type: Option<Type>,
-}
-
 /// SSA form representation
 #[derive(Debug)]
 pub struct SsaForm {
@@ -641,9 +639,6 @@ impl VariableLiveness {
             // writes that follow it.
             let whole = !cfg.loop_of.contains_key(&block.id)
                 || crate::typed_cfg::escaping_jumps(block) == (false, false);
-            if let Some(check) = &block.pattern_check {
-                for_each_name_in_expression(&check.scrutinee, &mut |n| read(&mut uses, at, n));
-            }
             for stmt in &block.statements {
                 let written = match &stmt.node {
                     TypedStatement::Let(l) => l.initializer.as_ref().map(|init| {
@@ -680,6 +675,15 @@ impl VariableLiveness {
                 TypedTerminator::CondBranch { condition: e, .. }
                 | TypedTerminator::Return(Some(e)) => {
                     for_each_name_in_expression(e, &mut |n| read(&mut uses, at, n));
+                }
+                // A name an arm binds gets its former value back after the
+                // match.
+                TypedTerminator::PatternTest { pattern, .. } => {
+                    let mut bound = indexmap::IndexSet::new();
+                    patterns::pattern_names(pattern, &mut bound);
+                    for name in bound {
+                        read(&mut uses, at, name);
+                    }
                 }
                 _ => {}
             }
@@ -1016,8 +1020,12 @@ impl SsaBuilder {
             ssa_trace: std::env::var_os("ZYNTAX_SSA_TRACE").is_some(),
             edges_exact: false,
             dominators: None,
-            match_context: None,
+            matches: IdHashMap::default(),
+            ended_bindings: IdHashSet::default(),
+            pattern_temps: 0,
+            unmatched_blocks: IdHashSet::default(),
             expected_elem_ty: None,
+            expected_ty: None,
             expected_growable: false,
             continuation_block: None,
             original_return_type: None,
@@ -1085,8 +1093,12 @@ impl SsaBuilder {
             ssa_trace: std::env::var_os("ZYNTAX_SSA_TRACE").is_some(),
             edges_exact: false,
             dominators: None,
-            match_context: None,
+            matches: IdHashMap::default(),
+            ended_bindings: IdHashSet::default(),
+            pattern_temps: 0,
+            unmatched_blocks: IdHashSet::default(),
             expected_elem_ty: None,
+            expected_ty: None,
             expected_growable: false,
             continuation_block: None,
             original_return_type: None,
@@ -1555,11 +1567,11 @@ impl SsaBuilder {
         self.function.sweep_unreferenced_values();
     }
 
-    /// Lower one block of a typed CFG: its match-arm bindings, its
-    /// statements, and, when `terminate`, its terminator. Returns the
-    /// block evaluation ended in, which a control-flow expression among
-    /// the statements may have moved past `tb.id`. `loops` gives the
-    /// loop around each block of the CFG.
+    /// Lower one block of a typed CFG: its statements and, when
+    /// `terminate`, its terminator. Returns the block evaluation ended
+    /// in, which a control-flow expression among the statements may have
+    /// moved past `tb.id`. `loops` gives the loop around each block of
+    /// the CFG.
     fn lower_typed_block(
         &mut self,
         tb: &crate::typed_cfg::TypedBasicBlock,
@@ -1577,17 +1589,21 @@ impl SsaBuilder {
         tb: &crate::typed_cfg::TypedBasicBlock,
         terminate: bool,
     ) -> CompilerResult<HirId> {
-        // variant_index is Some for enum patterns, None for struct patterns.
-        if let Some(pattern_info) = &tb.pattern_check {
-            let variant_idx = pattern_info.variant_index.unwrap_or(0);
-            self.extract_pattern_bindings(tb.id, &pattern_info.pattern, variant_idx)?;
-        }
         let mut current = tb.id;
         for stmt in &tb.statements {
-            current = self.process_statement(current, stmt)?;
+            // The split made this the block's last statement and gave the
+            // arms blocks of their own.
+            current = if let TypedStatement::Match(matched) = &stmt.node {
+                self.begin_match(tb.id, current, matched)?
+            } else {
+                self.process_statement(current, stmt)?
+            };
         }
         if terminate {
-            self.process_typed_terminator(current, &tb.terminator, &tb.pattern_check)?;
+            for &(left, arm) in &tb.leaves_arms {
+                self.leave_match_arm(left, arm, current)?;
+            }
+            self.process_typed_terminator(current, &tb.terminator)?;
         }
         Ok(current)
     }
@@ -1658,23 +1674,22 @@ impl SsaBuilder {
         let leaves = |t: HirId| outer_loop.is_some_and(|(c, x)| t == c || t == x);
 
         let targets = |tb: &crate::typed_cfg::TypedBasicBlock| -> Vec<HirId> {
-            let mut out = match &tb.terminator {
+            match &tb.terminator {
                 TypedTerminator::Jump(t) => vec![*t],
                 TypedTerminator::CondBranch {
                     true_target,
                     false_target,
                     ..
+                }
+                | TypedTerminator::PatternTest {
+                    true_target,
+                    false_target,
+                    ..
                 } => vec![*true_target, *false_target],
-                TypedTerminator::Return(_) | TypedTerminator::Unreachable => vec![],
-            };
-            // An enum pattern check branches to the next arm on a miss.
-            if let TypedTerminator::Jump(_) = tb.terminator
-                && let Some(p) = &tb.pattern_check
-                && let (Some(_), Some(false_target)) = (p.variant_index, p.false_target)
-            {
-                out.push(false_target);
+                TypedTerminator::Return(_)
+                | TypedTerminator::NoMatch(_)
+                | TypedTerminator::Unreachable => vec![],
             }
-            out
         };
 
         // Only blocks reachable from the entry are lowered: the builder
@@ -1809,7 +1824,6 @@ impl SsaBuilder {
         &mut self,
         block_id: HirId,
         terminator: &crate::typed_cfg::TypedTerminator,
-        pattern_check: &Option<crate::typed_cfg::PatternCheckInfo>,
     ) -> CompilerResult<()> {
         use crate::typed_cfg::TypedTerminator;
 
@@ -1819,7 +1833,11 @@ impl SsaBuilder {
                 if let Some(expr) = expr_opt {
                     let declared = self.declared_result_function();
                     self.expect_function(expr, declared.as_ref());
-                    let mut value_id = self.translate_expression(block_id, expr)?;
+                    self.expected_ty = self
+                        .original_return_type
+                        .as_ref()
+                        .and_then(Self::enum_context);
+                    let value_id = self.translate_expression(block_id, expr)?;
                     if let Some(declared) = &declared {
                         self.check_function(value_id, declared)?;
                     }
@@ -1831,76 +1849,12 @@ impl SsaBuilder {
                         return Ok(());
                     }
 
-                    // Auto-wrap return value in Result::Ok if function returns error union (!T)
-                    // and the expression is not already a Result type
-                    if let Some(Type::Result { ok_type, err_type }) = &self.original_return_type {
-                        // Check if the expression type is NOT already a Result
-                        // If it's a plain value, wrap it in Ok(value)
-                        if !matches!(&expr.ty, Type::Result { .. }) {
-                            // Create Result union type
-                            use crate::hir::{HirUnionType, HirUnionVariant};
-
-                            let ok_hir_ty = self.convert_type(ok_type);
-                            let err_hir_ty = self.convert_type(err_type);
-
-                            let mut arena = self.arena.lock().unwrap();
-                            let ok_name = arena.intern_string("Ok");
-                            let err_name = arena.intern_string("Err");
-                            drop(arena);
-
-                            let union_ty = HirUnionType {
-                                name: None,
-                                variants: vec![
-                                    HirUnionVariant {
-                                        name: ok_name,
-                                        ty: ok_hir_ty.clone(),
-                                        discriminant: 0,
-                                    },
-                                    HirUnionVariant {
-                                        name: err_name,
-                                        ty: err_hir_ty,
-                                        discriminant: 1,
-                                    },
-                                ],
-                                discriminant_type: Box::new(HirType::U32),
-                                is_c_union: false,
-                            };
-
-                            let union_hir_ty = HirType::Union(Box::new(union_ty));
-                            let result_id =
-                                self.create_value(union_hir_ty.clone(), HirValueKind::Instruction);
-
-                            self.add_instruction(
-                                block_id,
-                                HirInstruction::CreateUnion {
-                                    result: result_id,
-                                    union_ty: union_hir_ty,
-                                    variant_index: 0, // Ok variant
-                                    value: value_id,
-                                },
-                            );
-
-                            value_id = result_id;
-                        }
-                    }
-
-                    // The value leaves as the type the function declared,
-                    // so returning an `Any` from a function declared to
-                    // return a concrete type unboxes here rather than
-                    // handing the caller a `DynamicBox` pointer to read
-                    // as that type.
+                    // The value leaves as the type the function declared.
                     // The conversion belongs where evaluation ended: an
                     // expression that branched leaves the value in its
                     // merge block, not the one this return started in.
-                    if let Some(declared) = self.original_return_type.clone() {
-                        if !matches!(declared, Type::Result { .. }) {
-                            let at = self.continuation_block.unwrap_or(block_id);
-                            value_id = self.coerce_for_transfer(at, value_id, expr, &declared);
-                            if !matches!(declared, Type::Any | Type::Unknown) {
-                                value_id = self.bind_at_declared_width(at, value_id, &declared);
-                            }
-                        }
-                    }
+                    let at = self.continuation_block.unwrap_or(block_id);
+                    let value_id = self.meet_declared_return(at, value_id, expr)?;
 
                     // Check whether the function actually returns a value.
                     // The HirFunction signature is the source of truth — it was set by
@@ -1948,53 +1902,55 @@ impl SsaBuilder {
             }
 
             TypedTerminator::Jump(target) => {
-                // Check if this is a pattern check block (has pattern_check with false_target)
-                if let Some(pattern_info) = pattern_check {
-                    if let (Some(variant_index), Some(false_target)) =
-                        (pattern_info.variant_index, pattern_info.false_target)
+                // A statement that branched left control in a continuation
+                // block; the jump belongs there.
+                if let Some(continuation) = self.continuation_block.take() {
+                    // Update predecessor relationship: continuation -> target
                     {
-                        // This is an enum pattern check - generate discriminant comparison
-                        self.generate_pattern_discriminant_check(
-                            block_id,
-                            *target,
-                            false_target,
-                            variant_index,
-                        )?
-                    } else {
-                        // Body block or non-enum pattern, just jump
-                        HirTerminator::Branch { target: *target }
-                    }
-                } else {
-                    // Check if a try expression created a continuation block
-                    // If so, the Jump should be placed on the continuation block
-                    if let Some(continuation) = self.continuation_block.take() {
-                        // Update predecessor relationship: continuation -> target
+                        let target_block = self.function.blocks.get_mut(target).unwrap();
+                        // Replace block_id with continuation in predecessors
+                        if let Some(pos) = target_block
+                            .predecessors
+                            .iter()
+                            .position(|&p| p == block_id)
                         {
-                            let target_block = self.function.blocks.get_mut(target).unwrap();
-                            // Replace block_id with continuation in predecessors
-                            if let Some(pos) = target_block
-                                .predecessors
-                                .iter()
-                                .position(|&p| p == block_id)
-                            {
-                                target_block.predecessors[pos] = continuation;
-                            } else {
-                                target_block.predecessors.push(continuation);
-                            }
+                            target_block.predecessors[pos] = continuation;
+                        } else {
+                            target_block.predecessors.push(continuation);
                         }
-                        // Update successor relationship
-                        {
-                            let cont_block = self.function.blocks.get_mut(&continuation).unwrap();
-                            cont_block.successors.push(*target);
-                            self.term_dirty.push(continuation);
-                            cont_block.terminator = HirTerminator::Branch { target: *target };
-                        }
-                        // Return early - don't set terminator on original block
-                        return Ok(());
                     }
-                    // Regular jump, no pattern check
-                    HirTerminator::Branch { target: *target }
+                    // Update successor relationship
+                    {
+                        let cont_block = self.function.blocks.get_mut(&continuation).unwrap();
+                        cont_block.successors.push(*target);
+                        self.term_dirty.push(continuation);
+                        cont_block.terminator = HirTerminator::Branch { target: *target };
+                    }
+                    // Return early - don't set terminator on original block
+                    return Ok(());
                 }
+                HirTerminator::Branch { target: *target }
+            }
+
+            TypedTerminator::PatternTest {
+                match_id,
+                pattern,
+                body,
+                true_target,
+                false_target,
+            } => {
+                return self.test_arm(
+                    *match_id,
+                    block_id,
+                    pattern,
+                    (*true_target, *body),
+                    *false_target,
+                );
+            }
+
+            TypedTerminator::NoMatch(match_id) => {
+                self.end_match(*match_id, block_id)?;
+                HirTerminator::Unreachable
             }
 
             TypedTerminator::CondBranch {
@@ -2103,188 +2059,6 @@ impl SsaBuilder {
         Ok(())
     }
 
-    /// Generate discriminant check for pattern matching
-    /// Returns a CondBranch terminator that checks if discriminant == variant_index
-    fn generate_pattern_discriminant_check(
-        &mut self,
-        block_id: HirId,
-        true_target: HirId,
-        false_target: HirId,
-        variant_index: u32,
-    ) -> CompilerResult<HirTerminator> {
-        // Get the discriminant from match context
-        let discriminant_val = self
-            .match_context
-            .as_ref()
-            .and_then(|ctx| ctx.discriminant_value)
-            .ok_or_else(|| {
-                crate::CompilerError::Analysis(
-                    "Pattern check block has no match context with discriminant".into(),
-                )
-            })?;
-
-        // Create constant for the variant index we're checking
-        let variant_const = crate::hir::HirConstant::U32(variant_index);
-        let const_id = HirId::new();
-        self.function.values.insert(
-            const_id,
-            crate::hir::HirValue {
-                id: const_id,
-                ty: HirType::U32,
-                kind: crate::hir::HirValueKind::Constant(variant_const),
-                span: None,
-            },
-        );
-
-        // Generate comparison: discriminant == variant_index
-        let cmp_result = HirId::new();
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                result: cmp_result,
-                op: crate::hir::BinaryOp::Eq,
-                left: discriminant_val,
-                right: const_id,
-                ty: HirType::Bool,
-            },
-        );
-
-        log::debug!(
-            "[SSA] Generated pattern check: discriminant({:?}) == {} -> {:?}",
-            discriminant_val,
-            variant_index,
-            cmp_result
-        );
-
-        // Use the false_target provided by CFG (next pattern check or unreachable block)
-        Ok(HirTerminator::CondBranch {
-            condition: cmp_result,
-            true_target,
-            false_target,
-        })
-    }
-
-    /// Extract pattern bindings for a match arm body
-    /// Generates ExtractUnionValue or ExtractValue instructions for pattern variables
-    fn extract_pattern_bindings(
-        &mut self,
-        block_id: HirId,
-        pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
-        variant_index: u32,
-    ) -> CompilerResult<()> {
-        use zyntax_typed_ast::typed_ast::TypedPattern;
-
-        // Get the scrutinee value from match context
-        let (scrutinee_val, union_type, scrutinee_ast_ty) = if let Some(ctx) = &self.match_context {
-            (
-                ctx.scrutinee_value,
-                ctx.union_type.clone(),
-                ctx.scrutinee_typed_ast_type.clone(),
-            )
-        } else {
-            return Ok(()); // No match context, nothing to extract
-        };
-
-        // Handle struct/tuple/array patterns recursively (no union_type needed)
-        if matches!(
-            &pattern.node,
-            TypedPattern::Struct { .. } | TypedPattern::Tuple(_) | TypedPattern::Array(_)
-        ) {
-            self.extract_pattern_recursive(block_id, scrutinee_val, pattern)?;
-            return Ok(());
-        }
-
-        let union_type = match union_type {
-            Some(ty) => ty,
-            None => return Ok(()), // Not a union type, no extraction needed
-        };
-
-        // Extract bindings from the pattern. Both `Enum { fields }`
-        // and `Constructor { pattern }` shapes show up in practice
-        // for `Some(x)` / `Ok(v)` style binders, depending on how
-        // far the parser resolved the enum context — handle both.
-        let inner_pattern: Option<&zyntax_typed_ast::TypedNode<TypedPattern>> = match &pattern.node
-        {
-            TypedPattern::Enum { fields, .. } if fields.len() == 1 => Some(&fields[0]),
-            TypedPattern::Constructor { pattern, .. } => Some(pattern.as_ref()),
-            _ => None,
-        };
-
-        if let Some(inner) = inner_pattern {
-            if let TypedPattern::Identifier { name, .. } = &inner.node {
-                let variant = union_type
-                    .variants
-                    .iter()
-                    .find(|v| v.discriminant == variant_index as u64)
-                    .ok_or_else(|| {
-                        crate::CompilerError::Analysis(format!(
-                            "Variant with index {} not found",
-                            variant_index
-                        ))
-                    })?;
-
-                // Register the extracted value in the SSA value map
-                // with the variant's payload type. Without this,
-                // downstream consumers (println's DynamicBox path,
-                // f-string formatters) can't look up the value's
-                // HIR type and fall back to opaque rendering.
-                let extracted_id = self.create_value(variant.ty.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    block_id,
-                    HirInstruction::ExtractUnionValue {
-                        result: extracted_id,
-                        union_val: scrutinee_val,
-                        variant_index,
-                        ty: variant.ty.clone(),
-                    },
-                );
-
-                self.write_variable(*name, block_id, extracted_id);
-                self.var_types.insert(*name, variant.ty.clone());
-
-                // Propagate the typed-AST payload type to the pattern
-                // binding so downstream method dispatch (e.g.
-                // `case Some(e) { e.to_string() }`) can resolve. The
-                // scrutinee's typed-AST type is the source of truth —
-                // `Type::Optional(T)`'s Some variant holds T;
-                // `Type::Result { ok_type, err_type }`'s Ok / Err hold
-                // the corresponding inner type. Other shapes are
-                // skipped (their typed-AST type isn't recoverable from
-                // the variant index alone).
-                if let Some(ast_ty) = &scrutinee_ast_ty {
-                    let payload_ast_ty = match ast_ty {
-                        Type::Optional(inner) if variant_index == 1 => Some(inner.as_ref().clone()),
-                        Type::Result { ok_type, .. } if variant_index == 0 => {
-                            Some(ok_type.as_ref().clone())
-                        }
-                        Type::Result { err_type, .. } if variant_index == 1 => {
-                            Some(err_type.as_ref().clone())
-                        }
-                        _ => None,
-                    };
-                    if let Some(ty) = payload_ast_ty {
-                        self.var_typed_ast_types.insert(*name, ty);
-                    }
-                }
-
-                log::debug!(
-                    "[SSA] Extracted union value for pattern variable {:?}: val={:?}",
-                    name,
-                    extracted_id
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Element type a declared list/array type carries, when it is
-    /// concrete.
-    ///
-    /// Accepts both shapes the front-end produces: a raw `Type::Array`
-    /// and the `List<T>` / `Array<T>` spelling that resolves to a
-    /// `Type::Named` naming the prelude type.
-    /// Whether a declared type is a growable list.
     fn declares_list(&self, ty: &Type) -> bool {
         match ty {
             Type::Array { size: None, .. } => true,
@@ -2323,482 +2097,6 @@ impl SsaBuilder {
             }
             _ => None,
         }
-    }
-
-    /// Recursively extract bindings from struct/tuple patterns.
-    /// `aggregate` is the HIR value being matched against `pattern`.
-    /// `aggregate_ty` is the value's TypedAST type (if known) — used to record
-    /// types for binding identifiers so subsequent field access can resolve.
-    fn extract_pattern_recursive(
-        &mut self,
-        block_id: HirId,
-        aggregate: HirId,
-        pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
-    ) -> CompilerResult<()> {
-        self.extract_pattern_recursive_with_ty(block_id, aggregate, None, pattern)
-    }
-
-    fn extract_pattern_recursive_with_ty(
-        &mut self,
-        block_id: HirId,
-        aggregate: HirId,
-        aggregate_ty: Option<Type>,
-        pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
-    ) -> CompilerResult<()> {
-        use zyntax_typed_ast::typed_ast::TypedPattern;
-
-        match &pattern.node {
-            // Wildcards, literals, and rest patterns don't bind anything
-            TypedPattern::Wildcard | TypedPattern::Literal(_) | TypedPattern::Rest { .. } => Ok(()),
-
-            // Identifier pattern: bind the aggregate value directly to this name.
-            // Record both the HIR type (from value map) and TypedAST type (if provided).
-            TypedPattern::Identifier { name, .. } => {
-                self.write_variable(*name, block_id, aggregate);
-                if let Some(v) = self.function.values.get(&aggregate) {
-                    self.var_types.insert(*name, v.ty.clone());
-                }
-                if let Some(ty) = aggregate_ty {
-                    self.var_typed_ast_types.insert(*name, ty);
-                }
-                Ok(())
-            }
-
-            // Struct pattern: extract each named field and recurse into its sub-pattern
-            TypedPattern::Struct {
-                name: struct_name,
-                fields: field_patterns,
-            } => {
-                // Resolve the struct type from the aggregate's HIR type
-                let aggregate_hir_ty = self.function.values.get(&aggregate).map(|v| v.ty.clone());
-
-                let resolved_name = if struct_name.as_str() == Some("") {
-                    // Anonymous record: get name from HIR type
-                    aggregate_hir_ty.as_ref().and_then(|t| match t {
-                        HirType::Struct(st) => st.name,
-                        _ => None,
-                    })
-                } else {
-                    Some(*struct_name)
-                };
-
-                let resolved_name = resolved_name.ok_or_else(|| {
-                    crate::CompilerError::Analysis(
-                        "Cannot resolve struct type for record pattern".into(),
-                    )
-                })?;
-
-                // Snapshot field info from the type registry
-                let field_info: Vec<(InternedString, usize, Type)> = {
-                    let type_def = self
-                        .type_registry
-                        .get_type_by_name(resolved_name)
-                        .ok_or_else(|| {
-                            crate::CompilerError::Analysis(format!(
-                                "Struct type {:?} not in registry",
-                                resolved_name
-                            ))
-                        })?;
-                    type_def
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, f)| (f.name, idx, f.ty.clone()))
-                        .collect()
-                };
-                let num_fields = field_info.len();
-
-                for fp in field_patterns {
-                    let (_, field_idx, field_ty_ast) = field_info
-                        .iter()
-                        .find(|(name, _, _)| *name == fp.name)
-                        .ok_or_else(|| {
-                            crate::CompilerError::Analysis(format!(
-                                "Field {:?} not found in struct {:?}",
-                                fp.name, resolved_name
-                            ))
-                        })?
-                        .clone();
-                    let field_ty = self.convert_type(&field_ty_ast);
-
-                    // Single-field structs are flattened by Cranelift's ABI
-                    let field_val = if num_fields == 1 && field_idx == 0 {
-                        aggregate
-                    } else {
-                        let extracted_id = self
-                            .create_value(field_ty.clone(), crate::hir::HirValueKind::Instruction);
-                        self.add_instruction(
-                            block_id,
-                            HirInstruction::ExtractValue {
-                                result: extracted_id,
-                                ty: field_ty,
-                                aggregate,
-                                indices: vec![field_idx as u32],
-                            },
-                        );
-                        extracted_id
-                    };
-
-                    // Recurse into the sub-pattern with the extracted value
-                    // Pass the field's TypedAST type so identifier bindings record it.
-                    self.extract_pattern_recursive_with_ty(
-                        block_id,
-                        field_val,
-                        Some(field_ty_ast),
-                        &fp.pattern,
-                    )?;
-                }
-                Ok(())
-            }
-
-            // Array pattern: load each element by index from the List's data pointer.
-            // [a, b, c] binds a, b, c to elements 0, 1, 2 of the list.
-            // [a, b, ..] (with Rest) binds first elements, ignores the rest.
-            TypedPattern::Array(element_patterns) => {
-                use zyntax_typed_ast::typed_ast::TypedPattern;
-
-                // The aggregate must be a pointer to a List struct.
-                // Use I64 as the element type — works for any pointer-sized
-                // primitive (matches array literal lowering which stores i64 elems).
-                let elem_ty = HirType::I64;
-
-                let data_ptr = self.emit_list_data_ptr(block_id, aggregate, &elem_ty)?;
-                let elem_size: i64 = 8;
-
-                for (i, elem_pat) in element_patterns.iter().enumerate() {
-                    // Stop at rest pattern
-                    if matches!(&elem_pat.node, TypedPattern::Rest { .. }) {
-                        break;
-                    }
-
-                    // Compute element pointer: data_ptr + i * elem_size
-                    let offset_const = self.create_value(
-                        HirType::I64,
-                        HirValueKind::Constant(crate::hir::HirConstant::I64(
-                            (i as i64) * elem_size,
-                        )),
-                    );
-                    let elem_ptr = self.create_value(
-                        HirType::Ptr(std::sync::Arc::new(elem_ty.clone())),
-                        HirValueKind::Instruction,
-                    );
-                    self.add_instruction(
-                        block_id,
-                        HirInstruction::GetElementPtr {
-                            result: elem_ptr,
-                            ty: HirType::U8, // byte-offset GEP
-                            ptr: data_ptr,
-                            indices: vec![offset_const],
-                        },
-                    );
-
-                    // Load the element
-                    let elem_val = self.create_value(elem_ty.clone(), HirValueKind::Instruction);
-                    self.add_instruction(
-                        block_id,
-                        HirInstruction::Load {
-                            result: elem_val,
-                            ty: elem_ty.clone(),
-                            ptr: elem_ptr,
-                            align: 8,
-                            volatile: false,
-                        },
-                    );
-
-                    self.extract_pattern_recursive(block_id, elem_val, elem_pat)?;
-                }
-                Ok(())
-            }
-
-            // Tuple pattern: extract each element by index and recurse
-            TypedPattern::Tuple(element_patterns) => {
-                let aggregate_hir_ty = self.function.values.get(&aggregate).map(|v| v.ty.clone());
-
-                let element_types: Vec<HirType> = match &aggregate_hir_ty {
-                    Some(HirType::Struct(st)) => st.fields.to_vec(),
-                    _ => return Ok(()), // Can't extract — type mismatch
-                };
-
-                let num_elements = element_types.len();
-                for (i, elem_pat) in element_patterns.iter().enumerate() {
-                    if i >= num_elements {
-                        break;
-                    }
-                    let elem_hir_ty = element_types[i].clone();
-
-                    // Every backend reads a struct carried as its single
-                    // field through the same extractvalue.
-                    let elem_val = {
-                        let extracted_id = self.create_value(
-                            elem_hir_ty.clone(),
-                            crate::hir::HirValueKind::Instruction,
-                        );
-                        self.add_instruction(
-                            block_id,
-                            HirInstruction::ExtractValue {
-                                result: extracted_id,
-                                ty: elem_hir_ty.clone(),
-                                aggregate,
-                                indices: vec![i as u32],
-                            },
-                        );
-                        extracted_id
-                    };
-
-                    // Reconstruct a TypedAST type from the HIR type for nested
-                    // bindings (so field access on tuple elements can resolve).
-                    let elem_typed_ast_ty = match &elem_hir_ty {
-                        HirType::Struct(st) => st.name.and_then(|n| {
-                            self.type_registry
-                                .get_type_by_name(n)
-                                .map(|td| Type::Named {
-                                    id: td.id,
-                                    type_args: vec![],
-                                    const_args: vec![],
-                                    variance: vec![],
-                                    nullability:
-                                        zyntax_typed_ast::type_registry::NullabilityKind::NonNull,
-                                })
-                        }),
-                        _ => None,
-                    };
-
-                    self.extract_pattern_recursive_with_ty(
-                        block_id,
-                        elem_val,
-                        elem_typed_ast_ty,
-                        elem_pat,
-                    )?;
-                }
-                Ok(())
-            }
-
-            _ => Ok(()),
-        }
-    }
-
-    /// Translate enum constructors (Some, None, Ok, Err) to CreateUnion instructions
-    pub fn translate_enum_constructor(
-        &mut self,
-        block_id: HirId,
-        constructor_name: &str,
-        args: &[TypedNode<TypedExpression>],
-        result_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        use crate::hir::{HirInstruction, HirType, HirUnionType, HirUnionVariant};
-        let started = block_id;
-
-        // Determine variant index and extract inner type
-        let (variant_index, inner_ty, union_type) = match constructor_name {
-            "None" => {
-                // None: Optional<T> with discriminant 0, void value
-                // Extract T from Optional<T> or infer from context
-                let inner_hir_ty = if let Type::Optional(inner) = result_ty {
-                    self.convert_type(inner)
-                } else {
-                    // Fallback: use void if type is unclear
-                    HirType::Void
-                };
-
-                let mut arena = self.arena.lock().unwrap();
-                let none_name = arena.intern_string("None");
-                let some_name = arena.intern_string("Some");
-                drop(arena);
-
-                let union_ty = HirUnionType {
-                    name: None,
-                    variants: vec![
-                        HirUnionVariant {
-                            name: none_name,
-                            ty: HirType::Void,
-                            discriminant: 0,
-                        },
-                        HirUnionVariant {
-                            name: some_name,
-                            ty: inner_hir_ty.clone(),
-                            discriminant: 1,
-                        },
-                    ],
-                    discriminant_type: Box::new(HirType::U32),
-                    is_c_union: false,
-                };
-
-                (0, HirType::Void, union_ty)
-            }
-            "Some" => {
-                // Some(value): Optional<T> with discriminant 1
-                if args.len() != 1 {
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "Some() requires exactly 1 argument, got {}",
-                        args.len()
-                    )));
-                }
-
-                let value_ty = self.convert_type(&args[0].ty);
-
-                let mut arena = self.arena.lock().unwrap();
-                let none_name = arena.intern_string("None");
-                let some_name = arena.intern_string("Some");
-                drop(arena);
-
-                let union_ty = HirUnionType {
-                    name: None,
-                    variants: vec![
-                        HirUnionVariant {
-                            name: none_name,
-                            ty: HirType::Void,
-                            discriminant: 0,
-                        },
-                        HirUnionVariant {
-                            name: some_name,
-                            ty: value_ty.clone(),
-                            discriminant: 1,
-                        },
-                    ],
-                    discriminant_type: Box::new(HirType::U32),
-                    is_c_union: false,
-                };
-
-                (1, value_ty, union_ty)
-            }
-            "Ok" => {
-                // Ok(value): Result<T,E> with discriminant 0
-                if args.len() != 1 {
-                    log::debug!(
-                        "[SSA] ERROR: Ok() called with {} args, result_ty={:?}",
-                        args.len(),
-                        result_ty
-                    );
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "Ok() requires exactly 1 argument, got {}",
-                        args.len()
-                    )));
-                }
-
-                let value_ty = self.convert_type(&args[0].ty);
-
-                // Extract error type from Result<T,E> or default to i32
-                let error_ty = if let Type::Result { err_type, .. } = result_ty {
-                    self.convert_type(err_type)
-                } else {
-                    HirType::I32
-                };
-
-                let mut arena = self.arena.lock().unwrap();
-                let ok_name = arena.intern_string("Ok");
-                let err_name = arena.intern_string("Err");
-                drop(arena);
-
-                let union_ty = HirUnionType {
-                    name: None,
-                    variants: vec![
-                        HirUnionVariant {
-                            name: ok_name,
-                            ty: value_ty.clone(),
-                            discriminant: 0,
-                        },
-                        HirUnionVariant {
-                            name: err_name,
-                            ty: error_ty,
-                            discriminant: 1,
-                        },
-                    ],
-                    discriminant_type: Box::new(HirType::U32),
-                    is_c_union: false,
-                };
-
-                (0, value_ty, union_ty)
-            }
-            "Err" => {
-                // Err(error): Result<T,E> with discriminant 1
-                if args.len() != 1 {
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "Err() requires exactly 1 argument, got {}",
-                        args.len()
-                    )));
-                }
-
-                let error_ty = self.convert_type(&args[0].ty);
-
-                // Extract value type from Result<T,E> or default to i32
-                let value_ty = if let Type::Result { ok_type, .. } = result_ty {
-                    self.convert_type(ok_type)
-                } else {
-                    HirType::I32
-                };
-
-                let mut arena = self.arena.lock().unwrap();
-                let ok_name = arena.intern_string("Ok");
-                let err_name = arena.intern_string("Err");
-                drop(arena);
-
-                let union_ty = HirUnionType {
-                    name: None,
-                    variants: vec![
-                        HirUnionVariant {
-                            name: ok_name,
-                            ty: value_ty,
-                            discriminant: 0,
-                        },
-                        HirUnionVariant {
-                            name: err_name,
-                            ty: error_ty.clone(),
-                            discriminant: 1,
-                        },
-                    ],
-                    discriminant_type: Box::new(HirType::U32),
-                    is_c_union: false,
-                };
-
-                (1, error_ty, union_ty)
-            }
-            _ => {
-                return Err(crate::CompilerError::Analysis(format!(
-                    "Unknown enum constructor: {}",
-                    constructor_name
-                )));
-            }
-        };
-
-        // Translate the value argument if present
-        let value_id = if args.is_empty() {
-            // For None: create a void/unit value
-            self.create_undef(HirType::Void)
-        } else {
-            // For Some/Ok/Err: translate the argument
-            self.translate_expression(block_id, &args[0])?
-        };
-
-        let block_id = self.continuation_block.take().unwrap_or(block_id);
-
-        // Create the union value - must register in values map with Ptr type
-        // Union values are represented as pointers to stack-allocated memory
-        let union_hir_ty = HirType::Union(Box::new(union_type));
-        let result_id = self.create_value(union_hir_ty.clone(), HirValueKind::Instruction);
-
-        self.add_instruction(
-            block_id,
-            HirInstruction::CreateUnion {
-                result: result_id,
-                union_ty: union_hir_ty,
-                variant_index,
-                value: value_id,
-            },
-        );
-
-        // Track use
-        if !args.is_empty() {}
-
-        log::debug!(
-            "[SSA] Created union for {}: result={:?}, variant_index={}, value={:?}",
-            constructor_name,
-            result_id,
-            variant_index,
-            value_id
-        );
-
-        self.settle(started, block_id);
-        Ok(result_id)
     }
 
     /// Process a basic block
@@ -2867,6 +2165,7 @@ impl SsaBuilder {
                     self.expected_elem_ty = self.declared_element_type(&let_stmt.ty);
                     self.expected_growable = self.declares_list(&let_stmt.ty);
                     self.expect_function(value, Some(&let_stmt.ty));
+                    self.expected_ty = Self::enum_context(&let_stmt.ty);
                     let translated = self.translate_expression(block_id, value);
                     self.expected_elem_ty = saved_expected;
                     self.expected_growable = saved_growable;
@@ -2888,6 +2187,8 @@ impl SsaBuilder {
                     } else {
                         let coerced =
                             self.coerce_for_transfer(write_block, value_id, value, &let_stmt.ty);
+                        let coerced =
+                            self.meet_declared_enum(write_block, coerced, value, &let_stmt.ty)?;
                         self.bind_at_declared_width(write_block, coerced, &let_stmt.ty)
                     };
 
@@ -2918,9 +2219,18 @@ impl SsaBuilder {
                     } else {
                         let_stmt.ty.clone()
                     };
+                    // An enum value says which enum it is.
+                    let held = self.hir_type_of(value_id);
+                    let effective_ty = if matches!(held, HirType::Union(_)) {
+                        self.type_from_value(&effective_ty, &held)
+                    } else {
+                        effective_ty
+                    };
                     // A binding with no annotation and no resolvable
                     // typed-AST type has the type of the value it holds.
-                    let hir_type = if matches!(effective_ty, Type::Any | Type::Unknown) {
+                    let hir_type = if needs_resolve && matches!(held, HirType::Union(_)) {
+                        held
+                    } else if matches!(effective_ty, Type::Any | Type::Unknown) {
                         self.function
                             .values
                             .get(&value_id)
@@ -2930,52 +2240,10 @@ impl SsaBuilder {
                     } else {
                         self.convert_type(&effective_ty)
                     };
-                    self.record_variable_type(let_stmt.name, hir_type.clone());
-
                     // For TypedAST type, use initializer's type if variable type is Any/Unknown
                     // This works around the issue where type inference doesn't update the AST
                     self.var_typed_ast_types.insert(let_stmt.name, effective_ty);
-
-                    // Check if this variable has its address taken
-                    if self.address_taken_vars.contains(&let_stmt.name) {
-                        // Allocate stack slot and store value
-                        let stack_slot = self.create_value(
-                            HirType::Ptr(std::sync::Arc::new(hir_type.clone())),
-                            HirValueKind::Instruction,
-                        );
-
-                        self.add_instruction(
-                            write_block,
-                            HirInstruction::Alloca {
-                                result: stack_slot,
-                                ty: hir_type.clone(),
-                                count: None,
-                                align: 8,
-                            },
-                        );
-
-                        // Store initial value
-                        self.add_instruction(
-                            write_block,
-                            HirInstruction::Store {
-                                value: value_id,
-                                ptr: stack_slot,
-                                align: 8,
-                                volatile: false,
-                            },
-                        );
-
-                        // Track stack slot for this variable
-                        self.stack_slots.insert(let_stmt.name, stack_slot);
-                        log::debug!(
-                            "[SSA] Allocated stack slot {:?} for address-taken var {:?}",
-                            stack_slot,
-                            let_stmt.name
-                        );
-                    } else {
-                        // Normal SSA: Create assignment in the continuation block if set
-                        self.write_variable(let_stmt.name, write_block, value_id);
-                    }
+                    self.define_local(let_stmt.name, write_block, value_id, hir_type);
                 }
             }
 
@@ -3017,96 +2285,6 @@ impl SsaBuilder {
                 }
             }
 
-            TypedStatement::Match(match_stmt) => {
-                // Handle match statement: evaluate scrutinee
-                log::debug!(
-                    "[SSA] Match scrutinee expression: {:?}",
-                    match_stmt.scrutinee.node
-                );
-                let scrutinee_val = self.translate_expression(block_id, &match_stmt.scrutinee)?;
-
-                // Check if scrutinee is a union type. The typed AST
-                // `.ty` is the primary source — but it defaults to
-                // `Type::Primitive(Unit)` for `TypedExpression::MethodCall`
-                // when the parser can't infer the result type (the
-                // common case for built-in dispatch like
-                // `Fiber<T>::next() -> Option<T>`). Fall back to the
-                // SSA value's HIR type, which `emit_fiber_next` and
-                // friends populate with the actual union shape, so
-                // `match f.next() { ... }` correctly enters the
-                // union dispatch path.
-                let scrutinee_hir_type = {
-                    let from_typed_ast = self.convert_type(&match_stmt.scrutinee.ty);
-                    if matches!(from_typed_ast, HirType::Union(_)) {
-                        from_typed_ast
-                    } else {
-                        // Fall back to the SSA value's declared type.
-                        self.function
-                            .values
-                            .get(&scrutinee_val)
-                            .map(|v| v.ty.clone())
-                            .unwrap_or(from_typed_ast)
-                    }
-                };
-
-                if let HirType::Union(union_type) = &scrutinee_hir_type {
-                    // Extract discriminant for pattern matching
-                    let discriminant_id = HirId::new();
-
-                    self.add_instruction(
-                        block_id,
-                        HirInstruction::GetUnionDiscriminant {
-                            result: discriminant_id,
-                            union_val: scrutinee_val,
-                        },
-                    );
-
-                    // Store match context for use in pattern check blocks
-                    self.match_context = Some(MatchContext {
-                        scrutinee_value: scrutinee_val,
-                        discriminant_value: Some(discriminant_id),
-                        union_type: Some(union_type.clone()),
-                        // Resolve rather than reading `.ty`: for a
-                        // variable scrutinee the parser leaves that as
-                        // the literal default, so `match p` on a
-                        // `p: ?Point` saw `Any`, the Some-arm binding
-                        // never learned it held a `Point`, and the first
-                        // field access on it dropped the whole function
-                        // with "Cannot access fields on non-struct type".
-                        scrutinee_typed_ast_type: Some(
-                            self.resolve_expr_type(&match_stmt.scrutinee),
-                        ),
-                    });
-
-                    log::debug!(
-                        "[SSA] Match on union type: scrutinee={:?}, discriminant={:?}",
-                        scrutinee_val,
-                        discriminant_id
-                    );
-                } else {
-                    // Non-union match (e.g., literals, structs)
-                    self.match_context = Some(MatchContext {
-                        scrutinee_value: scrutinee_val,
-                        discriminant_value: None,
-                        union_type: None,
-                        // Resolve rather than reading `.ty`: for a
-                        // variable scrutinee the parser leaves that as
-                        // the literal default, so `match p` on a
-                        // `p: ?Point` saw `Any`, the Some-arm binding
-                        // never learned it held a `Point`, and the first
-                        // field access on it dropped the whole function
-                        // with "Cannot access fields on non-struct type".
-                        scrutinee_typed_ast_type: Some(
-                            self.resolve_expr_type(&match_stmt.scrutinee),
-                        ),
-                    });
-                    log::debug!("[SSA] Match on non-union type: {:?}", scrutinee_hir_type);
-                }
-
-                // Pattern binding variables will be handled when the pattern arm body is processed
-                // The CFG creates separate blocks for each pattern check and arm body
-            }
-
             // Control flow the CFG builder never saw: statements nested
             // in an expression (a block used as a value, a closure body).
             // At function level these were split into blocks already.
@@ -3115,6 +2293,7 @@ impl SsaBuilder {
             | TypedStatement::For(_)
             | TypedStatement::ForCStyle(_)
             | TypedStatement::Loop(_)
+            | TypedStatement::Match(_)
             | TypedStatement::With(_)
             | TypedStatement::Label(_)
             | TypedStatement::Goto(_) => {
@@ -3173,6 +2352,10 @@ impl SsaBuilder {
                 .is_some_and(|t| self.declares_list(t));
             let declared = self.declared_result_function();
             self.expect_function(expr, declared.as_ref());
+            self.expected_ty = self
+                .original_return_type
+                .as_ref()
+                .and_then(Self::enum_context);
             let value = self.translate_expression(block_id, expr);
             self.expected_growable = saved_growable;
             let value = value?;
@@ -3186,13 +2369,8 @@ impl SsaBuilder {
                     HirTerminator::Unreachable;
                 return Ok(target);
             }
-            let value = match self.original_return_type.clone() {
-                Some(declared) if !matches!(declared, Type::Result { .. }) => {
-                    let at = self.continuation_block.unwrap_or(block_id);
-                    self.coerce_for_transfer(at, value, expr, &declared)
-                }
-                _ => value,
-            };
+            let at = self.continuation_block.unwrap_or(block_id);
+            let value = self.meet_declared_return(at, value, expr)?;
             vec![value]
         } else {
             vec![]
@@ -4148,6 +3326,10 @@ impl SsaBuilder {
         use crate::hir::{BinaryOp, UnaryOp};
         use zyntax_typed_ast::typed_ast::TypedExpression;
 
+        // Every expression takes it, so none inherits what was meant for
+        // the one around it.
+        let expected = self.expected_ty.take();
+
         match &expr.node {
             TypedExpression::Variable(name) => {
                 if let Some((ptr, ty)) = self.global_slot(*name) {
@@ -4196,9 +3378,7 @@ impl SsaBuilder {
                 // A local defined in an earlier block is still the local:
                 // it reaches here through a phi, and shadows any function
                 // or constructor spelled the same.
-                let is_local = self.var_types.contains_key(name)
-                    || self.variable_writes.values().any(|w| w.contains(name));
-                if is_local {
+                if self.names_a_local(*name) {
                     return Ok(self.read_variable(*name, block_id));
                 }
 
@@ -4226,7 +3406,8 @@ impl SsaBuilder {
                 match name_str.as_str() {
                     "None" => {
                         log::debug!("[SSA] Recognized as enum constructor: {}", name_str);
-                        return self.translate_enum_constructor(block_id, &name_str, &[], &expr.ty);
+                        let ty = expected.as_ref().unwrap_or(&expr.ty);
+                        return self.translate_enum_constructor(block_id, &name_str, &[], ty);
                     }
                     "Some" | "Ok" | "Err" => {
                         // These constructors require args - shouldn't appear as bare variables
@@ -4288,6 +3469,10 @@ impl SsaBuilder {
                 // String literals need to be stored as globals
                 if let TypedLiteral::String(s) = lit {
                     Ok(self.create_string_global(*s))
+                } else if let (TypedLiteral::Null, Some(absent @ Type::Optional(_))) =
+                    (lit, expected.as_ref())
+                {
+                    self.translate_enum_constructor(block_id, "None", &[], absent)
                 } else {
                     let ty = self.convert_type(&expr.ty);
                     let constant = self.translate_literal_with_type(lit, &ty);
@@ -4542,6 +3727,19 @@ impl SsaBuilder {
                         self.settle(started, block_id);
                         return Ok(result);
                     }
+                }
+
+                let equality = match op {
+                    FrontendOp::Eq => Some(BinaryOp::Eq),
+                    FrontendOp::Ne => Some(BinaryOp::Ne),
+                    _ => None,
+                };
+                if let Some(equality) = equality
+                    && let Some(result) = self
+                        .emit_enum_comparison(block_id, equality, left_val, right_val, expr.span)?
+                {
+                    self.settle(started, block_id);
+                    return Ok(result);
                 }
 
                 if matches!(
@@ -4917,6 +4115,33 @@ impl SsaBuilder {
                 Ok(result)
             }
 
+            // A path used as a value names a variant without data.
+            TypedExpression::Path(path) => {
+                let parts: Vec<String> = path
+                    .segments
+                    .iter()
+                    .filter_map(|s| s.resolve_global())
+                    .collect();
+                if let [.., owner, variant] = parts.as_slice() {
+                    let used = variants::VariantUse {
+                        owner,
+                        variant,
+                        args: &[],
+                        named: false,
+                        span: expr.span,
+                    };
+                    if let Some(value) =
+                        self.translate_variant_use(block_id, used, expected.as_ref(), &expr.ty)?
+                    {
+                        return Ok(value);
+                    }
+                }
+                Err(patterns::refuse(
+                    expr.span,
+                    format_args!("`{}` names no value", parts.join("::")),
+                ))
+            }
+
             TypedExpression::Call(call) => {
                 let callee = &call.callee;
                 let args = &call.positional_args;
@@ -4927,6 +4152,18 @@ impl SsaBuilder {
                 // type segment must name a `<prim>x<lanes>` vector. Every
                 // constructor lowers to inline vector instructions.
                 if let Some((type_name, member)) = Self::associated_call_parts(&callee.node) {
+                    let used = variants::VariantUse {
+                        owner: &type_name,
+                        variant: &member,
+                        args,
+                        named: !call.named_args.is_empty(),
+                        span: expr.span,
+                    };
+                    if let Some(value) =
+                        self.translate_variant_use(block_id, used, expected.as_ref(), &expr.ty)?
+                    {
+                        return Ok(value);
+                    }
                     if let Some((elem_ty, lanes)) = Self::parse_simd_alias(&type_name) {
                         if let Some(result) =
                             self.emit_vector_constructor(block_id, &elem_ty, lanes, &member, args)?
@@ -5008,6 +4245,7 @@ impl SsaBuilder {
 
                                     for (i, part) in parts.iter().enumerate() {
                                         let val = self.translate_expression(block_id, part)?;
+                                        let val = self.printable(block_id, val, part.span)?;
                                         // Last part of println: use println_dynamic (adds newline)
                                         // All other parts: use print_dynamic (no newline)
                                         let symbol = if i == last_idx
@@ -5309,8 +4547,8 @@ impl SsaBuilder {
 
                         // Check for enum constructors (Some, Ok, Err)
                         if name_str == "Some" || name_str == "Ok" || name_str == "Err" {
-                            return self
-                                .translate_enum_constructor(block_id, &name_str, args, &expr.ty);
+                            let ty = expected.as_ref().unwrap_or(&expr.ty);
+                            return self.translate_enum_constructor(block_id, &name_str, args, ty);
                         } else if name_str.starts_with('$') {
                             // Check if this is an external runtime symbol (e.g., "$IO$println")
                             // External symbols start with '$' and are resolved at link time
@@ -5584,6 +4822,14 @@ impl SsaBuilder {
                                 "println" | "print" | "eprintln" | "eprint" | "print_dynamic"
                             )
                     });
+                    let prints = callee_func_key
+                        .and_then(|key| key.as_str())
+                        .is_some_and(|name| {
+                            matches!(
+                                name,
+                                "println" | "print" | "eprintln" | "eprint" | "print_dynamic"
+                            )
+                        });
                     let declared_params = callee_func_key
                         .filter(|_| !takes_raw_dynamic)
                         .and_then(|key| self.function_param_types.get(&key).cloned())
@@ -5604,6 +4850,7 @@ impl SsaBuilder {
                         if let Some(params) = &declared_params {
                             self.expected_elem_ty = self.declared_element_type(&params[i]);
                             self.expected_growable = self.declares_list(&params[i]);
+                            self.expected_ty = Self::enum_context(&params[i]);
                         }
                         let wanted = declared_params.as_ref().map(|params| &params[i]);
                         let value = self.translate_wanted(&mut block_id, arg, wanted);
@@ -5629,6 +4876,7 @@ impl SsaBuilder {
                                     value
                                 }
                             }
+                            None if prints => self.printable(block_id, value, arg.span)?,
                             None => value,
                         };
                         arg_vals.push(value);
@@ -6478,6 +5726,7 @@ impl SsaBuilder {
                 // get severed (Cranelift verifier then complains about
                 // missing brif args / unreachable blocks).
                 let saved_cont_before_then = self.continuation_block.take();
+                self.expected_ty = expected.clone();
                 let then_val = self.translate_expression(then_block_id, then_branch)?;
                 let then_tail = self.continuation_block.take().unwrap_or(then_block_id);
                 self.continuation_block = saved_cont_before_then;
@@ -6498,6 +5747,7 @@ impl SsaBuilder {
                 // Translate else branch — same continuation-tail handling
                 // as the then branch.
                 let saved_cont_before_else = self.continuation_block.take();
+                self.expected_ty = expected;
                 let else_val = self.translate_expression(else_block_id, else_branch)?;
                 let else_tail = self.continuation_block.take().unwrap_or(else_block_id);
                 self.continuation_block = saved_cont_before_else;
@@ -6524,7 +5774,17 @@ impl SsaBuilder {
                 // When the result is Void, return an undef-Void and skip the
                 // phi entirely — the surrounding code is using the if for side
                 // effects, not its value.
-                let result_type = self.convert_type(&expr.ty);
+                //
+                // Branches that both make one enum type give that type,
+                // whatever the frontend knew of the expression.
+                let result_type = match (self.hir_type_of(then_val), self.hir_type_of(else_val)) {
+                    (made @ HirType::Union(_), other)
+                        if made == other && self.is_undetermined(&expr.ty) =>
+                    {
+                        made
+                    }
+                    _ => self.convert_type(&expr.ty),
+                };
                 let result = if matches!(result_type, HirType::Void) {
                     self.create_value(HirType::Void, HirValueKind::Undef)
                 } else {
@@ -6632,6 +5892,10 @@ impl SsaBuilder {
                         let field_typed_types = self.get_field_typed_types(&expr.ty);
                         for (i, field) in struct_lit.fields.iter().enumerate() {
                             let field_ty = hir_struct.fields[i + first_field].clone();
+                            self.expected_ty = field_typed_types
+                                .as_ref()
+                                .and_then(|types| types.get(i))
+                                .and_then(Self::enum_context);
                             let mut field_val =
                                 self.translate_expecting(block_id, &field.value, &field_ty)?;
                             if let Some(types) = field_typed_types.as_ref() {
@@ -6715,6 +5979,10 @@ impl SsaBuilder {
                 // field reading a struct this one replaces sees it whole.
                 let mut field_vals = Vec::with_capacity(struct_lit.fields.len());
                 for (i, field) in struct_lit.fields.iter().enumerate() {
+                    self.expected_ty = field_typed_types
+                        .as_ref()
+                        .and_then(|types| types.get(i))
+                        .and_then(Self::enum_context);
                     let mut field_val = self.translate_expression(block_id, &field.value)?;
                     if let Some(types) = field_typed_types.as_ref() {
                         if matches!(types.get(i), Some(Type::Any)) {
@@ -7569,7 +6837,7 @@ impl SsaBuilder {
             }
 
             TypedExpression::Match(match_expr) => {
-                self.translate_match(block_id, match_expr, &expr.ty)
+                self.translate_match(block_id, match_expr, &expr.ty, expected)
             }
 
             TypedExpression::Await(async_expr) => {
@@ -7824,17 +7092,22 @@ impl SsaBuilder {
                 // skipped both branches of every if-statement inside a closure.
                 let mut last_val = self.create_undef(HirType::Void);
                 let mut current = block_id;
-                for stmt in &block.statements {
+                for (index, stmt) in block.statements.iter().enumerate() {
                     match &stmt.node {
                         zyntax_typed_ast::typed_ast::TypedStatement::Expression(e) => {
+                            if index + 1 == block.statements.len() {
+                                self.expected_ty = expected.clone();
+                            }
                             last_val = self.translate_expression(current, e)?;
                         }
                         zyntax_typed_ast::typed_ast::TypedStatement::Let(let_stmt) => {
                             if let Some(init) = &let_stmt.initializer {
                                 self.expect_function(init, Some(&let_stmt.ty));
+                                self.expected_ty = Self::enum_context(&let_stmt.ty);
                                 let val = self.translate_expression(current, init)?;
                                 self.check_function(val, &let_stmt.ty)?;
                                 self.captured.remove(&let_stmt.name);
+                                self.ended_bindings.remove(&let_stmt.name);
                                 self.write_variable(let_stmt.name, current, val);
                                 let ty = match self.function_value_types.get(&val) {
                                     Some(function) => {
@@ -8295,12 +7568,54 @@ impl SsaBuilder {
         }
     }
 
+    /// Begin a local variable's life in `block`, in a stack slot when
+    /// its address is taken and as an SSA value otherwise.
+    fn define_local(&mut self, name: InternedString, block: HirId, value: HirId, ty: HirType) {
+        self.record_variable_type(name, ty.clone());
+        if !self.address_taken_vars.contains(&name) {
+            self.write_variable(name, block, value);
+            return;
+        }
+        let stack_slot = self.create_value(
+            HirType::Ptr(std::sync::Arc::new(ty.clone())),
+            HirValueKind::Instruction,
+        );
+        self.add_instruction(
+            block,
+            HirInstruction::Alloca {
+                result: stack_slot,
+                ty,
+                count: None,
+                align: 8,
+            },
+        );
+        self.add_instruction(
+            block,
+            HirInstruction::Store {
+                value,
+                ptr: stack_slot,
+                align: 8,
+                volatile: false,
+            },
+        );
+        self.stack_slots.insert(name, stack_slot);
+    }
+
+    /// Whether `name` is a variable of this function here, rather than a
+    /// function, a constructor or a global.
+    fn names_a_local(&self, name: InternedString) -> bool {
+        !self.ended_bindings.contains(&name)
+            && (self.var_types.contains_key(&name)
+                || self.variable_writes.values().any(|w| w.contains(&name)))
+    }
+
     /// Record a variable's concrete HIR type once its initializer has
     /// been lowered. IDF placement runs before lowering and may already
     /// have created loop phis with the I64 fallback for an unresolved
     /// binding. Repair those phis now, before an expression consuming
     /// one chooses representation-sensitive operations such as boxing.
     fn record_variable_type(&mut self, var: InternedString, ty: HirType) {
+        self.ended_bindings.remove(&var);
         self.var_types.insert(var, ty.clone());
         if matches!(ty, HirType::I64) {
             return;
@@ -9075,7 +8390,7 @@ impl SsaBuilder {
     fn global_slot(&mut self, name: InternedString) -> Option<(HirId, HirType)> {
         let (global_id, ty) = self.module_globals.as_ref()?.get(&name).cloned()?;
         if self.let_names.contains(&name)
-            || self.var_types.contains_key(&name)
+            || (self.var_types.contains_key(&name) && !self.ended_bindings.contains(&name))
             || self
                 .function
                 .signature
@@ -9299,6 +8614,9 @@ impl SsaBuilder {
                     TypedStatement::Expression(expr) => {
                         self.collect_address_taken_vars_from_expr(expr);
                     }
+                    TypedStatement::Match(matched) => {
+                        self.collect_address_taken_vars_from_expr(&matched.scrutinee);
+                    }
                     _ => {}
                 }
             }
@@ -9417,7 +8735,19 @@ impl SsaBuilder {
         // Other variables (let statements) will be found by scan_cfg_for_variable_writes
         // So we DON'T need to add entry block for all variables
 
-        let written = defs_per_var.keys().copied().collect();
+        // A match gives the names its arms bind their former values back,
+        // so binding them needs no phi, but they are not read-only.
+        let mut written: std::collections::HashSet<InternedString> =
+            defs_per_var.keys().copied().collect();
+        let mut bound = indexmap::IndexSet::new();
+        for node_idx in cfg.graph.node_indices() {
+            if let crate::typed_cfg::TypedTerminator::PatternTest { pattern, .. } =
+                &cfg.graph[node_idx].terminator
+            {
+                patterns::pattern_names(pattern, &mut bound);
+            }
+        }
+        written.extend(bound);
         let mut liveness = VariableLiveness::of(cfg, defs_per_var.keys().copied());
         // For each variable, compute IDF and place phis
         for (var, def_blocks) in defs_per_var {
@@ -13608,6 +12938,10 @@ impl SsaBuilder {
                         return HirType::Ptr(std::sync::Arc::new(HirType::Opaque(*extern_name)));
                     }
 
+                    if let TypeKind::Enum { .. } = &type_def.kind {
+                        return self.convert_type(&patterns::named_type(type_def.id, vec![]));
+                    }
+
                     // Abstract types are zero-cost wrappers with struct layout
                     if let TypeKind::Abstract { .. } = &type_def.kind {
                         let hir_fields: Vec<HirType> = self.convert_fields_of(type_def);
@@ -14267,8 +13601,13 @@ impl SsaBuilder {
                         return ret_ty;
                     }
                 }
-                node.ty.clone()
+                Self::associated_call_parts(&call.callee.node)
+                    .and_then(|(owner, member)| self.plain_variant_type(&owner, &member))
+                    .unwrap_or_else(|| node.ty.clone())
             }
+            TypedExpression::Path(_) => Self::associated_call_parts(&node.node)
+                .and_then(|(owner, member)| self.plain_variant_type(&owner, &member))
+                .unwrap_or_else(|| node.ty.clone()),
             // A method call has the type its method returns, which the
             // parser cannot know for a method declared outside the
             // source, such as one a host module brings.
@@ -14647,15 +13986,14 @@ impl SsaBuilder {
         // follows go there.
         let started = block_id;
         let mut block_id = block_id;
-        let wanted = matches!(value_expr.node, TypedExpression::Lambda(_))
-            .then(|| self.resolve_expr_type(target));
-        let value = self.translate_wanted(&mut block_id, value_expr, wanted.as_ref())?;
+        let target_ty = self.resolve_expr_type(target);
+        self.expected_ty = Self::enum_context(&target_ty);
+        let value = self.translate_wanted(&mut block_id, value_expr, Some(&target_ty))?;
         self.settle(started, block_id);
 
         // The slot being written has a declared type just as a binding
         // does, so a dynamically typed value assigned into a concrete
         // one unboxes here rather than storing the box pointer.
-        let target_ty = self.resolve_expr_type(target);
         self.check_function(value, &target_ty)?;
         let value = if matches!(target_ty, Type::Any | Type::Unknown) {
             value
@@ -15090,141 +14428,84 @@ impl SsaBuilder {
 
     // ========== PATTERN MATCHING LOWERING ==========
 
-    /// Translate a match expression to HIR
+    /// Lower a match used as a value. The value matched is evaluated
+    /// once, each arm tests it in turn, and the arms' results meet in the
+    /// block evaluation continues in.
     ///
-    /// Strategy: Generate a decision tree with sequential arm testing:
-    /// 1. Evaluate scrutinee once and store
-    /// 2. For each arm:
-    ///    - Create test block for pattern matching
-    ///    - Create body block for arm execution
-    ///    - If pattern matches and guard passes, jump to body
-    ///    - Otherwise, continue to next arm
-    /// 3. After body, jump to end block with result
+    /// A frontend builds one after narrowing the value itself, so the
+    /// arms need not cover every value its type has.
     fn translate_match(
         &mut self,
         mut block_id: HirId,
         match_expr: &zyntax_typed_ast::typed_ast::TypedMatchExpr,
         result_ty: &Type,
+        expected: Option<Type>,
     ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::TypedPattern;
+        let value = self.translate_operand(&mut block_id, &match_expr.scrutinee)?;
+        let value_ty = self.matched_type(&match_expr.scrutinee, value);
+        let scope = self.enter_arms(block_id, &match_expr.arms)?;
 
-        // Evaluate scrutinee
-        let scrutinee_val = self.translate_expression(block_id, &match_expr.scrutinee)?;
-        block_id = self.continuation_block.take().unwrap_or(block_id);
-        let scrutinee_ty = self.convert_type(&match_expr.scrutinee.ty);
-
-        // Create end block for all arms to converge
-        let end_block_id = HirId::new();
-        self.function
-            .blocks
-            .insert(end_block_id, HirBlock::new(end_block_id));
-        self.definitions.insert(end_block_id, IdMap::default());
-
-        // Result phi node will collect values from each arm
+        let end = self.new_block();
         let result_hir_ty = self.convert_type(result_ty);
         let result = self.create_value(result_hir_ty.clone(), HirValueKind::Instruction);
+        let mut incoming: Vec<(HirId, HirId)> = Vec::new();
 
-        // Track predecessor blocks and their result values for phi node
-        let mut phi_operands: Vec<(HirId, HirId)> = Vec::new();
-
-        // Process each match arm
-        for (_arm_idx, arm) in match_expr.arms.iter().enumerate() {
-            // Create block for testing this arm's pattern
-            let test_block_id = HirId::new();
-            self.function
-                .blocks
-                .insert(test_block_id, HirBlock::new(test_block_id));
-            self.definitions.insert(test_block_id, IdMap::default());
-
-            // Create block for executing this arm's body
-            let body_block_id = HirId::new();
-            self.function
-                .blocks
-                .insert(body_block_id, HirBlock::new(body_block_id));
-            self.definitions.insert(body_block_id, IdMap::default());
-
-            // Create block for next arm (or unreachable if last)
-            let next_block_id = HirId::new();
-            self.function
-                .blocks
-                .insert(next_block_id, HirBlock::new(next_block_id));
-            self.definitions.insert(next_block_id, IdMap::default());
-
-            // Current block jumps to test block
-            self.term_dirty.push(block_id);
-            self.function.blocks.get_mut(&block_id).unwrap().terminator = HirTerminator::Branch {
-                target: test_block_id,
-            };
-
-            // Nested variant payloads must only be inspected after the outer
-            // discriminant succeeds. Lower the pattern as control flow rather
-            // than an eager boolean expression so an inactive union payload is
-            // never reinterpreted as the nested enum type.
-            let pattern_success_id = if arm.guard.is_some() {
-                let guard_block_id = HirId::new();
-                self.function
-                    .blocks
-                    .insert(guard_block_id, HirBlock::new(guard_block_id));
-                self.definitions.insert(guard_block_id, IdMap::default());
-                guard_block_id
+        for (index, arm) in match_expr.arms.iter().enumerate() {
+            let body = self.new_block();
+            let next = self.new_block();
+            let matched = if arm.guard.is_some() {
+                self.new_block()
             } else {
-                body_block_id
+                body
             };
-            self.translate_pattern_branch(
-                test_block_id,
+            self.test_pattern(
+                block_id,
                 &arm.pattern,
-                scrutinee_val,
-                &match_expr.scrutinee.ty,
-                pattern_success_id,
-                next_block_id,
+                value,
+                &value_ty,
+                (matched, body),
+                next,
             )?;
-
-            if let Some(guard_expr) = &arm.guard {
-                let guard_val = self.translate_expression(pattern_success_id, guard_expr)?;
-                let guard_exit = self.continuation_block.take().unwrap_or(pattern_success_id);
-                self.set_pattern_cond_branch(guard_exit, guard_val, body_block_id, next_block_id);
+            self.sealed_blocks.insert(matched);
+            if let Some(condition) = &arm.guard {
+                let mut guard = matched;
+                let holds = self.translate_operand(&mut guard, condition)?;
+                self.set_pattern_cond_branch(guard, holds, body, next);
+                self.sealed_blocks.insert(body);
             }
 
-            // In body block: execute arm body and jump to end
-            let arm_result = self.translate_expression(body_block_id, &arm.body)?;
+            let mut tail = body;
+            self.expected_ty = expected.clone();
+            let arm_value = self.translate_operand(&mut tail, &arm.body)?;
+            let arm_value = self.meet_declared_any(tail, arm_value, &arm.body, result_ty);
+            let arm_value = self.coerce_scalar_to(tail, arm_value, &result_hir_ty);
+            self.leave_arm(tail, &scope, index);
+            self.set_pattern_branch(tail, end);
+            incoming.push((arm_value, tail));
 
-            let body_exit = self.continuation_block.take().unwrap_or(body_block_id);
-            self.term_dirty.push(body_exit);
-            self.function.blocks.get_mut(&body_exit).unwrap().terminator = HirTerminator::Branch {
-                target: end_block_id,
-            };
-
-            // Record this arm's result for phi node
-            phi_operands.push((arm_result, body_exit));
-
-            // Continue with next block
-            block_id = next_block_id;
+            self.sealed_blocks.insert(next);
+            self.leave_arms(next, &scope);
+            block_id = next;
         }
 
-        // After all arms, if we reach here, no pattern matched
-        // This should be unreachable if exhaustiveness checking is done by type checker
         self.term_dirty.push(block_id);
         self.function.blocks.get_mut(&block_id).unwrap().terminator = HirTerminator::Unreachable;
+        self.unmatched_blocks.insert(block_id);
 
-        // Create phi node in end block to collect results
-        if !phi_operands.is_empty() && result_hir_ty != HirType::Void {
-            let phi = HirPhi {
-                result,
-                ty: result_hir_ty,
-                incoming: phi_operands,
-            };
-
+        if !incoming.is_empty() && result_hir_ty != HirType::Void {
             self.function
                 .blocks
-                .get_mut(&end_block_id)
+                .get_mut(&end)
                 .unwrap()
                 .phis
-                .push(phi);
+                .push(HirPhi {
+                    result,
+                    ty: result_hir_ty,
+                    incoming,
+                });
         }
-
-        // Set continuation block so that Return statements know to use end_block instead of entry block
-        self.continuation_block = Some(end_block_id);
-
+        self.sealed_blocks.insert(end);
+        self.continuation_block = Some(end);
         Ok(result)
     }
 
@@ -15484,695 +14765,6 @@ impl SsaBuilder {
         }
     }
 
-    /// Extract T and E from Result<T, E> type
-    /// Returns (T, E) if successful, error otherwise
-    fn extract_result_type_args(&self, ty: &Type) -> CompilerResult<(Type, Type)> {
-        match ty {
-            // Direct Result type (from Zig's !T error union)
-            Type::Result { ok_type, err_type } => {
-                Ok((ok_type.as_ref().clone(), err_type.as_ref().clone()))
-            }
-            Type::Named { type_args, .. } => {
-                // For now, we assume any Named type with 2 type arguments could be Result
-                // Type checker should ensure only Result<T, E> can use ? operator
-                // TODO: Add explicit check for Result TypeId when TypeRegistry API supports it
-                if type_args.len() == 2 {
-                    return Ok((type_args[0].clone(), type_args[1].clone()));
-                }
-
-                Err(crate::CompilerError::Lowering(format!(
-                    "? operator requires Result<T, E> type with 2 type arguments, found {} type arguments",
-                    type_args.len()
-                )))
-            }
-            _ => Err(crate::CompilerError::Lowering(
-                "? operator requires Result<T, E> type, found non-generic type".to_string(),
-            )),
-        }
-    }
-
-    /// Test if a pattern matches a scrutinee value
-    /// Returns a boolean HIR value indicating match success
-    fn translate_pattern_branch(
-        &mut self,
-        block_id: HirId,
-        pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-        true_target: HirId,
-        false_target: HirId,
-    ) -> CompilerResult<()> {
-        use zyntax_typed_ast::typed_ast::TypedPattern;
-
-        match &pattern.node {
-            TypedPattern::Wildcard => {
-                self.set_pattern_branch(block_id, true_target);
-                Ok(())
-            }
-            TypedPattern::Identifier { name, .. } => {
-                self.write_variable(*name, block_id, scrutinee_val);
-                self.var_types
-                    .insert(*name, self.convert_type(scrutinee_ty));
-                self.var_typed_ast_types.insert(*name, scrutinee_ty.clone());
-                self.set_pattern_branch(block_id, true_target);
-                Ok(())
-            }
-            TypedPattern::Enum {
-                name,
-                variant,
-                fields,
-            } => self.translate_enum_pattern_branch(
-                block_id,
-                Some(name),
-                variant,
-                fields,
-                scrutinee_val,
-                scrutinee_ty,
-                true_target,
-                false_target,
-            ),
-            TypedPattern::Constructor {
-                constructor,
-                pattern: inner_pattern,
-            } => {
-                if let Type::Unresolved(variant) = constructor {
-                    let (_, payload_types) =
-                        self.enum_pattern_variant(None, variant, scrutinee_ty)?;
-                    let field_patterns = if payload_types.is_empty() {
-                        &[][..]
-                    } else {
-                        std::slice::from_ref(inner_pattern.as_ref())
-                    };
-                    self.translate_enum_pattern_branch(
-                        block_id,
-                        None,
-                        variant,
-                        field_patterns,
-                        scrutinee_val,
-                        scrutinee_ty,
-                        true_target,
-                        false_target,
-                    )
-                } else {
-                    let condition = self.translate_pattern_test(
-                        block_id,
-                        pattern,
-                        scrutinee_val,
-                        scrutinee_ty,
-                    )?;
-                    let exit_block = self.continuation_block.take().unwrap_or(block_id);
-                    self.set_pattern_cond_branch(exit_block, condition, true_target, false_target);
-                    Ok(())
-                }
-            }
-            _ => {
-                let condition =
-                    self.translate_pattern_test(block_id, pattern, scrutinee_val, scrutinee_ty)?;
-                let exit_block = self.continuation_block.take().unwrap_or(block_id);
-                self.set_pattern_cond_branch(exit_block, condition, true_target, false_target);
-                Ok(())
-            }
-        }
-    }
-
-    fn translate_enum_pattern_branch(
-        &mut self,
-        block_id: HirId,
-        enum_name: Option<&InternedString>,
-        variant_name: &InternedString,
-        field_patterns: &[zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>],
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-        true_target: HirId,
-        false_target: HirId,
-    ) -> CompilerResult<()> {
-        let (variant_index, payload_types) =
-            self.enum_pattern_variant(enum_name, variant_name, scrutinee_ty)?;
-        if payload_types.len() != field_patterns.len() {
-            return Err(crate::CompilerError::Analysis(format!(
-                "variant `{variant_name}` has {} fields but the pattern supplies {}",
-                payload_types.len(),
-                field_patterns.len()
-            )));
-        }
-
-        let tag_matches = self.emit_enum_pattern_tag_test(block_id, scrutinee_val, variant_index);
-        if field_patterns.is_empty() {
-            self.set_pattern_cond_branch(block_id, tag_matches, true_target, false_target);
-            return Ok(());
-        }
-
-        let payload_block = self.create_pattern_block();
-        self.set_pattern_cond_branch(block_id, tag_matches, payload_block, false_target);
-
-        let payload_hir_types = payload_types
-            .iter()
-            .map(|ty| self.convert_type(ty))
-            .collect::<Vec<_>>();
-        let payload_ty = if payload_hir_types.len() == 1 {
-            payload_hir_types[0].clone()
-        } else {
-            HirType::Struct(crate::hir::HirStructType {
-                name: None,
-                fields: payload_hir_types.clone().into(),
-                packed: false,
-            })
-        };
-        let payload_val = self.create_value(payload_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            payload_block,
-            HirInstruction::ExtractUnionValue {
-                result: payload_val,
-                ty: payload_ty,
-                union_val: scrutinee_val,
-                variant_index,
-            },
-        );
-
-        let mut field_values = Vec::with_capacity(field_patterns.len());
-        for (index, field_ty) in payload_hir_types.iter().enumerate() {
-            if payload_hir_types.len() == 1 {
-                field_values.push(payload_val);
-            } else {
-                let field_val = self.create_value(field_ty.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    payload_block,
-                    HirInstruction::ExtractValue {
-                        result: field_val,
-                        aggregate: payload_val,
-                        indices: vec![u32::try_from(index).unwrap_or(u32::MAX)],
-                        ty: field_ty.clone(),
-                    },
-                );
-                field_values.push(field_val);
-            }
-        }
-
-        let mut current_block = payload_block;
-        for (index, ((field_pattern, field_type), field_value)) in field_patterns
-            .iter()
-            .zip(payload_types.iter())
-            .zip(field_values)
-            .enumerate()
-        {
-            let field_success = if index + 1 == field_patterns.len() {
-                true_target
-            } else {
-                self.create_pattern_block()
-            };
-            self.translate_pattern_branch(
-                current_block,
-                field_pattern,
-                field_value,
-                field_type,
-                field_success,
-                false_target,
-            )?;
-            current_block = field_success;
-        }
-        Ok(())
-    }
-
-    fn enum_pattern_variant(
-        &self,
-        enum_name: Option<&InternedString>,
-        variant_name: &InternedString,
-        scrutinee_ty: &Type,
-    ) -> CompilerResult<(u32, Vec<Type>)> {
-        match scrutinee_ty {
-            Type::Named { id, type_args, .. } => {
-                let type_def = self.type_registry.get_type_by_id(*id).ok_or_else(|| {
-                    crate::CompilerError::Analysis(format!(
-                        "enum pattern refers to unknown type {id:?}"
-                    ))
-                })?;
-                if let Some(enum_name) = enum_name {
-                    if type_def.name != *enum_name {
-                        return Err(crate::CompilerError::Analysis(format!(
-                            "enum pattern names `{enum_name}` but the scrutinee is `{}`",
-                            type_def.name
-                        )));
-                    }
-                }
-                let zyntax_typed_ast::TypeKind::Enum { variants } = &type_def.kind else {
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "pattern type `{}` is not an enum",
-                        type_def.name
-                    )));
-                };
-                let (index, variant) = variants
-                    .iter()
-                    .enumerate()
-                    .find(|(_, variant)| variant.name == *variant_name)
-                    .ok_or_else(|| {
-                        crate::CompilerError::Analysis(format!(
-                            "unknown variant `{variant_name}` for enum `{}`",
-                            type_def.name
-                        ))
-                    })?;
-                let declared_types = match &variant.fields {
-                    zyntax_typed_ast::VariantFields::Unit => vec![],
-                    zyntax_typed_ast::VariantFields::Tuple(types) => types.clone(),
-                    zyntax_typed_ast::VariantFields::Named(fields) => {
-                        fields.iter().map(|field| field.ty.clone()).collect()
-                    }
-                };
-                let payload_types = declared_types
-                    .into_iter()
-                    .map(|ty| {
-                        zyntax_typed_ast::TypeRegistry::substitute_type_params(
-                            &ty,
-                            &type_def.type_params,
-                            type_args,
-                        )
-                    })
-                    .collect();
-                Ok((u32::try_from(index).unwrap_or(u32::MAX), payload_types))
-            }
-            Type::Union(members) => members
-                .iter()
-                .enumerate()
-                .find(|(index, _)| crate::hir::union_variant_name(*index) == *variant_name)
-                .map(|(index, ty)| (index as u32, vec![ty.clone()]))
-                .ok_or_else(|| {
-                    crate::CompilerError::Analysis(format!(
-                        "unknown union alternative `{variant_name}`"
-                    ))
-                }),
-            Type::Optional(inner) => match variant_name.as_str() {
-                Some("Some") => Ok((1, vec![inner.as_ref().clone()])),
-                Some("None") => Ok((0, vec![])),
-                _ => Err(crate::CompilerError::Analysis(format!(
-                    "unknown variant `{variant_name}` for Option"
-                ))),
-            },
-            Type::Result { ok_type, err_type } => match variant_name.as_str() {
-                Some("Ok") => Ok((0, vec![ok_type.as_ref().clone()])),
-                Some("Err") => Ok((1, vec![err_type.as_ref().clone()])),
-                _ => Err(crate::CompilerError::Analysis(format!(
-                    "unknown variant `{variant_name}` for Result"
-                ))),
-            },
-            _ => Err(crate::CompilerError::Analysis(format!(
-                "enum variant pattern `{variant_name}` requires an enum scrutinee, found {scrutinee_ty:?}"
-            ))),
-        }
-    }
-
-    fn emit_enum_pattern_tag_test(
-        &mut self,
-        block_id: HirId,
-        scrutinee_val: HirId,
-        variant_index: u32,
-    ) -> HirId {
-        let tag_val = self.create_value(HirType::U32, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::GetUnionDiscriminant {
-                result: tag_val,
-                union_val: scrutinee_val,
-            },
-        );
-        let expected_val = self.create_value(
-            HirType::U32,
-            HirValueKind::Constant(crate::hir::HirConstant::U32(variant_index)),
-        );
-        let tag_matches = self.create_value(HirType::Bool, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                op: crate::hir::BinaryOp::Eq,
-                result: tag_matches,
-                ty: HirType::U32,
-                left: tag_val,
-                right: expected_val,
-            },
-        );
-        tag_matches
-    }
-
-    fn create_pattern_block(&mut self) -> HirId {
-        let block_id = HirId::new();
-        self.function
-            .blocks
-            .insert(block_id, HirBlock::new(block_id));
-        self.definitions.insert(block_id, IdMap::default());
-        block_id
-    }
-
-    fn set_pattern_branch(&mut self, block_id: HirId, target: HirId) {
-        self.term_dirty.push(block_id);
-        self.function.blocks.get_mut(&block_id).unwrap().terminator =
-            HirTerminator::Branch { target };
-    }
-
-    fn set_pattern_cond_branch(
-        &mut self,
-        block_id: HirId,
-        condition: HirId,
-        true_target: HirId,
-        false_target: HirId,
-    ) {
-        self.term_dirty.push(block_id);
-        self.function.blocks.get_mut(&block_id).unwrap().terminator = HirTerminator::CondBranch {
-            condition,
-            true_target,
-            false_target,
-        };
-    }
-
-    fn translate_pattern_test(
-        &mut self,
-        block_id: HirId,
-        pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::{TypedLiteralPattern, TypedPattern};
-
-        log::debug!("[SSA] translate_pattern_test: pattern={:?}", pattern.node);
-
-        match &pattern.node {
-            // Wildcard always matches
-            TypedPattern::Wildcard => {
-                let true_val = self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                );
-                Ok(true_val)
-            }
-
-            // Variable binding always matches (and binds the value)
-            TypedPattern::Identifier {
-                name,
-                mutability: _,
-            } => {
-                // Bind the scrutinee to this variable name
-                self.write_variable(*name, block_id, scrutinee_val);
-
-                // Pattern always matches
-                let true_val = self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                );
-                Ok(true_val)
-            }
-
-            // Literal pattern: compare scrutinee with literal value
-            TypedPattern::Literal(lit_pattern) => {
-                self.translate_literal_pattern_test(block_id, lit_pattern, scrutinee_val)
-            }
-
-            // Tuple pattern: check each element
-            TypedPattern::Tuple(element_patterns) => self.translate_tuple_pattern_test(
-                block_id,
-                element_patterns,
-                scrutinee_val,
-                scrutinee_ty,
-            ),
-
-            // Struct pattern: check fields
-            TypedPattern::Struct { name, fields } => self.translate_struct_pattern_test(
-                block_id,
-                name,
-                fields,
-                scrutinee_val,
-                scrutinee_ty,
-            ),
-
-            // Enum variant pattern: check tag and fields
-            TypedPattern::Enum {
-                name,
-                variant,
-                fields,
-            } => self.translate_enum_pattern_test(
-                block_id,
-                name,
-                variant,
-                fields,
-                scrutinee_val,
-                scrutinee_ty,
-            ),
-
-            // Or pattern: test each sub-pattern and OR results
-            TypedPattern::Or(patterns) => {
-                let mut result = None;
-
-                for sub_pattern in patterns {
-                    let sub_result = self.translate_pattern_test(
-                        block_id,
-                        sub_pattern,
-                        scrutinee_val,
-                        scrutinee_ty,
-                    )?;
-
-                    result = Some(if let Some(prev_result) = result {
-                        // OR: prev_result || sub_result
-                        let or_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                        let or_inst = HirInstruction::Binary {
-                            op: crate::hir::BinaryOp::Or,
-                            result: or_result,
-                            ty: HirType::Bool,
-                            left: prev_result,
-                            right: sub_result,
-                        };
-
-                        self.add_instruction(block_id, or_inst);
-
-                        or_result
-                    } else {
-                        sub_result
-                    });
-                }
-
-                result.ok_or_else(|| {
-                    crate::CompilerError::Analysis(
-                        "Or pattern must have at least one sub-pattern".to_string(),
-                    )
-                })
-            }
-
-            // Array pattern: check each element (similar to tuple)
-            TypedPattern::Array(element_patterns) => {
-                use zyntax_typed_ast::Type as FrontendType;
-
-                // Extract array element type
-                let element_type = match scrutinee_ty {
-                    FrontendType::Array { element_type, .. } => element_type,
-                    _ => {
-                        return Err(crate::CompilerError::Analysis(format!(
-                            "Expected array type for array pattern, got {:?}",
-                            scrutinee_ty
-                        )));
-                    }
-                };
-
-                // Test each element
-                let mut result = None;
-
-                for (idx, pattern) in element_patterns.iter().enumerate() {
-                    // Extract element from array using GetElementPtr
-                    let elem_ptr = self.create_value(
-                        HirType::Ptr(std::sync::Arc::new(self.convert_type(element_type))),
-                        HirValueKind::Instruction,
-                    );
-
-                    let gep_inst = HirInstruction::GetElementPtr {
-                        result: elem_ptr,
-                        ptr: scrutinee_val,
-                        indices: vec![self.create_value(
-                            HirType::I64,
-                            HirValueKind::Constant(crate::hir::HirConstant::I64(idx as i64)),
-                        )],
-                        ty: self.convert_type(element_type),
-                    };
-
-                    self.add_instruction(block_id, gep_inst);
-
-                    // Load element value
-                    let elem_val = self
-                        .create_value(self.convert_type(element_type), HirValueKind::Instruction);
-                    let load_inst = HirInstruction::Load {
-                        result: elem_val,
-                        ptr: elem_ptr,
-                        ty: self.convert_type(element_type),
-                        align: 8,
-                        volatile: false,
-                    };
-
-                    self.add_instruction(block_id, load_inst);
-
-                    // Test pattern against element
-                    let elem_test =
-                        self.translate_pattern_test(block_id, pattern, elem_val, element_type)?;
-
-                    // AND with previous results
-                    result = Some(if let Some(prev_result) = result {
-                        let and_result =
-                            self.create_value(HirType::Bool, HirValueKind::Instruction);
-                        let and_inst = HirInstruction::Binary {
-                            op: crate::hir::BinaryOp::And,
-                            result: and_result,
-                            ty: HirType::Bool,
-                            left: prev_result,
-                            right: elem_test,
-                        };
-
-                        self.add_instruction(block_id, and_inst);
-
-                        and_result
-                    } else {
-                        elem_test
-                    });
-                }
-
-                result.ok_or_else(|| {
-                    crate::CompilerError::Analysis(
-                        "Array pattern must have at least one element".to_string(),
-                    )
-                })
-            }
-
-            // At pattern: binding @ pattern (e.g., x @ Some(y))
-            TypedPattern::At {
-                name,
-                mutability: _,
-                pattern: inner_pattern,
-            } => {
-                // Bind the scrutinee to the name
-                self.write_variable(*name, block_id, scrutinee_val);
-
-                // Then test the inner pattern
-                self.translate_pattern_test(block_id, inner_pattern, scrutinee_val, scrutinee_ty)
-            }
-
-            // Range pattern: test if value is in range
-            TypedPattern::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                // Test: start <= scrutinee && scrutinee <= end (if inclusive)
-                //       start <= scrutinee && scrutinee < end (if exclusive)
-
-                // Get start literal value
-                let start_val = self.translate_literal_pattern_to_value(start)?;
-
-                // Test: start <= scrutinee
-                let ge_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let ge_inst = HirInstruction::Binary {
-                    op: crate::hir::BinaryOp::Ge,
-                    result: ge_result,
-                    ty: HirType::Bool,
-                    left: scrutinee_val,
-                    right: start_val,
-                };
-
-                self.add_instruction(block_id, ge_inst);
-
-                // Get end literal value
-                let end_val = self.translate_literal_pattern_to_value(end)?;
-
-                // Test: scrutinee <= end (or < end if not inclusive)
-                let le_or_lt_op = if *inclusive {
-                    crate::hir::BinaryOp::Le
-                } else {
-                    crate::hir::BinaryOp::Lt
-                };
-
-                let le_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let le_inst = HirInstruction::Binary {
-                    op: le_or_lt_op,
-                    result: le_result,
-                    ty: HirType::Bool,
-                    left: scrutinee_val,
-                    right: end_val,
-                };
-
-                self.add_instruction(block_id, le_inst);
-
-                // AND both conditions
-                let final_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let and_inst = HirInstruction::Binary {
-                    op: crate::hir::BinaryOp::And,
-                    result: final_result,
-                    ty: HirType::Bool,
-                    left: ge_result,
-                    right: le_result,
-                };
-
-                self.add_instruction(block_id, and_inst);
-
-                Ok(final_result)
-            }
-
-            // Reference pattern: dereference and test inner pattern
-            TypedPattern::Reference {
-                pattern: inner_pattern,
-                mutability: _,
-            } => {
-                // Dereference the scrutinee
-                let deref_ty = self.convert_type(&inner_pattern.ty);
-                let deref_val = self.create_value(deref_ty.clone(), HirValueKind::Instruction);
-
-                let load_inst = HirInstruction::Load {
-                    result: deref_val,
-                    ptr: scrutinee_val,
-                    ty: deref_ty,
-                    align: 8,
-                    volatile: false,
-                };
-
-                self.add_instruction(block_id, load_inst);
-
-                // Test inner pattern on dereferenced value
-                self.translate_pattern_test(block_id, inner_pattern, deref_val, &inner_pattern.ty)
-            }
-
-            // TODO: Implement remaining pattern types (Slice, Box, Guard, Rest, etc.)
-            _ => {
-                // For unimplemented patterns, return true (always match)
-                // TODO: Add proper error reporting
-                let true_val = self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                );
-                Ok(true_val)
-            }
-        }
-    }
-
-    /// Convert a literal pattern to a HIR value (for range patterns)
-    fn translate_literal_pattern_to_value(
-        &mut self,
-        lit_pattern: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedLiteralPattern>,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::TypedLiteralPattern;
-
-        let val = match &lit_pattern.node {
-            TypedLiteralPattern::Integer(i) => self.create_value(
-                HirType::I64,
-                HirValueKind::Constant(crate::hir::HirConstant::I64(*i as i64)),
-            ),
-            TypedLiteralPattern::Float(f) => self.create_value(
-                HirType::F64,
-                HirValueKind::Constant(crate::hir::HirConstant::F64(*f)),
-            ),
-            TypedLiteralPattern::Char(c) => self.create_value(
-                HirType::I32,
-                HirValueKind::Constant(crate::hir::HirConstant::I32(*c as i32)),
-            ),
-            _ => {
-                return Err(crate::CompilerError::Analysis(
-                    "Only integer, float, and char literals supported in range patterns"
-                        .to_string(),
-                ));
-            }
-        };
-
-        Ok(val)
-    }
-
     /// A comparison of two strings, by content: a call to the runtime's
     /// comparison, its answer tested against a constant. `None` when the
     /// operands are not two strings; one that is a null literal is asked
@@ -16229,446 +14821,6 @@ impl SsaBuilder {
             },
         );
         Some(result)
-    }
-
-    /// Test literal pattern match
-    fn translate_literal_pattern_test(
-        &mut self,
-        block_id: HirId,
-        lit_pattern: &zyntax_typed_ast::typed_ast::TypedLiteralPattern,
-        scrutinee_val: HirId,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::typed_ast::TypedLiteralPattern;
-
-        // Create HIR constant for the literal
-        let lit_val = match lit_pattern {
-            TypedLiteralPattern::Integer(i) => self.create_value(
-                HirType::I64,
-                HirValueKind::Constant(crate::hir::HirConstant::I64(*i as i64)),
-            ),
-            TypedLiteralPattern::Float(f) => self.create_value(
-                HirType::F64,
-                HirValueKind::Constant(crate::hir::HirConstant::F64(*f)),
-            ),
-            TypedLiteralPattern::Bool(b) => self.create_value(
-                HirType::Bool,
-                HirValueKind::Constant(crate::hir::HirConstant::Bool(*b)),
-            ),
-            TypedLiteralPattern::String(_s) => {
-                // TODO: String comparison requires runtime support
-                // For now, always return true
-                return Ok(self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                ));
-            }
-            TypedLiteralPattern::Char(c) => {
-                self.create_value(
-                    HirType::I32, // Chars are i32
-                    HirValueKind::Constant(crate::hir::HirConstant::I32(*c as i32)),
-                )
-            }
-            TypedLiteralPattern::Byte(b) => self.create_value(
-                HirType::I8,
-                HirValueKind::Constant(crate::hir::HirConstant::I8(*b as i8)),
-            ),
-            TypedLiteralPattern::ByteString(_bs) => {
-                // TODO: ByteString comparison requires runtime support
-                // For now, always return true
-                return Ok(self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                ));
-            }
-            TypedLiteralPattern::Unit => {
-                // Unit always matches
-                return Ok(self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                ));
-            }
-            TypedLiteralPattern::Null => {
-                // Null always matches null values
-                return Ok(self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-                ));
-            }
-        };
-
-        // Generate equality comparison
-        let cmp_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-        let cmp_inst = HirInstruction::Binary {
-            op: crate::hir::BinaryOp::Eq,
-            result: cmp_result,
-            ty: HirType::Bool,
-            left: scrutinee_val,
-            right: lit_val,
-        };
-
-        self.add_instruction(block_id, cmp_inst);
-
-        Ok(cmp_result)
-    }
-
-    /// Test tuple pattern match
-    fn translate_tuple_pattern_test(
-        &mut self,
-        block_id: HirId,
-        element_patterns: &[zyntax_typed_ast::TypedNode<
-            zyntax_typed_ast::typed_ast::TypedPattern,
-        >],
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::Type as FrontendType;
-
-        // Extract tuple element types
-        let element_types = match scrutinee_ty {
-            FrontendType::Tuple(types) => types,
-            _ => {
-                return Err(crate::CompilerError::Analysis(format!(
-                    "Expected tuple type for tuple pattern, got {:?}",
-                    scrutinee_ty
-                )));
-            }
-        };
-
-        if element_patterns.len() != element_types.len() {
-            return Err(crate::CompilerError::Analysis(format!(
-                "Tuple pattern has {} elements but type has {}",
-                element_patterns.len(),
-                element_types.len()
-            )));
-        }
-
-        // Test each element
-        let mut result = None;
-
-        for (idx, (pattern, elem_ty)) in element_patterns
-            .iter()
-            .zip(element_types.iter())
-            .enumerate()
-        {
-            // Extract element from tuple
-            let elem_val = self.create_value(self.convert_type(elem_ty), HirValueKind::Instruction);
-            let extract_inst = HirInstruction::ExtractValue {
-                result: elem_val,
-                aggregate: scrutinee_val,
-                indices: vec![idx as u32],
-                ty: self.convert_type(elem_ty),
-            };
-
-            self.add_instruction(block_id, extract_inst);
-
-            // Test pattern against element
-            let elem_test = self.translate_pattern_test(block_id, pattern, elem_val, elem_ty)?;
-
-            // AND with previous results
-            result = Some(if let Some(prev_result) = result {
-                let and_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let and_inst = HirInstruction::Binary {
-                    op: crate::hir::BinaryOp::And,
-                    result: and_result,
-                    ty: HirType::Bool,
-                    left: prev_result,
-                    right: elem_test,
-                };
-
-                self.add_instruction(block_id, and_inst);
-
-                and_result
-            } else {
-                elem_test
-            });
-        }
-
-        result.ok_or_else(|| {
-            crate::CompilerError::Analysis(
-                "Tuple pattern must have at least one element".to_string(),
-            )
-        })
-    }
-
-    /// Test struct pattern match
-    ///
-    /// Extracts each field from the struct and recursively tests the field pattern.
-    /// All field tests must pass (AND logic).
-    fn translate_struct_pattern_test(
-        &mut self,
-        block_id: HirId,
-        struct_name: &InternedString,
-        field_patterns: &[zyntax_typed_ast::typed_ast::TypedFieldPattern],
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        use zyntax_typed_ast::Type as FrontendType;
-
-        // If no fields to match, always succeeds
-        if field_patterns.is_empty() {
-            let true_val = self.create_value(
-                HirType::Bool,
-                HirValueKind::Constant(crate::hir::HirConstant::Bool(true)),
-            );
-            return Ok(true_val);
-        }
-
-        // Validate scrutinee is a struct type
-        match scrutinee_ty {
-            FrontendType::Struct { .. } | FrontendType::Named { .. } => {
-                // Valid struct types
-            }
-            _ => {
-                return Err(crate::CompilerError::Analysis(format!(
-                    "Expected struct type for struct pattern, got {:?}",
-                    scrutinee_ty
-                )));
-            }
-        };
-
-        // Test each field pattern
-        let mut result = None;
-
-        for field_pattern in field_patterns {
-            // Get field index from TypeRegistry
-            let field_index = self.get_field_index(scrutinee_ty, &field_pattern.name)?;
-
-            // Extract field value from struct
-            let field_ty = self.convert_type(&field_pattern.pattern.ty);
-            let field_val = self.create_value(field_ty.clone(), HirValueKind::Instruction);
-
-            let extract_inst = HirInstruction::ExtractValue {
-                result: field_val,
-                aggregate: scrutinee_val,
-                indices: vec![field_index],
-                ty: field_ty,
-            };
-
-            self.add_instruction(block_id, extract_inst);
-
-            // Recursively test the field pattern
-            let field_test = self.translate_pattern_test(
-                block_id,
-                &field_pattern.pattern,
-                field_val,
-                &field_pattern.pattern.ty,
-            )?;
-
-            // AND with previous results
-            result = Some(if let Some(prev_result) = result {
-                let and_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let and_inst = HirInstruction::Binary {
-                    op: crate::hir::BinaryOp::And,
-                    result: and_result,
-                    ty: HirType::Bool,
-                    left: prev_result,
-                    right: field_test,
-                };
-
-                self.add_instruction(block_id, and_inst);
-
-                and_result
-            } else {
-                field_test
-            });
-        }
-
-        result.ok_or_else(|| {
-            crate::CompilerError::Analysis(
-                "Struct pattern must have at least one field".to_string(),
-            )
-        })
-    }
-
-    /// Test enum pattern match
-    ///
-    /// Checks if the enum discriminant matches the variant tag, then extracts
-    /// and tests the payload fields if the tag matches.
-    fn translate_enum_pattern_test(
-        &mut self,
-        block_id: HirId,
-        enum_name: &InternedString,
-        variant_name: &InternedString,
-        field_patterns: &[zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>],
-        scrutinee_val: HirId,
-        scrutinee_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        let (variant_index, payload_types) = match scrutinee_ty {
-            Type::Named { id, type_args, .. } => {
-                let type_def = self.type_registry.get_type_by_id(*id).ok_or_else(|| {
-                    crate::CompilerError::Analysis(format!(
-                        "enum pattern refers to unknown type {id:?}"
-                    ))
-                })?;
-                if type_def.name != *enum_name {
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "enum pattern names `{enum_name}` but the scrutinee is `{}`",
-                        type_def.name
-                    )));
-                }
-                let zyntax_typed_ast::TypeKind::Enum { variants } = &type_def.kind else {
-                    return Err(crate::CompilerError::Analysis(format!(
-                        "pattern type `{enum_name}` is not an enum"
-                    )));
-                };
-                let (index, variant) = variants
-                    .iter()
-                    .enumerate()
-                    .find(|(_, variant)| variant.name == *variant_name)
-                    .ok_or_else(|| {
-                        crate::CompilerError::Analysis(format!(
-                            "unknown variant `{variant_name}` for enum `{enum_name}`"
-                        ))
-                    })?;
-                let declared_types = match &variant.fields {
-                    zyntax_typed_ast::VariantFields::Unit => vec![],
-                    zyntax_typed_ast::VariantFields::Tuple(types) => types.clone(),
-                    zyntax_typed_ast::VariantFields::Named(fields) => {
-                        fields.iter().map(|field| field.ty.clone()).collect()
-                    }
-                };
-                let payload_types = declared_types
-                    .into_iter()
-                    .map(|ty| {
-                        zyntax_typed_ast::TypeRegistry::substitute_type_params(
-                            &ty,
-                            &type_def.type_params,
-                            type_args,
-                        )
-                    })
-                    .collect();
-                (u32::try_from(index).unwrap_or(u32::MAX), payload_types)
-            }
-            Type::Optional(inner) => {
-                if variant_name.as_str() == Some("Some") {
-                    (1, vec![inner.as_ref().clone()])
-                } else {
-                    (0, vec![])
-                }
-            }
-            Type::Result { ok_type, err_type } => {
-                if variant_name.as_str() == Some("Err") {
-                    (1, vec![err_type.as_ref().clone()])
-                } else {
-                    (0, vec![ok_type.as_ref().clone()])
-                }
-            }
-            _ => {
-                return Ok(self.create_value(
-                    HirType::Bool,
-                    HirValueKind::Constant(crate::hir::HirConstant::Bool(false)),
-                ));
-            }
-        };
-        if payload_types.len() != field_patterns.len() {
-            return Err(crate::CompilerError::Analysis(format!(
-                "variant `{variant_name}` has {} fields but the pattern supplies {}",
-                payload_types.len(),
-                field_patterns.len()
-            )));
-        }
-
-        let tag_val = self.create_value(HirType::U32, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::GetUnionDiscriminant {
-                result: tag_val,
-                union_val: scrutinee_val,
-            },
-        );
-        let expected_val = self.create_value(
-            HirType::U32,
-            HirValueKind::Constant(crate::hir::HirConstant::U32(variant_index)),
-        );
-        let tag_matches = self.create_value(HirType::Bool, HirValueKind::Instruction);
-        let tag_cmp_inst = HirInstruction::Binary {
-            op: crate::hir::BinaryOp::Eq,
-            result: tag_matches,
-            ty: HirType::U32,
-            left: tag_val,
-            right: expected_val,
-        };
-        self.add_instruction(block_id, tag_cmp_inst);
-        if field_patterns.is_empty() {
-            return Ok(tag_matches);
-        }
-
-        let payload_hir_types = payload_types
-            .iter()
-            .map(|ty| self.convert_type(ty))
-            .collect::<Vec<_>>();
-        let payload_ty = if payload_hir_types.len() == 1 {
-            payload_hir_types[0].clone()
-        } else {
-            HirType::Struct(crate::hir::HirStructType {
-                name: None,
-                fields: payload_hir_types.clone().into(),
-                packed: false,
-            })
-        };
-        let payload_val = self.create_value(payload_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::ExtractUnionValue {
-                result: payload_val,
-                ty: payload_ty,
-                union_val: scrutinee_val,
-                variant_index,
-            },
-        );
-        let mut field_result = None;
-        for (index, (field_pattern, field_type)) in
-            field_patterns.iter().zip(payload_types.iter()).enumerate()
-        {
-            let field_val = if payload_hir_types.len() == 1 {
-                payload_val
-            } else {
-                let field_ty = payload_hir_types[index].clone();
-                let field_val = self.create_value(field_ty.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    block_id,
-                    HirInstruction::ExtractValue {
-                        result: field_val,
-                        aggregate: payload_val,
-                        indices: vec![u32::try_from(index).unwrap_or(u32::MAX)],
-                        ty: field_ty,
-                    },
-                );
-                field_val
-            };
-            let field_test =
-                self.translate_pattern_test(block_id, field_pattern, field_val, field_type)?;
-            field_result = Some(if let Some(prev_result) = field_result {
-                let and_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-                let and_inst = HirInstruction::Binary {
-                    op: crate::hir::BinaryOp::And,
-                    result: and_result,
-                    ty: HirType::Bool,
-                    left: prev_result,
-                    right: field_test,
-                };
-
-                self.add_instruction(block_id, and_inst);
-                and_result
-            } else {
-                field_test
-            });
-        }
-        if let Some(fields_match) = field_result {
-            let final_result = self.create_value(HirType::Bool, HirValueKind::Instruction);
-            let final_and_inst = HirInstruction::Binary {
-                op: crate::hir::BinaryOp::And,
-                result: final_result,
-                ty: HirType::Bool,
-                left: tag_matches,
-                right: fields_match,
-            };
-
-            self.add_instruction(block_id, final_and_inst);
-            Ok(final_result)
-        } else {
-            Ok(tag_matches)
-        }
     }
 }
 

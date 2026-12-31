@@ -14,10 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use zyntax_typed_ast::{
     InternedString, Span, Type,
-    typed_ast::{
-        TypedBlock, TypedExpression, TypedMatchArm, TypedNode, TypedPattern, TypedStatement,
-        typed_node,
-    },
+    typed_ast::{TypedBlock, TypedExpression, TypedNode, TypedPattern, TypedStatement, typed_node},
 };
 
 /// A `with H { body }` scope discovered during CFG construction.
@@ -92,21 +89,10 @@ pub struct TypedBasicBlock<'a> {
     pub statements: Vec<CfgStmt<'a>>,
     /// How control flow exits this block
     pub terminator: TypedTerminator<'a>,
-    /// Pattern check metadata (for pattern matching blocks)
-    pub pattern_check: Option<PatternCheckInfo>,
-}
-
-/// Pattern check information for a basic block
-#[derive(Debug, Clone)]
-pub struct PatternCheckInfo {
-    /// The scrutinee expression being matched
-    pub scrutinee: TypedNode<TypedExpression>,
-    /// The pattern being checked in this block
-    pub pattern: TypedNode<TypedPattern>,
-    /// Variant index if this is a union variant check
-    pub variant_index: Option<u32>,
-    /// Target block if pattern check fails (for match arms)
-    pub false_target: Option<HirId>,
+    /// The arms this block's jump leaves, innermost first, each as its
+    /// match and its position there. What such an arm bound stops being
+    /// visible there.
+    pub leaves_arms: Vec<(HirId, usize)>,
 }
 
 /// What a match arm's body splits into: its own statements, or the one
@@ -129,6 +115,20 @@ pub enum TypedTerminator<'a> {
         true_target: HirId,
         false_target: HirId,
     },
+    /// Test a match's value against one arm's pattern, binding what the
+    /// pattern names on the way to `true_target`
+    PatternTest {
+        /// The block that evaluated the value: its id names the match
+        match_id: HirId,
+        pattern: &'a TypedNode<TypedPattern>,
+        /// The arm's body: `true_target`, unless a guard is there
+        body: HirId,
+        true_target: HirId,
+        false_target: HirId,
+    },
+    /// No arm of the match took the value. The arms cover every value
+    /// it can have, so control never arrives
+    NoMatch(HirId),
     /// Unreachable code
     Unreachable,
 }
@@ -238,7 +238,19 @@ impl TypedCfgBuilder {
                         }
                         if edges.is_empty() { None } else { Some(edges) }
                     }
-                    _ => None,
+                    TypedTerminator::PatternTest {
+                        true_target,
+                        false_target,
+                        ..
+                    } => Some(
+                        [true_target, false_target]
+                            .into_iter()
+                            .filter_map(|target| Some((node, *block_map.get(target)?)))
+                            .collect(),
+                    ),
+                    TypedTerminator::Return(_)
+                    | TypedTerminator::NoMatch(_)
+                    | TypedTerminator::Unreachable => None,
                 }
             })
             .flatten()
@@ -314,7 +326,7 @@ impl TypedCfgBuilder {
                 label: None,
                 statements,
                 terminator,
-                pattern_check: None,
+                leaves_arms: Vec::new(),
             },
             block_id, // exit_id (same as entry for simple blocks)
         ))
@@ -365,7 +377,7 @@ impl TypedCfgBuilder {
             label: None,
             statements: vec![statement],
             terminator: TypedTerminator::Unreachable,
-            pattern_check: None,
+            leaves_arms: Vec::new(),
         };
         (vec![block], id, id)
     }
@@ -414,7 +426,7 @@ impl TypedCfgBuilder {
                             true_target: then_id,
                             false_target: else_id,
                         },
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // Process then block (not a function body)
@@ -474,7 +486,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: vec![],
                             terminator: TypedTerminator::Jump(merge_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
                         false
                     };
@@ -519,7 +531,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(header_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // Header block evaluates condition
@@ -532,7 +544,7 @@ impl TypedCfgBuilder {
                             true_target: body_id,
                             false_target: after_id,
                         },
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // Push loop context for Break/Continue
@@ -596,7 +608,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: std::mem::take(&mut current_statements),
                                 terminator: TypedTerminator::Jump(header_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Header block (no condition, always enters body)
@@ -605,7 +617,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: vec![],
                                 terminator: TypedTerminator::Jump(body_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Push loop context for Break/Continue
@@ -652,7 +664,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: std::mem::take(&mut current_statements),
                                 terminator: TypedTerminator::Jump(header_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Header block (iterator logic will be handled by SSA builder)
@@ -665,7 +677,7 @@ impl TypedCfgBuilder {
                                 // TODO: Create proper iterator condition expression
                                 // For now, treat as unconditional to body (will be fixed in SSA)
                                 terminator: TypedTerminator::Jump(body_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Push loop context
@@ -721,7 +733,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: std::mem::take(&mut current_statements),
                                 terminator: TypedTerminator::Jump(header_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Header evaluates condition
@@ -735,7 +747,7 @@ impl TypedCfgBuilder {
                                         true_target: body_id,
                                         false_target: after_id,
                                     },
-                                    pattern_check: None,
+                                    leaves_arms: Vec::new(),
                                 });
                             } else {
                                 // No condition = infinite loop (like while(true))
@@ -744,7 +756,7 @@ impl TypedCfgBuilder {
                                     label: None,
                                     statements: vec![],
                                     terminator: TypedTerminator::Jump(body_id),
-                                    pattern_check: None,
+                                    leaves_arms: Vec::new(),
                                 });
                             }
 
@@ -786,7 +798,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: update_statements,
                                 terminator: TypedTerminator::Jump(header_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             // Continue with after block
@@ -807,7 +819,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: std::mem::take(&mut current_statements),
                                 terminator: TypedTerminator::Jump(header_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             all_blocks.push(TypedBasicBlock {
@@ -819,7 +831,7 @@ impl TypedCfgBuilder {
                                     true_target: body_id,
                                     false_target: after_id,
                                 },
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             self.loop_stack.push((header_id, after_id));
@@ -855,7 +867,7 @@ impl TypedCfgBuilder {
                                 label: None,
                                 statements: std::mem::take(&mut current_statements),
                                 terminator: TypedTerminator::Jump(body_id),
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             self.loop_stack.push((header_id, after_id));
@@ -883,7 +895,7 @@ impl TypedCfgBuilder {
                                     true_target: body_id,
                                     false_target: after_id,
                                 },
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
 
                             current_statements = Vec::new();
@@ -1043,7 +1055,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: std::mem::take(&mut current_statements),
                             terminator: TypedTerminator::Jump(header_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
 
                         // Header: conditional branch (i < end)
@@ -1056,7 +1068,7 @@ impl TypedCfgBuilder {
                                 true_target: body_id,
                                 false_target: after_id,
                             },
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
 
                         // Body
@@ -1085,7 +1097,7 @@ impl TypedCfgBuilder {
                                 span,
                             ))],
                             terminator: TypedTerminator::Jump(header_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
 
                         current_statements = Vec::new();
@@ -1127,7 +1139,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(header_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // Header with condition
@@ -1141,7 +1153,7 @@ impl TypedCfgBuilder {
                                 true_target: body_id,
                                 false_target: after_id,
                             },
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
                     } else {
                         all_blocks.push(TypedBasicBlock {
@@ -1149,7 +1161,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: vec![],
                             terminator: TypedTerminator::Jump(body_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
                     }
 
@@ -1182,7 +1194,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: update_statements,
                         terminator: TypedTerminator::Jump(header_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     current_statements = Vec::new();
@@ -1200,7 +1212,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(block_entry_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // Nested block - recursively process
@@ -1245,7 +1257,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(with_entry_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     let (with_blocks, _, with_exit) =
@@ -1297,7 +1309,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: std::mem::take(&mut current_statements),
                             terminator: TypedTerminator::Jump(block_entry_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
                         let (block_blocks, _, block_exit) =
                             self.split_at_control_flow(block, block_entry_id, false)?;
@@ -1327,7 +1339,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(label_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
                     current_statements = Vec::new();
                     current_block_id = label_id;
@@ -1341,7 +1353,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Jump(label_id),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
                     let unreachable_id = self.new_block_id();
                     current_statements = Vec::new();
@@ -1356,7 +1368,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: std::mem::take(&mut current_statements),
                             terminator: TypedTerminator::Jump(exit_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
 
                         // Create a new unreachable block for any statements after break
@@ -1385,7 +1397,7 @@ impl TypedCfgBuilder {
                             label: None,
                             statements: std::mem::take(&mut current_statements),
                             terminator: TypedTerminator::Jump(header_id),
-                            pattern_check: None,
+                            leaves_arms: Vec::new(),
                         });
 
                         // Create a new unreachable block for any statements after continue
@@ -1403,27 +1415,21 @@ impl TypedCfgBuilder {
                 }
 
                 TypedStatement::Match(match_stmt) => {
-                    // Match statement: evaluate scrutinee, then check each arm's pattern
-                    // Structure: entry(scrutinee) → arm1_check → arm1_body → merge
-                    //                                    ↓           ↓
-                    //                               arm2_check → arm2_body → merge
-                    //                                    ↓           ↓
-                    //                               arm3_check → arm3_body → merge
-                    //                                    ↓
-                    //                               unreachable (if exhaustive)
-
-                    if match_stmt.arms.is_empty() {
-                        // Empty match - just treat as regular statement
-                        current_statements.push(Cow::Borrowed(stmt));
-                        return Ok((all_blocks, entry_id, exit_id));
-                    }
-
+                    // The entry block evaluates the scrutinee, once, and
+                    // each arm tests it in turn:
+                    //
+                    //   entry -> test1 -> (guard1) -> body1 -> merge
+                    //              |         |
+                    //            test2 <-----+
+                    //              |
+                    //            no match
+                    //
+                    // The entry block's id names the match for the blocks
+                    // that test its value.
+                    let match_id = current_block_id;
                     let merge_id = self.new_block_id();
+                    let first_test_id = self.new_block_id();
 
-                    // Entry block evaluates scrutinee and jumps to first pattern check
-                    let first_pattern_id = self.new_block_id();
-
-                    // Add the Match statement to the entry block so SSA can process it
                     let mut entry_statements = std::mem::take(&mut current_statements);
                     entry_statements.push(Cow::Borrowed(stmt));
 
@@ -1431,88 +1437,53 @@ impl TypedCfgBuilder {
                         id: current_block_id,
                         label: None,
                         statements: entry_statements,
-                        terminator: TypedTerminator::Jump(first_pattern_id),
-                        pattern_check: None,
+                        terminator: TypedTerminator::Jump(first_test_id),
+                        leaves_arms: Vec::new(),
                     });
 
-                    let mut prev_pattern_id = first_pattern_id;
-
-                    // Create blocks for each arm
-                    for (i, arm) in match_stmt.arms.iter().enumerate() {
+                    let mut test_id = first_test_id;
+                    for (arm_index, arm) in match_stmt.arms.iter().enumerate() {
                         let body_id = self.new_block_id();
-                        let next_pattern_id = if i + 1 < match_stmt.arms.len() {
-                            self.new_block_id() // Next arm's pattern check
-                        } else {
-                            self.new_block_id() // Unreachable (match should be exhaustive)
-                        };
+                        let next_test_id = self.new_block_id();
 
-                        // Pattern check block
+                        // A guard reads what the pattern bound, so it is
+                        // evaluated once the pattern has matched.
+                        let matched_id = if arm.guard.is_some() {
+                            self.new_block_id()
+                        } else {
+                            body_id
+                        };
+                        all_blocks.push(TypedBasicBlock {
+                            id: test_id,
+                            label: None,
+                            statements: vec![],
+                            terminator: TypedTerminator::PatternTest {
+                                match_id,
+                                pattern: &arm.pattern,
+                                body: body_id,
+                                true_target: matched_id,
+                                false_target: next_test_id,
+                            },
+                            leaves_arms: Vec::new(),
+                        });
                         if let Some(guard) = &arm.guard {
-                            // With guard: conditional on guard expression
                             all_blocks.push(TypedBasicBlock {
-                                id: prev_pattern_id,
+                                id: matched_id,
                                 label: None,
                                 statements: vec![],
                                 terminator: TypedTerminator::CondBranch {
                                     condition: Cow::Borrowed(&**guard),
                                     true_target: body_id,
-                                    false_target: next_pattern_id,
+                                    false_target: next_test_id,
                                 },
-                                pattern_check: None,
+                                leaves_arms: Vec::new(),
                             });
-                        } else {
-                            // No guard: try to generate pattern check
-                            let pattern_check = self.generate_pattern_check(
-                                &match_stmt.scrutinee,
-                                &arm.pattern,
-                                arm.pattern.span,
-                            );
-
-                            if let Some(check_expr) = pattern_check {
-                                // Pattern requires runtime check (e.g., literal comparison)
-                                all_blocks.push(TypedBasicBlock {
-                                    id: prev_pattern_id,
-                                    label: None,
-                                    statements: vec![],
-                                    terminator: TypedTerminator::CondBranch {
-                                        condition: Cow::Owned(check_expr),
-                                        true_target: body_id,
-                                        false_target: next_pattern_id,
-                                    },
-                                    pattern_check: None,
-                                });
-                            } else {
-                                // Pattern always matches (wildcard, binding, or check handled by SSA)
-                                // For enum patterns, store pattern info for SSA to generate discriminant check
-                                let pattern_check_info = self.extract_pattern_check_info(
-                                    &match_stmt.scrutinee,
-                                    &arm.pattern,
-                                    Some(next_pattern_id),
-                                );
-
-                                // Jump directly to body (SSA will upgrade to CondBranch if needed)
-                                all_blocks.push(TypedBasicBlock {
-                                    id: prev_pattern_id,
-                                    label: None,
-                                    statements: vec![],
-                                    terminator: TypedTerminator::Jump(body_id),
-                                    pattern_check: pattern_check_info,
-                                });
-                            }
                         }
 
-                        // Body block - extract statements from the arm body
-                        // If arm body is a Block expression, extract its statements
-                        // Otherwise, wrap it in an Expression statement.
-                        //
-                        // The last statement of the arm body can be a flow
-                        // terminator (Return / Break / Continue) — promote it
-                        // to a real CFG terminator so the merge edge is
-                        // omitted. This is what makes `while let Some(x) = ...
-                        // { ... }` (which desugars to `while true { match ... {
-                        // case _ { break } ... } }`) actually exit the loop:
-                        // the Break arm's terminator becomes
-                        // `Jump(loop_exit)`, not `Jump(merge)`.
+                        // A last statement that transfers control ends the
+                        // body itself, so no edge to the merge is made: the
+                        // `break` arm of a desugared `while let` leaves the
+                        // loop.
                         let (body_stmts, body_terminator) = match &arm.body.node {
                             TypedExpression::Block(block) => {
                                 if let Some(last_stmt) = block.statements.last() {
@@ -1552,11 +1523,8 @@ impl TypedCfgBuilder {
                                 }
                             }
                             _ => {
-                                // Non-block expression, wrap in Expression statement
                                 let body_stmt = typed_node(
-                                    zyntax_typed_ast::typed_ast::TypedStatement::Expression(
-                                        arm.body.clone(),
-                                    ),
+                                    TypedStatement::Expression(arm.body.clone()),
                                     arm.body.ty.clone(),
                                     arm.body.span,
                                 );
@@ -1567,16 +1535,6 @@ impl TypedCfgBuilder {
                             }
                         };
 
-                        // Store pattern info on body block for variable extraction
-                        let body_pattern_info = self.extract_pattern_check_info(
-                            &match_stmt.scrutinee,
-                            &arm.pattern,
-                            None,
-                        );
-
-                        // An arm can contain nested loops and branches. Split
-                        // them into CFG blocks before attaching the arm's
-                        // pattern binding to its entry block.
                         let (mut body_blocks, _, body_exit) = match body_stmts {
                             ArmBody::Statements(statements) => {
                                 self.split_statements(statements, body_id, false)?
@@ -1585,26 +1543,32 @@ impl TypedCfgBuilder {
                                 self.single_statement_block(Cow::Owned(statement), body_id)
                             }
                         };
-                        if let Some(entry) = body_blocks.iter_mut().find(|b| b.id == body_id) {
-                            entry.pattern_check = body_pattern_info;
-                        }
                         if let Some(exit) = body_blocks.iter_mut().find(|b| b.id == body_exit) {
                             if matches!(exit.terminator, TypedTerminator::Unreachable) {
                                 exit.terminator = body_terminator;
                             }
                         }
+                        // What the arm bound ends with it, by whichever
+                        // jump control leaves.
+                        let own: std::collections::HashSet<HirId> =
+                            body_blocks.iter().map(|b| b.id).collect();
+                        for block in &mut body_blocks {
+                            if matches!(&block.terminator, TypedTerminator::Jump(t) if !own.contains(t))
+                            {
+                                block.leaves_arms.push((match_id, arm_index));
+                            }
+                        }
                         all_blocks.extend(body_blocks);
 
-                        prev_pattern_id = next_pattern_id;
+                        test_id = next_test_id;
                     }
 
-                    // Last pattern check block is unreachable (if match is exhaustive)
                     all_blocks.push(TypedBasicBlock {
-                        id: prev_pattern_id,
+                        id: test_id,
                         label: None,
                         statements: vec![],
-                        terminator: TypedTerminator::Unreachable,
-                        pattern_check: None,
+                        terminator: TypedTerminator::NoMatch(match_id),
+                        leaves_arms: Vec::new(),
                     });
 
                     // Continue with merge block
@@ -1620,7 +1584,7 @@ impl TypedCfgBuilder {
                         label: None,
                         statements: std::mem::take(&mut current_statements),
                         terminator: TypedTerminator::Return(expr.as_deref().map(Cow::Borrowed)),
-                        pattern_check: None,
+                        leaves_arms: Vec::new(),
                     });
 
                     // No more processing after return
@@ -1690,7 +1654,7 @@ impl TypedCfgBuilder {
                 label: None,
                 statements: final_statements,
                 terminator,
-                pattern_check: None,
+                leaves_arms: Vec::new(),
             });
             exit_id = current_block_id;
         } else {
@@ -1704,297 +1668,6 @@ impl TypedCfgBuilder {
             exit_id
         );
         Ok((all_blocks, entry_id, exit_id))
-    }
-
-    /// Generate a pattern check condition for simple patterns
-    /// Returns None if the pattern always matches (wildcard, simple binding)
-    fn generate_pattern_check(
-        &self,
-        scrutinee: &TypedNode<TypedExpression>,
-        pattern: &TypedNode<TypedPattern>,
-        span: Span,
-    ) -> Option<TypedNode<TypedExpression>> {
-        use zyntax_typed_ast::typed_ast::{BinaryOp, TypedBinary, TypedLiteral};
-
-        log::debug!("[CFG] generate_pattern_check: pattern={:?}", pattern.node);
-
-        match &pattern.node {
-            // Wildcard always matches - no check needed
-            TypedPattern::Wildcard => None,
-
-            // Simple identifier binding on Optional type means "is Some" check
-            // For ?T types, we assume this is checking if the value exists
-            TypedPattern::Identifier { .. } => {
-                // Check if scrutinee is Optional type
-                match &scrutinee.ty {
-                    Type::Optional(_inner_ty) => {
-                        // For now, we can't easily check discriminant here at TypedAST level
-                        // The SSA builder will need to handle this
-                        // Return None to indicate unconditional match (value will be bound in SSA)
-                        None
-                    }
-                    _ => None, // Non-optional types: binding always succeeds
-                }
-            }
-
-            // Enum variant pattern: check discriminant
-            TypedPattern::Enum { variant, .. } => {
-                // For enum patterns like Some(x), we need to check the discriminant
-                // This requires extracting discriminant at runtime
-                // For now, return None and let SSA handle it
-                // TODO: Generate discriminant check expression
-                log::debug!(
-                    "[CFG] TODO: Generate discriminant check for variant {:?}",
-                    variant
-                );
-                None
-            }
-
-            // Literal pattern: check equality
-            TypedPattern::Literal(lit_pattern) => {
-                use zyntax_typed_ast::typed_ast::TypedLiteralPattern;
-                let lit_expr = match lit_pattern {
-                    TypedLiteralPattern::Integer(i) => {
-                        TypedExpression::Literal(TypedLiteral::Integer(*i))
-                    }
-                    TypedLiteralPattern::Bool(b) => {
-                        TypedExpression::Literal(TypedLiteral::Bool(*b))
-                    }
-                    _ => return None, // Other literals not yet supported
-                };
-
-                // Use the scrutinee's type for the comparison — ensures both sides
-                // have matching types in the Cranelift verifier.
-                // Generate: scrutinee == literal
-                Some(typed_node(
-                    TypedExpression::Binary(TypedBinary {
-                        op: BinaryOp::Eq,
-                        left: Box::new(scrutinee.clone()),
-                        right: Box::new(typed_node(lit_expr, scrutinee.ty.clone(), span)),
-                    }),
-                    Type::Primitive(zyntax_typed_ast::PrimitiveType::Bool),
-                    span,
-                ))
-            }
-
-            // Struct pattern: AND together each field's pattern check
-            // `Point { x: 0, y: 0 }` becomes `scrutinee.x == 0 && scrutinee.y == 0`
-            // Field bindings (`x` shorthand) don't generate checks — they always match.
-            TypedPattern::Struct {
-                fields: field_patterns,
-                ..
-            } => {
-                use zyntax_typed_ast::typed_ast::{TypedFieldAccess, TypedPattern};
-
-                let mut checks: Vec<TypedNode<TypedExpression>> = Vec::new();
-
-                for field_pat in field_patterns {
-                    // If the field pattern is a binding (Identifier) or wildcard,
-                    // it always matches — skip the check.
-                    match &field_pat.pattern.node {
-                        TypedPattern::Identifier { .. } | TypedPattern::Wildcard => continue,
-                        _ => {}
-                    }
-
-                    // Build scrutinee.field_name expression
-                    let field_access = typed_node(
-                        TypedExpression::Field(TypedFieldAccess {
-                            object: Box::new(scrutinee.clone()),
-                            field: field_pat.name,
-                        }),
-                        Type::Unknown,
-                        field_pat.pattern.span,
-                    );
-
-                    // Recursively generate the check for this field's pattern
-                    if let Some(check) = self.generate_pattern_check(
-                        &field_access,
-                        &field_pat.pattern,
-                        field_pat.pattern.span,
-                    ) {
-                        checks.push(check);
-                    }
-                }
-
-                if checks.is_empty() {
-                    // No checks needed (all bindings) — pattern always matches
-                    return None;
-                }
-
-                // AND all checks together via BitAnd (no short-circuit needed —
-                // each check is a simple field comparison and they all get evaluated)
-                let mut combined = checks[0].clone();
-                for check in &checks[1..] {
-                    combined = typed_node(
-                        TypedExpression::Binary(TypedBinary {
-                            op: BinaryOp::BitAnd,
-                            left: Box::new(combined),
-                            right: Box::new(check.clone()),
-                        }),
-                        Type::Primitive(zyntax_typed_ast::PrimitiveType::Bool),
-                        span,
-                    );
-                }
-                Some(combined)
-            }
-
-            // Tuple pattern: AND together each element's pattern check.
-            // Element bindings (Identifier/Wildcard) don't generate checks.
-            // Note: tuple element access requires positional field access which
-            // we represent as Field with synthetic field names "_0", "_1", etc.
-            // For now we only support binding/wildcard tuples (no literal checks).
-            TypedPattern::Tuple(element_patterns) => {
-                use zyntax_typed_ast::typed_ast::TypedPattern;
-                // If any element pattern needs a check, we'd need positional
-                // field access which isn't expressible in TypedAST. For now,
-                // require all elements to be bindings or wildcards.
-                for ep in element_patterns {
-                    match &ep.node {
-                        TypedPattern::Identifier { .. } | TypedPattern::Wildcard => continue,
-                        _ => return None, // Can't generate check for nested patterns yet
-                    }
-                }
-                None // All bindings — no check needed
-            }
-
-            // Other patterns not yet implemented
-            _ => None,
-        }
-    }
-
-    /// Extract pattern check information for SSA to use
-    /// Returns PatternCheckInfo if this pattern requires runtime checking
-    fn extract_pattern_check_info(
-        &self,
-        scrutinee: &TypedNode<TypedExpression>,
-        pattern: &TypedNode<TypedPattern>,
-        false_target: Option<HirId>,
-    ) -> Option<PatternCheckInfo> {
-        use zyntax_typed_ast::typed_ast::TypedPattern;
-
-        match &pattern.node {
-            // Enum variant patterns need discriminant checks
-            TypedPattern::Enum { variant, .. } => {
-                // Get variant index from the type system
-                let variant_index = self.get_variant_index(&scrutinee.ty, variant)?;
-
-                Some(PatternCheckInfo {
-                    scrutinee: scrutinee.clone(),
-                    pattern: pattern.clone(),
-                    variant_index: Some(variant_index),
-                    false_target,
-                })
-            }
-
-            // Constructor patterns like `Some(x)` / `None()` / `Ok(v)`
-            // / `Err(e)` arrive here when the parser tagged them
-            // as `Constructor { constructor: Type::Unresolved(name), ... }`
-            // rather than as full `Enum` patterns (it can't resolve
-            // the enum context generically). Treat them the same
-            // way at this layer: derive the variant index by name.
-            TypedPattern::Constructor { constructor, .. } => {
-                // Only handle `Type::Unresolved(name)` here — the parser
-                // emits the constructor as an unresolved type because it
-                // doesn't know which enum the variant belongs to. For
-                // `Type::Named { id, .. }` cases (where the parser DID
-                // resolve the parent enum) we'd need a TypeRegistry
-                // lookup to get the name — not threaded here yet.
-                let name = match constructor {
-                    Type::Unresolved(name) => *name,
-                    _ => return None,
-                };
-                let variant_index = self.get_variant_index(&scrutinee.ty, &name)?;
-
-                Some(PatternCheckInfo {
-                    scrutinee: scrutinee.clone(),
-                    pattern: pattern.clone(),
-                    variant_index: Some(variant_index),
-                    false_target,
-                })
-            }
-
-            // Struct/tuple/array patterns: SSA needs to extract bindings recursively.
-            // variant_index is None — they aren't union variants.
-            TypedPattern::Struct { .. } | TypedPattern::Tuple(_) | TypedPattern::Array(_) => {
-                Some(PatternCheckInfo {
-                    scrutinee: scrutinee.clone(),
-                    pattern: pattern.clone(),
-                    variant_index: None,
-                    false_target,
-                })
-            }
-
-            // Wildcards and simple bindings don't need checks
-            TypedPattern::Wildcard => None,
-            TypedPattern::Identifier { .. } => None,
-
-            // Other patterns might need checks but we'll handle them later
-            _ => None,
-        }
-    }
-
-    /// Get the discriminant index for a variant in a union/enum type
-    fn get_variant_index(&self, ty: &Type, variant_name: &InternedString) -> Option<u32> {
-        match ty {
-            Type::Optional(_) => {
-                // Optional has two variants: None (0) and Some (1)
-                let mut arena = zyntax_typed_ast::arena::AstArena::new();
-                let none = arena.intern_string("None");
-                let some = arena.intern_string("Some");
-
-                if variant_name == &none {
-                    Some(0)
-                } else if variant_name == &some {
-                    Some(1)
-                } else {
-                    None
-                }
-            }
-
-            Type::Result { .. } => {
-                // Result has two variants: Ok (0) and Err (1)
-                let mut arena = zyntax_typed_ast::arena::AstArena::new();
-                let ok = arena.intern_string("Ok");
-                let err = arena.intern_string("Err");
-
-                if variant_name == &ok {
-                    Some(0)
-                } else if variant_name == &err {
-                    Some(1)
-                } else {
-                    None
-                }
-            }
-
-            // Fallback for cases where the scrutinee's typed-AST `.ty`
-            // is `Any` / `Unresolved` (common when the parser can't
-            // infer a method-call's return type — e.g. built-in
-            // dispatch like `Fiber<T>::next() -> Option<T>`). The
-            // variant *name* uniquely identifies the union shape for
-            // language-defined unions (Option, Result), so it's
-            // safe to recognise them by name. A user-defined enum
-            // that re-uses one of these names would clash with the
-            // built-in anyway.
-            _ => {
-                let mut arena = zyntax_typed_ast::arena::AstArena::new();
-                let none = arena.intern_string("None");
-                let some = arena.intern_string("Some");
-                let ok = arena.intern_string("Ok");
-                let err = arena.intern_string("Err");
-
-                if variant_name == &none {
-                    Some(0)
-                } else if variant_name == &some {
-                    Some(1)
-                } else if variant_name == &ok {
-                    Some(0)
-                } else if variant_name == &err {
-                    Some(1)
-                } else {
-                    None
-                }
-            }
-        }
     }
 }
 

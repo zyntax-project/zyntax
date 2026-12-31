@@ -660,8 +660,6 @@ pub(crate) fn resolve_in_stmt(
         TypedStatement::Match(match_stmt) => {
             resolve_in_expr(&mut match_stmt.scrutinee, type_registry, function_returns);
             for arm in &mut match_stmt.arms {
-                // Convert enum variant patterns to integer literal patterns
-                resolve_pattern(&mut arm.pattern, type_registry);
                 if let Some(guard) = &mut arm.guard {
                     resolve_in_expr(guard, type_registry, function_returns);
                 }
@@ -674,88 +672,34 @@ pub(crate) fn resolve_in_stmt(
     }
 }
 
-/// Walk a pattern and resolve enum variant patterns to literal integer patterns.
-/// Both `case Color::Red` (TypedPattern::Enum) and `case Red()` (TypedPattern::Constructor)
-/// are converted to literal integer patterns matching the discriminant.
-pub(crate) fn resolve_pattern(
-    pattern: &mut zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedPattern>,
+/// The type of `path` when it names a variant of an enum in the
+/// registry. One with type parameters gets no arguments here: they come
+/// from the values and the context, which lowering sees.
+fn variant_path_type(
+    path: &zyntax_typed_ast::TypedPath,
     type_registry: &zyntax_typed_ast::TypeRegistry,
-) {
-    use zyntax_typed_ast::type_registry::Type;
-    use zyntax_typed_ast::typed_ast::{TypedLiteralPattern, TypedPattern};
-
-    // Try TypedPattern::Enum (full path: Color::Red)
-    if let TypedPattern::Enum {
-        name,
-        variant,
-        fields,
-    } = &pattern.node
-    {
-        if fields.is_empty() {
-            let enum_name = *name;
-            let variant_name = *variant;
-            if let Some(disc) = lookup_variant_discriminant(type_registry, enum_name, variant_name)
-            {
-                pattern.node = TypedPattern::Literal(TypedLiteralPattern::Integer(disc));
-                return;
-            }
-        }
-        return;
+) -> Option<zyntax_typed_ast::type_registry::Type> {
+    use zyntax_typed_ast::type_registry::{NullabilityKind, Type, TypeKind};
+    let [owner, variant] = path.segments.as_slice() else {
+        return None;
+    };
+    let def = type_registry.get_type_by_name(*owner)?;
+    let TypeKind::Enum { variants } = &def.kind else {
+        return None;
+    };
+    if !variants.iter().any(|v| v.name == *variant) {
+        return None;
     }
-
-    // Try TypedPattern::Constructor (bare name: Red() or Red)
-    // Search ALL registered enums for one with this variant name
-    if let TypedPattern::Constructor {
-        constructor,
-        pattern: inner,
-    } = &pattern.node
-    {
-        // Only handle unit constructors (wildcard inner pattern)
-        if !matches!(inner.node, TypedPattern::Wildcard) {
-            return;
-        }
-        let variant_name = if let Type::Unresolved(name) = constructor {
-            *name
-        } else {
-            return;
-        };
-
-        // Search all enum types for a variant with this name
-        for type_def in type_registry.get_all_types() {
-            if let zyntax_typed_ast::type_registry::TypeKind::Enum { variants } = &type_def.kind {
-                for v in variants {
-                    if v.name == variant_name {
-                        let disc = v.discriminant.unwrap_or(0);
-                        pattern.node =
-                            TypedPattern::Literal(TypedLiteralPattern::Integer(disc as i128));
-                        log::debug!(
-                            "[RESOLVE_TYPES] Resolved Constructor pattern {} to discriminant {}",
-                            variant_name.resolve_global().unwrap_or_default(),
-                            disc
-                        );
-                        return;
-                    }
-                }
-            }
-        }
+    if !def.type_params.is_empty() {
+        return Some(Type::Any);
     }
-}
-
-/// Look up an enum variant's discriminant value by enum name and variant name.
-pub(crate) fn lookup_variant_discriminant(
-    type_registry: &zyntax_typed_ast::TypeRegistry,
-    enum_name: zyntax_typed_ast::InternedString,
-    variant_name: zyntax_typed_ast::InternedString,
-) -> Option<i128> {
-    let type_def = type_registry.get_type_by_name(enum_name)?;
-    if let zyntax_typed_ast::type_registry::TypeKind::Enum { variants } = &type_def.kind {
-        for v in variants {
-            if v.name == variant_name {
-                return Some(v.discriminant.unwrap_or(0) as i128);
-            }
-        }
-    }
-    None
+    Some(Type::Named {
+        id: def.id,
+        type_args: vec![],
+        const_args: vec![],
+        variance: vec![],
+        nullability: NullabilityKind::NonNull,
+    })
 }
 
 pub(crate) fn resolve_in_expr(
@@ -807,8 +751,17 @@ pub(crate) fn resolve_in_expr(
                 resolve_in_expr(&mut named_arg.value, type_registry, function_returns);
             }
 
+            // A call of an enum variant builds a value; lowering reads the
+            // path to tell which.
+            let variant = match &call.callee.node {
+                TypedExpression::Path(path) => variant_path_type(path, type_registry),
+                _ => None,
+            };
+            if let Some(ty) = variant {
+                expr.ty = ty;
+            }
             // If the callee is a Path expression (e.g., Tensor::arange), convert to Variable with mangled name
-            if let TypedExpression::Path(path) = &call.callee.node {
+            else if let TypedExpression::Path(path) = &call.callee.node {
                 // Convert path segments to mangled function name
                 let segments: Vec<String> = path
                     .segments
@@ -1019,35 +972,8 @@ pub(crate) fn resolve_in_expr(
             }
         }
         TypedExpression::Path(path) => {
-            // Resolve enum unit variant paths like `Color::Green` to integer literals.
-            // Path { segments: [enum_name, variant_name] } → IntLiteral(discriminant)
-            if path.segments.len() == 2 {
-                let enum_name = path.segments[0];
-                let variant_name = path.segments[1];
-                if let Some(type_def) = type_registry.get_type_by_name(enum_name) {
-                    if let zyntax_typed_ast::type_registry::TypeKind::Enum { variants } =
-                        &type_def.kind
-                    {
-                        for v in variants {
-                            if v.name == variant_name {
-                                let disc = v.discriminant.unwrap_or(0);
-                                expr.node = TypedExpression::Literal(
-                                    zyntax_typed_ast::typed_ast::TypedLiteral::Integer(
-                                        disc as i128,
-                                    ),
-                                );
-                                expr.ty = Type::Primitive(zyntax_typed_ast::PrimitiveType::I64);
-                                log::debug!(
-                                    "[RESOLVE_TYPES] Resolved enum variant {}::{} to discriminant {}",
-                                    enum_name.resolve_global().unwrap_or_default(),
-                                    variant_name.resolve_global().unwrap_or_default(),
-                                    disc
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
+            if let Some(ty) = variant_path_type(path, type_registry) {
+                expr.ty = ty;
             }
         }
         _ => {
@@ -1188,6 +1114,13 @@ pub(crate) fn resolve_in_type(
         }
         Type::Array { element_type, .. } => {
             resolve_in_type(element_type, type_registry);
+        }
+        Type::Optional(inner) => {
+            resolve_in_type(inner, type_registry);
+        }
+        Type::Result { ok_type, err_type } => {
+            resolve_in_type(ok_type, type_registry);
+            resolve_in_type(err_type, type_registry);
         }
         Type::Function {
             params,
@@ -1464,7 +1397,73 @@ pub(crate) fn register_enum_declarations(
             type_registry.register_type(type_def);
         }
     }
+    for decl in &program.declarations {
+        if let TypedDeclaration::Enum(enum_decl) = &decl.node
+            && let Some(def) = type_registry.get_type_by_name(enum_decl.name)
+            && holds_itself(def.id, def, type_registry, &mut Vec::new())
+        {
+            return Err(RuntimeError::Execution(format!(
+                "enum `{0}` holds a `{0}` by value, which has no finite size; hold it \
+                 through a reference type or a list",
+                enum_decl.name.as_str().unwrap_or("?")
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Whether a value of the type `def` contains one of the type `target`
+/// inside its own storage.
+fn holds_itself(
+    target: zyntax_typed_ast::TypeId,
+    def: &zyntax_typed_ast::TypeDefinition,
+    type_registry: &zyntax_typed_ast::TypeRegistry,
+    visited: &mut Vec<zyntax_typed_ast::TypeId>,
+) -> bool {
+    use zyntax_typed_ast::type_registry::{Type, TypeKind, VariantFields};
+
+    // An object of a reference type is held by its address.
+    if def.metadata.is_reference || visited.contains(&def.id) {
+        return false;
+    }
+    visited.push(def.id);
+    let mut held: Vec<&Type> = def.fields.iter().map(|f| &f.ty).collect();
+    if let TypeKind::Enum { variants } = &def.kind {
+        for variant in variants {
+            match &variant.fields {
+                VariantFields::Unit => {}
+                VariantFields::Tuple(types) => held.extend(types),
+                VariantFields::Named(fields) => held.extend(fields.iter().map(|f| &f.ty)),
+            }
+        }
+    }
+    while let Some(ty) = held.pop() {
+        let inner = match ty {
+            Type::Optional(inner) => {
+                held.push(inner);
+                continue;
+            }
+            Type::Result { ok_type, err_type } => {
+                held.extend([&**ok_type, &**err_type]);
+                continue;
+            }
+            Type::Tuple(types) => {
+                held.extend(types);
+                continue;
+            }
+            Type::Named { id, .. } => type_registry.get_type_by_id(*id),
+            Type::Unresolved(name) => type_registry.get_type_by_name(*name),
+            _ => None,
+        };
+        // A use before the declaration may name a placeholder entry.
+        let inner = inner.and_then(|d| type_registry.get_type_by_name(d.name).or(Some(d)));
+        if let Some(inner) = inner
+            && (inner.id == target || holds_itself(target, inner, type_registry, visited))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Run the full struct + enum decl-type registration pass.

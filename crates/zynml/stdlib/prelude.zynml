@@ -210,8 +210,8 @@ trait Into<T> {
 
 // Option type - represents an optional value
 enum Option<T> {
-    Some(T),
-    None
+    None,
+    Some(T)
 }
 
 // Result type - represents either success or failure
