@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798741372,"nonce":"8nm2ubzOFEM1z+zMEXI2uzyPTpU=","message":"Fixed in f8a10cc1: the grammar interpreter typed every integer literal I32; one that does not fit is now I64. Tests in crates/zynml/tests/wide_integer_literals.rs.","files":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1798741373,"nonce":"iVUQYujA0SSWiPG5+XA8GF4oXWU=","status":2}]}
