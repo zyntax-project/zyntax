@@ -1,0 +1,22 @@
+5 8 18 
+[]
+['a', 'b', 'c']
+echo 1
+echo 2
+bye
+stopped
+RT generator raised StopIteration
+ignored
+generator ignored GeneratorExit
+k 'z'
+handled
+w
+v 3
+w
+out out
+over
+can't send non-None value to a just-started generator
+SI 7
+got 5
+got None
+None StopIteration()

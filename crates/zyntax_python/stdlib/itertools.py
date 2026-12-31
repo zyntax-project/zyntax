@@ -33,7 +33,7 @@ class _Source:
     def advance(self):
         if self.lazy:
             try:
-                self.value = self.source.__next__()
+                self.value = next(self.source)
             except StopIteration:
                 return False
             return True

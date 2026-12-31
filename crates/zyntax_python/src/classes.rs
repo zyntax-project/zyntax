@@ -575,11 +575,12 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     for attr in module.attr_probes.borrow().iter() {
         out.push(hasattr(module, attr, span));
     }
-    for with_default in module.dyn_next.borrow().iter() {
-        out.push(dynamic_next(module, *with_default, span));
-    }
     for (method, arity) in module.dyn_methods.borrow().iter() {
-        out.push(dynamic_call(module, method, *arity, span));
+        out.push(if method == "__next__" {
+            dynamic_next(module, *arity == 1, span)
+        } else {
+            dynamic_call(module, method, *arity, span)
+        });
     }
     for (name, (symbol, params, ret)) in module.native_externs.borrow().iter() {
         out.push(TypedFunction {
@@ -1326,6 +1327,16 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
         x.clone(),
         span,
     ));
+    if matches!(attr, "__next__" | "__iter__") {
+        let is_generator = binary(
+            BinaryOp::Eq,
+            call("zb_any_kind", vec![x.clone()], Ty::Int, span),
+            int_lit(zyntax_builtins::GEN_TAG >> 8, span),
+            Ty::Bool,
+            span,
+        );
+        statements.push(when(is_generator, vec![ret(truth(true), span)], span));
+    }
     // A host object keeps its members in the host.
     statements.push(when(
         is_foreign(x.clone(), span),
@@ -2984,81 +2995,17 @@ fn set_operation_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     ]
 }
 
-/// `zb_hook_gen_items(x)`: the values of a boxed generator, run to
-/// exhaustion, by the generator type its record names.
-fn gen_items_hook(module: &Module, span: Span) -> TypedFunction {
-    let mut lowerer = scratch(module);
-    let objects = Ty::List(Elem::Object);
-    let mut statements = by_gen_type(&mut lowerer, span, |lowerer, fiber, k| {
-        lowerer.generator_to_list(fiber, k, span)
-    });
-    let none = lowerer.list_of(Vec::new(), Elem::Object, span);
-    statements.push(ret(none, span));
-    function(
-        "zb_hook_gen_items",
-        vec![param("x", Ty::Object, span)],
-        objects,
-        statements,
-        span,
-    )
-}
+/// The test that a value is a generator of one type, the generator, and
+/// the type.
+type GeneratorCase = (Node, Node, u16);
 
-/// `next(x)` of a dynamic value, or `next(x, default)`: the next value of
-/// a boxed generator, or of an instance through its `__next__`.
-fn dynamic_next(module: &Module, with_default: bool, span: Span) -> TypedFunction {
-    let x = var(intern("x"), Ty::Object, span);
-    let mut statements = per_class(
-        module,
-        x.clone(),
-        |c| {
-            module
-                .method_sig(c, "__next__")
-                .is_some_and(|(sig, _)| sig.params.len() == 1)
-        },
-        |lowerer, c, obj| {
-            let item = lowerer
-                .invoke(c, "__next__", obj, Vec::new(), span)
-                .expect("picked");
-            vec![ret(lowerer.coerce(item, Ty::Object), span)]
-        },
-        span,
-    );
-    let mut lowerer = scratch(module);
-    lowerer.sig.ret = Ty::Object;
-    let is_generator = binary(
-        BinaryOp::Eq,
-        call("zb_any_kind", vec![x.clone()], Ty::Int, span),
-        int_lit(zyntax_builtins::GEN_TAG >> 8, span),
-        Ty::Bool,
-        span,
-    );
-    let steps = by_gen_type(&mut lowerer, span, |lowerer, fiber, k| {
-        let default = with_default.then(|| var(intern("default"), Ty::Object, span));
-        lowerer.next_of(fiber, k, default, span).node
-    });
-    statements.push(when(is_generator, steps, span));
-    statements.push(type_error_stmt(x, " object is not an iterator", span));
-    statements.push(ret(none(span).node, span));
-    let mut params = vec![param("x", Ty::Object, span)];
-    if with_default {
-        params.push(param("default", Ty::Object, span));
-    }
-    function(
-        crate::types::dyn_next_name(with_default),
-        params,
-        Ty::Object,
-        statements,
-        span,
-    )
-}
-
-/// The statements that return `step` of the generator boxed in `x`, by
-/// the generator type its record names.
-fn by_gen_type(
+/// The boxed generator `x` opened: the statements binding what it is,
+/// and for each generator type the test that it is one, with the
+/// generator and the type.
+fn opened_generator(
     lowerer: &mut Lowerer<'_>,
     span: Span,
-    step: impl Fn(&mut Lowerer<'_>, Node, u16) -> Node,
-) -> Vec<TypedNode<TypedStatement>> {
+) -> (Vec<TypedNode<TypedStatement>>, Vec<GeneratorCase>) {
     let objects = Ty::List(Elem::Object);
     let record = call(
         "zb_gen_unbox",
@@ -3085,23 +3032,178 @@ fn by_gen_type(
     );
     statements.append(&mut lowerer.hoisted);
     statements.push(let_("k", Ty::Int, kind, span));
-    for k in 0..=crate::types::gen_type_count() {
-        let items = step(lowerer, cast(at(0), Ty::Gen(k), span), k);
-        let mut then = std::mem::take(&mut lowerer.hoisted);
-        then.push(ret(items, span));
-        statements.push(when(
-            binary(
+    let types = (0..=crate::types::gen_type_count())
+        .map(|k| {
+            let test = binary(
                 BinaryOp::Eq,
                 var(intern("k"), Ty::Int, span),
                 int_lit(i64::from(k), span),
                 Ty::Bool,
                 span,
-            ),
-            then,
-            span,
-        ));
+            );
+            (test, cast(at(0), Ty::Gen(k), span), k)
+        })
+        .collect();
+    (statements, types)
+}
+
+/// `zb_hook_gen_items(x)`: the values of a boxed generator, run to
+/// exhaustion, by the generator type its record names.
+fn gen_items_hook(module: &Module, span: Span) -> TypedFunction {
+    let mut lowerer = scratch(module);
+    let objects = Ty::List(Elem::Object);
+    let (mut statements, types) = opened_generator(&mut lowerer, span);
+    for (test, held, k) in types {
+        let items = lowerer.generator_to_list(held, k, span);
+        let mut then = std::mem::take(&mut lowerer.hoisted);
+        then.push(ret(items, span));
+        statements.push(when(test, then, span));
     }
-    statements
+    let none = lowerer.list_of(Vec::new(), Elem::Object, span);
+    statements.push(ret(none, span));
+    function(
+        "zb_hook_gen_items",
+        vec![param("x", Ty::Object, span)],
+        objects,
+        statements,
+        span,
+    )
+}
+
+/// What `__next__` of `obj`, an instance of class `c`, gives: the
+/// statements that ask for it, and the item boxed. They run `ended` once
+/// there are no more, and leave with `placeholder` when it raised, the
+/// end included where `ended` is empty.
+fn next_item(
+    lowerer: &mut Lowerer<'_>,
+    c: usize,
+    obj: Node,
+    ended: Vec<TypedNode<TypedStatement>>,
+    placeholder: Node,
+    span: Span,
+) -> (Vec<TypedNode<TypedStatement>>, Node) {
+    let item = lowerer
+        .invoke(c, "__next__", obj, Vec::new(), span)
+        .expect("picked");
+    let mut then = std::mem::take(&mut lowerer.hoisted);
+    let item = if item.ty == Ty::None {
+        then.push(stmt(item.node, span));
+        none(span)
+    } else {
+        lowerer.hold(item, &mut then, span)
+    };
+    let mut raised = if ended.is_empty() {
+        Vec::new()
+    } else {
+        lowerer.take_exhausted(ended, span)
+    };
+    raised.push(ret(placeholder, span));
+    then.push(when(
+        call("zb_hook_pending", Vec::new(), Ty::Bool, span),
+        raised,
+        span,
+    ));
+    let boxed = lowerer.coerce(item, Ty::Object);
+    then.append(&mut lowerer.hoisted);
+    (then, boxed)
+}
+
+/// `next(x)` of a dynamic value: a generator's next value, the next line
+/// of a file, or what the `__next__` of an instance's class gives. With a
+/// `default`, that is the value once there are no more.
+fn dynamic_next(module: &Module, default: bool, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let or = default.then(|| var(intern("a0"), Ty::Object, span));
+    let kind = |tag: i64| {
+        binary(
+            BinaryOp::Eq,
+            call("zb_any_kind", vec![x.clone()], Ty::Int, span),
+            int_lit(tag >> 8, span),
+            Ty::Bool,
+            span,
+        )
+    };
+    let mut lowerer = scratch(module);
+    lowerer.sig.ret = Ty::Object;
+    let (mut pulls, types) = opened_generator(&mut lowerer, span);
+    for (test, held, k) in types {
+        let item = lowerer.next_of(held, k, or.clone(), span);
+        let mut then = std::mem::take(&mut lowerer.hoisted);
+        then.push(ret(item.node, span));
+        pulls.push(when(test, then, span));
+    }
+    let mut statements = vec![when(kind(zyntax_builtins::GEN_TAG), pulls, span)];
+    let line = Val {
+        node: call(
+            "zb_file_readline",
+            vec![call(
+                "zb_file_unbox",
+                vec![x.clone()],
+                Ty::File(crate::types::Mode::Text),
+                span,
+            )],
+            Ty::Str,
+            span,
+        ),
+        ty: Ty::Str,
+    };
+    let mut read = vec![let_("line", Ty::Str, line.node, span)];
+    let line = Val {
+        node: var(intern("line"), Ty::Str, span),
+        ty: Ty::Str,
+    };
+    let ended = binary(
+        BinaryOp::Eq,
+        call("zb_str_len", vec![line.node.clone()], Ty::Int, span),
+        int_lit(0, span),
+        Ty::Bool,
+        span,
+    );
+    let end = match &or {
+        Some(or) => vec![ret(or.clone(), span)],
+        None => {
+            let mut raise = Vec::new();
+            lowerer.raise_named("StopIteration", str_lit("", span), span, &mut raise);
+            raise
+        }
+    };
+    read.push(when(ended, end, span));
+    let boxed = lowerer.coerce(line, Ty::Object);
+    read.push(ret(boxed, span));
+    statements.push(when(kind(zyntax_builtins::FILE_TAG), read, span));
+    statements.extend(per_class(
+        module,
+        x.clone(),
+        |c| {
+            module
+                .method_sig(c, "__next__")
+                .is_some_and(|(sig, _)| sig.params.len() == 1)
+        },
+        |lowerer, c, obj| {
+            let ended = or.iter().map(|or| ret(or.clone(), span)).collect();
+            let (mut then, item) = next_item(lowerer, c, obj, ended, none(span).node, span);
+            then.push(ret(item, span));
+            then
+        },
+        span,
+    ));
+    statements.push(type_error_stmt(
+        x.clone(),
+        " object is not an iterator",
+        span,
+    ));
+    statements.push(ret(x, span));
+    let mut params = vec![param("x", Ty::Object, span)];
+    if default {
+        params.push(param("a0", Ty::Object, span));
+    }
+    function(
+        &callm_name("__next__", usize::from(default)),
+        params,
+        Ty::Object,
+        statements,
+        span,
+    )
 }
 
 /// `zb_hook_instance_items(x)`: the values an instance iterates as, from

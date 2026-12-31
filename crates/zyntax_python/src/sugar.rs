@@ -759,7 +759,7 @@ fn folder(name: &str, op: Option<py::Operator>, range: ruff_text_size::TextRange
 }
 
 /// Every node of what it walks at one range.
-struct Relocate(ruff_text_size::TextRange);
+pub(crate) struct Relocate(pub(crate) ruff_text_size::TextRange);
 
 impl Transformer for Relocate {
     fn visit_stmt(&self, s: &mut py::Stmt) {

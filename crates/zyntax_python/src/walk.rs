@@ -25,6 +25,43 @@ pub(crate) fn expand_module(
     *origins = kept;
 }
 
+/// Each statement list directly inside `s`, but for a function's or a
+/// class's own.
+pub(crate) fn lists(s: &mut py::Stmt, f: &mut dyn FnMut(&mut py::Suite)) {
+    match s {
+        py::Stmt::If(i) => {
+            f(&mut i.body);
+            for clause in i.elif_else_clauses.iter_mut() {
+                f(&mut clause.body);
+            }
+        }
+        py::Stmt::For(l) => {
+            f(&mut l.body);
+            f(&mut l.orelse);
+        }
+        py::Stmt::While(w) => {
+            f(&mut w.body);
+            f(&mut w.orelse);
+        }
+        py::Stmt::With(w) => f(&mut w.body),
+        py::Stmt::Try(t) => {
+            f(&mut t.body);
+            for h in t.handlers.iter_mut() {
+                let py::ExceptHandler::ExceptHandler(h) = h;
+                f(&mut h.body);
+            }
+            f(&mut t.orelse);
+            f(&mut t.finalbody);
+        }
+        py::Stmt::Match(m) => {
+            for case in m.cases.iter_mut() {
+                f(&mut case.body);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn block<B>(body: &mut B, f: &mut dyn FnMut(py::Stmt) -> Vec<py::Stmt>)
 where
     B: Default + IntoIterator<Item = py::Stmt> + FromIterator<py::Stmt>,

@@ -2013,7 +2013,13 @@ impl<'m> Lowerer<'m> {
     }
 
     /// `raise Class(message)` built here: pending set, control leaving.
-    fn raise_named(&mut self, class: &str, message: Node, span: Span, out: &mut Vec<Stmt>) {
+    pub(crate) fn raise_named(
+        &mut self,
+        class: &str,
+        message: Node,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
         if !self.module.class_index.contains_key(class) {
             return;
         }
@@ -4430,6 +4436,13 @@ impl<'m> Lowerer<'m> {
             Ty::Object | Ty::Unknown => call("zb_any_repr", vec![v.node], Ty::Str, span),
             Ty::Num(_) | Ty::MaybeList(_) => {
                 let boxed = self.boxed_num(v);
+                self.repr_of(boxed)
+            }
+            Ty::Classes(_) => {
+                let boxed = Val {
+                    node: self.coerce(v, Ty::Object),
+                    ty: Ty::Object,
+                };
                 self.repr_of(boxed)
             }
             _ => self.str_of(v),
@@ -11312,6 +11325,9 @@ impl<'m> Lowerer<'m> {
             }
         };
         match receiver.ty {
+            Ty::Gen(k) if name == "__next__" && args.is_empty() => {
+                Ok(self.next_of(receiver.node, k, None, span))
+            }
             Ty::List(e @ Elem::Array(c)) if !matches!(name, "append" | "pop" | "insert") => {
                 let list = receiver.node;
                 let node = match name {
@@ -13379,30 +13395,25 @@ impl<'m> Lowerer<'m> {
                         };
                         return Ok(item);
                     }
-                    let default = match args.get(1) {
-                        Some(d) => Some(self.expr_as(d, Ty::Object)?),
-                        None => None,
-                    };
-                    // A dynamic value says at run time what it steps as.
-                    // An iterator class's StopIteration would have to be
-                    // caught for the default.
-                    let steps_with_default = || {
-                        (0..self.module.classes.len())
-                            .any(|k| self.module.method_sig(k, "__next__").is_some())
-                    };
-                    if g.ty == Ty::Object && (default.is_none() || !steps_with_default()) {
-                        self.module.dyn_next.borrow_mut().insert(default.is_some());
-                        let name = types::dyn_next_name(default.is_some());
-                        let mut passed = vec![g.node];
-                        passed.extend(default);
+                    let Ty::Gen(k) = g.ty else {
+                        let mut given = vec![self.coerce(g, Ty::Object)];
+                        if let Some(default) = args.get(1) {
+                            given.push(self.expr_as(default, Ty::Object)?);
+                        }
+                        let arity = given.len() - 1;
+                        self.module
+                            .dyn_methods
+                            .borrow_mut()
+                            .insert(("__next__".to_string(), arity));
                         let item = Val {
-                            node: call(name, passed, Ty::Object, span),
+                            node: call(&callm_name("__next__", arity), given, Ty::Object, span),
                             ty: Ty::Object,
                         };
                         return Ok(self.guard(item, span));
-                    }
-                    let Ty::Gen(k) = g.ty else {
-                        return unsupported("next() on something other than a generator", c);
+                    };
+                    let default = match args.get(1) {
+                        Some(d) => Some(self.expr_as(d, Ty::Object)?),
+                        None => None,
                     };
                     return Ok(self.next_of(g.node, k, default, span));
                 }
@@ -14931,6 +14942,45 @@ impl<'m> Lowerer<'m> {
         }
     }
 
+    /// `if StopIteration is pending { clear it; then }`.
+    pub(crate) fn take_exhausted(&mut self, mut then: Vec<Stmt>, span: Span) -> Vec<Stmt> {
+        let class = py::Expr::Name(py::ExprName {
+            node_index: Default::default(),
+            range: Default::default(),
+            id: py::name::Name::new("StopIteration"),
+            ctx: py::ExprContext::Load,
+        });
+        let pending = Val {
+            node: var(intern(PENDING), Ty::Object, span),
+            ty: Ty::Object,
+        };
+        let outer = std::mem::take(&mut self.hoisted);
+        let Ok(stopped) = self.isinstance(pending, &class, span) else {
+            return Vec::new();
+        };
+        let mut inner = std::mem::replace(&mut self.hoisted, outer);
+        let none = Val {
+            node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+            ty: Ty::None,
+        };
+        let cleared = self.coerce(none, Ty::Object);
+        then.insert(0, self.set_pending(cleared, span));
+        let when = |condition: Node, statements: Vec<Stmt>| {
+            TypedNode::new(
+                TypedStatement::If(TypedIf {
+                    condition: Box::new(condition),
+                    then_block: TypedBlock { statements, span },
+                    else_block: None,
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            )
+        };
+        inner.push(when(stopped.node, then));
+        vec![when(self.pending(span), inner)]
+    }
+
     /// `(e for x in it if c)`: a generator function of its own, made
     /// and started here.
     fn generator_expr(&mut self, g: &py::ExprGenerator, span: Span) -> Result<Val> {
@@ -15331,6 +15381,7 @@ impl<'m> Lowerer<'m> {
                 | Ty::Set(_)
                 | Ty::Tuple(_)
                 | Ty::File(_)
+                | Ty::Gen(_)
         );
         if builtin {
             let known = types::builtin_presence(self.module, object.ty, attr);
@@ -18733,7 +18784,14 @@ impl<'m> Lowerer<'m> {
         let known = self.closure_info(f.range.start().to_u32());
         let sig = match &known {
             Some(info) => info.sig.clone(),
-            None => types::declared_sig(f),
+            // The one function a record names gives a dynamic value.
+            None => {
+                let mut sig = types::declared_sig(f);
+                if !matches!(sig.ret, Ty::Gen(_)) {
+                    sig.ret = Ty::Object;
+                }
+                sig
+            }
         };
         let (captured, seeds) = self.captures_for(&scope);
         let locals = types::infer_locals_seeded(self.module, &sig, &f.body, &seeds);

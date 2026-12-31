@@ -1805,9 +1805,6 @@ pub(crate) struct Module {
     pub(crate) attr_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Attribute names `hasattr` asks of dynamic receivers.
     pub(crate) attr_probes: std::cell::RefCell<std::collections::BTreeSet<String>>,
-    /// Which forms of `next()` the lowering asked of a dynamic value:
-    /// with a default (`true`) and without.
-    pub(crate) dyn_next: std::cell::RefCell<std::collections::BTreeSet<bool>>,
     pub(crate) dyn_methods: std::cell::RefCell<std::collections::BTreeSet<(String, usize)>>,
     /// The native functions host members are bound to, by the name the
     /// program calls them: the symbol they link against, their operand
@@ -2001,15 +1998,6 @@ pub(crate) fn returning_instances(module: &Module, items: &[Item<'_>]) -> HashSe
 pub(crate) struct RaiseFact {
     pub(crate) own: bool,
     pub(crate) callees: std::collections::BTreeSet<String>,
-}
-
-/// The function stepping a dynamic value, by whether it takes a default.
-pub(crate) fn dyn_next_name(with_default: bool) -> &'static str {
-    if with_default {
-        "py$next_or"
-    } else {
-        "py$next"
-    }
 }
 
 /// The functions that never raise: the greatest fixed point over the
@@ -2247,7 +2235,9 @@ pub(crate) fn builtin_presence(module: &Module, ty: Ty, attr: &str) -> bool {
         Ty::Str | Ty::Bytes | Ty::List(_) | Ty::Dict(_) | Ty::Set(_) | Ty::Tuple(_)
     );
     match attr {
-        "__len__" | "__iter__" | "__contains__" => sized,
+        "__next__" => matches!(ty, Ty::Gen(_)),
+        "__iter__" => sized || matches!(ty, Ty::Gen(_)),
+        "__len__" | "__contains__" => sized,
         "__getitem__" => sized && !matches!(ty, Ty::Set(_)),
         "real" | "imag" => matches!(ty, Ty::Int | Ty::Bool | Ty::Float),
         "numerator" | "denominator" => matches!(ty, Ty::Int | Ty::Bool),

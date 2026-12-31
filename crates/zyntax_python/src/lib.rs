@@ -38,6 +38,7 @@ mod diagnostics;
 mod enums;
 mod exceptions;
 mod format;
+mod generators;
 mod host;
 mod host_bignum;
 mod host_bytes;
@@ -644,6 +645,9 @@ fn parse_program_once(
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);
     patterns::rewrite(&mut statements, &mut origins)?;
+    generators::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    })?;
     decorators::rewrite(&mut statements, &mut origins)?;
     unpack::rewrite(&mut statements, &mut origins);
     builtin_calls::rewrite(&mut statements);
@@ -1242,7 +1246,6 @@ fn parse_program_once(
     inferred.attr_reads.take();
     inferred.attr_writes.take();
     inferred.attr_probes.take();
-    inferred.dyn_next.take();
     inferred.dyn_methods.take();
     inferred.abstract_calls.take();
     inferred.class_adapters.take();
