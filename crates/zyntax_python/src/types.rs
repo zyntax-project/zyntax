@@ -5943,17 +5943,36 @@ impl Calls<'_> {
 
     /// `left op right` where `left` is an instance: a call of the
     /// class's method for `op` with `right` as its one argument.
-    fn operator_site(&mut self, op: py::Operator, left: &py::Expr, right: &py::Expr) {
+    fn operator_site(
+        &mut self,
+        op: py::Operator,
+        left: &py::Expr,
+        right: &py::Expr,
+        in_place: bool,
+    ) {
         if self.opaque {
             return;
         }
         let l = self.typer().expr(left);
         let r = self.typer().expr(right);
+        // `op=` asks the instance for the method in place first.
+        let own = |k: u16| {
+            let name = in_place_dunder_name(op);
+            if in_place && self.module.method_sig_fixed(k as usize, name).is_some() {
+                name
+            } else {
+                dunder_name(op)
+            }
+        };
+        let own = match l {
+            Ty::Class(k) => own(k),
+            _ => dunder_name(op),
+        };
         // A number or other value on the left asks the instance on the
         // right for the reflected method; an instance of one of several
         // classes asks each.
         let (classes, method, arg) = match (l, r) {
-            (Ty::Class(k), _) => (vec![k], dunder_name(op), right),
+            (Ty::Class(k), _) => (vec![k], own, right),
             (Ty::Classes(s), _) => (class_set_members(s), dunder_name(op), right),
             (l, Ty::Class(k)) if l != Ty::Object => (vec![k], reflected_dunder_name(op), left),
             (l, Ty::Classes(s)) if l != Ty::Object => {
@@ -6136,7 +6155,7 @@ impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Calls<'_> {
                 walk_stmt(self, stmt);
             }
             py::Stmt::AugAssign(a) => {
-                self.operator_site(a.op, &a.target, &a.value);
+                self.operator_site(a.op, &a.target, &a.value, true);
                 if !self.opaque {
                     let value = self.arg_ty(&a.target);
                     self.store_site(&a.target, value);
@@ -6187,7 +6206,7 @@ impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Calls<'_> {
         // An operator on an instance passes the right operand to the
         // class's method for it; a subscript passes the key.
         if let py::Expr::BinOp(b) = expr {
-            self.operator_site(b.op, &b.left, &b.right);
+            self.operator_site(b.op, &b.left, &b.right, false);
         }
         if let py::Expr::Subscript(sub) = expr
             && !self.opaque
@@ -8498,7 +8517,7 @@ impl Walker<'_> {
                 } else {
                     (self.expr(&a.target), self.expr(&a.value))
                 };
-                let ty = self.typer().operation(a.op, lhs, rhs, &a.value);
+                let ty = self.typer().operation_in_place(a.op, lhs, rhs, &a.value);
                 self.target(&a.target, ty);
             }
             py::Stmt::Expr(e) => {
@@ -9179,7 +9198,26 @@ pub(crate) fn boxed_entry(name: &str) -> bool {
     ) || is_operator_method(name)
         || OPERATORS
             .iter()
-            .any(|op| reflected_dunder_name(*op) == name)
+            .any(|op| reflected_dunder_name(*op) == name || in_place_dunder_name(*op) == name)
+}
+
+/// The method a class defines to take part in `op=` as itself.
+pub(crate) fn in_place_dunder_name(op: py::Operator) -> &'static str {
+    match op {
+        py::Operator::Add => "__iadd__",
+        py::Operator::Sub => "__isub__",
+        py::Operator::Mult => "__imul__",
+        py::Operator::Div => "__itruediv__",
+        py::Operator::FloorDiv => "__ifloordiv__",
+        py::Operator::Mod => "__imod__",
+        py::Operator::Pow => "__ipow__",
+        py::Operator::MatMult => "__imatmul__",
+        py::Operator::BitAnd => "__iand__",
+        py::Operator::BitOr => "__ior__",
+        py::Operator::BitXor => "__ixor__",
+        py::Operator::LShift => "__ilshift__",
+        py::Operator::RShift => "__irshift__",
+    }
 }
 
 /// The method a class defines to take part in `op`.
@@ -9599,7 +9637,40 @@ impl Typer<'_> {
         self.none_params?.contains(name).then_some(holds_means_none)
     }
 
-    /// What `l op r` and `l op= r` give: an instance takes part through
+    /// What `l op= r` gives: what the instance's method in place returns,
+    /// or what `l op r` does. Where that method may decline, or only a
+    /// derived class has it, any value.
+    pub(crate) fn operation_in_place(
+        &self,
+        op: py::Operator,
+        l: Ty,
+        r: Ty,
+        right: &py::Expr,
+    ) -> Ty {
+        let name = in_place_dunder_name(op);
+        let k = match l {
+            Ty::Class(k) => k,
+            Ty::Classes(s)
+                if class_set_members(s)
+                    .into_iter()
+                    .any(|k| self.module.reaches(k as usize, name)) =>
+            {
+                return Ty::Object;
+            }
+            _ => return self.operation(op, l, r, right),
+        };
+        if !self.module.reaches(k as usize, name) {
+            return self.operation(op, l, r, right);
+        }
+        match self.module.method_sig(k as usize, name) {
+            Some((sig, fname)) if sig.params.len() == 2 && !crate::protocol::declines(name) => self
+                .module
+                .instance_ret(fname, sig, &[Ty::Unknown, r.boxed_view()]),
+            _ => Ty::Object,
+        }
+    }
+
+    /// What `l op r` gives: an instance takes part through
     /// its class's method, and the result is what that method returns.
     /// An instance of one of several classes gives what their methods
     /// do, joined; a class without one raises.
@@ -10544,6 +10615,10 @@ impl Typer<'_> {
             "float" => Ty::Float,
             "bool" | "isinstance" | "issubclass" | "callable" | "hasattr" => Ty::Bool,
             "abs" => match arg(0) {
+                Ty::Class(k) => self
+                    .module
+                    .method_sig(k as usize, "__abs__")
+                    .map_or(Ty::Object, |(sig, _)| sig.ret),
                 Ty::Int | Ty::Bool => Ty::Int,
                 Ty::Float => Ty::Float,
                 Ty::Unknown => Ty::Unknown,

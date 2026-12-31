@@ -171,11 +171,29 @@ pub(crate) fn extern_instance_hooks() -> Vec<Decl> {
             boolean(),
             None,
         ),
+        extern_fn(
+            "zb_hook_instance_gt",
+            &[("a", any()), ("b", any())],
+            boolean(),
+            None,
+        ),
+        extern_fn(
+            "zb_hook_instance_ge",
+            &[("a", any()), ("b", any())],
+            boolean(),
+            None,
+        ),
         extern_fn("zb_hook_instance_type", &[("x", any())], string(), None),
         extern_fn("zb_hook_instance_truthy", &[("x", any())], boolean(), None),
         extern_fn(
             "zb_hook_instance_eq",
             &[("a", any()), ("b", any())],
+            boolean(),
+            None,
+        ),
+        extern_fn(
+            "zb_hook_instance_addr_eq",
+            &[("a", usize()), ("b", usize())],
             boolean(),
             None,
         ),
@@ -202,6 +220,8 @@ pub(crate) fn default_instance_hooks(policy: &Policy) -> Vec<Decl> {
     let a = local("a", any());
     let b = local("b", any());
     let code = local("code", i64());
+    let p = local("p", usize());
+    let q = local("q", usize());
     vec![
         define(
             "zb_hook_instance_truthy",
@@ -267,6 +287,24 @@ pub(crate) fn default_instance_hooks(policy: &Policy) -> Vec<Decl> {
             ],
         ),
         define(
+            "zb_hook_instance_gt",
+            &[&a, &b],
+            boolean(),
+            vec![
+                fatal("TypeError", text("'>' not supported between instances")),
+                ret(bool(false)),
+            ],
+        ),
+        define(
+            "zb_hook_instance_ge",
+            &[&a, &b],
+            boolean(),
+            vec![
+                fatal("TypeError", text("'>=' not supported between instances")),
+                ret(bool(false)),
+            ],
+        ),
+        define(
             "zb_hook_instance_type",
             &[&x],
             string(),
@@ -277,6 +315,12 @@ pub(crate) fn default_instance_hooks(policy: &Policy) -> Vec<Decl> {
             &[&a, &b],
             boolean(),
             vec![ret(bool(false))],
+        ),
+        define(
+            "zb_hook_instance_addr_eq",
+            &[&p, &q],
+            boolean(),
+            vec![ret(eq(p.e(), q.e()))],
         ),
         define(
             "zb_hook_instance_hash",
@@ -1004,6 +1048,25 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let raw_dict = |x: Expr| call("zb_dict_raw", vec![x], dict_ty.clone());
     let set_ty = crate::dicts::set_type(list_type);
     let raw_set = |x: Expr| call("zb_set_raw", vec![x], set_ty.clone());
+    // Values of two categories: equal only where an instance among them
+    // says so.
+    d.push(define(
+        "zb_any_eq_mixed",
+        &[&a, &b],
+        boolean(),
+        vec![
+            when(
+                or(is_instance(a.e()), is_instance(b.e())),
+                vec![ret(call(
+                    "zb_hook_instance_eq",
+                    vec![a.e(), b.e()],
+                    boolean(),
+                ))],
+            ),
+            ret(bool(false)),
+        ],
+    ));
+    let mixed = |a: Expr, b: Expr| call("zb_any_eq_mixed", vec![a, b], boolean());
     d.push(define(
         "zb_any_eq",
         &[&a, &b],
@@ -1013,7 +1076,10 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cb.decl(category(b.e())),
             when(
                 or(is(&ca, NONE), is(&cb, NONE)),
-                vec![ret(eq(ca.e(), cb.e()))],
+                vec![
+                    when(eq(ca.e(), cb.e()), vec![ret(bool(true))]),
+                    ret(mixed(a.e(), b.e())),
+                ],
             ),
             when(
                 or(is_foreign(a.e()), is_foreign(b.e())),
@@ -1029,7 +1095,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         and(is(&ca, STR), is(&cb, STR)),
                         vec![ret(str_eq(get_str(a.e()), get_str(b.e())))],
                     ),
-                    ret(bool(false)),
+                    ret(mixed(a.e(), b.e())),
                 ],
             ),
             // A boolean beside a number: equal by value where the
@@ -1058,7 +1124,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             int32(0),
                         ))],
                     ),
-                    ret(bool(false)),
+                    ret(mixed(a.e(), b.e())),
                 ],
             ),
             when(
@@ -1170,6 +1236,60 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 ],
             ),
             ret(bool(false)),
+        ],
+    ));
+    // Equality as a container finds an element: an instance and a NaN are
+    // equal to themselves whatever `==` says of them.
+    let is_nan = |x: Expr| ne(get_f64(x.clone()), get_f64(x));
+    d.push(define(
+        "zb_any_elem_eq",
+        &[&a, &b],
+        boolean(),
+        vec![
+            when(
+                and(
+                    is_instance(a.e()),
+                    and(
+                        eq(kind(a.e()), kind(b.e())),
+                        eq(cast(raw_any(a.e()), usize()), cast(raw_any(b.e()), usize())),
+                    ),
+                ),
+                vec![ret(bool(true))],
+            ),
+            when(
+                call("zb_any_eq", vec![a.e(), b.e()], boolean()),
+                vec![ret(bool(true))],
+            ),
+            when(
+                and(
+                    eq(category(a.e()), int(FLOAT)),
+                    eq(category(b.e()), int(FLOAT)),
+                ),
+                vec![ret(and(is_nan(a.e()), is_nan(b.e())))],
+            ),
+            ret(bool(false)),
+        ],
+    ));
+    // Whether a stored key is the key looked up. An instance compares
+    // through a method of its class, which is asked only about a key
+    // that hashes as it does.
+    let instance = |c: &Local, x: &Local| and(is(c, CUSTOM), is_instance(x.e()));
+    let hashed = |x: &Local| call("zb_any_hash", vec![x.e()], i64());
+    d.push(define(
+        "zb_key_same",
+        &[&a, &b],
+        boolean(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
+                and(
+                    or(instance(&ca, &a), instance(&cb, &b)),
+                    ne(hashed(&a), hashed(&b)),
+                ),
+                vec![ret(bool(false))],
+            ),
+            ret(call("zb_any_elem_eq", vec![a.e(), b.e()], boolean())),
         ],
     ));
     // The kind a sort key is compared as when every key shares it: 1
@@ -1327,7 +1447,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 is_keyed(x.e()),
                 vec![ret(call("zb_hook_shaped_hash", vec![x.e()], i64()))],
             ),
-            type_error(add(text("unhashable type: "), quoted(type_name(x.e())))),
+            expr(call("zb_unhashable", vec![type_name(x.e())], unit())),
             ret(int(0)),
         ],
     ));
@@ -1382,6 +1502,94 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             h.decl(call("zb_any_hash", vec![x.e()], i64())),
             when(eq(h.e(), int(-1)), vec![ret(int(-2))]),
             ret(h.e()),
+        ],
+    ));
+    // The spelling of an ordering: 0 <, 1 <=, 2 >, 3 >=.
+    let op = local("op", i64());
+    d.push(define_cold(
+        "zb_order_error",
+        &[&op, &a, &b],
+        unit(),
+        vec![type_error(add(
+            add(
+                add(
+                    add(
+                        add(
+                            text("'"),
+                            if_expr(
+                                lt(op.e(), int(2)),
+                                if_expr(eq(op.e(), int(0)), text("<"), text("<=")),
+                                if_expr(eq(op.e(), int(2)), text(">"), text(">=")),
+                            ),
+                        ),
+                        text("' not supported between instances of "),
+                    ),
+                    quoted(type_name(a.e())),
+                ),
+                text(" and "),
+            ),
+            quoted(type_name(b.e())),
+        ))],
+    ));
+    // How a heap value orders: 1 for a tuple, 2 for a set, 3 for a list,
+    // 0 for a value with no order.
+    d.push(define(
+        "zb_any_order_group",
+        &[&x],
+        i64(),
+        vec![
+            when(is_tuple(x.e()), vec![ret(int(1))]),
+            when(or(is_set(x.e()), is_keyed_set(x.e())), vec![ret(int(2))]),
+            when(
+                or(
+                    or(is_dict(x.e()), is_keyed_dict(x.e())),
+                    or(
+                        or(is_instance(x.e()), is_foreign(x.e())),
+                        or(
+                            eq(kind(x.e()), int(FUNC_TAG >> 8)),
+                            or(
+                                eq(kind(x.e()), int(GEN_TAG >> 8)),
+                                eq(kind(x.e()), int(FILE_TAG >> 8)),
+                            ),
+                        ),
+                    ),
+                ),
+                vec![ret(int(0))],
+            ),
+            ret(int(3)),
+        ],
+    ));
+    // Whether two values that are not both numbers order at all; the
+    // TypeError of the operator `op` when they do not.
+    d.push(define(
+        "zb_any_orderable",
+        &[&op, &a, &b],
+        boolean(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
+                or(
+                    and(is_number(ca.e()), is_number(cb.e())),
+                    and(eq(ca.e(), cb.e()), or(is(&ca, STR), is(&ca, BYTES))),
+                ),
+                vec![ret(bool(true))],
+            ),
+            when(
+                and(is(&ca, CUSTOM), is(&cb, CUSTOM)),
+                vec![
+                    n.decl(call("zb_any_order_group", vec![a.e()], i64())),
+                    when(
+                        and(
+                            ne(n.e(), int(0)),
+                            eq(n.e(), call("zb_any_order_group", vec![b.e()], i64())),
+                        ),
+                        vec![ret(bool(true))],
+                    ),
+                ],
+            ),
+            expr(call("zb_order_error", vec![op.e(), a.e(), b.e()], unit())),
+            ret(bool(false)),
         ],
     ));
     d.push(define(
@@ -1449,6 +1657,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             boolean(),
                         ))],
                     ),
+                    when(
+                        not(call(
+                            "zb_any_orderable",
+                            vec![int(0), a.e(), b.e()],
+                            boolean(),
+                        )),
+                        vec![ret(bool(false))],
+                    ),
                     ret(call(
                         "zb_list_lt_any",
                         vec![iter(a.e()), iter(b.e())],
@@ -1456,16 +1672,15 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     )),
                 ],
             ),
-            type_error(add(
-                add(
-                    add(
-                        text("'<' not supported between instances of "),
-                        quoted(type_name(a.e())),
-                    ),
-                    text(" and "),
-                ),
-                quoted(type_name(b.e())),
-            )),
+            when(
+                and(is(&ca, BYTES), is(&cb, BYTES)),
+                vec![ret(call(
+                    "zb_str_lt",
+                    vec![get_str(a.e()), get_str(b.e())],
+                    boolean(),
+                ))],
+            ),
+            expr(call("zb_order_error", vec![int(0), a.e(), b.e()], unit())),
             ret(bool(false)),
         ],
     ));
@@ -1520,12 +1735,56 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ))],
                 )],
             ),
+            when(
+                not(call(
+                    "zb_any_orderable",
+                    vec![int(1), a.e(), b.e()],
+                    boolean(),
+                )),
+                vec![ret(bool(false))],
+            ),
             ret(not(call("zb_any_lt", vec![b.e(), a.e()], boolean()))),
         ],
     ));
+    // `a > b` and `a >= b`: the reverse of the two above, except that an
+    // instance is asked for the operator itself first, and that an error
+    // names it.
+    for (name, code, reverse) in [("gt", 2, "zb_any_lt"), ("ge", 3, "zb_any_le")] {
+        d.push(define(
+            &format!("zb_any_{name}"),
+            &[&a, &b],
+            boolean(),
+            vec![
+                ca.decl(category(a.e())),
+                cb.decl(category(b.e())),
+                when(
+                    not(and(is_number(ca.e()), is_number(cb.e()))),
+                    vec![
+                        when(
+                            or(is_instance(a.e()), is_instance(b.e())),
+                            vec![ret(call(
+                                &format!("zb_hook_instance_{name}"),
+                                vec![a.e(), b.e()],
+                                boolean(),
+                            ))],
+                        ),
+                        when(
+                            not(call(
+                                "zb_any_orderable",
+                                vec![int(code), a.e(), b.e()],
+                                boolean(),
+                            )),
+                            vec![ret(bool(false))],
+                        ),
+                    ],
+                ),
+                ret(call(reverse, vec![b.e(), a.e()], boolean())),
+            ],
+        ));
+    }
     // Keep a known integer unboxed while comparing it with a dynamic
     // number. Other kinds retain the language's rich-comparison path.
-    for op in ["eq", "lt", "le"] {
+    for op in ["eq", "lt", "le", "gt", "ge"] {
         for int_left in [true, false] {
             let n = local("n", i64());
             let value = local("value", any());
@@ -1546,14 +1805,21 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             let integral = match op {
                 "eq" => eq(l, r),
                 "lt" => lt(l, r),
-                _ => le(l, r),
+                "le" => le(l, r),
+                "gt" => lt(r, l),
+                _ => le(r, l),
             };
             let float_cmp = if op == "eq" {
                 call("zb_eq_if", vec![n.e(), get_f64(value.e())], boolean())
             } else {
                 let (l, r) = pair(get_f64(value.e()));
+                let (op, l, r, int_first) = match op {
+                    "gt" => ("lt", r, l, !int_left),
+                    "ge" => ("le", r, l, !int_left),
+                    _ => (op, l, r, int_left),
+                };
                 call(
-                    &format!("zb_{op}_{}", if int_left { "if" } else { "fi" }),
+                    &format!("zb_{op}_{}", if int_first { "if" } else { "fi" }),
                     vec![l, r],
                     boolean(),
                 )
@@ -1725,8 +1991,18 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![ret(call("zb_str_len", vec![get_str(x.e())], i64()))],
             ),
             when(
-                and(is(&cat, CUSTOM), not(is_instance(x.e()))),
-                vec![ret(call("zb_seq_len_any", vec![x.e()], i64()))],
+                is(&cat, CUSTOM),
+                vec![
+                    when(
+                        is_instance(x.e()),
+                        vec![ret(call(
+                            "zb_any_as_i64",
+                            vec![call("zb_hook_instance_unary", vec![int(8), x.e()], any())],
+                            i64(),
+                        ))],
+                    ),
+                    ret(call("zb_seq_len_any", vec![x.e()], i64())),
+                ],
             ),
             type_error(add(
                 add(text("object of type "), quoted(type_name(x.e()))),

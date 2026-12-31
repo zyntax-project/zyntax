@@ -224,14 +224,49 @@ fn not(v: Node, span: Span) -> Node {
 /// The name of a key type that cannot hash, if `ty` is one.
 /// A set looked up in a set (`in`, `remove`, `discard`) is read as the
 /// frozenset of its elements, so `lookup_in` leaves it alone.
-fn unhashable_name(ty: Ty, lookup_in: Ty) -> Option<&'static str> {
-    match ty {
-        Ty::List(Elem::Array(_)) => Some("array.array"),
-        Ty::List(_) => Some("list"),
-        Ty::Dict(_) => Some("dict"),
-        Ty::Set(_) if !frozen(ty) && !matches!(lookup_in, Ty::Set(_)) => Some("set"),
-        _ => None,
-    }
+fn unhashable_name(ty: Ty, lookup_in: Ty) -> Option<Unhashable> {
+    let name = match ty {
+        Ty::List(Elem::Array(_)) => "array.array",
+        Ty::List(_) => "list",
+        Ty::Dict(_) => "dict",
+        Ty::Set(_) if !frozen(ty) && !matches!(lookup_in, Ty::Set(_)) => "set",
+        // A tuple hashes by its items.
+        Ty::Tuple(k) => {
+            let inner = types::tuple_shape(k)
+                .iter()
+                .find_map(|&item| unhashable_name(item, Ty::None))?;
+            return Some(Unhashable {
+                key: "tuple",
+                inner: inner.inner,
+            });
+        }
+        _ => return None,
+    };
+    Some(Unhashable {
+        key: name,
+        inner: name,
+    })
+}
+
+/// The type that keeps a value of type `ty` from hashing, if one does.
+pub(crate) fn hashless(ty: Ty) -> Option<&'static str> {
+    unhashable_name(ty, Ty::None).map(|name| name.inner)
+}
+
+/// Whether hashing a key of type `ty` never raises.
+fn always_hashes(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Bytes | Ty::None
+    )
+}
+
+/// What the TypeError of a key that cannot hash names: the key's type,
+/// and the type that has no hash.
+#[derive(Clone, Copy)]
+struct Unhashable {
+    key: &'static str,
+    inner: &'static str,
 }
 
 impl Lowerer<'_> {
@@ -362,7 +397,7 @@ impl Lowerer<'_> {
     /// after its operands run.
     fn raise_unhashable(
         &mut self,
-        name: &str,
+        name: Unhashable,
         table: Ty,
         operands: Vec<Node>,
         ty: Ty,
@@ -373,8 +408,31 @@ impl Lowerer<'_> {
         } else {
             "set element"
         };
-        let message = format!("cannot use '{name}' as a {role} (unhashable type: '{name}')");
+        let Unhashable { key, inner } = name;
+        let message = format!("cannot use '{key}' as a {role} (unhashable type: '{inner}')");
         self.raised_value(operands, "TypeError", &message, ty, span)
+    }
+
+    /// `key` as a lookup in the set `table` reads it: a set stands for
+    /// the frozenset of its elements.
+    fn set_lookup_key(&mut self, table: Ty, key: Val, span: Span) -> Val {
+        if !matches!(table, Ty::Set(_))
+            || !matches!(key.ty, Ty::Set(_))
+            || frozen(key.ty)
+            || !types::typed_tables()
+        {
+            return key;
+        }
+        let tag = int32_lit(table_tag_as(key.ty, true) as i32, span);
+        Val {
+            node: call(
+                &set_fn("box_raw", key.ty),
+                vec![key.node, tag],
+                Ty::Object,
+                span,
+            ),
+            ty: Ty::Object,
+        }
     }
 
     /// How `key` probes a typed table of type `table` (not the library's
@@ -485,6 +543,7 @@ impl Lowerer<'_> {
             let operands = vec![key.node, table.node];
             return self.raise_unhashable(name, table.ty, operands, Ty::Bool, span);
         }
+        let key = self.set_lookup_key(table.ty, key, span);
         if key_stored(table.ty) == Ty::Object {
             return match table.ty {
                 Ty::Dict(_) => {
@@ -848,6 +907,7 @@ impl Lowerer<'_> {
         if let Some(name) = unhashable_name(item.ty, s.ty) {
             return self.raise_unhashable(name, s.ty, vec![s.node, item.node], Ty::None, span);
         }
+        let item = self.set_lookup_key(s.ty, item, span);
         let op = if remove { "remove" } else { "discard" };
         if set_stored(s.ty) == Ty::Object {
             let item = self.coerce(item, Ty::Object);
@@ -925,14 +985,22 @@ impl Lowerer<'_> {
         }
         if sk == Ty::Object && sv == Ty::Object {
             let mut flat = Vec::with_capacity(items.len() * 2);
+            let mut hashes = true;
             for (key, value) in items {
-                flat.push(self.expr(key)?);
+                let key = self.expr(key)?;
+                hashes &= always_hashes(key.ty);
+                flat.push(key);
                 flat.push(self.expr(value)?);
             }
             let pairs = self.list_of(flat, Elem::Object, span);
-            return Ok(Val {
+            let made = Val {
                 node: call("zb_dict_from_pairs", vec![pairs], ty, span),
                 ty,
+            };
+            return Ok(if hashes || !self.guards {
+                made
+            } else {
+                self.guard(made, span)
             });
         }
         // Each pair stored as it is evaluated, as Python does.
@@ -940,8 +1008,10 @@ impl Lowerer<'_> {
         let mut pre = Vec::new();
         let new = self.new_table(ty, span);
         let held = self.hold(Val { node: new, ty }, &mut pre, span);
+        let mut hashes = true;
         for (key, value) in items {
             let k = self.expr(key)?;
+            hashes &= always_hashes(k.ty);
             let v = self.expr(value)?;
             pre.append(&mut self.hoisted);
             let store = self.dict_set(held.clone(), k, v, span);
@@ -949,9 +1019,14 @@ impl Lowerer<'_> {
             pre.push(effect(store, span));
         }
         self.hoisted = outer;
-        Ok(Val {
+        let made = Val {
             node: Self::block_value(pre, held.node, ty, span),
             ty,
+        };
+        Ok(if hashes || !self.guards {
+            made
+        } else {
+            self.guard(made, span)
         })
     }
 
@@ -962,27 +1037,40 @@ impl Lowerer<'_> {
             for e in &s.elts {
                 items.push(self.expr(e)?);
             }
+            let hashes = items.iter().all(|v| always_hashes(v.ty));
             let elements = self.list_of(items, Elem::Object, span);
-            return Ok(Val {
+            let made = Val {
                 node: call("zb_set_from", vec![elements], ty, span),
                 ty,
+            };
+            return Ok(if hashes || !self.guards {
+                made
+            } else {
+                self.guard(made, span)
             });
         }
         let outer = std::mem::take(&mut self.hoisted);
         let mut pre = Vec::new();
         let new = self.new_table(ty, span);
         let held = self.hold(Val { node: new, ty }, &mut pre, span);
+        let mut hashes = true;
         for e in &s.elts {
             let v = self.expr(e)?;
             pre.append(&mut self.hoisted);
+            hashes &= always_hashes(v.ty);
             let add = self.set_add(held.clone(), v, span);
             pre.append(&mut self.hoisted);
             pre.push(effect(add, span));
         }
         self.hoisted = outer;
-        Ok(Val {
+        let made = Val {
             node: Self::block_value(pre, held.node, ty, span),
             ty,
+        };
+        Ok(if hashes || !self.guards {
+            made
+        } else {
+            self.guard(made, span)
         })
     }
 
@@ -1229,8 +1317,8 @@ impl Lowerer<'_> {
             let name = match op {
                 py::CmpOp::LtE => "zb_any_le",
                 py::CmpOp::Lt => "zb_any_lt",
-                py::CmpOp::GtE => return call("zb_any_le", vec![r, l], Ty::Bool, span),
-                _ => return call("zb_any_lt", vec![r, l], Ty::Bool, span),
+                py::CmpOp::GtE => "zb_any_ge",
+                _ => "zb_any_gt",
             };
             return call(name, vec![l, r], Ty::Bool, span);
         }

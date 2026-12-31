@@ -1,0 +1,14 @@
+cannot use 'set' as a set element (unhashable type: 'set')
+cannot use 'set' as a dict key (unhashable type: 'set')
+unhashable type: 'set'
+1 True True
+cannot use 'list' as a dict key (unhashable type: 'list') 41
+cannot use 'tuple' as a dict key (unhashable type: 'list') 41
+cannot use 'tuple' as a dict key (unhashable type: 'list') 41
+neg 1
+neg 41
+5 False
+cannot use 'Q' as a dict key (unhashable type: 'Q')
+unhashable type: 'Q'
+cannot use 'Q' as a set element (unhashable type: 'Q')
+cannot use 'Q' as a dict key (unhashable type: 'Q')

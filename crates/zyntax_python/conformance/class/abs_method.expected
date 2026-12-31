@@ -1,0 +1,6 @@
+5.0
+10.0
+3
+2.5
+bad operand type for abs(): 'W'
+bad operand type for abs(): 'W' bad operand type for abs(): 'str' 1 bad operand type for abs(): 'NoneType'

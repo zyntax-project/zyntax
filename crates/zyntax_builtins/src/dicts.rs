@@ -104,9 +104,6 @@ pub(crate) fn set_kinds_from() -> i64 {
     crate::lists::SHAPE_KIND_BASE + SET_SHAPES
 }
 
-fn any_eq(a: Expr, b: Expr) -> Expr {
-    call("zb_any_eq", vec![a, b], boolean())
-}
 /// The statements that return `found` when `stored` matches `k`, whose
 /// category is `kcat`: the same box, or two strings compared as
 /// strings, or anything else compared as dynamic values.
@@ -124,7 +121,10 @@ fn when_key_matches(stored: &Local, k: &Local, kcat: &Local, found: Expr) -> Vec
                 call("zb_str_eq", vec![text(stored.e()), text(k.e())], boolean()),
                 vec![ret(found.clone())],
             )],
-            vec![when(any_eq(stored.e(), k.e()), vec![ret(found)])],
+            vec![when(
+                call("zb_key_same", vec![stored.e(), k.e()], boolean()),
+                vec![ret(found)],
+            )],
         ),
     ]
 }
@@ -136,6 +136,92 @@ fn push(xs: Expr, v: Expr) -> Stmt {
 }
 fn at(xs: Expr, i: Expr) -> Expr {
     idx(xs, i, any())
+}
+
+/// What a table hashes a dynamic key by, and the TypeError it raises
+/// for one that cannot hash: the key's own type and the table's kind
+/// around what `hash` says of it.
+fn key_hashes() -> Vec<Decl> {
+    let k = borrowed("k", any());
+    let set = local("set", boolean());
+    let cat = local("cat", i64());
+    let h = local("h", i64());
+    let name = local("name", string());
+    let left = local("zb_unhashable_name", string());
+    let known = local("zb_unhashable_known", boolean());
+    // Every kind up to bytes hashes.
+    let plain = le(cat.e(), int(crate::bytes::BYTES));
+    let any_hash = || call("zb_any_hash", vec![k.e()], i64());
+    vec![
+        global_var(left.name, string()),
+        global_var(known.name, boolean()),
+        define_cold(
+            "zb_unhashable",
+            &[&name],
+            unit(),
+            vec![
+                left.set(name.e()),
+                known.set(bool(true)),
+                fatal(
+                    "TypeError",
+                    add(add(text("unhashable type: '"), name.e()), text("'")),
+                ),
+            ],
+        ),
+        define_cold(
+            "zb_refuse_key",
+            &[&k, &set],
+            unit(),
+            vec![
+                // An error the program's own `__hash__` raised stands.
+                when(not(known.e()), vec![ret_void()]),
+                known.set(bool(false)),
+                fatal(
+                    "TypeError",
+                    [
+                        text("cannot use '"),
+                        call("zb_any_type", vec![k.e()], string()),
+                        if_expr(set.e(), text("' as a set element"), text("' as a dict key")),
+                        text(" (unhashable type: '"),
+                        left.e(),
+                        text("')"),
+                    ]
+                    .into_iter()
+                    .reduce(add)
+                    .expect("the parts"),
+                ),
+            ],
+        ),
+        define(
+            "zb_key_hash",
+            &[&k, &set],
+            i64(),
+            vec![
+                cat.decl(call("zb_any_category", vec![k.e()], i64())),
+                when(plain, vec![ret(any_hash())]),
+                known.set(bool(false)),
+                h.decl(any_hash()),
+                when(
+                    call("zb_hook_pending", vec![], boolean()),
+                    vec![
+                        expr(call("zb_refuse_key", vec![k.e(), set.e()], unit())),
+                        ret(int(0)),
+                    ],
+                ),
+                ret(h.e()),
+            ],
+        ),
+        // A key no entry can be equal to: absent, once known to hash.
+        define(
+            "zb_key_absent",
+            &[&k, &set],
+            i64(),
+            vec![
+                expr(call("zb_key_hash", vec![k.e(), set.e()], i64())),
+                ret(int(-1)),
+            ],
+        ),
+    ]
 }
 
 /// `zb_key_error(key)`: a KeyError whose text is the key's repr, with the
@@ -161,6 +247,8 @@ fn key_errors(list_type: TypeId) -> Vec<Decl> {
             &[&key],
             unit(),
             vec![
+                // The lookup failed on a key that cannot hash.
+                when(call("zb_hook_pending", vec![], boolean()), vec![ret_void()]),
                 has.set(bool(false)),
                 if_(
                     eq(key.e(), null(any())),
@@ -239,6 +327,7 @@ fn key_errors(list_type: TypeId) -> Vec<Decl> {
 pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let mut d = shared(list_type);
     d.extend(key_errors(list_type));
+    d.extend(key_hashes());
     d.extend(dict_declarations(
         list_type,
         "",
@@ -487,7 +576,22 @@ impl Table<'_> {
         set_idx(d, int(0), self.make(addr, self.key_of(en), v))
     }
     fn mixed(&self, k: Expr) -> Expr {
-        call("zb_hash_mix", vec![self.key.hash(k)], i64())
+        let h = match self.key {
+            Field::Any => self.key_hash(k),
+            key => key.hash(k),
+        };
+        call("zb_hash_mix", vec![h], i64())
+    }
+    /// The hash of a dynamic key; one that cannot hash is an error
+    /// naming what this table is.
+    fn key_hash(&self, k: Expr) -> Expr {
+        let set = bool(self.value.is_none());
+        call("zb_key_hash", vec![k, set], i64())
+    }
+    /// The position of a dynamic key this table cannot hold.
+    fn absent(&self, k: Expr) -> Stmt {
+        let set = bool(self.value.is_none());
+        ret(call("zb_key_absent", vec![k, set], i64()))
     }
     /// Whether a replaced index can be released at once: a probe that
     /// compares keys runs none of the program's code, so none is still
@@ -646,6 +750,20 @@ fn table_core(t: &Table) -> Vec<Decl> {
     };
     for variant in variants {
         let find_hashed = format!("find_hashed{variant}");
+        // A scan reads no hash, so a dynamic key is asked for its own
+        // first. Keys already stored, as equality looks up, have one.
+        let checked = |mut body: Vec<Stmt>| {
+            if matches!(t.key, Field::Any) && variant.is_empty() {
+                body.insert(
+                    0,
+                    when(
+                        gt(kcat.e(), int(crate::bytes::BYTES)),
+                        vec![expr(t.key_hash(key.e())), leave_if_pending_with(int(-1))],
+                    ),
+                );
+            }
+            body
+        };
         out_decls.push(define(
             &t.name(&find_hashed),
             &[&d, &key, &hp],
@@ -677,7 +795,7 @@ fn table_core(t: &Table) -> Vec<Decl> {
             vec![
                 when(
                     eq(t.ctrl(d.e()), int(0)),
-                    with_kcat(vec![
+                    with_kcat(checked(vec![
                         n.decl(len(d.e())),
                         i.decl(int(0)),
                         while_(lt(i.e(), n.e()), {
@@ -687,7 +805,7 @@ fn table_core(t: &Table) -> Vec<Decl> {
                             body
                         }),
                         ret(int(-1)),
-                    ]),
+                    ])),
                 ),
                 ret(t.call(&find_hashed, vec![d.e(), key.e(), t.mixed(key.e())], i64())),
             ],
@@ -1570,7 +1688,7 @@ fn dict_ops(t: &Table) -> Vec<Decl> {
         &[&d],
         i64(),
         vec![
-            fatal("TypeError", text("unhashable type: 'dict'")),
+            expr(call("zb_unhashable", vec![text("dict")], unit())),
             ret(int(0)),
         ],
     ));
@@ -2856,7 +2974,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
                     vec![find(cast(f.e(), i64()))],
                 )],
             ),
-            ret(int(-1)),
+            t.absent(k.e()),
         ]
     };
     let body = match t.key {
@@ -2865,7 +2983,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
             cat.decl(category(k.e())),
             when(integral(), vec![find(number_i64(k.e(), cat.e()))]),
             when(is(FLOAT), int_of_float()),
-            ret(int(-1)),
+            t.absent(k.e()),
         ],
         Field::Bool => vec![
             cat.decl(category(k.e())),
@@ -2889,7 +3007,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
                     ),
                 ],
             ),
-            ret(int(-1)),
+            t.absent(k.e()),
         ],
         Field::Float => vec![
             cat.decl(category(k.e())),
@@ -2904,31 +3022,35 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
                         lt(f.e(), float(9_223_372_036_854_775_808.0)),
                         vec![when(eq(cast(f.e(), i64()), n.e()), vec![find(f.e())])],
                     ),
-                    ret(int(-1)),
+                    t.absent(k.e()),
                 ],
             ),
             when(
                 is(FLOAT),
                 vec![find(call("zb_number_f64", vec![k.e(), int(FLOAT)], f64()))],
             ),
-            ret(int(-1)),
+            t.absent(k.e()),
         ],
         Field::Str => vec![
             when(
                 eq(category(k.e()), int(STR)),
                 vec![find(call("zb_box_get_str", vec![k.e()], string()))],
             ),
-            ret(int(-1)),
+            t.absent(k.e()),
         ],
         key => {
             let stored = |en: Expr| key.boxed(t.key_of(en));
             let matches = |en: Expr, found: Expr| {
                 when(
-                    call("zb_any_eq", vec![stored(en), k.e()], boolean()),
+                    call("zb_any_elem_eq", vec![stored(en), k.e()], boolean()),
                     vec![ret(found)],
                 )
             };
-            let mut scan = vec![n.decl(len(d.e()))];
+            let mut scan = vec![
+                expr(t.key_hash(k.e())),
+                leave_if_pending_with(int(-1)),
+                n.decl(len(d.e())),
+            ];
             scan.extend(for_range(
                 &i,
                 int(0),
@@ -2938,11 +3060,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
             scan.push(ret(int(-1)));
             vec![
                 when(eq(t.ctrl(d.e()), int(0)), scan),
-                h.decl(call(
-                    "zb_hash_mix",
-                    vec![call("zb_any_hash", vec![k.e()], i64())],
-                    i64(),
-                )),
+                h.decl(call("zb_hash_mix", vec![t.key_hash(k.e())], i64())),
                 index.decl(t.index_at(t.ctrl(d.e()))),
                 mask.decl(sub(sub(len(index.e()), int(INDEX_HEAD)), int(1))),
                 slot.decl(bitand(h.e(), mask.e())),
@@ -3101,7 +3219,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
                             ),
                             when(
                                 not(call(
-                                    "zb_any_eq",
+                                    "zb_any_elem_eq",
                                     vec![
                                         vf.boxed(t.value_of(en.e())),
                                         call("zb_any_getitem", vec![other.e(), kb.e()], any()),

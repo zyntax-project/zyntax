@@ -1,0 +1,10 @@
+called (1,) (1,)
+True
+called (1, 2) (1, 2)
+True
+called (1, 2) (1, 2)
+True
+called [1] [1]
+True
+called 1 1
+True

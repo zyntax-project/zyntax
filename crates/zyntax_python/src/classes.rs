@@ -2913,81 +2913,39 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         statements,
         span,
     );
-    // ==: `__eq__` on the left operand's class, else identity.
     let a = var(intern("a"), Ty::Object, span);
     let b = var(intern("b"), Ty::Object, span);
-    let mut statements = per_class(
-        module,
-        a.clone(),
-        |c| module.method_sig(c, "__eq__").is_some(),
-        |lowerer, c, obj| {
-            let (sig, _) = module.method_sig(c, "__eq__").expect("picked");
-            let other_ty = sig.params.get(1).map(|(_, t)| *t).unwrap_or(Ty::Object);
-            let other = lowerer.coerce(
-                Val {
-                    node: var(intern("b"), Ty::Object, span),
-                    ty: Ty::Object,
-                },
-                other_ty,
-            );
-            let result = lowerer
-                .invoke(c, "__eq__", obj, vec![other], span)
-                .expect("picked");
-            let truth = lowerer.truthy(result);
-            vec![ret(truth, span)]
-        },
-        span,
-    );
+    // ==: `__eq__` on the left operand's class, then on the right one's,
+    // else identity.
+    let mut statements = asked(module, &a, "__eq__", &b, truth_of, span);
+    statements.extend(asked(module, &b, "__eq__", &a, truth_of, span));
     statements.push(ret(
         call("zb_any_same", vec![a.clone(), b.clone()], Ty::Bool, span),
         span,
     ));
-    let eq_hook = function(
-        "zb_hook_instance_eq",
-        vec![param("a", Ty::Object, span), param("b", Ty::Object, span)],
-        Ty::Bool,
-        statements,
-        span,
-    );
-    // `<` and `<=`: the left operand's `__lt__` / `__le__`, else the
-    // right operand's reflected `__gt__` / `__ge__`, else a TypeError.
-    let order_hook = |name: &str, own: &str, reflected: &str| {
-        let compare =
-            |lowerer: &mut Lowerer<'_>, c: usize, obj: Node, method: &str, other: &str| {
-                let (sig, _) = module.method_sig(c, method).expect("picked");
-                let other_ty = sig.params.get(1).map(|(_, t)| *t).unwrap_or(Ty::Object);
-                let other = lowerer.coerce(
-                    Val {
-                        node: var(intern(other), Ty::Object, span),
-                        ty: Ty::Object,
-                    },
-                    other_ty,
-                );
-                let result = lowerer
-                    .invoke(c, method, obj, vec![other], span)
-                    .expect("picked");
-                let truth = lowerer.truthy(result);
-                vec![ret(truth, span)]
-            };
-        let mut statements = per_class(
-            module,
-            a.clone(),
-            |c| module.method_sig(c, own).is_some(),
-            |lowerer, c, obj| compare(lowerer, c, obj, own, "b"),
-            span,
-        );
-        statements.extend(per_class(
-            module,
-            b.clone(),
-            |c| module.method_sig(c, reflected).is_some(),
-            |lowerer, c, obj| compare(lowerer, c, obj, reflected, "a"),
-            span,
-        ));
-        statements.push(type_error_stmt(
-            a.clone(),
-            &format!(
-                " object does not support {}",
-                if own == "__lt__" { "<" } else { "<=" }
+    let pair = || vec![param("a", Ty::Object, span), param("b", Ty::Object, span)];
+    let eq_hook = function("zb_hook_instance_eq", pair(), Ty::Bool, statements, span);
+    // !=: `__ne__` likewise, else the opposite of ==.
+    let ne_hook = module.any_has("__ne__").then(|| {
+        let mut statements = asked(module, &a, "__ne__", &b, truth_of, span);
+        statements.extend(asked(module, &b, "__ne__", &a, truth_of, span));
+        let equal = call("zb_any_eq", vec![a.clone(), b.clone()], Ty::Bool, span);
+        statements.push(ret(opposite(equal, span), span));
+        function(lower::NE_HOOK, pair(), Ty::Bool, statements, span)
+    });
+    // Two instances by address, as elements of a container.
+    let addr_eq_hook = addr_eq_hook(module, span);
+    // An ordering: the left operand's method, then the right one's
+    // reflected, else a TypeError.
+    let order_hook = |code: i64, name: &str, own: &str, reflected: &str| {
+        let mut statements = asked(module, &a, own, &b, truth_of, span);
+        statements.extend(asked(module, &b, reflected, &a, truth_of, span));
+        statements.push(stmt(
+            call(
+                "zb_order_error",
+                vec![int_lit(code, span), a.clone(), b.clone()],
+                Ty::None,
+                span,
             ),
             span,
         ));
@@ -2999,16 +2957,12 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             ),
             span,
         ));
-        function(
-            name,
-            vec![param("a", Ty::Object, span), param("b", Ty::Object, span)],
-            Ty::Bool,
-            statements,
-            span,
-        )
+        function(name, pair(), Ty::Bool, statements, span)
     };
-    let lt_hook = order_hook("zb_hook_instance_lt", "__lt__", "__gt__");
-    let le_hook = order_hook("zb_hook_instance_le", "__le__", "__ge__");
+    let lt_hook = order_hook(0, "zb_hook_instance_lt", "__lt__", "__gt__");
+    let le_hook = order_hook(1, "zb_hook_instance_le", "__le__", "__ge__");
+    let gt_hook = order_hook(2, "zb_hook_instance_gt", "__gt__", "__lt__");
+    let ge_hook = order_hook(3, "zb_hook_instance_ge", "__ge__", "__le__");
     // `item in obj`: `__contains__`, else membership by iterating.
     let mut statements = per_class(
         module,
@@ -3048,12 +3002,12 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         statements,
         span,
     );
-    // Unary `-`, `+` and `~`, and the conversions: the class's dunder, by
+    // Unary `-`, `+` and `~`, the conversions and `len`: the class's dunder, by
     // code, or the TypeError of a class without it, whose name goes
     // between the two texts.
     let code = var(intern("code"), Ty::Int, span);
     let mut statements = Vec::new();
-    let unary: [(&[&str], &str, &str); 8] = [
+    let unary: [(&[&str], &str, &str); 9] = [
         (&["__neg__"], "bad operand type for unary -: '", "'"),
         (&["__pos__"], "bad operand type for unary +: '", "'"),
         (&["__invert__"], "bad operand type for unary ~: '", "'"),
@@ -3074,6 +3028,7 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             "indices must be integers or slices, not ",
             "",
         ),
+        (&["__len__"], "object of type '", "' has no len()"),
     ];
     for (value, (methods, before, after)) in unary.into_iter().enumerate() {
         // The first of the methods the class has that needs no argument.
@@ -3144,6 +3099,9 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         truthy_hook,
         lt_hook,
         le_hook,
+        gt_hook,
+        ge_hook,
+        addr_eq_hook,
         contains_hook,
         unary_hook,
         hash_hook(module, span),
@@ -3151,6 +3109,10 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         box_hook(module, span),
         unbox_hook(module, span),
     ];
+    out.extend(ne_hook);
+    out.extend(delitem_hook(module, span));
+    out.extend(format_hooks(module, span));
+    out.extend(in_place_hook(module, span));
     out.push(gen_items_hook(module, span));
     out.push(instance_items_hook(module, span));
     out.extend(shaped_hooks(module, span));
@@ -3468,15 +3430,7 @@ fn keyed_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
                 } else {
                     vec![
                         stmt(
-                            call(
-                                "zb_fatal",
-                                vec![
-                                    str_lit("TypeError", span),
-                                    str_lit("unhashable type: 'set'", span),
-                                ],
-                                Ty::None,
-                                span,
-                            ),
+                            call("zb_unhashable", vec![str_lit("set", span)], Ty::None, span),
                             span,
                         ),
                         ret(int_lit(0, span), span),
@@ -4711,20 +4665,9 @@ fn hash_hook(module: &Module, span: Span) -> TypedFunction {
         |c| module.method_sig(c, "__hash__").is_some() || module.method_sig(c, "__eq__").is_some(),
         |lowerer, c, obj| {
             if module.method_sig(c, "__hash__").is_none() {
-                let message = str_lit(
-                    &format!("unhashable type: '{}'", module.classes[c].name),
-                    span,
-                );
+                let name = str_lit(&module.classes[c].name, span);
                 return vec![
-                    stmt(
-                        call(
-                            "zb_fatal",
-                            vec![str_lit("TypeError", span), message],
-                            Ty::None,
-                            span,
-                        ),
-                        span,
-                    ),
+                    stmt(call("zb_unhashable", vec![name], Ty::None, span), span),
                     ret(int_lit(0, span), span),
                 ];
             }
@@ -4754,118 +4697,30 @@ fn hash_hook(module: &Module, span: Span) -> TypedFunction {
 /// operation `code` names; anything else is a TypeError. The library
 /// calls it from dynamic arithmetic when either side is an instance.
 fn arith_hook(module: &Module, span: Span) -> TypedFunction {
-    const OPS: [ruff_python_ast::Operator; 13] = crate::types::OPERATORS;
     let code = var(intern("code"), Ty::Int, span);
     let a = var(intern("a"), Ty::Object, span);
     let b = var(intern("b"), Ty::Object, span);
-    let mut statements = per_class(
-        module,
-        a.clone(),
-        |c| {
-            OPS.iter().any(|op| {
-                module
-                    .method_sig(c, crate::types::dunder_name(*op))
-                    .is_some()
-            })
-        },
-        |lowerer, c, obj| {
-            let mut arms = Vec::new();
-            for op in OPS {
-                let name = crate::types::dunder_name(op);
-                if module.method_sig(c, name).is_none() {
-                    continue;
-                }
-                let other = lower::Val {
-                    node: b.clone(),
-                    ty: Ty::Object,
-                };
-                let Some(result) = lowerer.dunder(c, name, obj.clone(), vec![other], span) else {
-                    continue;
-                };
-                let boxed = lowerer.coerce(result, Ty::Object);
-                arms.push(when(
-                    binary(
-                        BinaryOp::Eq,
-                        code.clone(),
-                        int_lit(crate::types::arith_code(op), span),
-                        Ty::Bool,
-                        span,
-                    ),
-                    vec![ret(boxed, span)],
-                    span,
-                ));
-            }
-            arms
-        },
-        span,
-    );
+    let mut statements = asked_by_code(module, &a, crate::types::dunder_name, &b, span);
     // Else the reflected method on the right operand's class.
-    statements.extend(per_class(
+    statements.extend(asked_by_code(
         module,
-        b.clone(),
-        |c| {
-            OPS.iter().any(|op| {
-                module
-                    .method_sig(c, crate::types::reflected_dunder_name(*op))
-                    .is_some()
-            })
-        },
-        |lowerer, c, obj| {
-            let mut arms = Vec::new();
-            for op in OPS {
-                let name = crate::types::reflected_dunder_name(op);
-                if module.method_sig(c, name).is_none() {
-                    continue;
-                }
-                let other = lower::Val {
-                    node: a.clone(),
-                    ty: Ty::Object,
-                };
-                let Some(result) = lowerer.dunder(c, name, obj.clone(), vec![other], span) else {
-                    continue;
-                };
-                let boxed = lowerer.coerce(result, Ty::Object);
-                arms.push(when(
-                    binary(
-                        BinaryOp::Eq,
-                        code.clone(),
-                        int_lit(crate::types::arith_code(op), span),
-                        Ty::Bool,
-                        span,
-                    ),
-                    vec![ret(boxed, span)],
-                    span,
-                ));
-            }
-            arms
-        },
+        &b,
+        crate::types::reflected_dunder_name,
+        &a,
         span,
     ));
-    let message = binary(
-        BinaryOp::Add,
-        binary(
-            BinaryOp::Add,
-            str_lit("unsupported operand type(s): '", span),
-            call("zb_any_type", vec![a], Ty::Str, span),
-            Ty::Str,
-            span,
-        ),
-        binary(
-            BinaryOp::Add,
-            str_lit("' and '", span),
-            binary(
-                BinaryOp::Add,
-                call("zb_any_type", vec![b], Ty::Str, span),
-                str_lit("'", span),
-                Ty::Str,
-                span,
-            ),
-            Ty::Str,
-            span,
-        ),
-        Ty::Str,
-        span,
-    );
+    let message = [
+        str_lit("unsupported operand type(s) for ", span),
+        call("zb_arith_op_text", vec![code], Ty::Str, span),
+        str_lit(": '", span),
+        call("zb_any_type", vec![a], Ty::Str, span),
+        str_lit("' and '", span),
+        call("zb_any_type", vec![b], Ty::Str, span),
+        str_lit("'", span),
+    ]
+    .into_iter()
+    .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
+    .expect("the parts");
     statements.push(stmt(
         call(
             "zb_fatal",
@@ -4876,15 +4731,313 @@ fn arith_hook(module: &Module, span: Span) -> TypedFunction {
         span,
     ));
     statements.push(ret(none(span).node, span));
-    function(
+    coded(
         "zb_hook_instance_arith",
-        vec![
-            param("code", Ty::Int, span),
-            param("a", Ty::Object, span),
-            param("b", Ty::Object, span),
-        ],
+        ["a", "b"],
         Ty::Object,
         statements,
+        span,
+    )
+}
+
+/// `name(code, a, b)` of two dynamic values.
+fn coded(
+    name: &str,
+    params: [&str; 2],
+    ret: Ty,
+    statements: Vec<TypedNode<TypedStatement>>,
+    span: Span,
+) -> TypedFunction {
+    function(
+        name,
+        vec![
+            param("code", Ty::Int, span),
+            param(params[0], Ty::Object, span),
+            param(params[1], Ty::Object, span),
+        ],
+        ret,
+        statements,
+        span,
+    )
+}
+
+/// `a op= b` where `a` may be an instance with a method in place, for a
+/// program that has one: that method, else `a op b`.
+fn in_place_hook(module: &Module, span: Span) -> Option<TypedFunction> {
+    if !crate::types::OPERATORS
+        .iter()
+        .any(|op| module.any_has(crate::types::in_place_dunder_name(*op)))
+    {
+        return None;
+    }
+    let code = var(intern("code"), Ty::Int, span);
+    let a = var(intern("a"), Ty::Object, span);
+    let b = var(intern("b"), Ty::Object, span);
+    let mut statements = asked_by_code(module, &a, crate::types::in_place_dunder_name, &b, span);
+    statements.push(ret(
+        call("zb_any_arith_inplace", vec![code, a, b], Ty::Object, span),
+        span,
+    ));
+    Some(coded(
+        lower::IN_PLACE_HOOK,
+        ["a", "b"],
+        Ty::Object,
+        statements,
+        span,
+    ))
+}
+
+/// `del x[key]` where `x` may be an instance that defines it, for a
+/// program that has one.
+fn delitem_hook(module: &Module, span: Span) -> Option<TypedFunction> {
+    if !module.any_has("__delitem__") {
+        return None;
+    }
+    let x = var(intern("x"), Ty::Object, span);
+    let key = var(intern("key"), Ty::Object, span);
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |c| module.method_sig(c, "__delitem__").is_some(),
+        |lowerer, c, obj| {
+            let given = Val {
+                node: var(intern("key"), Ty::Object, span),
+                ty: Ty::Object,
+            };
+            let Some(done) = lowerer.dunder(c, "__delitem__", obj, vec![given], span) else {
+                return Vec::new();
+            };
+            let mut out = std::mem::take(&mut lowerer.hoisted);
+            out.push(stmt(done.node, span));
+            out.push(TypedNode::new(
+                TypedStatement::Return(None),
+                Type::Unknown,
+                span,
+            ));
+            out
+        },
+        span,
+    );
+    statements.push(stmt(
+        call("zb_any_delitem", vec![x, key], Ty::None, span),
+        span,
+    ));
+    Some(function(
+        lower::DELITEM_HOOK,
+        vec![param("x", Ty::Object, span), param("key", Ty::Object, span)],
+        Ty::None,
+        statements,
+        span,
+    ))
+}
+
+/// Whether the class of `x` defines `__format__`, and what it makes of
+/// `x` with a spec, for a program with such a class.
+fn format_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
+    if !module.any_has("__format__") {
+        return Vec::new();
+    }
+    let x = var(intern("x"), Ty::Object, span);
+    let truth = |b: bool| {
+        node(
+            TypedExpression::Literal(TypedLiteral::Bool(b)),
+            Ty::Bool,
+            span,
+        )
+    };
+    let has = |c: usize| module.method_sig(c, "__format__").is_some();
+    let mut asks = per_class(
+        module,
+        x.clone(),
+        has,
+        |_, _, _| vec![ret(truth(true), span)],
+        span,
+    );
+    asks.push(ret(truth(false), span));
+    let mut formats = per_class(
+        module,
+        x.clone(),
+        has,
+        |lowerer, c, obj| {
+            let spec = Val {
+                node: var(intern("spec"), Ty::Str, span),
+                ty: Ty::Str,
+            };
+            let Some(text) = lowerer.dunder(c, "__format__", obj, vec![spec], span) else {
+                return Vec::new();
+            };
+            let text = lowerer.coerce(text, Ty::Str);
+            let mut out = std::mem::take(&mut lowerer.hoisted);
+            out.push(ret(text, span));
+            out
+        },
+        span,
+    );
+    formats.push(ret(str_lit("", span), span));
+    vec![
+        function(
+            lower::HAS_FORMAT_HOOK,
+            vec![param("x", Ty::Object, span)],
+            Ty::Bool,
+            asks,
+            span,
+        ),
+        function(
+            lower::FORMAT_HOOK,
+            vec![param("x", Ty::Object, span), param("spec", Ty::Str, span)],
+            Ty::Str,
+            formats,
+            span,
+        ),
+    ]
+}
+
+/// `zb_hook_instance_addr_eq(p, q)`: whether two instances known by their
+/// addresses are equal, for a container that holds them so. Without an
+/// `__eq__` in the program no two are.
+fn addr_eq_hook(module: &Module, span: Span) -> TypedFunction {
+    let address = |name: &str| TypedParameter {
+        name: intern(name),
+        ty: lower::addr_type(),
+        mutability: Mutability::Immutable,
+        kind: ParameterKind::Regular,
+        default_value: None,
+        attributes: Vec::new(),
+        ownership: ParamOwnership::Copied,
+        span,
+    };
+    let (p, q) = (lower::code_of("p", span), lower::code_of("q", span));
+    let answer = if module.any_has("__eq__") {
+        let boxed = |x: Node| call("zb_hook_box_instance", vec![x], Ty::Object, span);
+        call("zb_any_eq", vec![boxed(p), boxed(q)], Ty::Bool, span)
+    } else {
+        binary(BinaryOp::Eq, p, q, Ty::Bool, span)
+    };
+    function(
+        "zb_hook_instance_addr_eq",
+        vec![address("p"), address("q")],
+        Ty::Bool,
+        vec![ret(answer, span)],
+        span,
+    )
+}
+
+/// The truth of what a comparison method answered.
+fn truth_of(lowerer: &mut Lowerer<'_>, answer: Val) -> Node {
+    lowerer.truthy(answer)
+}
+
+fn opposite(n: Node, span: Span) -> Node {
+    use zyntax_typed_ast::UnaryOp;
+    use zyntax_typed_ast::typed_ast::TypedUnary;
+    node(
+        TypedExpression::Unary(TypedUnary {
+            op: UnaryOp::Not,
+            operand: Box::new(n),
+        }),
+        Ty::Bool,
+        span,
+    )
+}
+
+/// The statements that return `x.method(other)`, as `answer` makes it,
+/// for an instance `x` whose class has the method and does not answer
+/// `NotImplemented`; any other goes on past them.
+fn asked(
+    module: &Module,
+    x: &Node,
+    method: &str,
+    other: &Node,
+    answer: impl Fn(&mut Lowerer<'_>, Val) -> Node,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    per_class(
+        module,
+        x.clone(),
+        |c| {
+            module
+                .method_sig(c, method)
+                .is_some_and(|(sig, _)| sig.params.len() == 2)
+        },
+        |lowerer, c, obj| answered(lowerer, c, method, obj, other, &answer, span),
+        span,
+    )
+}
+
+/// [`asked`] of an instance `obj` of class `c`, which has the method.
+fn answered(
+    lowerer: &mut Lowerer<'_>,
+    c: usize,
+    method: &str,
+    obj: Node,
+    other: &Node,
+    answer: impl Fn(&mut Lowerer<'_>, Val) -> Node,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    let other = Val {
+        node: other.clone(),
+        ty: Ty::Object,
+    };
+    let result = lowerer
+        .dunder(c, method, obj, vec![other], span)
+        .expect("the class has the method");
+    let mut out = std::mem::take(&mut lowerer.hoisted);
+    if result.ty != Ty::Object || !crate::protocol::declines(method) {
+        let value = answer(lowerer, result);
+        out.append(&mut lowerer.hoisted);
+        out.push(ret(value, span));
+        return out;
+    }
+    let given = Val {
+        node: var(intern("given"), Ty::Object, span),
+        ty: Ty::Object,
+    };
+    let declined = lowerer.not_implemented(given.node.clone(), span);
+    out.push(let_("given", Ty::Object, result.node, span));
+    let value = answer(lowerer, given);
+    let mut then = std::mem::take(&mut lowerer.hoisted);
+    then.push(ret(value, span));
+    out.push(when(opposite(declined, span), then, span));
+    out
+}
+
+/// [`asked`] of the method `name` gives for the operator `code` names.
+fn asked_by_code(
+    module: &Module,
+    x: &Node,
+    name: fn(ruff_python_ast::Operator) -> &'static str,
+    other: &Node,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    const OPS: [ruff_python_ast::Operator; 13] = crate::types::OPERATORS;
+    let has = |c: usize, op| {
+        module
+            .method_sig(c, name(op))
+            .is_some_and(|(sig, _)| sig.params.len() == 2)
+    };
+    per_class(
+        module,
+        x.clone(),
+        |c| OPS.iter().any(|op| has(c, *op)),
+        |lowerer, c, obj| {
+            let mut arms = Vec::new();
+            for op in OPS.into_iter().filter(|op| has(c, *op)) {
+                let boxed = |lowerer: &mut Lowerer<'_>, v: Val| lowerer.coerce(v, Ty::Object);
+                let then = answered(lowerer, c, name(op), obj.clone(), other, boxed, span);
+                arms.push(when(
+                    binary(
+                        BinaryOp::Eq,
+                        var(intern("code"), Ty::Int, span),
+                        int_lit(crate::types::arith_code(op), span),
+                        Ty::Bool,
+                        span,
+                    ),
+                    then,
+                    span,
+                ));
+            }
+            arms
+        },
         span,
     )
 }

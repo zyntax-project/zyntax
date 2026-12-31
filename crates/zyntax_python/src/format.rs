@@ -386,6 +386,136 @@ impl Lowerer<'_> {
         Ok(Val { node, ty: Ty::Str })
     }
 
+    /// Whether a value of type `ty` may be an instance that defines
+    /// `__format__`.
+    pub(crate) fn asks_format(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Class(k) => self.module.reaches(k as usize, "__format__"),
+            Ty::Object | Ty::Unknown => self.module.any_has("__format__"),
+            Ty::Classes(s) => crate::types::class_set_members(s)
+                .into_iter()
+                .any(|k| self.module.reaches(k as usize, "__format__")),
+            _ => false,
+        }
+    }
+
+    /// `value` formatted with the spec `parts` make, an instance that
+    /// defines `__format__` through it and anything else as itself.
+    pub(crate) fn format_asking(
+        &mut self,
+        value: Val,
+        parts: &[SpecPart<&py::Expr>],
+        span: Span,
+    ) -> Result<Node> {
+        let mut text = Vec::new();
+        for part in parts {
+            text.push(match part {
+                SpecPart::Text(t) if t.is_empty() => continue,
+                SpecPart::Text(t) => crate::lower::str_lit(t, span),
+                SpecPart::Field(e) => {
+                    let v = self.expr(e)?;
+                    self.str_of(v)
+                }
+            });
+        }
+        let spec =
+            concat_pieces(text, Ty::Str, span).unwrap_or_else(|| crate::lower::str_lit("", span));
+        let mut pre = Vec::new();
+        let boxed = Val {
+            node: self.coerce(value, Ty::Object),
+            ty: Ty::Object,
+        };
+        let x = self.hold(boxed, &mut pre, span);
+        let spec = self.hold(
+            Val {
+                node: spec,
+                ty: Ty::Str,
+            },
+            &mut pre,
+            span,
+        );
+        self.hoisted.append(&mut pre);
+        let mut in_branch = |build: &mut dyn FnMut(&mut Self) -> Result<Node>| {
+            let outer = std::mem::take(&mut self.hoisted);
+            let node = build(self);
+            let own = std::mem::replace(&mut self.hoisted, outer);
+            node.map(|n| (own, n))
+        };
+        let own = in_branch(&mut |this| {
+            let made = Val {
+                node: crate::lower::call(
+                    crate::lower::FORMAT_HOOK,
+                    vec![x.node.clone(), spec.node.clone()],
+                    Ty::Str,
+                    span,
+                ),
+                ty: Ty::Str,
+            };
+            Ok(this.guard(made, span).node)
+        })?;
+        let other = in_branch(&mut |this| {
+            this.formatted(
+                Val {
+                    node: x.node.clone(),
+                    ty: Ty::Object,
+                },
+                parts,
+                span,
+            )
+        })?;
+        let has = crate::lower::call(
+            crate::lower::HAS_FORMAT_HOOK,
+            vec![x.node.clone()],
+            Ty::Bool,
+            span,
+        );
+        let mut out = Vec::new();
+        let node = self.conditional_value(has, own, other, Ty::Str, span, &mut out);
+        self.hoisted.extend(out);
+        Ok(node)
+    }
+
+    /// `value` formatted with the spec `parts` make, as itself. A spec
+    /// that is not one raises when it runs.
+    fn formatted(&mut self, value: Val, parts: &[SpecPart<&py::Expr>], span: Span) -> Result<Node> {
+        let parts: Vec<SpecPart<&py::Expr>> = parts
+            .iter()
+            .filter(|p| !matches!(p, SpecPart::Text(t) if t.is_empty()))
+            .map(|p| match p {
+                SpecPart::Text(t) => SpecPart::Text(t.clone()),
+                // `format(x, "...")` with a literal.
+                SpecPart::Field(py::Expr::StringLiteral(s)) => {
+                    SpecPart::Text(s.value.to_str().to_string())
+                }
+                SpecPart::Field(e) => SpecPart::Field(*e),
+            })
+            .collect();
+        if parts.is_empty() {
+            return Ok(self.str_of(value));
+        }
+        let (text, fields) =
+            split_nested(parts).map_err(|message| Error::unsupported_span(message, span))?;
+        let Ok(parsed) = parse_spec(&text) else {
+            return Ok(self.raised_value(
+                vec![value.node],
+                "ValueError",
+                "Invalid format specifier",
+                Ty::Str,
+                span,
+            ));
+        };
+        let mut nested = Nested::default();
+        for (is_precision, e) in fields {
+            let n = self.expr_as(e, Ty::Int)?;
+            if is_precision {
+                nested.precision = Some(n);
+            } else {
+                nested.width = Some(n);
+            }
+        }
+        Ok(self.format_with(value, &parsed, &nested, span))
+    }
+
     /// `"...{}...".format(args)` with a literal template: each field is
     /// the argument it names, positional by count or index or keyword
     /// by name, converted and formatted as an f-string's would be.
@@ -518,7 +648,11 @@ impl Lowerer<'_> {
                 None => value,
             };
             if spec.is_empty() {
-                pieces.push(self.str_of(value));
+                if self.asks_format(value.ty) {
+                    pieces.push(self.format_asking(value, &[], span)?);
+                } else {
+                    pieces.push(self.str_of(value));
+                }
             } else {
                 // Fields nested in the spec name arguments too.
                 let mut parts = Vec::new();
@@ -542,6 +676,10 @@ impl Lowerer<'_> {
                     rest = &rest[open + close + 1..];
                 }
                 parts.push(SpecPart::Text(rest.to_string()));
+                if self.asks_format(value.ty) {
+                    pieces.push(self.format_asking(value, &parts, span)?);
+                    continue;
+                }
                 let (text, fields) = split_nested(parts)
                     .map_err(|message| Error::unsupported_span(message, span))?;
                 let parsed = parse_spec(&text).map_err(|message| {
@@ -603,6 +741,9 @@ impl Lowerer<'_> {
                     },
                 };
                 let Some(spec) = &e.format_spec else {
+                    if self.asks_format(value.ty) {
+                        return self.format_asking(value, &[], span);
+                    }
                     return Ok(self.str_of(value));
                 };
                 let mut parts = Vec::new();
@@ -625,6 +766,9 @@ impl Lowerer<'_> {
                             ));
                         }
                     });
+                }
+                if self.asks_format(value.ty) {
+                    return self.format_asking(value, &parts, span);
                 }
                 let (text, fields) = split_nested(parts)
                     .map_err(|message| Error::unsupported_span(message, span))?;
@@ -1025,6 +1169,17 @@ impl Lowerer<'_> {
                     ty: Ty::Str,
                 })
                 .node
+            }
+            // `object.__format__` takes no spec.
+            ty if ty != Ty::Str => {
+                let name = self.type_name(ty);
+                self.raised_value(
+                    vec![value.node],
+                    "TypeError",
+                    &format!("unsupported format string passed to {name}.__format__"),
+                    Ty::Str,
+                    span,
+                )
             }
             _ => {
                 let text = self.str_of(value);

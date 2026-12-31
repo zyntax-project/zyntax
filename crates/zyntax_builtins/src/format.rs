@@ -352,29 +352,22 @@ pub(crate) fn declarations() -> Vec<Decl> {
                     )),
                 ],
             ),
-            // An instance formats as its text.
-            if_(
-                eq(cat.e(), int(5)),
-                vec![when(
-                    not(or(eq(ty.e(), int(0)), is_ty(&ty, 's'))),
-                    vec![unknown_code()],
-                )],
-                vec![when(
-                    not(and(
-                        eq(cat.e(), int(255)),
-                        crate::dynamic::is_instance(x.e()),
-                    )),
-                    vec![fatal(
-                        "TypeError",
+            when(
+                ne(cat.e(), int(crate::dynamic::STR)),
+                vec![fatal(
+                    "TypeError",
+                    add(
                         add(
-                            add(
-                                text("unsupported format string passed to "),
-                                call("zb_any_type", vec![x.e()], string()),
-                            ),
-                            text(".__format__"),
+                            text("unsupported format string passed to "),
+                            call("zb_any_type", vec![x.e()], string()),
                         ),
-                    )],
+                        text(".__format__"),
+                    ),
                 )],
+            ),
+            when(
+                not(or(eq(ty.e(), int(0)), is_ty(&ty, 's'))),
+                vec![unknown_code()],
             ),
             ret(call(
                 "zb_fmt_str",

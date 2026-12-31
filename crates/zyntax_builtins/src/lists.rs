@@ -114,7 +114,7 @@ fn ops(kind: Kind, list_type: TypeId) -> KindOps {
             Box::new(|x| call("zb_str_of_int", vec![x], string())),
         ),
         Kind::Float => (
-            Box::new(|a, b| eq(a, b)),
+            Box::new(float_elem_eq),
             Box::new(|a, b| lt(a, b)),
             Box::new(|x| call("zb_float_repr", vec![x], string())),
         ),
@@ -131,16 +131,15 @@ fn ops(kind: Kind, list_type: TypeId) -> KindOps {
             Box::new(|a, b| {
                 or(
                     eq(a.clone(), b.clone()),
-                    call("zb_any_eq", vec![a, b], boolean()),
+                    call("zb_any_elem_eq", vec![a, b], boolean()),
                 )
             }),
             Box::new(|a, b| call("zb_any_lt", vec![a, b], boolean())),
             Box::new(|x| call("zb_any_repr", vec![x], string())),
         ),
-        // Instances compare by identity; ordering them is an error, and
-        // printing one goes through its boxed form.
+        // Instances order and print through their boxed form.
         Kind::Ptr => (
-            Box::new(|a, b| eq(a, b)),
+            Box::new(instance_elem_eq),
             Box::new(|a, b| call("zb_ptr_lt", vec![a, b], boolean())),
             Box::new(|x| {
                 call(
@@ -152,7 +151,7 @@ fn ops(kind: Kind, list_type: TypeId) -> KindOps {
         ),
         // Array storage prints as the number it reads as.
         Kind::F32 => (
-            Box::new(|a, b| eq(a, b)),
+            Box::new(float_elem_eq),
             Box::new(|a, b| lt(a, b)),
             Box::new(|x| call("zb_float_repr", vec![cast(x, f64())], string())),
         ),
@@ -336,11 +335,12 @@ impl Field {
 
     pub(crate) fn eq(&self, a: Expr, b: Expr) -> Expr {
         match self {
-            Field::Int | Field::Float | Field::Bool => eq(a, b),
+            Field::Int | Field::Bool => eq(a, b),
+            Field::Float => float_elem_eq(a, b),
             Field::Str => call("zb_str_eq", vec![a, b], boolean()),
             Field::Any => or(
                 eq(a.clone(), b.clone()),
-                call("zb_any_eq", vec![a, b], boolean()),
+                call("zb_any_elem_eq", vec![a, b], boolean()),
             ),
             Field::Dict { suffix, .. } => call(
                 &keyed_fn("dict", "eq", suffix),
@@ -353,7 +353,7 @@ impl Field {
                 boolean(),
             ),
             Field::Instance { .. } | Field::Instances { .. } => {
-                eq(cast(a, usize()), cast(b, usize()))
+                instance_elem_eq(cast(a, usize()), cast(b, usize()))
             }
             Field::List { suffix, .. } | Field::Array { suffix, .. } => call(
                 &format!("zb_list_eq_{suffix}"),
@@ -501,7 +501,7 @@ impl Field {
     /// the dynamic comparison.
     pub(crate) fn eq_boxed(&self, stored: Expr, v: Expr) -> Expr {
         let tag = |x: Expr| cast(call("zb_box_tag", vec![x], i32()), i64());
-        let any_eq = |a: Expr, b: Expr| call("zb_any_eq", vec![a, b], boolean());
+        let any_eq = |a: Expr, b: Expr| call("zb_any_elem_eq", vec![a, b], boolean());
         match self {
             Field::Int => if_expr(
                 eq(tag(stored.clone()), int(crate::dynamic::I64_TAG)),
@@ -513,7 +513,7 @@ impl Field {
             ),
             Field::Float => if_expr(
                 eq(tag(stored.clone()), int(crate::dynamic::F64_TAG)),
-                eq(
+                float_elem_eq(
                     call("zb_box_payload_f64", vec![stored.clone()], f64()),
                     v.clone(),
                 ),
@@ -2610,6 +2610,23 @@ fn list_type_of(list: &Type) -> TypeId {
         Type::Named { id, .. } => *id,
         _ => unreachable!("a list type is Named"),
     }
+}
+
+/// Equality of two floats as elements: a NaN is found where it is.
+fn float_elem_eq(a: Expr, b: Expr) -> Expr {
+    or(
+        eq(a.clone(), b.clone()),
+        and(ne(a.clone(), a), ne(b.clone(), b)),
+    )
+}
+
+/// Equality of two instances as elements: one instance, or two their
+/// class calls equal.
+fn instance_elem_eq(a: Expr, b: Expr) -> Expr {
+    or(
+        eq(a.clone(), b.clone()),
+        call("zb_hook_instance_addr_eq", vec![a, b], boolean()),
+    )
 }
 
 /// What is not per kind: sums, ranges, tuples, strings as lists.

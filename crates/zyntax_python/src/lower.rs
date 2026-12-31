@@ -790,6 +790,16 @@ pub(crate) const SUBCLASS_HOOK: &str = "py$issubclass";
 /// The class of an exception as a value, for `__exit__`.
 pub(crate) const CLASS_OF_HOOK: &str = "py$class";
 
+/// `op=` on a value that may be an instance with a method in place.
+pub(crate) const IN_PLACE_HOOK: &str = "py$inplace";
+/// `del x[k]` in a program with a class that defines `__delitem__`.
+pub(crate) const DELITEM_HOOK: &str = "py$delitem";
+/// Whether a value's class defines `__format__`, and what that gives.
+pub(crate) const HAS_FORMAT_HOOK: &str = "py$has_format";
+pub(crate) const FORMAT_HOOK: &str = "py$format";
+/// `!=` in a program with a class that defines `__ne__`.
+pub(crate) const NE_HOOK: &str = "py$ne";
+
 /// The function for `getattr`, `hasattr` or `setattr` given `count`
 /// arguments whose attribute name is known when it runs.
 pub(crate) fn named_attr_hook(builtin: &str, count: usize) -> String {
@@ -817,6 +827,14 @@ fn held_name(code: &str) -> String {
 /// What the name of a builtin follows where the code of its record would
 /// stand.
 const BUILTIN_CODE: &str = "builtin$";
+
+/// Have the record of `NotImplemented` made.
+pub(crate) fn hold_not_implemented(module: &Module) {
+    module.held_values.borrow_mut().insert(
+        format!("{BUILTIN_CODE}NotImplemented"),
+        Lowerer::builtin_sig(),
+    );
+}
 
 /// The variable holding the record of `code`, and the function reading it.
 pub(crate) fn held_record(
@@ -1176,6 +1194,8 @@ fn calls_back(name: &str) -> bool {
             | "zb_list_filter"
             | "zb_list_reduce"
             | "zb_list_reduce_first"
+            | IN_PLACE_HOOK
+            | NE_HOOK
     ) || name.starts_with("zb_list_sort_by_")
     {
         return true;
@@ -1521,7 +1541,7 @@ pub(crate) fn unsupported<T>(what: impl Into<String>, at: &impl Ranged) -> Resul
 
 /// One function's lowering state.
 pub(crate) struct Lowerer<'m> {
-    module: &'m Module,
+    pub(crate) module: &'m Module,
     /// The function's name, which nested functions prefix theirs with.
     name: String,
     pub(crate) sig: Sig,
@@ -2025,7 +2045,7 @@ impl<'m> Lowerer<'m> {
     /// of its own to run first. Those cannot sit in a block expression (a
     /// loop there is not lowered), so the choice is an `if` statement
     /// assigning a temp, appended to `out`, and the value is the temp.
-    fn conditional_value(
+    pub(crate) fn conditional_value(
         &mut self,
         condition: Node,
         then: (Vec<Stmt>, Node),
@@ -2170,7 +2190,7 @@ impl<'m> Lowerer<'m> {
 
     /// A value from a call that may have raised: held, then checked
     /// before anything uses it.
-    fn guard(&mut self, v: Val, span: Span) -> Val {
+    pub(crate) fn guard(&mut self, v: Val, span: Span) -> Val {
         let mut pre = Vec::new();
         let held = if v.ty == Ty::None {
             pre.push(TypedNode::new(
@@ -2254,7 +2274,7 @@ impl<'m> Lowerer<'m> {
     /// An expression Python always raises at: the operands are
     /// evaluated for their effects, the exception is raised, and the
     /// value stands for nothing.
-    fn raised_value(
+    pub(crate) fn raised_value(
         &mut self,
         operands: Vec<Node>,
         class: &str,
@@ -5448,6 +5468,15 @@ impl<'m> Lowerer<'m> {
                             let k = self.expr(&sub.slice)?;
                             self.dict_del(seq, k, span)
                         }
+                        _ if self.module.any_has("__delitem__") => {
+                            let key = self.expr_as(&sub.slice, Ty::Object)?;
+                            let seq = self.coerce(seq, Ty::Object);
+                            let done = call(DELITEM_HOOK, vec![seq, key], Ty::None, span);
+                            push(out, TypedStatement::Expression(Box::new(done)));
+                            let check = self.pending_check(span);
+                            out.push(check);
+                            continue;
+                        }
                         _ => {
                             let key = self.expr_as(&sub.slice, Ty::Object)?;
                             let seq = self.coerce(seq, Ty::Object);
@@ -5834,6 +5863,42 @@ impl<'m> Lowerer<'m> {
         value_expr: &py::Expr,
         span: Span,
     ) -> Result<Val> {
+        let method = types::in_place_dunder_name(op);
+        let asks = match held.ty {
+            Ty::Object => self.module.any_has(method),
+            Ty::Class(k) => self.module.reaches(k as usize, method),
+            Ty::Classes(s) => types::class_set_members(s)
+                .into_iter()
+                .any(|k| self.module.reaches(k as usize, method)),
+            _ => false,
+        };
+        if asks {
+            if let Ty::Class(k) = held.ty
+                && !self.may_decline(k as usize, method, value.ty)
+            {
+                let this = self.checked_instance_as(
+                    held.clone(),
+                    "TypeError",
+                    &format!(
+                        "unsupported operand type(s) for {}=: 'NoneType'",
+                        op_text(op)
+                    ),
+                    span,
+                );
+                if let Some(v) =
+                    self.dunder(k as usize, method, this.node, vec![value.clone()], span)
+                {
+                    return Ok(v);
+                }
+            }
+            let code = int_lit(types::arith_code(op), span);
+            let held = self.coerce(held, Ty::Object);
+            let value = self.coerce(value, Ty::Object);
+            return Ok(Val {
+                node: call(IN_PLACE_HOOK, vec![code, held, value], Ty::Object, span),
+                ty: Ty::Object,
+            });
+        }
         // A dynamic value that may be a list: `+` by a sequence or a
         // dynamic value, `*` by an integer or a dynamic value. Beside
         // anything else it combines as `held op value` does.
@@ -8780,7 +8845,7 @@ impl<'m> Lowerer<'m> {
         Ok(Val { node, ty })
     }
 
-    fn type_name(&self, ty: Ty) -> String {
+    pub(crate) fn type_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Int => "int".to_string(),
             Ty::Bool => "bool".to_string(),
@@ -9550,6 +9615,23 @@ impl<'m> Lowerer<'m> {
             {
                 self.class_value(k, span)?
             }
+            py::Expr::Name(n)
+                if n.id.as_str() == "NotImplemented" && !self.is_visible("NotImplemented") =>
+            {
+                self.held_builtin("NotImplemented", span)
+            }
+            py::Expr::Name(n)
+                if types::is_python_builtin(n.id.as_str())
+                    && !self.is_visible(n.id.as_str())
+                    && self.module.imported_name(n.id.as_str()).is_none() =>
+            {
+                // A function is what its record is, whether or not a call
+                // through it is supported; a constant would be read.
+                if n.id.starts_with("__") || n.id.as_str() == "Ellipsis" {
+                    return unsupported(format!("the builtin `{}` as a value", n.id), n);
+                }
+                self.held_builtin(n.id.as_str(), span)
+            }
             // A name nothing binds: a NameError where it is read.
             py::Expr::Name(n) if self.is_unbound(n.id.as_str()) => {
                 let message = format!("name '{}' is not defined", n.id);
@@ -10009,8 +10091,51 @@ impl<'m> Lowerer<'m> {
         // Any other operation reads a run-time number as its box.
         let (left, right) = (self.boxed_num(left), self.boxed_num(right));
         let (left_ty, right_ty) = (left.ty, right.ty);
+        // A method that may answer `NotImplemented`, or an operand on the
+        // right that may be asked: the runtime tries one side, then the
+        // other.
+        let reflected = types::reflected_dunder_name(op);
+        let asks = match (left.ty, right.ty) {
+            (Ty::Class(k), other) => {
+                let own = types::dunder_name(op);
+                if self.module.method_owner(k as usize, own).is_some() {
+                    self.may_decline(k as usize, own, other)
+                } else {
+                    self.module.reaches(k as usize, own)
+                        || match other {
+                            Ty::Class(j) => self.module.reaches(j as usize, reflected),
+                            Ty::Object | Ty::Classes(_) => self.module.any_has(reflected),
+                            _ => false,
+                        }
+                }
+            }
+            (Ty::Classes(_), _) => crate::protocol::declines(types::dunder_name(op)),
+            (Ty::Object, _) => false,
+            (_, Ty::Classes(_)) => crate::protocol::declines(reflected),
+            (other, Ty::Class(k)) => self.may_decline(k as usize, reflected, other),
+            _ => false,
+        };
+        if asks {
+            let code = int_lit(types::arith_code(op), span);
+            let l = self.coerce(left, Ty::Object);
+            let r = self.coerce(right, Ty::Object);
+            return Ok(Val {
+                node: call("zb_any_arith", vec![code, l, r], Ty::Object, span),
+                ty: Ty::Object,
+            });
+        }
         if let Ty::Class(k) = left.ty {
             let name = types::dunder_name(op);
+            let left = if self.module.method_owner(k as usize, name).is_some() {
+                let message = format!(
+                    "unsupported operand type(s) for {}: 'NoneType' and '{}'",
+                    op_text(op),
+                    self.type_name(right.ty)
+                );
+                self.checked_instance_as(left, "TypeError", &message, span)
+            } else {
+                left
+            };
             if let Some(r) = self.dunder(k as usize, name, left.node, vec![right], span) {
                 return Ok(r);
             }
@@ -10041,6 +10166,16 @@ impl<'m> Lowerer<'m> {
             && left.ty != Ty::Object
         {
             let name = types::reflected_dunder_name(op);
+            let right = if self.module.method_owner(k as usize, name).is_some() {
+                let message = format!(
+                    "unsupported operand type(s) for {}: '{}' and 'NoneType'",
+                    op_text(op),
+                    self.type_name(left.ty)
+                );
+                self.checked_instance_as(right, "TypeError", &message, span)
+            } else {
+                right
+            };
             if let Some(r) = self.dunder(k as usize, name, right.node, vec![left], span) {
                 return Ok(r);
             }
@@ -10415,6 +10550,78 @@ impl<'m> Lowerer<'m> {
         Ok(Val { node: result, ty })
     }
 
+    /// Whether `method` of class `k`, given an argument of type `arg`, may
+    /// answer `NotImplemented`: one that can returns any value.
+    fn may_decline(&self, k: usize, method: &str, arg: Ty) -> bool {
+        if !crate::protocol::declines(method) {
+            return false;
+        }
+        let Some((sig, fn_name)) = self.module.method_sig(k, method) else {
+            return false;
+        };
+        let owner = self.module.method_owner(k, method).unwrap_or(k);
+        !self.module.overriders(owner, method).is_empty()
+            || self.module.instance_ret(fn_name, sig, &[Ty::Unknown, arg]) == Ty::Object
+    }
+
+    /// `left op right` for two values as the runtime compares them, asking
+    /// an instance on either side.
+    fn compare_boxed(&mut self, op: py::CmpOp, left: Val, right: Val, span: Span) -> Node {
+        let l = self.coerce(left, Ty::Object);
+        let r = self.coerce(right, Ty::Object);
+        let name = match op {
+            py::CmpOp::NotEq if self.module.any_has("__ne__") => NE_HOOK,
+            py::CmpOp::Eq | py::CmpOp::NotEq => "zb_any_eq",
+            py::CmpOp::Lt => "zb_any_lt",
+            py::CmpOp::LtE => "zb_any_le",
+            py::CmpOp::Gt => "zb_any_gt",
+            py::CmpOp::GtE => "zb_any_ge",
+            _ => unreachable!("an ordering or equality"),
+        };
+        let answer = call(name, vec![l, r], Ty::Bool, span);
+        if op == py::CmpOp::NotEq && name != NE_HOOK {
+            return node(
+                TypedExpression::Unary(TypedUnary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(answer),
+                }),
+                Ty::Bool,
+                span,
+            );
+        }
+        answer
+    }
+
+    /// Whether `left op right`, `left` an instance of class `k`, is left to
+    /// [`Self::compare_boxed`]: its method may decline, or only the right
+    /// operand, or a derived class, has one.
+    fn compares_boxed(&self, op: py::CmpOp, k: usize, right: Ty) -> bool {
+        let (own, reflected) = match op {
+            py::CmpOp::Eq => ("__eq__", "__eq__"),
+            py::CmpOp::NotEq => ("__ne__", "__ne__"),
+            py::CmpOp::Lt => ("__lt__", "__gt__"),
+            py::CmpOp::LtE => ("__le__", "__ge__"),
+            py::CmpOp::Gt => ("__gt__", "__lt__"),
+            py::CmpOp::GtE => ("__ge__", "__le__"),
+            _ => return false,
+        };
+        let asks = |own: &str, reflected: &str| {
+            if self.module.method_owner(k, own).is_some() {
+                return self.may_decline(k, own, right);
+            }
+            self.module.reaches(k, own)
+                || match right {
+                    Ty::Class(j) => self.module.reaches(j as usize, reflected),
+                    Ty::Object | Ty::Classes(_) => self.module.any_has(reflected),
+                    _ => false,
+                }
+        };
+        asks(own, reflected)
+            || op == py::CmpOp::NotEq
+                && self.module.method_owner(k, own).is_none()
+                && asks("__eq__", "__eq__")
+    }
+
     /// One comparison between two typed values.
     fn compare_one(&mut self, op: py::CmpOp, left: Val, right: Val, span: Span) -> Result<Node> {
         if let Some(n) = self.num_compare(op, left.clone(), right.clone(), span) {
@@ -10438,6 +10645,65 @@ impl<'m> Lowerer<'m> {
             )
         };
         if let Ty::Class(k) = left.ty {
+            if self.compares_boxed(op, k as usize, right.ty) {
+                return Ok(self.compare_boxed(op, left, right, span));
+            }
+            // None in place of the instance has no method to ask.
+            if matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq)
+                && !self.known_instance(&left.node)
+                && (self.module.method_owner(k as usize, "__eq__").is_some()
+                    || self.module.method_owner(k as usize, "__ne__").is_some())
+            {
+                let mut pre = Vec::new();
+                let left = self.hold(left, &mut pre, span);
+                let right = self.hold(right, &mut pre, span);
+                self.hoisted.extend(pre);
+                let present = binary(
+                    BinaryOp::Ne,
+                    as_addr(left.node.clone(), span),
+                    int_lit(0, span),
+                    Ty::Bool,
+                    span,
+                );
+                let outer = std::mem::take(&mut self.hoisted);
+                let nothing = Val {
+                    node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+                    ty: Ty::None,
+                };
+                let absent = self.compare_boxed(op, nothing, right.clone(), span);
+                let when_absent = std::mem::take(&mut self.hoisted);
+                let temp = self.temp();
+                self.assume_instance(temp);
+                let mut when_present = vec![TypedNode::new(
+                    TypedStatement::Let(TypedLet {
+                        name: temp,
+                        ty: ir(left.ty),
+                        mutability: Mutability::Immutable,
+                        initializer: Some(Box::new(left.node.clone())),
+                        span,
+                    }),
+                    Type::Unknown,
+                    span,
+                )];
+                let instance = Val {
+                    node: var(temp, left.ty, span),
+                    ty: left.ty,
+                };
+                let answer = self.compare_one(op, instance, right, span)?;
+                when_present.append(&mut self.hoisted);
+                self.hoisted = outer;
+                let mut out = Vec::new();
+                let result = self.conditional_value(
+                    present,
+                    (when_present, answer),
+                    (when_absent, absent),
+                    Ty::Bool,
+                    span,
+                    &mut out,
+                );
+                self.hoisted.extend(out);
+                return Ok(result);
+            }
             let dunder = match op {
                 py::CmpOp::Eq => Some(("__eq__", false)),
                 py::CmpOp::NotEq => Some(("__ne__", false)),
@@ -10791,9 +11057,10 @@ impl<'m> Lowerer<'m> {
                 }
             });
         }
-        // A tuple against a dynamic value compares as its tuple box: as
-        // a list it would equal no tuple.
-        if let ((true, false), _, Ty::Object) | ((false, true), Ty::Object, _) =
+        // A tuple against a dynamic value or an instance compares as its
+        // tuple box: as a list it would equal no tuple.
+        if let ((true, false), _, Ty::Object | Ty::Class(_) | Ty::Classes(_))
+        | ((false, true), Ty::Object | Ty::Class(_) | Ty::Classes(_), _) =
             (tuple_sides, left.ty, right.ty)
         {
             let object = |this: &mut Self, v: Val| Val {
@@ -10937,7 +11204,12 @@ impl<'m> Lowerer<'m> {
             let eq = || {
                 binary(
                     BinaryOp::Ne,
-                    call("zb_bytes_eq", vec![left.node, right.node], Ty::Int, span),
+                    call(
+                        "zb_bytes_eq",
+                        vec![left.node.clone(), right.node.clone()],
+                        Ty::Int,
+                        span,
+                    ),
                     int_lit(0, span),
                     Ty::Bool,
                     span,
@@ -10946,7 +11218,19 @@ impl<'m> Lowerer<'m> {
             return match op {
                 py::CmpOp::Eq => Ok(eq()),
                 py::CmpOp::NotEq => Ok(negate(eq())),
-                _ => Err(Error::unsupported_span("ordering bytes".to_string(), span)),
+                _ => {
+                    let less = |l: Node, r: Node| call("zb_str_lt", vec![l, r], Ty::Bool, span);
+                    let mut pre = Vec::new();
+                    let l = self.hold(left, &mut pre, span).node;
+                    let r = self.hold(right, &mut pre, span).node;
+                    self.hoisted.extend(pre);
+                    Ok(match op {
+                        py::CmpOp::Lt => less(l, r),
+                        py::CmpOp::Gt => less(r, l),
+                        py::CmpOp::LtE => negate(less(r, l)),
+                        _ => negate(less(l, r)),
+                    })
+                }
             };
         }
         if left.ty == Ty::Str && right.ty == Ty::Str {
@@ -11004,21 +11288,18 @@ impl<'m> Lowerer<'m> {
             (left.ty, right.ty),
             (Ty::Int, Ty::Object) | (Ty::Object, Ty::Int)
         ) {
-            // Retain source evaluation order when a greater-than comparison
-            // reverses the operands for the runtime's less-than helper.
             let mut pre = Vec::new();
             let l = self.hold(left, &mut pre, span);
             let r = self.hold(right, &mut pre, span);
-            let (op_name, reverse, negated) = match op {
-                py::CmpOp::Eq => ("eq", false, false),
-                py::CmpOp::NotEq => ("eq", false, true),
-                py::CmpOp::Lt => ("lt", false, false),
-                py::CmpOp::Gt => ("lt", true, false),
-                py::CmpOp::LtE => ("le", false, false),
-                py::CmpOp::GtE => ("le", true, false),
+            let (op_name, negated) = match op {
+                py::CmpOp::Eq => ("eq", false),
+                py::CmpOp::NotEq => ("eq", true),
+                py::CmpOp::Lt => ("lt", false),
+                py::CmpOp::Gt => ("gt", false),
+                py::CmpOp::LtE => ("le", false),
+                py::CmpOp::GtE => ("ge", false),
                 _ => unreachable!(),
             };
-            let (l, r) = if reverse { (r, l) } else { (l, r) };
             let name = if l.ty == Ty::Int {
                 format!("zb_i64_{op_name}_any")
             } else {
@@ -11030,17 +11311,7 @@ impl<'m> Lowerer<'m> {
         }
         // Mixed with None or dynamic: `==` is answered by the runtime
         // and ordering too.
-        let l = self.coerce(left, Ty::Object);
-        let r = self.coerce(right, Ty::Object);
-        Ok(match op {
-            py::CmpOp::Eq => call("zb_any_eq", vec![l, r], Ty::Bool, span),
-            py::CmpOp::NotEq => negate(call("zb_any_eq", vec![l, r], Ty::Bool, span)),
-            py::CmpOp::Lt => call("zb_any_lt", vec![l, r], Ty::Bool, span),
-            py::CmpOp::Gt => call("zb_any_lt", vec![r, l], Ty::Bool, span),
-            py::CmpOp::LtE => call("zb_any_le", vec![l, r], Ty::Bool, span),
-            py::CmpOp::GtE => call("zb_any_le", vec![r, l], Ty::Bool, span),
-            _ => unreachable!(),
-        })
+        Ok(self.compare_boxed(op, left, right, span))
     }
 
     /// `a < b < c` is `a < b and b < c` with `b` evaluated once: a
@@ -13519,6 +13790,16 @@ impl<'m> Lowerer<'m> {
                 // an f-string field of that spec is.
                 "format" if matches!(args.len(), 1 | 2) => {
                     let v = self.expr(&args[0])?;
+                    if self.asks_format(v.ty) {
+                        let parts = match args.get(1) {
+                            None => Vec::new(),
+                            Some(e) => vec![crate::format::SpecPart::Field(e)],
+                        };
+                        return Ok(Val {
+                            node: self.format_asking(v, &parts, span)?,
+                            ty: Ty::Str,
+                        });
+                    }
                     let spec = match args.get(1) {
                         None => {
                             return Ok(Val {
@@ -13967,6 +14248,13 @@ impl<'m> Lowerer<'m> {
                 // `hash(x)`: the hash a table keys by.
                 "hash" if args.len() == 1 => {
                     let v = self.expr(&args[0])?;
+                    // A set's box does not say it is not a frozenset.
+                    if let Some(name) = tables::hashless(v.ty) {
+                        let message = format!("unhashable type: '{name}'");
+                        let node =
+                            self.raised_value(vec![v.node], "TypeError", &message, Ty::Int, span);
+                        return Ok(Val { node, ty: Ty::Int });
+                    }
                     let o = self.coerce(v, Ty::Object);
                     let ok = Val {
                         node: call("zb_hash_builtin", vec![o], Ty::Int, span),
@@ -14638,6 +14926,22 @@ impl<'m> Lowerer<'m> {
                     let v = self.expr(&args[0])?;
                     let node = self.type_name_of(&v, span);
                     return Ok(Val { node, ty: Ty::Str });
+                }
+                "abs"
+                    if let Ty::Class(k) = self.ty_of(&args[0])
+                        && self.module.method_owner(k as usize, "__abs__").is_some() =>
+                {
+                    let v = self.expr(&args[0])?;
+                    let this = self.checked_instance_as(
+                        v,
+                        "TypeError",
+                        "bad operand type for abs(): 'NoneType'",
+                        span,
+                    );
+                    return match self.dunder(k as usize, "__abs__", this.node, Vec::new(), span) {
+                        Some(v) => Ok(v),
+                        None => unsupported("abs() of an `__abs__` that takes arguments", c),
+                    };
                 }
                 "abs" if args.len() == 1 && ty == Ty::Object => {
                     let o = self.expr_as(&args[0], Ty::Object)?;
@@ -19303,15 +19607,25 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// A builtin function as a value: the one record of its name.
-    fn held_builtin(&mut self, name: &str, span: Span) -> Val {
-        let sig = Sig {
+    /// The signature the record of a builtin is held with.
+    fn builtin_sig() -> Sig {
+        Sig {
             none_params: Vec::new(),
             params: Vec::new(),
             ret: Ty::Object,
             defaults: Vec::new(),
-        };
-        self.held_value(&format!("{BUILTIN_CODE}{name}"), sig, span)
+        }
+    }
+
+    /// Whether `x`, a method's answer, is `NotImplemented`.
+    pub(crate) fn not_implemented(&mut self, x: Node, span: Span) -> Node {
+        let held = self.held_builtin("NotImplemented", span).node;
+        call("zb_any_same", vec![x, held], Ty::Bool, span)
+    }
+
+    /// A builtin function as a value: the one record of its name.
+    fn held_builtin(&mut self, name: &str, span: Span) -> Val {
+        self.held_value(&format!("{BUILTIN_CODE}{name}"), Self::builtin_sig(), span)
     }
 
     /// The record of the builtin `name`, which takes the list of its

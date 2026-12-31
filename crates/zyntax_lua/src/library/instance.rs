@@ -11,6 +11,7 @@ pub(super) fn instance_hooks(t: &Types) -> Vec<Decl> {
     let b = local("b", any());
     let code = local("code", i64());
     let p = local("p", usize());
+    let q = local("q", usize());
     let addr = |x: Expr| call("zb_unbox_instance_raw", vec![x], i64());
     let hex = |x: Expr| call("zb_str_of_int_radix", vec![x, int32(16)], string());
     let mut d = vec![
@@ -85,6 +86,24 @@ pub(super) fn instance_hooks(t: &Types) -> Vec<Decl> {
             &[&a, &b],
             boolean(),
             vec![ret(call("zl_le", vec![a.e(), b.e()], boolean()))],
+        ),
+        define(
+            "zb_hook_instance_gt",
+            &[&a, &b],
+            boolean(),
+            vec![ret(call("zl_lt", vec![b.e(), a.e()], boolean()))],
+        ),
+        define(
+            "zb_hook_instance_ge",
+            &[&a, &b],
+            boolean(),
+            vec![ret(call("zl_le", vec![b.e(), a.e()], boolean()))],
+        ),
+        define(
+            "zb_hook_instance_addr_eq",
+            &[&p, &q],
+            boolean(),
+            vec![ret(eq(p.e(), q.e()))],
         ),
         // Membership in a table is by iterating it, as for any value
         // without a membership test of its own.

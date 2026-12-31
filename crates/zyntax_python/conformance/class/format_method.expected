@@ -1,0 +1,7 @@
+<1|> <1|>5> <1|abc> <1|> <1|zz> <1|> <1|q> <1|x>
+   V||
+<1|>3> <1|>4>
+  1    1
+  s    s
+Q
+unsupported format string passed to Q.__format__

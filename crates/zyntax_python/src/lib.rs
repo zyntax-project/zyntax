@@ -1364,6 +1364,10 @@ fn parse_program_once(
     // for a pending exception below.
     let mut unchecked = Vec::new();
     let adapters_from = declarations.len();
+    // The operators of the classes test for it.
+    if protocol::any_declines() {
+        lower::hold_not_implemented(&inferred);
+    }
     // A default may be a function value itself.
     let mut held: HashSet<String> = HashSet::default();
     loop {
