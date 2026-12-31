@@ -58,7 +58,8 @@ impl SsaBuilder {
         self.expected_growable = saved_growable;
         let value = self.coerce_for_transfer(*block, value?, expr, declared);
         let lowered = self.convert_type(declared);
-        let value = self.coerce_scalar_to(*block, value, &lowered);
+        self.refuse_unfit_literal(expr, &lowered)?;
+        let value = self.hold_at(*block, value, &lowered);
         let actual = self.hir_type_of(value);
         // Pointers differ in what the frontend knew of the pointee.
         let same = actual == lowered
@@ -317,7 +318,8 @@ impl SsaBuilder {
                 for ((value, arg), (_, declared)) in values.iter_mut().zip(args).zip(&payload) {
                     let coerced = self.coerce_for_transfer(block, *value, arg, declared);
                     let lowered = self.convert_type(declared);
-                    *value = self.coerce_scalar_to(block, coerced, &lowered);
+                    self.refuse_unfit_literal(arg, &lowered)?;
+                    *value = self.hold_at(block, coerced, &lowered);
                 }
                 (ty, values)
             }
@@ -390,6 +392,7 @@ impl SsaBuilder {
         };
         if !matches!(declared, Type::Result { .. } | Type::Optional(_)) {
             let value = self.coerce_for_transfer(block, value, expr, &declared);
+            let value = self.meet_declared_number(block, value, expr, &declared)?;
             return self.meet_declared_tuple(block, value, &declared, expr.span);
         }
         self.meet_declared_enum(block, value, expr, &declared)
@@ -432,7 +435,7 @@ impl SsaBuilder {
                 },
             );
             let field = self.meet_declared_tuple(block, field, ty, span)?;
-            let field = self.coerce_scalar_to(block, field, to);
+            let field = self.hold_at(block, field, to);
             if crate::value_layout::size_of_hir_ty(&self.hir_type_of(field))
                 != crate::value_layout::size_of_hir_ty(to)
             {
@@ -485,7 +488,8 @@ impl SsaBuilder {
             return Ok(self.coerce_for_transfer(block, value, expr, declared));
         }
         let value = self.coerce_for_transfer(block, value, expr, payload);
-        let value = self.coerce_scalar_to(block, value, &payload_ty);
+        self.refuse_unfit_literal(expr, &payload_ty)?;
+        let value = self.hold_at(block, value, &payload_ty);
         // Only a value of the payload's own type is one; an optional
         // that arrives in another form passes as it is.
         if matches!(declared, Type::Optional(_)) && self.hir_type_of(value) != payload_ty {
@@ -599,7 +603,7 @@ impl SsaBuilder {
         span: Span,
     ) -> CompilerResult<HirId> {
         let HirType::Union(union) = self.hir_type_of(value) else {
-            return Ok(value);
+            return self.printable_int(block, value, span);
         };
         if union.name.is_none() || union.variants.iter().any(|v| v.ty != HirType::Void) {
             return Err(refuse(

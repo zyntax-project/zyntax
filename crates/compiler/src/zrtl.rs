@@ -1925,6 +1925,9 @@ pub unsafe extern "C" fn zyntax_box_get_i32(boxed: *const DynamicBoxRepr) -> i32
         1 => *((*boxed).data as *const i8) as i32,
         2 => *((*boxed).data as *const i16) as i32,
         4 => *((*boxed).data as *const i32),
+        8 if [TypeTag::I64.0, TypeTag::U64.0].contains(&(*boxed).tag) => {
+            *((*boxed).data as *const i64) as i32
+        }
         _ => 0,
     }
 }

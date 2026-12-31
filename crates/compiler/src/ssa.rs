@@ -8,6 +8,7 @@ mod closures;
 mod outcomes;
 mod patterns;
 mod variants;
+mod widths;
 
 pub(crate) use patterns::pattern_names;
 
@@ -2181,7 +2182,7 @@ impl SsaBuilder {
                             self.coerce_for_transfer(write_block, value_id, value, &let_stmt.ty);
                         let coerced =
                             self.meet_declared_enum(write_block, coerced, value, &let_stmt.ty)?;
-                        self.bind_at_declared_width(write_block, coerced, &let_stmt.ty)
+                        self.meet_declared_number(write_block, coerced, value, &let_stmt.ty)?
                     };
 
                     // Record variable type (both HIR and TypedAST versions).
@@ -3765,11 +3766,19 @@ impl SsaBuilder {
                     return Ok(result);
                 }
 
-                let (left_val, right_val) =
-                    self.literal_at_operand_width(op, left, left_val, right, right_val);
-                let result_type = self
-                    .untyped_integer_result(expr, left, left_val, right_val)
-                    .unwrap_or_else(|| self.convert_type(&expr.ty));
+                // An operation the frontend left untyped happens at the
+                // type its integer operands meet at. One typed by nothing
+                // but a literal in it counts as untyped, and a comparison's
+                // type says nothing of what it compares.
+                let untyped = matches!(expr.ty, Type::Any | Type::Unknown)
+                    || (widths::literal_int(left).is_some() && expr.ty == left.ty)
+                    || widths::is_comparison(op);
+                let (left_val, right_val, operands_ty) = if untyped {
+                    self.meet_operands(block_id, op, (&**left, left_val), (&**right, right_val))
+                } else {
+                    (left_val, right_val, None)
+                };
+                let result_type = operands_ty.unwrap_or_else(|| self.convert_type(&expr.ty));
 
                 // First-pass: pick the HIR op from the typed-AST operand
                 // type. Then double-check against the *actual* lowered
@@ -4879,7 +4888,7 @@ impl SsaBuilder {
                                 // LLVM refuses a call whose argument is not
                                 // as wide as its callee takes.
                                 if matches!(target, Type::Primitive(_)) {
-                                    self.bind_at_declared_width(block_id, value, &target)
+                                    self.meet_declared_number(block_id, value, arg, &target)?
                                 } else {
                                     self.meet_declared_enum(block_id, value, arg, &target)?
                                 }
@@ -5920,7 +5929,8 @@ impl SsaBuilder {
                             // bytes of the freshly malloc'd (uninitialized) region
                             // intact — a garbage read on any allocator that
                             // doesn't hand back zeroed memory.
-                            let field_val = self.coerce_scalar_to(block_id, field_val, &field_ty);
+                            self.refuse_unfit_literal(&field.value, &field_ty)?;
+                            let field_val = self.hold_at(block_id, field_val, &field_ty);
 
                             let offset_id = self.create_value(
                                 HirType::I64,
@@ -6006,7 +6016,8 @@ impl SsaBuilder {
                     // whatever shared the slot.
                     if let HirType::Struct(ref hir_struct) = struct_ty {
                         if let Some(field_ty) = hir_struct.fields.get(i).cloned() {
-                            field_val = self.coerce_scalar_to(block_id, field_val, &field_ty);
+                            self.refuse_unfit_literal(&field.value, &field_ty)?;
+                            field_val = self.hold_at(block_id, field_val, &field_ty);
                         }
                     }
                     field_vals.push(field_val);
@@ -6440,7 +6451,8 @@ impl SsaBuilder {
                     let raw = self.coerce_for_transfer(cur, raw, elem_expr, field_ty);
                     let raw = self.meet_declared_enum(cur, raw, elem_expr, field_ty)?;
                     let lowered = self.convert_type(field_ty);
-                    elems.push(self.coerce_scalar_to(cur, raw, &lowered));
+                    self.refuse_unfit_literal(elem_expr, &lowered)?;
+                    elems.push(self.hold_at(cur, raw, &lowered));
                     field_hir.push(lowered);
                 }
                 let tuple_ty = HirType::Struct(crate::hir::HirStructType {
@@ -7130,7 +7142,10 @@ impl SsaBuilder {
                             if let Some(init) = &let_stmt.initializer {
                                 self.expect_function(init, Some(&let_stmt.ty));
                                 self.expected_ty = Self::enum_context(&let_stmt.ty);
-                                let val = self.translate_expression(current, init)?;
+                                let mut at = current;
+                                let val = self.translate_operand(&mut at, init)?;
+                                self.settle(current, at);
+                                let val = self.meet_declared_number(at, val, init, &let_stmt.ty)?;
                                 self.check_function(val, &let_stmt.ty)?;
                                 self.captured.remove(&let_stmt.name);
                                 self.ended_bindings.remove(&let_stmt.name);
@@ -9543,6 +9558,7 @@ impl SsaBuilder {
         value: HirId,
         source_ty: &Type,
     ) -> Option<HirId> {
+        use zyntax_typed_ast::PrimitiveType;
         let value_ty = self.function.values.get(&value).map(|v| v.ty.clone())?;
         // An aggregate is carried as a pointer to its storage, and no
         // scalar helper describes it, so it boxes by copying its bytes.
@@ -9564,6 +9580,20 @@ impl SsaBuilder {
             }
             return None;
         }
+        // A narrow or unsigned integer is boxed at the signed width that
+        // holds its value; a byte is otherwise what a bool is.
+        let boxed_at = match source_ty {
+            Type::Primitive(
+                PrimitiveType::I8 | PrimitiveType::U8 | PrimitiveType::I16 | PrimitiveType::U16,
+            ) => Some(HirType::I32),
+            Type::Primitive(PrimitiveType::U32) => Some(HirType::I64),
+            _ => None,
+        }
+        .filter(|_| Self::int_type_width_and_sign(&value_ty).is_some_and(|(w, _)| w <= 32));
+        let (value, value_ty) = match boxed_at {
+            Some(ty) => (self.hold_at(block_id, value, &ty), ty),
+            None => (value, value_ty),
+        };
         let box_symbol = match value_ty {
             HirType::I8 | HirType::U8 | HirType::Bool => "zyntax_box_bool",
             HirType::I16 | HirType::U16 | HirType::I32 | HirType::U32 => "zyntax_box_i32",
@@ -9646,117 +9676,6 @@ impl SsaBuilder {
             return value;
         }
         self.emit_coercion(block_id, value, &source, target_ty)
-    }
-
-    /// Bind a number at the width its slot declares.
-    ///
-    /// An initializer computes at its own width: a literal at its
-    /// provisional one, an operation at the one its operands meet at.
-    /// The slot's type is recorded from the annotation, so the value is
-    /// brought to it here, as at a parameter or a return. An integer
-    /// constant is rebuilt at the declared width rather than cast.
-    fn bind_at_declared_width(&mut self, block_id: HirId, value: HirId, target_ty: &Type) -> HirId {
-        let declared = self.convert_type(target_ty);
-        let Some(actual) = self.function.values.get(&value).map(|v| v.ty.clone()) else {
-            return value;
-        };
-        if actual == declared {
-            return value;
-        }
-        if matches!(Self::scalar_class(&declared), Some((false, width, _)) if width <= 64)
-            && let Some(constant) = self.const_integer_index(value)
-        {
-            let constant = self.translate_literal_with_type(
-                &zyntax_typed_ast::typed_ast::TypedLiteral::Integer(constant),
-                &declared,
-            );
-            return self.create_value(declared, HirValueKind::Constant(constant));
-        }
-        self.coerce_scalar_to(block_id, value, &declared)
-    }
-
-    /// An integer literal beside an operand no wider takes that operand's
-    /// type when it holds the value, so `a + 1` on a `u8` is an operation
-    /// on two of them.
-    fn literal_at_operand_width(
-        &mut self,
-        op: &zyntax_typed_ast::BinaryOp,
-        left: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        left_val: HirId,
-        right: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        right_val: HirId,
-    ) -> (HirId, HirId) {
-        let literal = |node: &zyntax_typed_ast::typed_ast::TypedExpression| {
-            matches!(
-                node,
-                zyntax_typed_ast::typed_ast::TypedExpression::Literal(
-                    zyntax_typed_ast::typed_ast::TypedLiteral::Integer(_)
-                )
-            )
-        };
-        // The operand a shift moves by says nothing of the width it moves at.
-        let shift = matches!(
-            op,
-            zyntax_typed_ast::BinaryOp::Shl | zyntax_typed_ast::BinaryOp::Shr
-        );
-        let adapted = match (literal(&left.node), literal(&right.node)) {
-            (true, false) if shift => None,
-            (true, false) => self.constant_narrowed_to(left_val, right_val),
-            (false, true) => self.constant_narrowed_to(right_val, left_val),
-            _ => None,
-        };
-        match adapted {
-            Some(constant) if literal(&left.node) => (constant, right_val),
-            Some(constant) => (left_val, constant),
-            None => (left_val, right_val),
-        }
-    }
-
-    /// `constant` rebuilt at the type of `beside`, when that is another
-    /// integer no wider which holds its value.
-    fn constant_narrowed_to(&mut self, constant: HirId, beside: HirId) -> Option<HirId> {
-        let value = self.const_integer_index(constant)?;
-        let from = self.function.values.get(&constant)?.ty.clone();
-        let to = self.function.values.get(&beside)?.ty.clone();
-        let (from_width, _) = Self::int_type_width_and_sign(&from)?;
-        let (width, signed) = Self::int_type_width_and_sign(&to)?;
-        if width > from_width || to == from {
-            return None;
-        }
-        let magnitude = if signed { width - 1 } else { width };
-        let least = if signed { -(1i128 << magnitude) } else { 0 };
-        if value < least || value >= 1i128 << magnitude {
-            return None;
-        }
-        let constant = self.translate_literal_with_type(
-            &zyntax_typed_ast::typed_ast::TypedLiteral::Integer(value),
-            &to,
-        );
-        Some(self.create_value(to, HirValueKind::Constant(constant)))
-    }
-
-    /// The type of integer arithmetic the frontend left untyped: that of
-    /// its operands, when they agree on one. A node that only took a
-    /// literal operand's provisional type counts as untyped.
-    fn untyped_integer_result(
-        &self,
-        expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        left: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        left_val: HirId,
-        right_val: HirId,
-    ) -> Option<HirType> {
-        let provisional = matches!(
-            left.node,
-            zyntax_typed_ast::typed_ast::TypedExpression::Literal(
-                zyntax_typed_ast::typed_ast::TypedLiteral::Integer(_)
-            )
-        ) && expr.ty == left.ty;
-        if !provisional && !matches!(expr.ty, Type::Any | Type::Unknown) {
-            return None;
-        }
-        let ty = &self.function.values.get(&left_val)?.ty;
-        Self::int_type_width_and_sign(ty)?;
-        (*ty == self.function.values.get(&right_val)?.ty).then(|| ty.clone())
     }
 
     /// Compare against a `null` literal by variant rather than by value.
@@ -10237,12 +10156,12 @@ impl SsaBuilder {
         // doesn't matter — only that it's NOT Any.
         use zyntax_typed_ast::PrimitiveType;
         let source_ty = match self.function.values.get(&value).map(|v| v.ty.clone()) {
-            Some(HirType::I8) | Some(HirType::U8) | Some(HirType::Bool) => {
-                Type::Primitive(PrimitiveType::Bool)
-            }
-            Some(HirType::I16) | Some(HirType::U16) | Some(HirType::I32) | Some(HirType::U32) => {
-                Type::Primitive(PrimitiveType::I32)
-            }
+            Some(HirType::I8) | Some(HirType::Bool) => Type::Primitive(PrimitiveType::Bool),
+            Some(HirType::U8) => Type::Primitive(PrimitiveType::U8),
+            Some(HirType::I16) => Type::Primitive(PrimitiveType::I16),
+            Some(HirType::U16) => Type::Primitive(PrimitiveType::U16),
+            Some(HirType::I32) => Type::Primitive(PrimitiveType::I32),
+            Some(HirType::U32) => Type::Primitive(PrimitiveType::U32),
             Some(HirType::I64) | Some(HirType::U64) => Type::Primitive(PrimitiveType::I64),
             Some(HirType::F32) => Type::Primitive(PrimitiveType::F32),
             Some(HirType::F64) => Type::Primitive(PrimitiveType::F64),
@@ -10291,11 +10210,10 @@ impl SsaBuilder {
             | Type::Primitive(PrimitiveType::I16)
             | Type::Primitive(PrimitiveType::I32)
             | Type::Primitive(PrimitiveType::U8)
-            | Type::Primitive(PrimitiveType::U16)
-            | Type::Primitive(PrimitiveType::U32) => ("zyntax_box_get_i32", HirType::I32),
-            Type::Primitive(PrimitiveType::I64) | Type::Primitive(PrimitiveType::U64) => {
-                ("zyntax_box_get_i64", HirType::I64)
-            }
+            | Type::Primitive(PrimitiveType::U16) => ("zyntax_box_get_i32", HirType::I32),
+            Type::Primitive(PrimitiveType::I64)
+            | Type::Primitive(PrimitiveType::U32)
+            | Type::Primitive(PrimitiveType::U64) => ("zyntax_box_get_i64", HirType::I64),
             Type::Primitive(PrimitiveType::F32) => ("zyntax_box_get_f32", HirType::F32),
             Type::Primitive(PrimitiveType::F64) => ("zyntax_box_get_f64", HirType::F64),
             Type::Primitive(PrimitiveType::Bool) => ("zyntax_box_get_bool", HirType::Bool),
@@ -10326,6 +10244,11 @@ impl SsaBuilder {
                 is_tail: false,
             },
         );
+        // An integer is read at a signed width and held at its own.
+        let declared = self.convert_type(target_ty);
+        if Self::int_type_width_and_sign(&declared).is_some() {
+            return Some(self.hold_at(block_id, unboxed, &declared));
+        }
         Some(unboxed)
     }
 
@@ -13690,18 +13613,36 @@ impl SsaBuilder {
                 Type::Tuple(elements.iter().map(|e| self.resolve_expr_type(e)).collect())
             }
             // `+` with a string operand is a concatenation, so its value
-            // is a string whatever the parser recorded for the node.
-            TypedExpression::Binary(bin)
-                if matches!(bin.op, zyntax_typed_ast::typed_ast::BinaryOp::Add)
-                    && matches!(node.ty, Type::Any | Type::Unknown) =>
-            {
+            // is a string whatever the parser recorded for the node. An
+            // integer operation has the type it happens at.
+            TypedExpression::Binary(bin) if matches!(node.ty, Type::Any | Type::Unknown) => {
+                use zyntax_typed_ast::typed_ast::BinaryOp;
+                if matches!(
+                    bin.op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) {
+                    return node.ty.clone();
+                }
                 let string = Type::Primitive(zyntax_typed_ast::PrimitiveType::String);
-                if self.resolve_expr_type(&bin.left) == string
-                    || self.resolve_expr_type(&bin.right) == string
-                {
-                    string
-                } else {
-                    node.ty.clone()
+                let left = self.resolve_expr_type(&bin.left);
+                let right = self.resolve_expr_type(&bin.right);
+                if matches!(bin.op, BinaryOp::Add) && (left == string || right == string) {
+                    return string;
+                }
+                match (&left, &right) {
+                    (Type::Primitive(_), Type::Primitive(_)) => widths::operation_type(
+                        &bin.op,
+                        (&self.convert_type(&left), widths::literal_int(&bin.left)),
+                        (&self.convert_type(&right), widths::literal_int(&bin.right)),
+                    )
+                    .and_then(|ty| widths::integer_type(&ty))
+                    .unwrap_or_else(|| node.ty.clone()),
+                    _ => node.ty.clone(),
                 }
             }
             _ => node.ty.clone(),
@@ -13888,21 +13829,10 @@ impl SsaBuilder {
         match lit {
             TypedLiteral::Bool(b) => HirConstant::Bool(*b),
             // Integer literals respect the target type
-            TypedLiteral::Integer(i) => {
-                match target_ty {
-                    HirType::I8 => HirConstant::I8(*i as i8),
-                    HirType::I16 => HirConstant::I16(*i as i16),
-                    HirType::I32 => HirConstant::I32(*i as i32),
-                    HirType::I64 => HirConstant::I64(*i as i64),
-                    HirType::U8 => HirConstant::U8(*i as u8),
-                    HirType::U16 => HirConstant::U16(*i as u16),
-                    HirType::U32 => HirConstant::U32(*i as u32),
-                    HirType::U64 => HirConstant::U64(*i as u64),
-                    HirType::USize => HirConstant::USize(*i as u64),
-                    HirType::ISize => HirConstant::ISize(*i as i64),
-                    _ => HirConstant::I32(*i as i32), // Default to I32
-                }
-            }
+            TypedLiteral::Integer(i) => match target_ty {
+                ty if Self::int_type_width_and_sign(ty).is_some() => int_const_for(ty, *i),
+                _ => HirConstant::I32(*i as i32), // Default to I32
+            },
             // Float literals use the target type (F32 or F64)
             TypedLiteral::Float(f) => match target_ty {
                 HirType::F32 => HirConstant::F32(*f as f32),
@@ -14057,7 +13987,7 @@ impl SsaBuilder {
             // An assignment is the same declared boundary a binding is:
             // `t = -30.0` into an `f32` slot must narrow here, or the
             // join phi downstream sees two widths for one variable.
-            self.bind_at_declared_width(block_id, coerced, &target_ty)
+            self.meet_declared_number(block_id, coerced, value_expr, &target_ty)?
         };
 
         // Now handle different assignment targets

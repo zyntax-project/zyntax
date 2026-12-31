@@ -1119,7 +1119,7 @@ zrtl_plugin! {
 
         // Formatting (returns ZRTL strings)
         ("$IO$format_i64", io_format_i64),
-        ("$IO$format_u64", io_format_u64),
+        ("$IO$format_u64", io_format_u64, (u64) -> opaque),
         ("$IO$format_f64", io_format_f64),
         ("$IO$format_f64_precision", io_format_f64_precision),
         ("$IO$format_bool", io_format_bool),
