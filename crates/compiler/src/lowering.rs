@@ -4505,15 +4505,22 @@ impl LoweringContext {
                 continue;
             }
 
-            // pop_handler on every scope-exit edge. A block belongs to
-            // the scope (`body_blocks`); its terminator "leaves" when it
-            // returns, or branches to a block outside the scope
-            // (including the fall-through `after`). CondBranch/Switch
+            // pop_handler on every scope-exit edge. A block's terminator
+            // "leaves" when it returns, or branches to a block outside
+            // the scope. CondBranch/Switch
             // with MIXED in/out targets need edge splitting — deferred;
             // logged so it's visible rather than silently wrong.
-            let scope_set: std::collections::HashSet<HirId> =
-                scope.body_blocks.iter().copied().collect();
-            for &bid in &scope.body_blocks {
+            let mut scope_set: indexmap::IndexSet<HirId> = indexmap::IndexSet::new();
+            let mut reached = vec![scope.entry];
+            while let Some(id) = reached.pop() {
+                if scope.exits.contains(&id) || !scope_set.insert(id) {
+                    continue;
+                }
+                if let Some(block) = func.blocks.get(&id) {
+                    reached.extend(block.terminator.targets());
+                }
+            }
+            for &bid in &scope_set {
                 let Some(block) = func.blocks.get(&bid) else {
                     continue;
                 };

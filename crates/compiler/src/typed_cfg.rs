@@ -29,11 +29,11 @@ pub struct WithScopeInfo {
     /// Block where the scope begins (push the handler here). This is
     /// also the entry of the body's block subgraph.
     pub entry: HirId,
-    /// Block the scope falls through to on normal exit.
-    pub after: HirId,
-    /// Every block belonging to the scope body (entry included). Used
-    /// to classify which terminator edges leave the scope.
-    pub body_blocks: Vec<HirId>,
+    /// Every block outside the scope that control can go to from it:
+    /// what follows it, and the targets of its jumps. The scope is what
+    /// `entry` reaches without passing one, which takes in the blocks
+    /// made for the expressions of its statements.
+    pub exits: Vec<HirId>,
 }
 
 /// Builder for creating CFG from TypedAST
@@ -1262,12 +1262,18 @@ impl TypedCfgBuilder {
 
                     let (with_blocks, _, with_exit) =
                         self.split_at_control_flow(&with_stmt.body, with_entry_id, false)?;
-                    // Record the body's block ids (entry included) so the
-                    // post-SSA pass can classify scope-exiting edges.
-                    let mut body_block_ids: Vec<HirId> = with_blocks.iter().map(|b| b.id).collect();
-                    if !body_block_ids.contains(&with_entry_id) {
-                        body_block_ids.push(with_entry_id);
-                    }
+                    // A jump out goes to a loop around the scope or to a
+                    // label.
+                    let mut exits = vec![after_with_id];
+                    exits.extend(self.loop_stack.iter().flat_map(|&(h, e)| [h, e]));
+                    exits.extend(with_blocks.iter().filter_map(|b| match b.terminator {
+                        TypedTerminator::Jump(target)
+                            if !with_blocks.iter().any(|b| b.id == target) =>
+                        {
+                            Some(target)
+                        }
+                        _ => None,
+                    }));
                     all_blocks.extend(with_blocks);
 
                     if let Some(last_block) =
@@ -1284,8 +1290,7 @@ impl TypedCfgBuilder {
                         self.with_scopes.push(WithScopeInfo {
                             handler_name: handler.name,
                             entry: with_entry_id,
-                            after: after_with_id,
-                            body_blocks: body_block_ids,
+                            exits,
                         });
                     }
 
