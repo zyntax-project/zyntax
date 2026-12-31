@@ -11,7 +11,7 @@
 
 use crate::arena::InternedString;
 use crate::source::{SourceFile, Span};
-use crate::type_registry::{CallingConvention, Mutability, Type, Visibility};
+use crate::type_registry::{CallingConvention, ConstValue, Mutability, Type, Visibility};
 use serde::{Deserialize, Serialize};
 
 /// Every typed node wraps its content with type and span information
@@ -1669,8 +1669,18 @@ pub struct TypedTraitImpl {
     pub trait_name: InternedString,
     /// Type arguments for the trait (e.g., `<Tensor>` in `impl Add<Tensor> for Tensor`)
     pub trait_type_args: Vec<Type>,
+    /// The parameters the block declares (e.g., `K` and `V` in
+    /// `impl<K, V> Entry<K, V>`)
+    #[serde(default)]
+    pub type_params: Vec<TypedTypeParam>,
     /// The type implementing the trait (e.g., "Tensor" in "impl Add for Tensor")
     pub for_type: Type,
+    /// What `for_type` was applied to, which says what `type_params` stand
+    /// for. A constant spelled as a name is among the types.
+    #[serde(default)]
+    pub for_type_args: Vec<Type>,
+    #[serde(default)]
+    pub for_const_args: Vec<ConstValue>,
     /// Method implementations
     pub methods: Vec<TypedMethod>,
     /// Associated type definitions (e.g., "type Output = Tensor")

@@ -786,9 +786,11 @@ trait_param_simple = { name:identifier }
 
 // Type parameters: <T, U>
 // With bounds: <T: Display, U: Clone + Debug>
-// For now, we just consume type params and produce text values
-type_params = { "<" ~ first:type_param ~ ("," ~ rest:type_param)* ~ ">" }
+type_params = { "<" ~ first:type_param ~ rest:type_param_comma* ~ ">" }
   -> prepend_list(first, rest)
+
+type_param_comma = { "," ~ param:type_param }
+  -> param
 
 // A generic parameter: a const generic (`const N: usize`) or an ordinary
 // type parameter (`T`, `U: Display`). The const branch is tried first so
@@ -1180,26 +1182,28 @@ impl_block_with_args = { decl:impl_block_with_args_generic_where | decl:impl_blo
   -> decl
 
 // impl<T> IteratorExt<T> for I where I: Iterator<Item=T> { ... }
-impl_block_with_args_generic_where = { "impl" ~ type_params ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:type_expr_name ~ where_clause ~ "{" ~ items:impl_items ~ "}" }
+impl_block_with_args_generic_where = { "impl" ~ tps:type_params ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:impl_target ~ where_clause ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      type_params: tps,
+      for_type: for_type,
       items: items,
   }
 
 // impl<T> Add<T> for Container<T> { ... }
-impl_block_with_args_generic = { "impl" ~ type_params ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:type_expr_name ~ "{" ~ items:impl_items ~ "}" }
+impl_block_with_args_generic = { "impl" ~ tps:type_params ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:impl_target ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      type_params: tps,
+      for_type: for_type,
       items: items,
   }
 
 // impl Add<Tensor> for Tensor { ... }
-impl_block_with_args_simple = { "impl" ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:type_expr_name ~ "{" ~ items:impl_items ~ "}" }
+impl_block_with_args_simple = { "impl" ~ trait_name:identifier ~ type_args_angle ~ "for" ~ for_type:impl_target ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      for_type: for_type,
       items: items,
   }
 
@@ -1209,26 +1213,28 @@ impl_block_trait = { decl:impl_block_trait_generic_where | decl:impl_block_trait
   -> decl
 
 // impl<T> Iterator for ListIterator<T> where T: Clone { ... }
-impl_block_trait_generic_where = { "impl" ~ type_params ~ trait_name:identifier ~ "for" ~ for_type:type_expr_name ~ where_clause ~ "{" ~ items:impl_items ~ "}" }
+impl_block_trait_generic_where = { "impl" ~ tps:type_params ~ trait_name:identifier ~ "for" ~ for_type:impl_target ~ where_clause ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      type_params: tps,
+      for_type: for_type,
       items: items,
   }
 
 // impl<T> Iterator for ListIterator<T> { ... }
-impl_block_trait_generic = { "impl" ~ type_params ~ trait_name:identifier ~ "for" ~ for_type:type_expr_name ~ "{" ~ items:impl_items ~ "}" }
+impl_block_trait_generic = { "impl" ~ tps:type_params ~ trait_name:identifier ~ "for" ~ for_type:impl_target ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      type_params: tps,
+      for_type: for_type,
       items: items,
   }
 
 // impl Display for Point { ... }
-impl_block_trait_simple = { "impl" ~ trait_name:identifier ~ "for" ~ for_type:type_expr_name ~ "{" ~ items:impl_items ~ "}" }
+impl_block_trait_simple = { "impl" ~ trait_name:identifier ~ "for" ~ for_type:impl_target ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(trait_name),
-      for_type: intern(for_type),
+      for_type: for_type,
       items: items,
   }
 
@@ -1238,10 +1244,11 @@ impl_block_inherent = { decl:impl_block_inherent_generic | decl:impl_block_inher
   -> decl
 
 // impl<T> List<T> { ... }
-impl_block_inherent_generic = { "impl" ~ type_params ~ for_type:impl_type_name_generic ~ "{" ~ items:impl_items ~ "}" }
+impl_block_inherent_generic = { "impl" ~ tps:type_params ~ for_type:impl_target_generic ~ "{" ~ items:impl_items ~ "}" }
   -> TypedDeclaration::Impl {
       trait_name: intern(""),
-      for_type: intern(for_type),
+      type_params: tps,
+      for_type: for_type,
       items: items,
   }
 
@@ -1253,18 +1260,15 @@ impl_block_inherent_simple = { "impl" ~ for_type:identifier ~ "{" ~ items:impl_i
       items: items,
   }
 
-// Type name for generic impl blocks - captures the base identifier
-impl_type_name_generic = { name:identifier ~ "<" ~ type_args ~ ">" }
-  -> name
+// The type an impl block is for. Its arguments say what the block's own
+// type parameters stand for: impl<K, V> Entry<K, V>
+impl_target = { impl_target_generic | impl_target_simple }
 
-// Helper to get just the name from a type expression for impl blocks
-type_expr_name = { generic_type_name | simple_type_name }
+impl_target_generic = { name:identifier ~ "<" ~ args:type_args ~ ">" }
+  -> prepend_list(intern(name), args)
 
-generic_type_name = { name:identifier ~ "<" ~ type_args ~ ">" }
-  -> name
-
-simple_type_name = { name:identifier }
-  -> name
+impl_target_simple = { name:identifier }
+  -> intern(name)
 
 impl_items = { item:impl_item* }
   -> item
@@ -1290,6 +1294,7 @@ decorated_impl_method = { ann:annotation+ ~ func:impl_method }
 // NOTE: indent-bodied must come after expression-bodied to prefer single-expression form when applicable
 impl_method = {
     // New def-style methods (preferred)
+    decl:impl_method_def_generic_return | decl:impl_method_def_generic_params |
     decl:impl_method_def_return | decl:impl_method_def_params | decl:impl_method_def_simple |
     // Legacy fn-style methods
     decl:impl_method_return_expr | decl:impl_method_return_indent | decl:impl_method_return |
@@ -1308,8 +1313,8 @@ impl_assoc_type = { "type" ~ name:identifier ~ "=" ~ target:type_expr }
       target: target,
   }
 
-// Impl methods can't have their own type params (they use the impl block's)
-// So we define specific impl method rules without type params
+// Only the def-style methods have type params of their own; the rest use
+// the impl block's.
 
 // ========== Expression-bodied methods (single expression after colon) ==========
 
@@ -1396,8 +1401,28 @@ impl_method_simple = { "fn" ~ name:identifier ~ "(" ~ ")" ~ body:block }
 
 // ========== New def-style methods (with colon return type) ==========
 
+// def name<U>(params): Type { body }
+impl_method_def_generic_return = { "def" ~ name:identifier ~ tps:type_params ~ "(" ~ params:fn_params? ~ ")" ~ ":" ~ ret:type_expr ~ body:block }
+  -> TypedDeclaration::Function {
+      name: intern(name),
+      type_params: tps,
+      params: params,
+      return_type: ret,
+      body: Some(body),
+  }
+
+// def name<U>(params) { body } - no return type
+impl_method_def_generic_params = { "def" ~ name:identifier ~ tps:type_params ~ "(" ~ params:fn_params ~ ")" ~ body:block }
+  -> TypedDeclaration::Function {
+      name: intern(name),
+      type_params: tps,
+      params: params,
+      return_type: Type::Inferred,
+      body: Some(body),
+  }
+
 // def name(params): Type { body }
-impl_method_def_return = { "def" ~ name:identifier ~ type_params? ~ "(" ~ params:fn_params? ~ ")" ~ ":" ~ ret:type_expr ~ body:block }
+impl_method_def_return = { "def" ~ name:identifier ~ "(" ~ params:fn_params? ~ ")" ~ ":" ~ ret:type_expr ~ body:block }
   -> TypedDeclaration::Function {
       name: intern(name),
       params: params,
@@ -1406,7 +1431,7 @@ impl_method_def_return = { "def" ~ name:identifier ~ type_params? ~ "(" ~ params
   }
 
 // def name(params) { body } - no return type
-impl_method_def_params = { "def" ~ name:identifier ~ type_params? ~ "(" ~ params:fn_params ~ ")" ~ body:block }
+impl_method_def_params = { "def" ~ name:identifier ~ "(" ~ params:fn_params ~ ")" ~ body:block }
   -> TypedDeclaration::Function {
       name: intern(name),
       params: params,
@@ -1511,8 +1536,11 @@ fn_type = { "(" ~ params:fn_type_params? ~ ")" ~ "=>" ~ ret:type_expr }
   }
 
 // Function type parameter list
-fn_type_params = { first:type_expr ~ ("," ~ rest:type_expr)* }
+fn_type_params = { first:type_expr ~ rest:fn_type_param_comma* }
   -> prepend_list(first, rest)
+
+fn_type_param_comma = { "," ~ ty:type_expr }
+  -> ty
 
 // ?T shorthand for Option<T>
 optional_type = { "?" ~ inner:type_expr_non_optional }
@@ -2015,18 +2043,20 @@ def_simple_colon = { "def" ~ name:identifier ~ "(" ~ ")" ~ ":" ~ body:indent_blo
 // ========== Brace-style function definitions ==========
 
 // fn map<T, U>(items) -> ReturnType { ... }
-fn_def_generic_return = { "fn" ~ name:identifier ~ type_params ~ "(" ~ params:fn_params? ~ ")" ~ "->" ~ ret:type_expr ~ body:block }
+fn_def_generic_return = { "fn" ~ name:identifier ~ tp:type_params ~ "(" ~ params:fn_params? ~ ")" ~ "->" ~ ret:type_expr ~ body:block }
   -> TypedDeclaration::Function {
       name: intern(name),
+      type_params: tp,
       params: params,
       return_type: ret,
       body: Some(body),
   }
 
 // fn process<T>(x) { ... }
-fn_def_generic = { "fn" ~ name:identifier ~ type_params ~ "(" ~ params:fn_params? ~ ")" ~ body:block }
+fn_def_generic = { "fn" ~ name:identifier ~ tp:type_params ~ "(" ~ params:fn_params? ~ ")" ~ body:block }
   -> TypedDeclaration::Function {
       name: intern(name),
+      type_params: tp,
       params: params,
       return_type: Type::Inferred,
       body: Some(body),
@@ -2063,9 +2093,10 @@ fn_def_simple = { "fn" ~ name:identifier ~ "(" ~ ")" ~ body:block }
 
 // fn map<T, U>(items) -> ReturnType:
 //     statements...
-fn_def_generic_return_colon = { "fn" ~ name:identifier ~ type_params ~ "(" ~ params:fn_params? ~ ")" ~ "->" ~ ret:type_expr ~ ":" ~ body:indent_block }
+fn_def_generic_return_colon = { "fn" ~ name:identifier ~ tp:type_params ~ "(" ~ params:fn_params? ~ ")" ~ "->" ~ ret:type_expr ~ ":" ~ body:indent_block }
   -> TypedDeclaration::Function {
       name: intern(name),
+      type_params: tp,
       params: params,
       return_type: ret,
       body: Some(body),
@@ -2073,9 +2104,10 @@ fn_def_generic_return_colon = { "fn" ~ name:identifier ~ type_params ~ "(" ~ par
 
 // fn process<T>(x):
 //     statements...
-fn_def_generic_colon = { "fn" ~ name:identifier ~ type_params ~ "(" ~ params:fn_params? ~ ")" ~ ":" ~ body:indent_block }
+fn_def_generic_colon = { "fn" ~ name:identifier ~ tp:type_params ~ "(" ~ params:fn_params? ~ ")" ~ ":" ~ body:indent_block }
   -> TypedDeclaration::Function {
       name: intern(name),
+      type_params: tp,
       params: params,
       return_type: Type::Inferred,
       body: Some(body),
@@ -2242,7 +2274,8 @@ statement = {
 // Note: Simple `x = 42` without type annotation is handled by assign_stmt.
 // New variables must use `let`, `mut`, or include a type annotation.
 //
-let_stmt = { let_pattern_stmt | legacy_let | mut_typed_let | mut_let | typed_let }
+// `let mut x` comes after `let x` so that a name starting with "mut" is a name
+let_stmt = { let_pattern_stmt | legacy_let | let_typed | let_mut_typed | let_mut | mut_typed_let | mut_let | typed_let }
 
 // ============================================================================
 // Pattern Destructuring
@@ -2288,6 +2321,33 @@ pattern_wildcard = { "_" }
 
 // let x = expr (standard syntax, mutable for backwards compatibility)
 legacy_let = { "let" ~ name:identifier ~ "=" ~ init:expr }
+  -> TypedStatement::Let {
+      name: intern(name),
+      type_annotation: None,
+      initializer: Some(init),
+      is_mutable: true,
+  }
+
+// let x: Type = expr
+let_typed = { "let" ~ name:identifier ~ ":" ~ ty:type_expr ~ "=" ~ init:expr }
+  -> TypedStatement::Let {
+      name: intern(name),
+      type_annotation: Some(ty),
+      initializer: Some(init),
+      is_mutable: true,
+  }
+
+// let mut x: Type = expr
+let_mut_typed = { "let" ~ "mut" ~ name:identifier ~ ":" ~ ty:type_expr ~ "=" ~ init:expr }
+  -> TypedStatement::Let {
+      name: intern(name),
+      type_annotation: Some(ty),
+      initializer: Some(init),
+      is_mutable: true,
+  }
+
+// let mut x = expr
+let_mut = { "let" ~ "mut" ~ name:identifier ~ "=" ~ init:expr }
   -> TypedStatement::Let {
       name: intern(name),
       type_annotation: None,

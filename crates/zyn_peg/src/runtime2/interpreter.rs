@@ -1490,8 +1490,10 @@ impl<'g> GrammarInterpreter<'g> {
             }
             "Impl" => {
                 let trait_name = self.get_field_as_interned("trait_name", fields, state)?;
-                let for_type_name = self.get_field_as_interned("for_type", fields, state)?;
-                let for_type = Type::Unresolved(for_type_name);
+                let type_params =
+                    self.get_field_as_type_param_list("type_params", fields, state)?;
+                let (for_type, for_type_args, for_const_args) =
+                    self.get_impl_target("for_type", fields, state)?;
 
                 // Get methods and associated types from impl_items
                 let items = self.get_field_optional_decl_list("items", fields, state)?;
@@ -1552,7 +1554,10 @@ impl<'g> GrammarInterpreter<'g> {
                 TypedDeclaration::Impl(zyntax_typed_ast::TypedTraitImpl {
                     trait_name,
                     trait_type_args: vec![],
+                    type_params,
                     for_type,
+                    for_type_args,
+                    for_const_args,
                     methods,
                     associated_types,
                     span,
@@ -2625,6 +2630,33 @@ impl<'g> GrammarInterpreter<'g> {
             }
         }
         Ok((types, consts))
+    }
+
+    /// The type an impl block is for, as its name and its arguments. A
+    /// type with arguments arrives as a list, the name first.
+    fn get_impl_target<'a>(
+        &self,
+        name: &str,
+        fields: &[(String, ExprIR)],
+        state: &mut ParserState<'a>,
+    ) -> Result<(Type, Vec<Type>, Vec<ConstValue>), String> {
+        let expr = self
+            .get_field(name, fields)
+            .ok_or_else(|| format!("missing field: {}", name))?;
+        let (target, args) = match self.eval_expr(expr, state)? {
+            ParsedValue::List(mut items) if !items.is_empty() => (items.remove(0), items),
+            target => (target, vec![]),
+        };
+        let target = self.parsed_value_to_interned(target, state)?;
+        let mut types = Vec::new();
+        let mut consts = Vec::new();
+        for arg in args {
+            match arg {
+                ParsedValue::Type(ty) => types.push(ty),
+                other => consts.push(self.parsed_value_to_const(other, state)?),
+            }
+        }
+        Ok((Type::Unresolved(target), types, consts))
     }
 
     fn get_field_as_const_list<'a>(

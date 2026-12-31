@@ -974,7 +974,10 @@ fn generate_binary_trait_impl(
     let impl_block = TypedTraitImpl {
         trait_name: trait_name_interned,
         trait_type_args: vec![abstract_type.clone()], // impl Add<Self> for Self
+        type_params: vec![],
         for_type: abstract_type.clone(),
+        for_type_args: vec![],
+        for_const_args: vec![],
         methods: vec![method],
         associated_types: vec![TypedImplAssociatedType {
             name: InternedString::new_global("Output"),
@@ -1341,7 +1344,10 @@ fn generate_comparison_trait_impl(
     let impl_block = TypedTraitImpl {
         trait_name: trait_name_interned,
         trait_type_args: vec![abstract_type.clone()], // impl Eq<Self> for Self
+        type_params: vec![],
         for_type: abstract_type.clone(),
+        for_type_args: vec![],
+        for_const_args: vec![],
         methods: typed_methods,
         associated_types: vec![],
         span: Span::default(),
@@ -1478,7 +1484,10 @@ fn generate_unary_trait_impl(
     let impl_block = TypedTraitImpl {
         trait_name: trait_name_interned,
         trait_type_args: vec![],
+        type_params: vec![],
         for_type: abstract_type.clone(),
+        for_type_args: vec![],
+        for_const_args: vec![],
         methods: vec![method],
         associated_types: vec![TypedImplAssociatedType {
             name: InternedString::new_global("Output"),

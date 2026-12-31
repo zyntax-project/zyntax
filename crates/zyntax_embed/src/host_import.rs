@@ -731,7 +731,10 @@ impl Builder {
             TypedDeclaration::Impl(TypedTraitImpl {
                 trait_name: s(""),
                 trait_type_args: vec![],
+                type_params: vec![],
                 for_type: this,
+                for_type_args: vec![],
+                for_const_args: vec![],
                 methods,
                 associated_types: vec![],
                 module: None,

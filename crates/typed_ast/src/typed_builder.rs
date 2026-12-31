@@ -1105,7 +1105,10 @@ impl TypedASTBuilder {
             TypedDeclaration::Impl(TypedTraitImpl {
                 trait_name: trait_name_interned,
                 trait_type_args,
+                type_params: vec![],
                 for_type: for_type.clone(),
+                for_type_args: vec![],
+                for_const_args: vec![],
                 methods,
                 associated_types,
                 span,
