@@ -496,6 +496,15 @@ function installConsoleHook() {
 
 function installCompleteTaskHook() {
     installHostBridgeHooks();
+    if (!globalThis._zyntax_fail_task) {
+        globalThis._zyntax_fail_task = (taskId, message) => {
+            const id = Number(taskId);
+            const r = taskResolvers.get(id);
+            if (!r) return;
+            taskResolvers.delete(id);
+            r.resolve({ output: message, ok: false, errorKind: ErrorKind.RuntimeError });
+        };
+    }
     if (globalThis._zyntax_complete_task) return;
     globalThis._zyntax_complete_task = (taskId, value, ok) => {
         // Bigint inputs from wasm-bindgen i64 marshalling.
@@ -512,10 +521,11 @@ function installCompleteTaskHook() {
         // Parked-path RunResult.output is intentionally "" (the
         // value isn't known synchronously) — treat empty-string the
         // same as null and fall back to the i64 we got handed.
+        const done = ok === 1 || ok === 1n;
         r.resolve({
             output: r.output ? r.output : String(value),
-            ok: ok === 1 || ok === 1n,
-            errorKind: 0,
+            ok: done,
+            errorKind: done ? ErrorKind.None : ErrorKind.RuntimeError,
         });
     };
 }

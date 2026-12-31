@@ -104,12 +104,15 @@ pub enum ResolveOutcome {
     /// double-resolve, a stale callback after the SM unwound, or a
     /// handle from a different task that's already been cleaned up.
     UnknownHandle,
+    /// The poll itself failed. The task is over, and the callback of
+    /// [`set_fail_task_callback`] has its message.
+    Failed,
 }
 
 impl ResolveOutcome {
     /// Stable i32 encoding for wasm-bindgen exports.
     ///
-    ///   0 = ReParked, 1 = Ready, 2 = UnknownHandle
+    ///   0 = ReParked, 1 = Ready, 2 = UnknownHandle, 3 = Failed
     ///
     /// `Ready` callers extract the value via a side channel
     /// (`complete_task`); the wasm export only forwards the
@@ -120,18 +123,16 @@ impl ResolveOutcome {
             ResolveOutcome::ReParked => 0,
             ResolveOutcome::Ready(_) => 1,
             ResolveOutcome::UnknownHandle => 2,
+            ResolveOutcome::Failed => 3,
         }
     }
 }
 
-/// Signature for the wasm32-only poll dispatcher. Takes the closure
-/// handle (i64 hash from `HirId::to_handle_hash`) and the SM ptr;
-/// returns the poll fn's i64 result (0 = Pending, non-zero = Ready
-/// value). The dispatcher implementation lives in `zyntax_wasm`
-/// (which owns the InterpRuntime ↔ `ACTIVE_CLOSURE_FNS` mapping)
-/// and is installed via [`set_wasm_poll_dispatcher`] at runtime
-/// startup.
-pub type WasmPollDispatcher = Box<dyn Fn(i64, *mut u8) -> i64>;
+/// Polls a state machine for a host whose poll functions are not native
+/// code. Takes what stands where the function's address would and the
+/// machine, and returns what the poll gave (zero while pending) or why it
+/// failed.
+pub type PollDispatcher = Box<dyn Fn(i64, *mut u8) -> Result<i64, String>>;
 
 thread_local! {
     /// All currently-parked futures. Keyed by the i64 handle returned
@@ -141,11 +142,9 @@ thread_local! {
     static FUTURE_TABLE: RefCell<HashMap<i64, (ParkedFuture, Hold)>> =
         RefCell::new(HashMap::new());
 
-    /// Wasm32-only poll fn dispatcher. See [`WasmPollDispatcher`] and
-    /// [`set_wasm_poll_dispatcher`]. Native targets ignore this slot
-    /// entirely — they call the poll fn via raw fn-ptr transmute.
-    static WASM_POLL_DISPATCH: RefCell<Option<WasmPollDispatcher>> =
-        const { RefCell::new(None) };
+    /// See [`set_poll_dispatcher`]. Without one the poll function is called
+    /// as the native code it is.
+    static POLL_DISPATCH: RefCell<Option<PollDispatcher>> = const { RefCell::new(None) };
 
     /// Monotonic handle counter. Starts at 1 so `0` can stay a
     /// "no handle" sentinel for the krio_adapter sentinel emitter.
@@ -158,6 +157,9 @@ thread_local! {
     /// tests that only exercise the FutureTable itself.
     static COMPLETE_TASK_CALLBACK: RefCell<Option<CompleteTaskFn>> =
         const { RefCell::new(None) };
+
+    /// See [`set_fail_task_callback`].
+    static FAIL_TASK_CALLBACK: RefCell<Option<FailTaskFn>> = const { RefCell::new(None) };
 
     /// Id of the task the executor is currently driving. The state
     /// machine's `register_future` call hardcodes task_id 0 (codegen
@@ -518,23 +520,35 @@ pub fn set_complete_task_callback(cb: CompleteTaskFn) {
     });
 }
 
-/// Install the wasm32 poll dispatcher. The dispatcher takes a
-/// closure handle (i64) + SM ptr and returns the poll fn's i64
-/// result. Wasm32 hosts (zyntax_wasm) install this at runtime
-/// startup so `resolve_future` can drive parked SMs via the
-/// indirect-call dispatcher rather than the unavailable raw fn-ptr
-/// transmute. No-op on native (which uses the transmute path).
-pub fn set_wasm_poll_dispatcher(dispatch: WasmPollDispatcher) {
-    WASM_POLL_DISPATCH.with(|slot| {
+/// Receives the id of a task whose poll failed, and why. The scheduler
+/// drops what it holds for the task, as [`CompleteTaskFn`] does.
+pub type FailTaskFn = Box<dyn Fn(i64, &str)>;
+
+/// Install the callback for tasks that fail.
+pub fn set_fail_task_callback(cb: FailTaskFn) {
+    FAIL_TASK_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = Some(cb);
+    });
+}
+
+/// Have `dispatch` poll the parked state machines of this thread.
+pub fn set_poll_dispatcher(dispatch: PollDispatcher) {
+    POLL_DISPATCH.with(|slot| {
         *slot.borrow_mut() = Some(dispatch);
     });
 }
 
-/// Clear the completion callback. Idempotent. Mostly useful for
+/// Clear the callbacks and the poll dispatcher. Idempotent. Mostly useful for
 /// test teardown so a panicked test on the same thread doesn't
 /// leave the next test's table entries firing into stale state.
 pub fn clear_complete_task_callback() {
     COMPLETE_TASK_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    FAIL_TASK_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    POLL_DISPATCH.with(|slot| {
         *slot.borrow_mut() = None;
     });
 }
@@ -548,6 +562,15 @@ pub fn complete_task(task_id: i64, value: i64) {
     COMPLETE_TASK_CALLBACK.with(|slot| {
         if let Some(cb) = slot.borrow().as_ref() {
             cb(task_id, value);
+        }
+    });
+}
+
+/// Notify the scheduler that `task_id` ended without a value.
+fn fail_task(task_id: i64, why: &str) {
+    FAIL_TASK_CALLBACK.with(|slot| {
+        if let Some(cb) = slot.borrow().as_ref() {
+            cb(task_id, why);
         }
     });
 }
@@ -608,7 +631,13 @@ pub fn resolve_future(handle: i64, value: i64) -> ResolveOutcome {
             .add(parked.result_slot_offset as usize) as *mut i64;
         *result_slot = value;
         *(parked.state_machine_ptr as *mut i64) = parked.next_state;
-        let rc = poll_parked_sm(&parked);
+        let rc = match poll_parked_sm(&parked) {
+            Ok(rc) => rc,
+            Err(why) => {
+                fail_task(parked.task_id, &why);
+                return ResolveOutcome::Failed;
+            }
+        };
         if rc != 0 {
             // SM reached Ready. If it's an async handler op, route its return
             // value to the performer it handles (the handler's return IS the
@@ -636,55 +665,33 @@ pub fn resolve_future(handle: i64, value: i64) -> ResolveOutcome {
     }
 }
 
-/// Drive the SM's poll fn once. The native and wasm32 paths differ
-/// because wasm32 has no addressable function pointers — Phase I.2's
-/// `CreateClosure` emits an i64 hash handle, not a real fn ptr, and
-/// you can't `transmute` it to `extern "C" fn(...) -> i64`.
-///
-/// Native: raw transmute + direct call. Same shape as the existing
-/// `__zyntax_effect_resume` spin-poll (effect_runtime.rs:312).
-///
-/// Wasm32: `poll_fn_ptr` is a closure handle. Route through the
-/// JS-side indirect-call dispatcher (installed by
-/// `zyntax_wasm::install_wasm_poll_dispatcher` at startup) which
-/// looks the handle up in `ACTIVE_CLOSURE_FNS` and re-enters
-/// `InterpRuntime::call_function`. Same re-entry path Phase I.3
-/// uses for ZynML-level indirect calls — the InterpRuntime is held
-/// in `ACTIVE_RUNTIME` as a `*mut` for exactly this reason, so the
-/// recursive call doesn't double-borrow the thread-local.
+/// Poll the state machine once, through the dispatcher when the host has
+/// one. wasm32 has no address to call, so there a host must.
 ///
 /// # Safety
 ///
-/// Caller must hold `parked.state_machine_ptr` live for the
-/// duration of the call (the top-level scheduler's
-/// `RUNTIME_HOLDER`).
-unsafe fn poll_parked_sm(parked: &ParkedFuture) -> i64 {
+/// `parked.state_machine_ptr` is live, and with no dispatcher installed
+/// `parked.poll_fn_ptr` is the native code of its poll function.
+unsafe fn poll_parked_sm(parked: &ParkedFuture) -> Result<i64, String> {
+    let dispatched = POLL_DISPATCH.with(|slot| {
+        let slot = slot.borrow();
+        let dispatch = slot.as_ref()?;
+        Some(dispatch(
+            parked.poll_fn_ptr as i64,
+            parked.state_machine_ptr,
+        ))
+    });
+    if let Some(result) = dispatched {
+        return result;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let poll_fn: extern "C" fn(*mut u8) -> i64 = core::mem::transmute(parked.poll_fn_ptr);
-        poll_fn(parked.state_machine_ptr)
+        Ok(poll_fn(parked.state_machine_ptr))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        // Treat `poll_fn_ptr` as an i64 closure handle (Phase I.2
-        // emits `CreateClosure` which lowers to `HirId::to_handle_hash`
-        // in the wasm backend / interp runtime; the raw bits live in
-        // `poll_fn_ptr` because that's where the Resume struct stores
-        // them and host_futures has been ABI-compatible with that all
-        // along).
-        let handle = parked.poll_fn_ptr as i64;
-        WASM_POLL_DISPATCH.with(|slot| {
-            if let Some(dispatch) = slot.borrow().as_ref() {
-                dispatch(handle, parked.state_machine_ptr)
-            } else {
-                // No dispatcher installed: park stays dead. Logged at
-                // the JS layer via console.warn after the
-                // ResolveOutcome::ReParked is observed. Returning 0
-                // (Pending) keeps the SM alive in case a late dispatch
-                // install lands before the next resolve attempt.
-                0
-            }
-        })
+        Err("a parked task was resumed with no poll dispatcher installed".to_string())
     }
 }
 
@@ -917,6 +924,56 @@ mod tests {
         let captured = received.lock().unwrap().clone();
         assert_eq!(captured, vec![(7, 123)]);
         clear_for_tests();
+    }
+
+    #[test]
+    fn a_failed_poll_ends_its_task_with_the_message() {
+        clear_for_tests();
+        let ended: Arc<Mutex<Vec<(i64, String)>>> = Arc::default();
+        let failed = ended.clone();
+        set_fail_task_callback(Box::new(move |task_id, why| {
+            failed.lock().unwrap().push((task_id, why.to_string()));
+        }));
+        let completed = ended.clone();
+        set_complete_task_callback(Box::new(move |task_id, value| {
+            completed.lock().unwrap().push((task_id, value.to_string()));
+        }));
+        set_poll_dispatcher(Box::new(|function, machine| {
+            assert_eq!(function, 5);
+            match unsafe { *(machine as *const i64) } {
+                1 => Ok(0),
+                2 => Ok(17),
+                state => Err(format!("no state {state}")),
+            }
+        }));
+
+        let mut sm = [0i64, 0];
+        let machine = sm.as_mut_ptr() as *mut u8;
+        let park = |next_state| {
+            register_future(ParkedFuture {
+                poll_fn_ptr: 5usize as *const u8,
+                state_machine_ptr: machine,
+                result_slot_offset: 8,
+                next_state,
+                refcount_offset: 0,
+                task_id: 7 + next_state,
+            })
+        };
+        let outcomes = [1, 2, 3].map(|state| resolve_future(park(state), 0));
+        clear_for_tests();
+        assert_eq!(
+            outcomes,
+            [
+                ResolveOutcome::ReParked,
+                ResolveOutcome::Ready(17),
+                ResolveOutcome::Failed
+            ]
+        );
+        assert_eq!(outcomes[2].as_i32(), 3);
+        assert_eq!(
+            *ended.lock().unwrap(),
+            [(9, "17".to_string()), (10, "no state 3".to_string())]
+        );
     }
 
     #[test]

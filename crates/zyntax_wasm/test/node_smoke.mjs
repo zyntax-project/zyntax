@@ -19,7 +19,7 @@
 //
 //   npm test
 
-import { run, version, ErrorKind } from "../web/zynml.mjs";
+import { run, call_async, version, ErrorKind } from "../web/zynml.mjs";
 
 let failed = 0;
 function check(label, cond, detail) {
@@ -120,6 +120,25 @@ async function main() {
             r.output === "84",
             `got '${r.output}'`,
         );
+    }
+
+    // A task that fails after it was parked reports its error.
+    {
+        const r = await call_async(
+            "def quotient(a: i64, b: i64): i64 { return a / b }\n" +
+                "async def main(): i64 {\n" +
+                "    let d = 0\n" +
+                "    await sleep(5)\n" +
+                "    return quotient(7, d)\n" +
+                "}\n",
+        );
+        check("a parked task that fails is not ok", r.ok === false, `output=${r.output}`);
+        check(
+            "a parked task that fails is a RuntimeError",
+            r.errorKind === ErrorKind.RuntimeError,
+            `(got ${r.errorKind})`,
+        );
+        check("its message says why", /by zero/.test(r.output), `got '${r.output}'`);
     }
 
     console.log("");

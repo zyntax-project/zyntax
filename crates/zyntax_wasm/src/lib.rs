@@ -189,11 +189,24 @@ extern "C" {
     /// };
     /// ```
     ///
-    /// `ok` is 1 on normal completion, 0 on rejection (reserved for
-    /// future use; today every completion is ok=1 because rejection
-    /// resolves with the -1 sentinel via the value path).
+    /// `ok` is 1 on normal completion and 0 for a task that failed on a
+    /// page without `_zyntax_fail_task`.
     #[wasm_bindgen(js_namespace = globalThis, js_name = _zyntax_complete_task)]
     fn js_complete_task(task_id: i64, value: i64, ok: u32);
+
+    /// `globalThis._zyntax_fail_task(taskId, message)`: a parked task ended
+    /// with an error. Throws when the page installs no such function.
+    #[wasm_bindgen(js_namespace = globalThis, js_name = _zyntax_fail_task, catch)]
+    fn js_try_fail_task(task_id: i64, message: &str) -> Result<(), JsValue>;
+}
+
+/// Tell the page that a task failed, with its message where the page takes
+/// one, else as a completion that is not ok.
+#[cfg(target_arch = "wasm32")]
+fn js_fail_task(task_id: i64, message: &str) {
+    if js_try_fail_task(task_id, message).is_err() {
+        js_complete_task(task_id, 0, 0);
+    }
 }
 
 // Non-wasm32 stubs so the crate's `cargo test` (native target) can
@@ -211,6 +224,9 @@ fn js_jit_call_0_i64(_handle: u32) -> i64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn js_complete_task(_task_id: i64, _value: i64, _ok: u32) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn js_fail_task(_task_id: i64, _message: &str) {}
 
 /// Sentinel returned from `_zyntax_jit_install` on JS-side failure.
 /// Matches the docstring on the extern above.
@@ -743,48 +759,58 @@ fn call_internal_by_hex(hex_id: &str, args: Vec<zyntax_compiler::value::ZyntaxVa
 }
 
 #[cfg(target_arch = "wasm32")]
-fn call_indirect_by_handle(handle: i64, args: Vec<zyntax_compiler::value::ZyntaxValue>) -> i64 {
-    use zyntax_compiler::value::ZyntaxValue;
-    let name = match ACTIVE_CLOSURE_FNS.with(|m| m.borrow().get(&handle).cloned()) {
-        Some(n) => n,
-        None => return 0,
-    };
+fn call_indirect_by_handle(
+    handle: i64,
+    args: Vec<zyntax_compiler::value::ZyntaxValue>,
+) -> Result<i64, InterpError> {
+    let name = ACTIVE_CLOSURE_FNS
+        .with(|m| m.borrow().get(&handle).cloned())
+        .ok_or_else(|| InterpError::UnknownFunction(format!("the address {handle}")))?;
     let rt_ptr = ACTIVE_RUNTIME.with(|r| *r.borrow());
     if rt_ptr.is_null() {
-        return 0;
+        return Err(InterpError::Host(
+            "a call with no program running".to_string(),
+        ));
     }
     // SAFETY: same as call_internal_by_hex — single-threaded wasm,
     // outer &mut is parked in a paused wasm call frame.
     let rt = unsafe { &mut *rt_ptr };
-    match rt.call_function(&name, args) {
-        Ok(ZyntaxValue::Int(i)) => i,
-        Ok(_) => 0,
-        Err(_) => 0,
+    let result = rt.call_function(&name, args)?;
+    Ok(zyntax_compiler::hir_interp::value_to_i64(&result).unwrap_or(0))
+}
+
+/// [`call_indirect_by_handle`] for a compiled module, whose call fails by
+/// throwing.
+#[cfg(target_arch = "wasm32")]
+fn call_indirect_or_throw(handle: i64, args: Vec<zyntax_compiler::value::ZyntaxValue>) -> i64 {
+    match call_indirect_by_handle(handle, args) {
+        Ok(value) => value,
+        Err(e) => wasm_bindgen::throw_str(&e.to_string()),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn _zyntax_call_host_indirect_0(handle: i64) -> i64 {
-    call_indirect_by_handle(handle, vec![])
+    call_indirect_or_throw(handle, vec![])
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn _zyntax_call_host_indirect_1(handle: i64, a0: i64) -> i64 {
     use zyntax_compiler::value::ZyntaxValue;
-    call_indirect_by_handle(handle, vec![ZyntaxValue::Int(a0)])
+    call_indirect_or_throw(handle, vec![ZyntaxValue::Int(a0)])
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn _zyntax_call_host_indirect_2(handle: i64, a0: i64, a1: i64) -> i64 {
     use zyntax_compiler::value::ZyntaxValue;
-    call_indirect_by_handle(handle, vec![ZyntaxValue::Int(a0), ZyntaxValue::Int(a1)])
+    call_indirect_or_throw(handle, vec![ZyntaxValue::Int(a0), ZyntaxValue::Int(a1)])
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn _zyntax_call_host_indirect_3(handle: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     use zyntax_compiler::value::ZyntaxValue;
-    call_indirect_by_handle(
+    call_indirect_or_throw(
         handle,
         vec![
             ZyntaxValue::Int(a0),
@@ -798,7 +824,7 @@ pub fn _zyntax_call_host_indirect_3(handle: i64, a0: i64, a1: i64, a2: i64) -> i
 #[allow(clippy::too_many_arguments)]
 pub fn _zyntax_call_host_indirect_4(handle: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
     use zyntax_compiler::value::ZyntaxValue;
-    call_indirect_by_handle(
+    call_indirect_or_throw(
         handle,
         vec![
             ZyntaxValue::Int(a0),
@@ -846,7 +872,8 @@ pub fn _zyntax_call_host_indirect_4(_handle: i64, _a0: i64, _a1: i64, _a2: i64, 
 // `_zyntax_resolve_future(handle, value)` writes `value` into the
 // parked SM's result slot, advances its state, and polls once.
 // Returns an i32 outcome code: 0 = re-parked (SM yielded again),
-// 1 = ready (SM reached terminal Return), 2 = unknown handle.
+// 1 = ready (SM reached terminal Return), 2 = unknown handle,
+// 3 = the poll failed.
 //
 // `_zyntax_reject_future(handle, msg)` is the failure path —
 // currently resolves with -1 as a sentinel; richer error
@@ -1172,7 +1199,7 @@ fn register_wasm_jit_hooks(rt: &mut InterpRuntime) {
                 zyntax_compiler::value::ZyntaxValue,
                 zyntax_compiler::hir_interp::InterpError,
             > {
-                let rc = call_indirect_by_handle(handle, args);
+                let rc = call_indirect_by_handle(handle, args)?;
                 Ok(zyntax_compiler::value::ZyntaxValue::Int(rc))
             },
         ));
@@ -1588,6 +1615,10 @@ fn install_complete_task_bridge() {
         let _rt = RUNTIME_HOLDER.with(|h| h.borrow_mut().remove(&task_id));
         js_complete_task(task_id, value, 1);
     }));
+    zyntax_embed::host_futures::set_fail_task_callback(Box::new(|task_id, why| {
+        let _rt = RUNTIME_HOLDER.with(|h| h.borrow_mut().remove(&task_id));
+        js_fail_task(task_id, &format!("runtime error: {why}"));
+    }));
     COMPLETE_TASK_BRIDGE_INSTALLED.with(|c| c.set(true));
 }
 
@@ -1602,10 +1633,11 @@ fn install_wasm_poll_dispatcher_bridge() {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        zyntax_embed::host_futures::set_wasm_poll_dispatcher(Box::new(
-            |handle: i64, sm_ptr: *mut u8| -> i64 {
+        zyntax_embed::host_futures::set_poll_dispatcher(Box::new(
+            |handle: i64, sm_ptr: *mut u8| -> Result<i64, String> {
                 use zyntax_compiler::value::ZyntaxValue;
                 call_indirect_by_handle(handle, vec![ZyntaxValue::Pointer(sm_ptr)])
+                    .map_err(|e| e.to_string())
             },
         ));
     }
@@ -1908,7 +1940,17 @@ fn run_async_impl(source: &str, task_id: i64) -> RunResult {
     // (Pending). After this call, FUTURE_TABLE has the parked entry
     // and JS-side setTimeout is queued.
     use zyntax_compiler::value::ZyntaxValue;
-    let rc = call_indirect_by_handle(poll_handle, vec![ZyntaxValue::Pointer(sm_ptr)]);
+    let rc = match call_indirect_by_handle(poll_handle, vec![ZyntaxValue::Pointer(sm_ptr)]) {
+        Ok(rc) => rc,
+        Err(e) => {
+            let _ = RUNTIME_HOLDER.with(|h| h.borrow_mut().remove(&task_id));
+            ACTIVE_SYMBOLS.with(|s| s.borrow_mut().clear());
+            ACTIVE_INTERNAL_FNS.with(|m| m.borrow_mut().clear());
+            ACTIVE_CLOSURE_FNS.with(|m| m.borrow_mut().clear());
+            ACTIVE_RUNTIME.with(|r| *r.borrow_mut() = core::ptr::null_mut());
+            return runtime_err(format!("runtime error: {e}"));
+        }
+    };
 
     if rc != 0 {
         // Sync completion: SM reached Ready in the first poll
