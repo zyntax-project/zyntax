@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798750307,"nonce":"rdC7BgmPvY3dhHyxN3TUqKWain0=","added":["bug","area:compiler"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":2,"timestamp":1798750317,"nonce":"4kQYrpxmDiW0nQxNd8WAFE0QtaY=","title":"Lists inside a returned tuple wait for the collector instead of an early release","was":"Lists inside a returned tuple are never released"}]}
