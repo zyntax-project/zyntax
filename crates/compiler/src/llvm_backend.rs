@@ -2318,8 +2318,20 @@ impl<'ctx> LLVMBackend<'ctx> {
                 false_val,
             } => {
                 let cond = self.get_value(*condition)?;
-                let true_v = self.get_value(*true_val)?;
-                let false_v = self.get_value(*false_val)?;
+                let mut true_v = self.get_value(*true_val)?;
+                let mut false_v = self.get_value(*false_val)?;
+                // One arm may name an aggregate by its address where the
+                // other holds its value: both meet as values.
+                let block = self
+                    .builder
+                    .get_insert_block()
+                    .ok_or_else(|| CompilerError::CodeGen("select outside a block".into()))?;
+                let is_value = |v: &BasicValueEnum<'ctx>| v.is_struct_value() || v.is_array_value();
+                if is_value(&true_v) && false_v.is_pointer_value() {
+                    false_v = self.coerce_incoming_for_phi(false_v, true_v.get_type(), block)?;
+                } else if is_value(&false_v) && true_v.is_pointer_value() {
+                    true_v = self.coerce_incoming_for_phi(true_v, false_v.get_type(), block)?;
+                }
                 let selected =
                     self.builder
                         .build_select(cond.into_int_value(), true_v, false_v, "select")?;

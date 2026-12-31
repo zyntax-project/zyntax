@@ -296,3 +296,36 @@ fn a_shared_base_is_not_written() {
     }
     b.check(result, 123_214);
 }
+
+/// A phi carrying one value round names it by address, and one with storage
+/// of its own may be held whole. A select takes either as either arm.
+#[test]
+fn a_select_joins_an_address_and_a_value() {
+    let mut b = Build::new(aggregate(2));
+    let (one, two, three, five) = (b.int(1), b.int(2), b.int(3), b.int(5));
+    let (first, second) = (b.make(&[one, two]), b.make(&[three, five]));
+    let end = b.turns(3, &[first, second], |b, now| {
+        let x = b.get(now[0], 0);
+        let step = b.int(1);
+        let x = b.binary(BinaryOp::Add, x, step);
+        vec![b.with(now[0], 0, x), now[1]]
+    });
+    let condition = b.binary(BinaryOp::Lt, one, two);
+    let k = b.int(10);
+    let mut result = b.int(0);
+    for (true_val, false_val) in [(end[0], end[1]), (end[1], end[0])] {
+        let ty = b.ty.clone();
+        let taken = b.value(ty.clone(), HirValueKind::Instruction);
+        b.push(HirInstruction::Select {
+            result: taken,
+            ty,
+            condition,
+            true_val,
+            false_val,
+        });
+        let digit = b.get(taken, 0);
+        result = b.binary(BinaryOp::Mul, result, k);
+        result = b.binary(BinaryOp::Add, result, digit);
+    }
+    b.check(result, 43);
+}
