@@ -161,7 +161,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             and(named("len"), eq(len(&given), int(1))),
             vec![ret(call(
                 "zb_box_i64",
-                vec![call("zb_seq_len_any", vec![first()], i64())],
+                vec![call("zb_any_len", vec![first()], i64())],
                 any(),
             ))],
         ),

@@ -2279,6 +2279,8 @@ pub(crate) fn bound_method_arity(module: &Module, receiver: Ty, attr: &str) -> O
             "pop" => Some(zyntax_builtins::functions::VARIADIC_ARITY),
             _ => None,
         },
+        // Its arguments are bound when it is called.
+        Ty::Class(k) if module.packs_arguments(k as usize, attr) => None,
         Ty::Class(k) => module
             .method_sig_fixed(k as usize, attr)
             .map(|(sig, _)| (sig.params.len() - 1) as i64),
@@ -3161,6 +3163,13 @@ impl Module {
                 .get_key_value(name.as_str())
                 .map(|(name, sig)| (sig, name.as_str()))
         })
+    }
+
+    /// Whether class `k` has a method that takes the arguments of its
+    /// `method` as one list.
+    pub(crate) fn packs_arguments(&self, k: usize, method: &str) -> bool {
+        self.method_sig_fixed(k, &crate::callables::packed_method(method))
+            .is_some()
     }
 
     /// What a call of `method` on an instance of `k` returns: the join
@@ -5618,6 +5627,9 @@ impl Calls<'_> {
             other => match self.arg_ty(other) {
                 Ty::Class(k) if !matches!(other, py::Expr::Name(n) if self.module.class_index.contains_key(n.id.as_str())) =>
                 {
+                    if self.module.packs_arguments(k as usize, "__call__") {
+                        return None;
+                    }
                     let (_, name) = self.module.method_sig_fixed(k as usize, "__call__")?;
                     Some((Target::Item(name.to_string()), 1))
                 }

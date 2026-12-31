@@ -229,12 +229,22 @@ pub(crate) fn rewrite(body: &mut [py::Stmt]) -> Result<()> {
     };
     let functions = any(&tables.functions);
     let methods = any(&tables.methods);
+    // A method whose arguments a packed one binds may be a value.
+    let refused: HashSet<String> = methods
+        .iter()
+        .filter(|m| {
+            !tables
+                .methods
+                .contains_key(&crate::callables::packed_method(m))
+        })
+        .cloned()
+        .collect();
     if functions.is_empty() && methods.is_empty() {
         return Ok(());
     }
     let mut values = Values {
         functions: &functions,
-        methods: &methods,
+        methods: &refused,
         shadowed: Vec::new(),
         error: None,
     };

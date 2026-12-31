@@ -575,7 +575,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
                 module.attr_writes.borrow_mut().insert(attr.to_string());
             }
             for method in &class.methods {
-                if crate::types::bound_method_arity(module, Ty::Class(c as u16), method).is_some() {
+                if crate::types::bound_method_arity(module, Ty::Class(c as u16), method).is_some()
+                    || module.packs_arguments(c, method)
+                {
                     module.attr_reads.borrow_mut().insert(method.to_string());
                     module.attr_probes.borrow_mut().insert(method.to_string());
                 }
@@ -1995,6 +1997,7 @@ fn getattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
             module.field(c, attr).is_some()
                 || module.class_attr(c, attr).is_some()
                 || crate::types::bound_method_arity(module, Ty::Class(c as u16), attr).is_some()
+                || module.packs_arguments(c, attr)
         },
         |lowerer, c, obj| {
             // An instance field, else what the class has by the name: a
@@ -2065,6 +2068,7 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
             module.field(c, attr).is_some()
                 || module.class_attr(c, attr).is_some()
                 || crate::types::bound_method_arity(module, Ty::Class(c as u16), attr).is_some()
+                || module.packs_arguments(c, attr)
         },
         |_, _, _| vec![ret(truth(true), span)],
         span,
@@ -2267,15 +2271,33 @@ fn dynamic_call(module: &Module, method: &str, arity: usize, span: Span) -> Type
             && (arity + 1..sig.params.len())
                 .all(|i| sig.defaults.get(i).is_some_and(|d| d.is_some()))
     };
+    let packed = crate::callables::packed_method(method);
     let mut statements = per_class(
         module,
         x.clone(),
         |c| {
-            module
-                .method_sig(c, method)
-                .is_some_and(|(sig, _)| takes(sig))
+            module.packs_arguments(c, method)
+                || module
+                    .method_sig(c, method)
+                    .is_some_and(|(sig, _)| takes(sig))
         },
         |lowerer, c, obj| {
+            if module.packs_arguments(c, method) {
+                let given = (0..arity)
+                    .map(|i| Val {
+                        node: var(intern(&format!("a{i}")), Ty::Object, span),
+                        ty: Ty::Object,
+                    })
+                    .collect();
+                let list = Val {
+                    node: lowerer.list_of(given, Elem::Object, span),
+                    ty: Ty::List(Elem::Object),
+                };
+                let to = module.method_sig(c, &packed).expect("packed").0.params[1].1;
+                let args = vec![lowerer.coerce(list, to)];
+                let result = lowerer.invoke(c, &packed, obj, args, span).expect("packed");
+                return vec![ret(lowerer.coerce(result, Ty::Object), span)];
+            }
             let (sig, _) = module.method_sig(c, method).expect("picked");
             let sig = sig.clone();
             let mut args = Vec::new();

@@ -16479,6 +16479,16 @@ impl<'m> Lowerer<'m> {
         if let Some(arity) = types::bound_method_arity(self.module, object.ty, attr) {
             return self.bound_method(object, attr, arity, span);
         }
+        if let Ty::Class(k) = object.ty
+            && self.module.packs_arguments(k as usize, attr)
+        {
+            let packed = crate::callables::packed_method(attr);
+            let bound = self.bound_method(object, &packed, 1, span)?;
+            return Ok(Val {
+                node: call("zb_func_variadic", vec![bound.node], Ty::Object, span),
+                ty: Ty::Object,
+            });
+        }
         // A static or class method read through an instance.
         if let Ty::Class(k) = object.ty
             && let Some(function) = self.static_method_of(k as usize, attr)
@@ -16996,7 +17006,8 @@ impl<'m> Lowerer<'m> {
                 .zip(&defaults)
                 .map(|((name, _), default)| (name.clone(), default.is_none()))
                 .collect();
-            self.note_signature(&code, method, Some(taken), None);
+            let taken = (!crate::callables::is_binder(method)).then_some(taken);
+            self.note_signature(&code, method, taken, None);
         }
         let sig = Sig {
             none_params: Vec::new(),
@@ -17173,7 +17184,8 @@ impl<'m> Lowerer<'m> {
                 _ => unreachable!(),
             }
         };
-        let boxed = child.coerce(result, Ty::Object);
+        body.append(&mut child.hoisted);
+        let boxed = child.boxed_result(result, &mut body, span);
         body.append(&mut child.hoisted);
         body.push(TypedNode::new(
             TypedStatement::Return(Some(Box::new(boxed))),
@@ -17547,6 +17559,21 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Result<Val> {
         crate::records::demote_reached(self.module, Ty::Class(k as u16));
+        // An instance called as a function, whose `__call__` binds its
+        // arguments when it runs.
+        if method == "__call__" && self.module.packs_arguments(k, method) {
+            let callee = self.attribute(receiver, method, span)?;
+            let v = self.call_value(callee, args, keywords, c, span)?;
+            let ty = self
+                .module
+                .dispatched_ret(k, method)
+                .unwrap_or(Ty::Object)
+                .settled();
+            return Ok(Val {
+                node: self.coerce(v, ty),
+                ty,
+            });
+        }
         self.method_call(k, receiver, method, args, keywords, c, span, true)
     }
 

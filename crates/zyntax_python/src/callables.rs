@@ -33,7 +33,7 @@ const BINDER: &str = "star$";
 const DECORATED: &str = "decorated$";
 
 const SOURCE: &str = r#"
-def __bind(name: Any, names: Any, required: Any, positional: int, posonly: int, star: bool, extra: bool, packed: list) -> list:
+def __bind(name: Any, names: Any, required: Any, positional: int, posonly: int, own: int, star: bool, extra: bool, packed: list) -> list:
     given: Any = None
     count = len(packed)
     if count > 1 and __absent__(packed[count - 2]):
@@ -78,8 +78,9 @@ def __bind(name: Any, names: Any, required: Any, positional: int, posonly: int, 
         for i in range(positional):
             if required[i]:
                 least += 1
-        text = str(positional) if least == positional else "from " + str(least) + " to " + str(positional)
-        raise TypeError(str(name) + "() takes " + text + " positional argument" + ("" if positional == 1 else "s") + " but " + __given(count, names[positional:], given) + " given")
+        most = positional + own
+        text = str(most) if least == positional else "from " + str(least + own) + " to " + str(most)
+        raise TypeError(str(name) + "() takes " + text + " positional argument" + ("" if most == 1 else "s") + " but " + __given(count + own, names[positional:], given) + " given")
     if len(lost) > 0:
         raise TypeError(str(name) + "() missing " + __named(lost, "positional"))
     if len(lost_named) > 0:
@@ -157,7 +158,7 @@ def __call_with(f: Any, args: list, named: Any, spreads: Any) -> Any:
     if sig[1] is None:
         return __call_packed__(f, args)
     names: Any = sig[1]
-    return __apply(f, __bind(sig[0], names, sig[2], len(names), 0, False, False, args))
+    return __apply(f, __bind(sig[0], names, sig[2], len(names), 0, 0, False, False, args))
 def __print_with(texts: list[str], kw: Any) -> None:
     sep = " "
     end = "\n"
@@ -214,6 +215,9 @@ struct Parameters {
     positional: usize,
     rest: Option<String>,
     kw: Option<String>,
+    /// How many arguments before these a message counts: the instance a
+    /// method is called on.
+    own: usize,
 }
 
 impl Parameters {
@@ -235,6 +239,18 @@ impl Parameters {
             out.defaults.push(p.default.as_deref().cloned());
         }
         out
+    }
+
+    /// A method's parameters without the first.
+    fn without_receiver(mut self) -> Parameters {
+        if self.positional > 0 {
+            self.names.remove(0);
+            self.defaults.remove(0);
+            self.positional -= 1;
+            self.posonly = self.posonly.saturating_sub(1);
+            self.own = 1;
+        }
+        self
     }
 
     /// Whether a function value of one argument per parameter cannot
@@ -282,12 +298,13 @@ impl Parameters {
             .collect();
         let truth = |b: bool| if b { "True" } else { "False" };
         format!(
-            "__bind({:?}, [{}], [{}], {}, {}, {}, {}, __packed)",
+            "__bind({:?}, [{}], [{}], {}, {}, {}, {}, {}, __packed)",
             shown(name),
             names.join(", "),
             required.join(", "),
             self.positional,
             self.posonly,
+            self.own,
             truth(self.rest.is_some()),
             truth(self.kw.is_some()),
         )
@@ -535,6 +552,21 @@ pub(crate) fn rewrite(
         kept.extend(std::iter::repeat_n(origin, made.len()));
         out.extend(made);
     }
+    let methods = Methods::of(&out, &reads.attrs);
+    for s in out.iter_mut() {
+        let py::Stmt::ClassDef(c) = s else { continue };
+        let packed: Vec<py::Stmt> = c
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                py::Stmt::FunctionDef(f) if methods.packed.contains(f.name.as_str()) => {
+                    pack_method(c.name.as_str(), f)
+                }
+                _ => None,
+            })
+            .collect();
+        c.body.extend(packed);
+    }
     // The module's functions, whose calls can be checked here.
     let mut constructors: HashMap<String, Constructor> = HashMap::default();
     let mut functions: HashMap<String, Parameters> = HashMap::default();
@@ -579,6 +611,7 @@ pub(crate) fn rewrite(
         .collect();
     let statics = Statics::of(&out);
     let user = Uses {
+        split: &methods.split,
         constructors: &constructors,
         statics: &statics,
         functions: &functions,
@@ -636,14 +669,7 @@ impl Constructor {
     fn of(c: &py::StmtClassDef) -> Constructor {
         let init = c.body.iter().find_map(|s| match s {
             py::Stmt::FunctionDef(f) if f.name.as_str() == "__init__" => {
-                let mut ps = Parameters::of(&f.parameters);
-                if ps.positional > 0 {
-                    ps.names.remove(0);
-                    ps.defaults.remove(0);
-                    ps.positional -= 1;
-                    ps.posonly = ps.posonly.saturating_sub(1);
-                }
-                Some(ps)
+                Some(Parameters::of(&f.parameters).without_receiver())
             }
             _ => None,
         });
@@ -792,10 +818,138 @@ fn value_name(f: &str) -> String {
     format!("{f}$value")
 }
 
+/// The method that takes the arguments of `method` as one list, for the
+/// calls that reach it through a value.
+pub(crate) fn packed_method(method: &str) -> String {
+    format!("{BINDER}{method}")
+}
+
+/// How the classes of a program define the methods of each name.
+struct Methods {
+    /// The names whose arguments one of the classes binds, and that are
+    /// read as values or called through an instance.
+    packed: HashSet<String>,
+    /// The names the classes disagree about, so that what a call means is
+    /// known when it runs.
+    split: HashSet<String>,
+}
+
+impl Methods {
+    fn of(body: &[py::Stmt], attrs: &HashSet<String>) -> Methods {
+        let mut all: HashMap<&str, Vec<Parameters>> = HashMap::default();
+        for s in body {
+            let py::Stmt::ClassDef(c) = s else { continue };
+            for m in &c.body {
+                if let py::Stmt::FunctionDef(f) = m
+                    && f.decorator_list.is_empty()
+                    && f.name.as_str() != "__init__"
+                {
+                    all.entry(f.name.as_str())
+                        .or_default()
+                        .push(Parameters::of(&f.parameters));
+                }
+            }
+        }
+        let mut found = Methods {
+            packed: HashSet::default(),
+            split: HashSet::default(),
+        };
+        for (name, defs) in all {
+            let shape = |ps: &Parameters| {
+                (
+                    ps.positional,
+                    ps.names.clone(),
+                    ps.rest.clone(),
+                    ps.kw.clone(),
+                )
+            };
+            let varies = defs.iter().any(|ps| ps.rest.is_some() || ps.kw.is_some())
+                && defs.iter().any(|ps| shape(ps) != shape(&defs[0]));
+            if varies {
+                found.split.insert(name.to_string());
+            }
+            if (varies || name == "__call__" || attrs.contains(name))
+                && defs.iter().any(Parameters::needs_binder)
+            {
+                found.packed.insert(name.to_string());
+            }
+        }
+        found
+    }
+}
+
+/// [`packed_method`] of the method `f` of `class`.
+fn pack_method(class: &str, f: &py::StmtFunctionDef) -> Option<py::Stmt> {
+    let ps = Parameters::of(&f.parameters);
+    if !f.decorator_list.is_empty() || ps.positional == 0 {
+        return None;
+    }
+    let ps = ps.without_receiver();
+    let range = f.name.range;
+    let callee = py::Expr::Attribute(py::ExprAttribute {
+        node_index: Default::default(),
+        range,
+        value: Box::new(name(class, range)),
+        attr: f.name.clone(),
+        ctx: py::ExprContext::Load,
+    });
+    let shown = format!("{}.{}", shown(class), f.name);
+    let mut code = binding_function(
+        &packed_method(f.name.as_str()),
+        &shown,
+        callee,
+        Some("self"),
+        &ps,
+        range,
+    );
+    if let py::Stmt::FunctionDef(d) = &mut code
+        && let Some(py::Stmt::FunctionDef(own)) =
+            parse_at("def f(self): pass\n", range, HashMap::default()).pop()
+    {
+        let packed = std::mem::take(&mut d.parameters.args);
+        d.parameters.args = own.parameters.args.into_iter().chain(packed).collect();
+    }
+    Some(code)
+}
+
 /// The binder of the module function `f`, and the variable holding it.
 fn binder(f: &str, ps: &Parameters, range: TextRange) -> Vec<py::Stmt> {
+    let code = marked(f, BINDER);
+    let fill = [("__star".to_string(), name(&code, range))];
+    let mut value = parse_at(
+        "__value = __variadic__(__star)\n",
+        range,
+        fill.into_iter().collect(),
+    );
+    if let py::Stmt::Assign(a) = &mut value[0]
+        && let py::Expr::Name(n) = &mut a.targets[0]
+    {
+        n.id = py::name::Name::new(value_name(f));
+    }
+    let shown = match ps.own {
+        0 => f.to_string(),
+        _ => format!("{f}.__init__"),
+    };
+    value.insert(
+        0,
+        binding_function(&code, &shown, name(f, range), None, ps, range),
+    );
+    value
+}
+
+/// The function `code` of a list, which binds what it holds to `ps` and
+/// calls `callee`, with `receiver` first when there is one. `shown` names
+/// the callee in an error.
+fn binding_function(
+    code: &str,
+    shown: &str,
+    callee: py::Expr,
+    receiver: Option<&str>,
+    ps: &Parameters,
+    range: TextRange,
+) -> py::Stmt {
     let mut fill = HashMap::default();
-    let mut args = Vec::new();
+    let mut args: Vec<String> = receiver.iter().map(|r| r.to_string()).collect();
     for (i, n) in ps.names.iter().enumerate() {
         if i == ps.positional && ps.rest.is_some() {
             args.push(format!("*__s[{}]", ps.names.len()));
@@ -820,27 +974,17 @@ fn binder(f: &str, ps: &Parameters, range: TextRange) -> Vec<py::Stmt> {
             ps.names.len() + usize::from(ps.rest.is_some())
         ));
     }
-    fill.insert("__f".to_string(), name(f, range));
-    let code = marked(f, BINDER);
-    fill.insert("__star".to_string(), name(&code, range));
-    let mut stmts = parse_at(
-        &format!(
-            "def __code(__packed: list):\n    __s = {}\n    return __f({})\n__value = __variadic__(__star)\n",
-            ps.bind(f),
-            args.join(", ")
-        ),
-        range,
-        fill,
+    fill.insert("__f".to_string(), callee);
+    let source = format!(
+        "def __code(__packed: list):\n    __s = {}\n    return __f({})\n",
+        ps.bind(shown),
+        args.join(", ")
     );
-    if let py::Stmt::FunctionDef(d) = &mut stmts[0] {
-        d.name = py::Identifier::new(code, range);
-    }
-    if let py::Stmt::Assign(a) = &mut stmts[1]
-        && let py::Expr::Name(n) = &mut a.targets[0]
-    {
-        n.id = py::name::Name::new(value_name(f));
-    }
-    stmts
+    let Some(py::Stmt::FunctionDef(mut made)) = parse_at(&source, range, fill).pop() else {
+        unreachable!("a def")
+    };
+    made.name = py::Identifier::new(code, range);
+    py::Stmt::FunctionDef(made)
 }
 
 /// What the program's text asks of this pass.
@@ -855,6 +999,8 @@ struct Reads {
     own: HashSet<String>,
     /// The names of the classes' methods.
     methods: HashSet<String>,
+    /// The attributes read anywhere but as the function of a call.
+    attrs: HashSet<String>,
     /// The names read anywhere but as the function of a call.
     values: HashSet<String>,
     /// How many functions that need a binder go by each name.
@@ -976,7 +1122,14 @@ impl<'a> Visitor<'a> for Reads {
                         false
                     }
                     other => {
+                        let known = match other {
+                            py::Expr::Attribute(a) => self.attrs.contains(a.attr.as_str()),
+                            _ => true,
+                        };
                         self.visit_expr(other);
+                        if let (false, py::Expr::Attribute(a)) = (known, other) {
+                            self.attrs.remove(a.attr.as_str());
+                        }
                         false
                     }
                 };
@@ -1009,6 +1162,7 @@ impl<'a> Visitor<'a> for Reads {
                 return;
             }
             py::Expr::Attribute(a) => {
+                self.attrs.insert(a.attr.to_string());
                 match a.attr.as_str() {
                     "__doc__" => {
                         self.docs = true;
@@ -1791,6 +1945,8 @@ struct Uses<'f> {
     /// The constructors that need a binder, by class.
     constructors: &'f HashMap<String, Parameters>,
     statics: &'f Statics,
+    /// The methods whose calls bind their arguments when they run.
+    split: &'f HashSet<String>,
     functions: &'f HashMap<String, Parameters>,
     classes: &'f HashSet<String>,
     docs: &'f HashMap<String, Option<py::Expr>>,
@@ -1812,6 +1968,24 @@ impl Uses<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `func` is a method through an instance, of a name the
+    /// classes disagree about.
+    fn is_split(&self, func: &py::Expr) -> bool {
+        let py::Expr::Attribute(a) = func else {
+            return false;
+        };
+        self.split.contains(a.attr.as_str())
+            && match &*a.value {
+                py::Expr::Name(n) => {
+                    self.is_shadowed(n.id.as_str()) || !self.classes.contains(n.id.as_str())
+                }
+                py::Expr::Call(c) => {
+                    !matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "super")
+                }
+                _ => true,
+            }
     }
 
     fn inside(&self, names: HashSet<String>, walk: impl FnOnce(&Self)) {
@@ -2018,6 +2192,12 @@ impl Transformer for Uses<'_> {
                 let range = c.range();
                 let plain = match self.function(&c.func) {
                     Some(ps) => self.is_plain(ps, c),
+                    None if self.is_split(&c.func) => {
+                        if let py::Expr::Attribute(a) = &mut *c.func {
+                            self.visit_expr(&mut a.value);
+                        }
+                        false
+                    }
                     None => {
                         // A class's calls are bound by its `__init__`;
                         // only what no parameter list can take in place
