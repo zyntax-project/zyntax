@@ -1669,6 +1669,11 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
     };
     let d = borrowed("d", dt.clone());
     let key = borrowed("key", probe.ty());
+    // A key that is stored or raised is boxed around what its fields hold.
+    let held_key = match probe {
+        Field::Str => borrowed("key", probe.ty()),
+        _ => kept("key", probe.ty()),
+    };
     let v = kept("v", any());
     let default = kept("default", any());
     let n = local("n", i64());
@@ -1770,7 +1775,7 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
     ));
     out.push(define(
         &name("get"),
-        &[&d, &key],
+        &[&d, &held_key],
         any(),
         vec![
             e.decl(find()),
@@ -1870,7 +1875,7 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
             ret_void(),
         ]
     };
-    out.push(define(&name("set"), &[&d, &key, &v], unit(), set_body));
+    out.push(define(&name("set"), &[&d, &held_key, &v], unit(), set_body));
     out
 }
 
