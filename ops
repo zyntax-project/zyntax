@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1798752586,"nonce":"9nQ7bEIqbsTWv4k5lJbk0HfSEzU=","status":2}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798758326,"nonce":"Osrdul4rf/vZQ6dD1/HBgDgGaLI=","message":"Reviewed and pushed. It broke linking of zyntax compile programs that compare strings; fixed under 1964161df2ae53b0ab8e39039709ca3af0856d36cac12f13385438d5acad71d2.","files":null}]}
