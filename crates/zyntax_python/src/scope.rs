@@ -109,12 +109,12 @@ impl Scope {
         if let Some(scope) = BODY_SCOPES.with(|c| c.borrow().get(&key).cloned()) {
             return scope;
         }
-        let scope = Rc::new(Self::of_body_uncached(body));
+        let scope = Rc::new(Self::of_body(body));
         BODY_SCOPES.with(|c| c.borrow_mut().insert(key, Rc::clone(&scope)));
         scope
     }
 
-    fn of_body_uncached(body: &[py::Stmt]) -> Scope {
+    pub(crate) fn of_body(body: &[py::Stmt]) -> Scope {
         let mut collector = Collector::default();
         for s in body {
             collector.visit_stmt(s);
@@ -217,10 +217,22 @@ impl<'a> Visitor<'a> for Collector {
         }
     }
 
+    fn visit_except_handler(&mut self, h: &'a py::ExceptHandler) {
+        let py::ExceptHandler::ExceptHandler(handler) = h;
+        if let Some(name) = &handler.name {
+            self.bind(name.as_str());
+        }
+        ruff_python_ast::visitor::walk_except_handler(self, h);
+    }
+
     fn visit_expr(&mut self, expr: &'a py::Expr) {
         match expr {
             py::Expr::Name(n) => match n.ctx {
                 py::ExprContext::Load => {
+                    // A tested read is of its flag as well.
+                    if let Some(check) = crate::unbound::check_of(n) {
+                        self.loads.insert(check.flag());
+                    }
                     self.loads.insert(n.id.to_string());
                 }
                 py::ExprContext::Store | py::ExprContext::Del => self.bind(n.id.as_str()),

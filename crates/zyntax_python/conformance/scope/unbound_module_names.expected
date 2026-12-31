@@ -1,0 +1,9 @@
+NameError name 'zz' is not defined
+name 'later' is not defined
+5
+name 'nowhere' is not defined
+name 'x' is not defined
+1
+cannot access free variable 'v' where it is not associated with a value in enclosing scope
+name 'e' is not defined
+name 'k' is not defined

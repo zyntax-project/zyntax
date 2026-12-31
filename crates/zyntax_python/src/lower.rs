@@ -2251,6 +2251,81 @@ impl<'m> Lowerer<'m> {
         self.zero_of(ty, span)
     }
 
+    /// The test of a read some path reaches with the variable unbound.
+    fn check_bound(&mut self, n: &py::ExprName, span: Span) -> Result<()> {
+        let Some(check) = crate::unbound::check_of(n) else {
+            return Ok(());
+        };
+        let flag = check.flag();
+        if self.comp_symbols.contains_key(n.id.as_str()) || !self.is_visible(&flag) {
+            return Ok(());
+        }
+        let bound = self
+            .expr_unchecked(&py::Expr::Name(py::ExprName {
+                node_index: Default::default(),
+                range: n.range,
+                id: py::name::Name::new(flag),
+                ctx: py::ExprContext::Load,
+            }))?
+            .node;
+        let unbound = node(
+            TypedExpression::Unary(TypedUnary {
+                op: UnaryOp::Not,
+                operand: Box::new(bound),
+            }),
+            Ty::Bool,
+            span,
+        );
+        let mut pre = Vec::new();
+        self.raise_if(
+            unbound,
+            check.kind.class(),
+            &check.kind.message(&check.shown),
+            span,
+            &mut pre,
+        );
+        self.hoisted.extend(pre);
+        Ok(())
+    }
+
+    /// The variables of this body that may be read unbound, each holding a
+    /// value that stands for nothing until it is bound.
+    fn flagged_locals(&mut self, span: Span) -> Vec<Stmt> {
+        let mut names: Vec<(String, Ty)> = self
+            .locals
+            .vars
+            .iter()
+            .filter(|(name, _)| {
+                !crate::unbound::is_flag(name)
+                    && !self.cells.contains_key(*name)
+                    && !self.is_global(name)
+                    && !self.bound.contains(&intern(name))
+                    && crate::unbound::flag_of(name, |f| self.locals.vars.contains_key(f)).is_some()
+            })
+            .map(|(name, ty)| (name.clone(), *ty))
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = Vec::new();
+        for (name, ty) in names {
+            let value = self.zero_of(ty, span);
+            let name = intern(&name);
+            self.bound.push(name);
+            out.append(&mut self.hoisted);
+            out.push(TypedNode::new(
+                TypedStatement::Let(TypedLet {
+                    name,
+                    ty: ir(ty),
+                    mutability: Mutability::Mutable,
+                    initializer: Some(Box::new(value)),
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            ));
+        }
+        out
+    }
+
     /// A divisor checked against zero ahead of its division: a zero
     /// raises ZeroDivisionError(`message`). A non-zero literal needs no
     /// check. `ty` is the divisor's type, Int or Float.
@@ -2950,6 +3025,7 @@ impl<'m> Lowerer<'m> {
             self.guarded_class_entries(span, &mut statements);
         }
         self.always_instance = self.always_instances(&f.body);
+        statements.extend(self.flagged_locals(span));
         for s in &f.body {
             self.stmt(s, &mut statements)?;
         }
@@ -9316,6 +9392,9 @@ impl<'m> Lowerer<'m> {
 
     fn expr_unchecked(&mut self, e: &py::Expr) -> Result<Val> {
         let span = span_of(e);
+        if let py::Expr::Name(n) = e {
+            self.check_bound(n, span)?;
+        }
         let ty = self.typer_here().expr_num(e);
         let lit = |x: TypedExpression, ty: Ty| Val {
             node: node(x, ty, span),
@@ -12733,6 +12812,9 @@ impl<'m> Lowerer<'m> {
     /// A call: `print`, a conversion builtin, or a function the module
     /// defines.
     fn call(&mut self, c: &py::ExprCall, ty: Ty, span: Span) -> Result<Val> {
+        if let py::Expr::Name(n) = &*c.func {
+            self.check_bound(n, span)?;
+        }
         // `max(*xs)` and `min(*xs)` are those of `xs`; `zip(*rows)` is
         // the columns of `rows`.
         if let py::Expr::Name(n) = &*c.func
@@ -14976,6 +15058,7 @@ impl<'m> Lowerer<'m> {
             Some((first, _)) => self.cell_prologue(span_of(*first)),
             None => Vec::new(),
         };
+        body.extend(self.flagged_locals(span));
         for (s, origin) in stmts {
             set_current_file(self.module.file_of(*origin));
             self.stmt(s, &mut body).map_err(|e| match origin {
@@ -19270,7 +19353,7 @@ impl<'m> Lowerer<'m> {
             self.note_function(&starter, f.name.as_str(), &sig, docstring(&f.body));
             return Ok(self.record(&starter, params.len(), cells, Vec::new(), span));
         }
-        let mut body = Vec::new();
+        let mut body = child.flagged_locals(span);
         for s in &f.body {
             child.stmt(s, &mut body)?;
         }

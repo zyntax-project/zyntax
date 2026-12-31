@@ -1,0 +1,12 @@
+1
+UnboundLocalError cannot access local variable 'x' where it is not associated with a value
+cannot access local variable 'y' where it is not associated with a value
+2
+2
+cannot access local variable 'i' where it is not associated with a value
+1
+cannot access local variable 'last' where it is not associated with a value
+cannot access local variable 'name' where it is not associated with a value
+cannot access local variable 'a' where it is not associated with a value
+cannot access local variable 'total' where it is not associated with a value
+cannot access local variable 'v' where it is not associated with a value

@@ -1,0 +1,22 @@
+name 'cfg' is not defined
+1
+(1, 2)
+(1, 2)
+import sys
+1
+[1, 2]
+cannot access local variable 'xs' where it is not associated with a value
+5 -1
+True False
+6
+cannot access local variable 'a' where it is not associated with a value
+5
+cannot access free variable 'cfg2' where it is not associated with a value in enclosing scope
+5
+7
+cannot access local variable 'q' where it is not associated with a value
+cannot access local variable 'e' where it is not associated with a value
+'b'
+name 'err' is not defined
+(2, 'c')
+cannot access local variable 'i' where it is not associated with a value

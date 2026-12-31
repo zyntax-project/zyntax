@@ -204,6 +204,7 @@ impl Versions {
     /// nothing that runs later than where it is written.
     fn is_candidate(&self, name: &str, at: TextSize) -> bool {
         self.facts.locals.contains(name)
+            && !crate::unbound::is_flag(name)
             && !self.facts.fixed.contains(name)
             && self.facts.first.get(name).is_some_and(|&first| first < at)
     }

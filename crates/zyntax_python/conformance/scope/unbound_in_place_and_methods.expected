@@ -1,0 +1,13 @@
+cannot access local variable 'q' where it is not associated with a value
+cannot access local variable 'total' where it is not associated with a value
+cannot access local variable 'a' where it is not associated with a value
+cannot access local variable 'n' where it is not associated with a value
+cannot access local variable 's' where it is not associated with a value
+cannot access local variable 'xs' where it is not associated with a value
+True
+cannot access local variable 'r' where it is not associated with a value
+name 'x' is not defined
+2
+cannot access free variable 'v' where it is not associated with a value in enclosing scope
+9
+5

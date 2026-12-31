@@ -63,6 +63,7 @@ mod spreads;
 mod stdlib;
 mod sugar;
 mod types;
+mod unbound;
 mod unpack;
 mod varargs;
 mod walk;
@@ -590,6 +591,7 @@ fn parse_program_once(
     }
     types::reset_tuple_shapes();
     scope::reset_cache();
+    unbound::reset();
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
     let big = bigint::requested(source);
@@ -663,6 +665,9 @@ fn parse_program_once(
     })?;
     decorators::rewrite(&mut statements, &mut origins)?;
     unpack::rewrite(&mut statements, &mut origins);
+    unbound::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    });
     builtin_calls::rewrite(&mut statements);
     // A call through another name of a class binds its arguments as one of
     // the class does.

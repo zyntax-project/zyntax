@@ -1,0 +1,20 @@
+P(1) P(2)
+u cannot access local variable 'v' where it is not associated with a value
+(1, 'a')
+t
+0 unbound
+1
+s
+None
+[1, 2]
+5 unbound
+{'a': 1, 'b': 2}
+cannot access local variable 'd' where it is not associated with a value
+[0, 1]
+0
+cannot access local variable 'q' where it is not associated with a value
+UnboundLocalError
+5
+cannot access local variable 'b' where it is not associated with a value
+2
+['-', 0, '-']
