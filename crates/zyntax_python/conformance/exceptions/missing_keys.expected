@@ -1,0 +1,11 @@
+'zz' ('zz',) str KeyError('zz')
+(3, 4) ((3, 4),) tuple KeyError((3, 4))
+7 (7,) int KeyError(7)
+2.5 (2.5,) float KeyError(2.5)
+None (None,) NoneType KeyError(None)
+True (True,) bool KeyError(True)
+6
+5
+y!
+'popitem(): dictionary is empty' KeyError('popitem(): dictionary is empty')
+['one?', 'two?', 'three?']

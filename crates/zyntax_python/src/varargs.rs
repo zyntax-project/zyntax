@@ -443,7 +443,11 @@ impl Rewriter<'_> {
                         Some((v, fixed))
                     }
                     py::Expr::Call(s) if is_super(s) => {
-                        let class = self.classes.borrow().last().cloned()?;
+                        // `super(C, self)` names the class itself.
+                        let class = match s.arguments.args.first() {
+                            Some(py::Expr::Name(n)) => n.id.to_string(),
+                            _ => self.classes.borrow().last().cloned()?,
+                        };
                         let v = tables
                             .classes
                             .get(&class)?
@@ -510,6 +514,8 @@ impl Rewriter<'_> {
                 .iter()
                 .chain(f.parameters.args.iter())
                 .any(|p| p.default.is_some());
+            // `raise E` constructs with no arguments at all.
+            let ordered = ordered || f.name.as_str() == "__init__";
             let default = ordered.then(|| {
                 Box::new(py::Expr::Tuple(py::ExprTuple {
                     node_index: Default::default(),
@@ -523,7 +529,11 @@ impl Rewriter<'_> {
                 range,
                 node_index: Default::default(),
                 parameter: py::Parameter {
-                    annotation: None,
+                    // An annotation is one argument's, not the tuple's.
+                    annotation: rest
+                        .annotation
+                        .clone()
+                        .filter(|a| crate::types::is_dynamic_annotation(a)),
                     ..*rest
                 },
                 default,
@@ -560,7 +570,8 @@ fn is_chain_from_iterable(a: &py::ExprAttribute) -> bool {
 }
 
 fn is_super(c: &py::ExprCall) -> bool {
-    matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "super") && c.arguments.args.is_empty()
+    matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "super")
+        && matches!(&*c.arguments.args, [] | [py::Expr::Name(_), _])
 }
 
 /// The expression `source` with `__vs` replaced by `value`.

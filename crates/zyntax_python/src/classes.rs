@@ -614,14 +614,10 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     out
 }
 
-/// The `shown` argument of KeyError's constructor: whether the message
-/// is already the text `str` gives.
-fn shown_flag(shown: bool, span: Span) -> Node {
-    lower::node(
-        TypedExpression::Literal(TypedLiteral::Bool(shown)),
-        Ty::Bool,
-        span,
-    )
+/// The tuple an exception holds as `args`.
+fn exception_args(lowerer: &mut Lowerer<'_>, items: Vec<Val>, span: Span) -> Node {
+    let list = lowerer.list_of(items, Elem::Object, span);
+    call("zb_box_tuple", vec![list], Ty::Object, span)
 }
 
 /// `py$raise$Class(message)`: the instance built and left pending.
@@ -630,32 +626,45 @@ fn shown_flag(shown: bool, span: Span) -> Node {
 fn raiser(module: &Module, class: &str, span: Span) -> TypedFunction {
     let mut lowerer = scratch(module);
     let k = module.class_index[class];
-    // The raiser is given what the program raises with: a KeyError's
-    // message is the key, which its constructor shows as a repr.
-    let mut args = vec![var(intern("message"), Ty::Str, span)];
-    if class == "KeyError" {
-        args.push(shown_flag(false, span));
-    }
-    let instance = Val {
-        node: call(&new_name(class), args, Ty::Class(k as u16), span),
-        ty: Ty::Class(k as u16),
+    let message = Val {
+        node: var(intern("message"), Ty::Str, span),
+        ty: Ty::Str,
     };
-    let boxed = lowerer.coerce(instance, Ty::Object);
-    let set = binary(
-        BinaryOp::Assign,
-        var(intern(lower::PENDING), Ty::Object, span),
-        boxed,
-        Ty::None,
-        span,
-    );
+    let mut store = |items: Vec<Val>| {
+        let args = exception_args(&mut lowerer, items, span);
+        let boxed = lowerer.new_exception(k, args, str_lit("", span), span);
+        stmt(
+            binary(
+                BinaryOp::Assign,
+                var(intern(lower::PENDING), Ty::Object, span),
+                boxed,
+                Ty::None,
+                span,
+            ),
+            span,
+        )
+    };
+    let leave = || TypedNode::new(TypedStatement::Return(None), Type::Unknown, span);
+    let mut statements = Vec::new();
+    // These are raised with nothing to say as well, which is no argument
+    // rather than an empty one.
+    if matches!(class, "AssertionError" | "StopIteration") {
+        let silent = binary(
+            BinaryOp::Eq,
+            call("zb_str_len", vec![message.node.clone()], Ty::Int, span),
+            int_lit(0, span),
+            Ty::Bool,
+            span,
+        );
+        statements.push(when(silent, vec![store(Vec::new()), leave()], span));
+    }
+    statements.push(store(vec![message]));
+    statements.push(leave());
     let mut f = function(
         &crate::types::raiser_name(class),
         vec![param("message", Ty::Str, span)],
         Ty::None,
-        vec![
-            stmt(set, span),
-            TypedNode::new(TypedStatement::Return(None), Type::Unknown, span),
-        ],
+        statements,
         span,
     );
     f.annotations.push(TypedAnnotation {
@@ -4065,16 +4074,29 @@ fn raise_hook_body(module: &Module, span: Span) -> TypedFunction {
     let mut statements = Vec::new();
     let mut store = |class: &str, message: Node| -> Option<TypedNode<TypedStatement>> {
         let &k = module.class_index.get(class)?;
-        // A KeyError's message is already the text its `str` shows.
-        let mut args = vec![message];
-        if class == "KeyError" {
-            args.push(shown_flag(true, span));
-        }
-        let instance = Val {
-            node: call(&new_name(class), args, Ty::Class(k as u16), span),
-            ty: Ty::Class(k as u16),
+        let message = Val {
+            node: message,
+            ty: Ty::Str,
         };
-        let boxed = lowerer.coerce(instance, Ty::Object);
+        // A library KeyError left the key itself aside, and a file error's
+        // message is the path; both classes take the text besides.
+        let (args, text) = match class {
+            "KeyError" => (
+                call(
+                    "zb_key_error_args",
+                    vec![message.node.clone()],
+                    Ty::Object,
+                    span,
+                ),
+                call("zb_key_error_text", vec![message.node], Ty::Str, span),
+            ),
+            "FileNotFoundError" => (exception_args(&mut lowerer, Vec::new(), span), message.node),
+            _ => (
+                exception_args(&mut lowerer, vec![message], span),
+                str_lit("", span),
+            ),
+        };
+        let boxed = lowerer.new_exception(k, args, text, span);
         Some(stmt(
             binary(
                 BinaryOp::Assign,

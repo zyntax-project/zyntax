@@ -474,6 +474,12 @@ pub fn fatal(kind: &str, message: Expr) -> Stmt {
     expr(call("zb_fatal", vec![text(kind), message], unit()))
 }
 
+/// Report a KeyError for `key`, which the exception carries. Ends the
+/// function as [`fatal`] does.
+pub fn missing_key(key: Expr) -> Stmt {
+    expr(call("zb_key_error", vec![key], unit()))
+}
+
 /// Leave with a placeholder result when an error is pending: what
 /// [`crate::guard`] puts after each call that may have raised.
 pub fn leave_if_pending(ret_ty: &Type) -> Stmt {
@@ -501,7 +507,8 @@ fn is_fatal(stmt: &Stmt) -> bool {
         TypedStatement::Expression(e) => match &e.node {
             TypedExpression::Call(c) => matches!(
                 &c.callee.node,
-                TypedExpression::Variable(n) if n.as_str() == Some("zb_fatal")
+                TypedExpression::Variable(n)
+                    if matches!(n.as_str(), Some("zb_fatal" | "zb_key_error"))
             ),
             _ => false,
         },

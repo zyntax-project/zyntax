@@ -23,6 +23,9 @@ const CLOSED: i64 = 16;
 const LOADED: i64 = 32;
 /// A file opened in text mode: what it reads is text.
 const TEXT: i64 = 64;
+/// The process's own stdout and stderr: writes go straight out.
+const STDOUT: i64 = 128;
+const STDERR: i64 = 256;
 
 pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let anys = list_of(list_type, any());
@@ -1229,10 +1232,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     eq(bitand(flags.e(), int(WRITE | APPEND)), int(0)),
                     eq(call("zb_file_exists", vec![path.e()], i64()), int(0)),
                 ),
-                vec![fatal(
-                    "FileNotFoundError",
-                    add(text("No such file or directory: "), path.e()),
-                )],
+                vec![fatal("FileNotFoundError", path.e())],
             ),
             record.decl(list(Vec::new(), anys.clone())),
             expr(mcall(
@@ -1363,7 +1363,21 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             closed_check(),
             when(
                 eq(bitand(file_flags(), int(WRITE | APPEND)), int(0)),
-                vec![fatal("IOError", text("file not open for writing"))],
+                vec![fatal("UnsupportedOperation", text("not writable"))],
+            ),
+            when(
+                ne(bitand(file_flags(), int(STDOUT)), int(0)),
+                vec![
+                    expr(call("zb_print", vec![written.e()], unit())),
+                    ret_void(),
+                ],
+            ),
+            when(
+                ne(bitand(file_flags(), int(STDERR)), int(0)),
+                vec![
+                    expr(call("zb_eprint", vec![written.e()], unit())),
+                    ret_void(),
+                ],
             ),
             expr(call("zb_file_fill", vec![f.e(), written.e()], unit())),
             ret_void(),
@@ -1469,10 +1483,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 loaded.decl(call("zb_file_read_raw", vec![file_path()], string())),
                 when(
                     eq(loaded.e(), null(string())),
-                    vec![fatal(
-                        "FileNotFoundError",
-                        add(text("No such file or directory: "), file_path()),
-                    )],
+                    vec![fatal("FileNotFoundError", file_path())],
                 ),
                 set_pos(int(0)),
                 expr(call("zb_file_fill", vec![f.e(), loaded.e()], unit())),
@@ -1486,7 +1497,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             closed_check(),
             when(
                 eq(bitand(file_flags(), int(READ)), int(0)),
-                vec![fatal("IOError", text("file not open for reading"))],
+                vec![fatal("UnsupportedOperation", text("not readable"))],
             ),
             load(),
             buffer.decl(file_buffer()),
@@ -1525,7 +1536,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             closed_check(),
             when(
                 eq(bitand(file_flags(), int(READ)), int(0)),
-                vec![fatal("IOError", text("file not open for reading"))],
+                vec![fatal("UnsupportedOperation", text("not readable"))],
             ),
             load(),
             buffer.decl(file_buffer()),
@@ -1703,7 +1714,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                             ),
                             int(0),
                         ),
-                        vec![fatal("IOError", add(text("cannot write "), file_path()))],
+                        vec![fatal("OSError", add(text("cannot write "), file_path()))],
                     ),
                 ],
             ),
@@ -1786,19 +1797,127 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
-    // sys.stdout: null while it is the process's; else the file record
-    // print writes to.
+    // sys.stdout and sys.stderr. The target is null while a stream is the
+    // process's own; else the file record that stands in for it. The
+    // process's own is a file record too, made when the program asks.
     let target = local("zb_stdout_target", any());
-    d.push(global_var(target.name, any()));
+    let own_out = local("zb_stdout_own", any());
+    let err_target = local("zb_stderr_target", any());
+    for global in [&target, &own_out, &err_target] {
+        d.push(global_var(global.name, any()));
+    }
+    let name = local("name", string());
+    let flag = local("flag", i64());
+    d.push(define_cold(
+        "zb_std_stream",
+        &[&name, &flag],
+        any(),
+        vec![ret(call(
+            "zb_file_box",
+            vec![list(
+                vec![
+                    call("zb_box_str", vec![name.e()], any()),
+                    call(
+                        "zb_box_i64",
+                        vec![bitor(flag.e(), int(WRITE | TEXT))],
+                        any(),
+                    ),
+                    call(
+                        "zb_list_box_u8",
+                        vec![list(Vec::new(), bytes_buf.clone())],
+                        any(),
+                    ),
+                    call("zb_box_i64", vec![int(0)], any()),
+                ],
+                anys.clone(),
+            )],
+            any(),
+        ))],
+    ));
     // The file is kept in the global for as long as it is the target.
     let redirect = kept("x", any());
-    d.push(define(
-        "zb_set_stdout",
-        &[&redirect],
-        unit(),
-        vec![target.set(redirect.e()), ret_void()],
+    let raw = |x: Expr| call("zb_unbox_list_raw_any", vec![x], anys.clone());
+    let checked = |own: i64| {
+        vec![
+            when(
+                ne(
+                    call("zb_any_kind", vec![redirect.e()], i64()),
+                    int(crate::FILE_TAG >> 8),
+                ),
+                vec![fatal(
+                    "TypeError",
+                    text("a standard stream can only be replaced by a file"),
+                )],
+            ),
+            // The process's own stream put back.
+            when(
+                ne(
+                    bitand(
+                        call(
+                            "zb_box_get_i64",
+                            vec![idx(raw(redirect.e()), int(1), any())],
+                            i64(),
+                        ),
+                        int(own),
+                    ),
+                    int(0),
+                ),
+                vec![
+                    if own == STDOUT { &target } else { &err_target }.set(null(any())),
+                    ret_void(),
+                ],
+            ),
+        ]
+    };
+    for (setter, var, own) in [
+        ("zb_set_stdout", &target, STDOUT),
+        ("zb_set_stderr", &err_target, STDERR),
+    ] {
+        d.push(define_cold(
+            setter,
+            &[&redirect],
+            unit(),
+            vec![
+                when(ne(redirect.e(), null(any())), checked(own)),
+                var.set(redirect.e()),
+                ret_void(),
+            ],
+        ));
+    }
+    d.push(define("zb_stdout_file", &[], any(), vec![ret(target.e())]));
+    d.push(define_cold(
+        "zb_get_stdout",
+        &[],
+        anys.clone(),
+        vec![
+            when(ne(target.e(), null(any())), vec![ret(raw(target.e()))]),
+            when(
+                eq(own_out.e(), null(any())),
+                vec![own_out.set(call(
+                    "zb_std_stream",
+                    vec![text("<stdout>"), int(STDOUT)],
+                    any(),
+                ))],
+            ),
+            ret(raw(own_out.e())),
+        ],
     ));
-    d.push(define("zb_get_stdout", &[], any(), vec![ret(target.e())]));
+    d.push(define_cold(
+        "zb_get_stderr",
+        &[],
+        anys.clone(),
+        vec![
+            when(
+                eq(err_target.e(), null(any())),
+                vec![err_target.set(call(
+                    "zb_std_stream",
+                    vec![text("<stderr>"), int(STDERR)],
+                    any(),
+                ))],
+            ),
+            ret(raw(err_target.e())),
+        ],
+    ));
     let line = borrowed("line", string());
     d.push(define(
         "zb_stdout_capture",
@@ -1836,10 +1955,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         unit(),
         vec![when(
             lt(call("zb_file_remove_raw", vec![path.e()], i64()), int(0)),
-            vec![fatal(
-                "FileNotFoundError",
-                add(text("No such file or directory: "), path.e()),
-            )],
+            vec![fatal("FileNotFoundError", path.e())],
         )],
     ));
     d

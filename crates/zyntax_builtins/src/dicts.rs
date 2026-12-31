@@ -138,8 +138,107 @@ fn at(xs: Expr, i: Expr) -> Expr {
     idx(xs, i, any())
 }
 
+/// `zb_key_error(key)`: a KeyError whose text is the key's repr, with the
+/// key itself left aside for the exception to carry. The caller may
+/// release the key it passed, so a copy is left; a value there is no copy
+/// of (an instance, a frozenset) is reported by its text alone.
+fn key_errors(list_type: TypeId) -> Vec<Decl> {
+    use crate::dynamic::{BOOL, FLOAT, INT, STR};
+    let anys = list_of(list_type, any());
+    let key = borrowed("key", any());
+    let cat = local("cat", i64());
+    let message = local("message", string());
+    let missing = local("zb_missing_key", any());
+    let has = local("zb_missing_key_known", boolean());
+    let is = |c: i64| eq(cat.e(), int(c));
+    let leave = |copy: Expr| vec![missing.set(copy), has.set(bool(true))];
+    let tuple = |item: Expr| call("zb_box_tuple", vec![list(vec![item], anys.clone())], any());
+    vec![
+        global_var(missing.name, any()),
+        global_var(has.name, boolean()),
+        define_cold(
+            "zb_key_error",
+            &[&key],
+            unit(),
+            vec![
+                has.set(bool(false)),
+                if_(
+                    eq(key.e(), null(any())),
+                    leave(null(any())),
+                    vec![
+                        cat.decl(call("zb_any_category", vec![key.e()], i64())),
+                        when(
+                            is(STR),
+                            leave(call(
+                                "zb_box_str",
+                                vec![call("zb_box_get_str", vec![key.e()], string())],
+                                any(),
+                            )),
+                        ),
+                        when(
+                            is(INT),
+                            leave(Field::Int.boxed(call("zb_box_get_i64", vec![key.e()], i64()))),
+                        ),
+                        when(
+                            is(FLOAT),
+                            leave(Field::Float.boxed(call("zb_box_get_f64", vec![key.e()], f64()))),
+                        ),
+                        when(
+                            is(BOOL),
+                            leave(Field::Bool.boxed(ne(
+                                call("zb_box_payload_bool", vec![key.e()], i32()),
+                                int32(0),
+                            ))),
+                        ),
+                        when(
+                            eq(
+                                call("zb_any_kind", vec![key.e()], i64()),
+                                int(TUPLE_TAG >> 8),
+                            ),
+                            leave(call(
+                                "zb_box_tuple",
+                                vec![call(
+                                    "zb_list_copy_any",
+                                    vec![call("zb_unbox_tuple_raw", vec![key.e()], anys.clone())],
+                                    anys.clone(),
+                                )],
+                                any(),
+                            )),
+                        ),
+                    ],
+                ),
+                fatal("KeyError", call("zb_any_repr", vec![key.e()], string())),
+                ret_void(),
+            ],
+        ),
+        // The arguments of the KeyError with this text, and the text it
+        // shows when they do not say.
+        define_cold(
+            "zb_key_error_args",
+            &[&message],
+            any(),
+            vec![
+                when(has.e(), vec![ret(tuple(missing.e()))]),
+                ret(tuple(call("zb_box_str", vec![message.e()], any()))),
+            ],
+        ),
+        define_cold(
+            "zb_key_error_text",
+            &[&message],
+            string(),
+            vec![
+                when(not(has.e()), vec![ret(message.e())]),
+                has.set(bool(false)),
+                missing.set(null(any())),
+                ret(text("")),
+            ],
+        ),
+    ]
+}
+
 pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let mut d = shared(list_type);
+    d.extend(key_errors(list_type));
     d.extend(dict_declarations(
         list_type,
         "",
@@ -402,10 +501,6 @@ impl Table<'_> {
     /// lookups everything else uses stay outside that cycle.
     fn recursive_keys(&self) -> bool {
         !self.key.is_scalar()
-    }
-    /// A key as a KeyError shows it: its repr.
-    fn key_text(&self, k: Expr) -> Expr {
-        self.key.repr(k)
     }
     fn call(&self, op: &str, args: Vec<Expr>, ret: Type) -> Expr {
         call(&self.name(op), args, ret)
@@ -1081,7 +1176,7 @@ fn dict_ops(t: &Table) -> Vec<Decl> {
         &t.name("missing"),
         &[&key],
         vf.ty(),
-        vec![fatal("KeyError", t.key_text(key.e())), ret(vf.zero())],
+        vec![missing_key(t.key.boxed(key.e())), ret(vf.zero())],
     ));
     d_out.push(define(
         &t.name("contains"),
@@ -1262,7 +1357,11 @@ fn dict_ops(t: &Table) -> Vec<Decl> {
             ),
             when(
                 lt(e.e(), t.first(t.ctrl(d.e()))),
-                vec![fatal("KeyError", text("'popitem(): dictionary is empty'"))],
+                vec![missing_key(call(
+                    "zb_box_str",
+                    vec![text("popitem(): dictionary is empty")],
+                    any(),
+                ))],
             ),
             en.decl(t.entry(d.e(), e.e())),
             out.decl(call(
@@ -1590,7 +1689,6 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
         Field::Str => call("zb_str_to_dynamic", vec![key.e()], any()),
         other => other.boxed(key.e()),
     };
-    let key_text = || probe.repr(key.e());
     let mixed = || call("zb_hash_mix", vec![probe.hash(key.e())], i64());
     let mut out = Vec::new();
     let find_hashed = || {
@@ -1676,7 +1774,7 @@ pub(crate) fn dict_probe_by(list_type: TypeId, probe: &Field, suffix: &str) -> V
         any(),
         vec![
             e.decl(find()),
-            when(lt(e.e(), int(0)), vec![fatal("KeyError", key_text())]),
+            when(lt(e.e(), int(0)), vec![missing_key(boxed_key())]),
             ret(value_at(e.e())),
         ],
     ));
@@ -2025,7 +2123,7 @@ fn set_ops(t: &Table) -> Vec<Decl> {
         &t.name("missing"),
         &[&key],
         unit(),
-        vec![fatal("KeyError", t.key_text(key.e())), ret_void()],
+        vec![missing_key(t.key.boxed(key.e())), ret_void()],
     ));
     d.push(define(&t.name("contains"), &[&s, &key], boolean(), {
         let mut st = Vec::new();
@@ -2106,7 +2204,11 @@ fn set_ops(t: &Table) -> Vec<Decl> {
             ),
             when(
                 lt(e.e(), t.first(t.ctrl(s.e()))),
-                vec![fatal("KeyError", text("'pop from an empty set'"))],
+                vec![missing_key(call(
+                    "zb_box_str",
+                    vec![text("pop from an empty set")],
+                    any(),
+                ))],
             ),
             x.decl(t.key_of(t.entry(s.e(), e.e()))),
             t.go("delete_at", vec![s.e(), e.e()]),
@@ -2890,13 +2992,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
         out_decls.push(define(&t.name("get_any"), &[&d, &k], vf.ty(), {
             vec![
                 e.decl(found()),
-                when(
-                    lt(e.e(), int(0)),
-                    vec![fatal(
-                        "KeyError",
-                        call("zb_any_repr", vec![k.e()], string()),
-                    )],
-                ),
+                when(lt(e.e(), int(0)), vec![missing_key(k.e())]),
                 ret(t.value_of(t.entry(d.e(), e.e()))),
             ]
         }));
@@ -2929,13 +3025,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
         out_decls.push(define(&t.name("pop_any"), &[&d, &k], any(), {
             vec![
                 e.decl(found()),
-                when(
-                    lt(e.e(), int(0)),
-                    vec![fatal(
-                        "KeyError",
-                        call("zb_any_repr", vec![k.e()], string()),
-                    )],
-                ),
+                when(lt(e.e(), int(0)), vec![missing_key(k.e())]),
                 x.decl(vf.boxed(t.value_of(t.entry(d.e(), e.e())))),
                 t.go("delete_at", vec![d.e(), e.e()]),
                 ret(x.e()),
@@ -2944,13 +3034,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
         out_decls.push(define(&t.name("del_any"), &[&d, &k], unit(), {
             vec![
                 e.decl(found()),
-                when(
-                    lt(e.e(), int(0)),
-                    vec![fatal(
-                        "KeyError",
-                        call("zb_any_repr", vec![k.e()], string()),
-                    )],
-                ),
+                when(lt(e.e(), int(0)), vec![missing_key(k.e())]),
                 t.go("delete_at", vec![d.e(), e.e()]),
                 ret_void(),
             ]
@@ -3275,13 +3359,7 @@ fn probe_any_ops(t: &Table) -> Vec<Decl> {
             out_decls.push(define(&t.name(op), &[&d, &k], unit(), {
                 let mut st = vec![e.decl(found())];
                 if raises {
-                    st.push(when(
-                        lt(e.e(), int(0)),
-                        vec![fatal(
-                            "KeyError",
-                            call("zb_any_repr", vec![k.e()], string()),
-                        )],
-                    ));
+                    st.push(when(lt(e.e(), int(0)), vec![missing_key(k.e())]));
                 } else {
                     st.push(when(lt(e.e(), int(0)), vec![ret_void()]));
                 }

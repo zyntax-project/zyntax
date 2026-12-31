@@ -1,0 +1,12 @@
+bad KeyError bad IndexError bad ValueError
+io PermissionError
+io EOFError io TimeoutError
+base KeyboardInterrupt base SystemExit
+[Errno 2] No such file or directory: '/nonexistent/x' 2 No such file or directory /nonexistent/x
+FileNotFoundError (2, 'No such file or directory')
+[Errno 2] nope: 'f.txt' 2 nope f.txt (2, 'nope')
+just | [Errno 5] io | 
+interrupted KeyboardInterrupt()
+RecursionError('deep')
+leaving SystemExit('leaving')
+None ()

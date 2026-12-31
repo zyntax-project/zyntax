@@ -1,0 +1,8 @@
+8 'one\ntwo\n'
+x True
+partial
+b'part' 8
+1 'partialfive\n'
+['partialfive\n']
+['x']
+FileNotFoundError

@@ -1,0 +1,11 @@
+fin 1
+1
+fin x
+parse failed: x ValueError invalid literal for int() with base 10: 'x'
+p None
+KeyError()
+division by zero ValueError('why')
+Wrapped (2,)
+Wrapped (1,)
+Wrapped (0,)
+KeyError ('deep',)

@@ -1,0 +1,22 @@
+Need('need 3, have 1') | need 3, have 1 | ('need 3, have 1',) False
+Plain() |  | () False
+Plain('p') | p | ('p',) False
+Plain('p', 1) | ('p', 1) | ('p', 1) False
+Kept(1) | 1 | (1,) False
+Kept(1, 4) | (1, 4) | (1, 4) False
+Below(1, 2) | (1, 2) | (1, 2) False
+Rest() |  | () True
+Rest(1, 'z') | (1, 'z') | (1, 'z') True
+Worded(5) | worded | (5,) False
+KeyError('a') | 'a' | ('a',) False
+KeyError('a', 1) | ('a', 1) | ('a', 1) False
+KeyError() |  | () False
+Exception() |  | () False
+ValueError([1]) | [1] | ([1],) True
+RuntimeError(None) | None | (None,) False
+need 5, have 2 3 Need
+Plain() True
+3
+((1, 2),)
+() AssertionError()
+None 5

@@ -2036,6 +2036,37 @@ impl<'m> Lowerer<'m> {
         self.escape_into(span, out);
     }
 
+    /// An instance of the exception class `k` holding the tuple `args`,
+    /// boxed. `text` is for a class that takes one besides: what a
+    /// library error said.
+    pub(crate) fn new_exception(&mut self, k: usize, args: Node, text: Node, span: Span) -> Node {
+        let class = &self.module.classes[k].name;
+        let takes_text = self
+            .module
+            .method_sig(k, "__init__")
+            .is_some_and(|(sig, _)| sig.params.len() > 2);
+        let mut given = vec![args];
+        if takes_text {
+            given.push(text);
+        }
+        let instance = Val {
+            node: call(&new_name(class), given, Ty::Class(k as u16), span),
+            ty: Ty::Class(k as u16),
+        };
+        self.coerce(instance, Ty::Object)
+    }
+
+    /// `raise Class(*args)` of values the program computed.
+    fn raise_with(&mut self, class: &str, args: Vec<Val>, span: Span, out: &mut Vec<Stmt>) {
+        let k = self.module.class_index[class];
+        let list = self.list_of(args, Elem::Object, span);
+        let args = call("zb_box_tuple", vec![list], Ty::Object, span);
+        let boxed = self.new_exception(k, args, str_lit("", span), span);
+        out.push(self.set_pending(boxed, span));
+        self.raised = true;
+        self.escape_into(span, out);
+    }
+
     /// An expression Python always raises at: the operands are
     /// evaluated for their effects, the exception is raised, and the
     /// value stands for nothing.
@@ -5170,7 +5201,7 @@ impl<'m> Lowerer<'m> {
             py::Stmt::Continue(_) => self.emit_loop_exit(3, span, out),
             py::Stmt::Raise(r) => {
                 if r.cause.is_some() {
-                    return unsupported("raise ... from ...", r);
+                    return unsupported("raise ... from ... of no exception", r);
                 }
                 match &r.exc {
                     None => {
@@ -5211,15 +5242,25 @@ impl<'m> Lowerer<'m> {
                 }
                 let test = self.expr(&a.test)?;
                 let cond = self.truthy(test);
-                let message = match &a.msg {
-                    Some(m) => {
-                        let v = self.expr(m)?;
-                        self.str_of(v)
-                    }
-                    None => str_lit("", span),
-                };
+                // The message is evaluated only once the test failed.
                 let mut raise = Vec::new();
-                self.raise_named("AssertionError", message, span, &mut raise);
+                let outer_hoisted = std::mem::take(&mut self.hoisted);
+                let message = match &a.msg {
+                    Some(m) => Some(self.expr(m)?),
+                    None => None,
+                };
+                raise.append(&mut std::mem::replace(&mut self.hoisted, outer_hoisted));
+                match message {
+                    None => {
+                        self.raise_named("AssertionError", str_lit("", span), span, &mut raise);
+                    }
+                    Some(text) if text.ty == Ty::Str => {
+                        self.raise_named("AssertionError", text.node, span, &mut raise);
+                    }
+                    Some(value) => {
+                        self.raise_with("AssertionError", vec![value], span, &mut raise);
+                    }
+                }
                 let failed = node(
                     TypedExpression::Unary(TypedUnary {
                         op: UnaryOp::Not,
@@ -5242,7 +5283,8 @@ impl<'m> Lowerer<'m> {
                 );
             }
             py::Stmt::Try(t) => self.try_stmt(t, span, out)?,
-            py::Stmt::With(w) => self.with_stmt(w, span, out)?,
+            // Any other `with` was written out before inference.
+            py::Stmt::With(w) => return unsupported("async with", w),
             // Scope analysis already made the names module variables.
             py::Stmt::Global(_) => {}
             // The cells this body shares are already set up.
@@ -5710,20 +5752,20 @@ impl<'m> Lowerer<'m> {
             }
             py::Expr::Name(n) => n,
             // `C.X = v`: the class attribute's module variable.
-            // `sys.stdout = f`: print writes to `f` from here on; `None`
-            // or the value read from `sys.stdout` before restores it.
+            // `sys.stdout = f`: print writes to `f` from here on; the
+            // value read from `sys.stdout` before restores it.
             py::Expr::Attribute(a)
                 if self.module_member_of(&a.value, a.attr.as_str()).is_some() =>
             {
                 if !matches!(&*a.value, py::Expr::Name(m) if m.id.as_str() == "sys")
-                    || a.attr.as_str() != "stdout"
+                    || !matches!(a.attr.as_str(), "stdout" | "stderr")
                 {
                     return unsupported("assignment to a module attribute", target);
                 }
                 let v = self.coerce(value, Ty::Object);
                 out.push(TypedNode::new(
                     TypedStatement::Expression(Box::new(call(
-                        "zb_set_stdout",
+                        &format!("zb_set_{}", a.attr),
                         vec![v],
                         Ty::None,
                         span,
@@ -7683,6 +7725,20 @@ impl<'m> Lowerer<'m> {
         }
         // Forms with a default or a second signature.
         let (params, zb): (Vec<Ty>, &str) = match (zb, args.len()) {
+            // With the class in the program, leaving is raising it.
+            ("zb_exit", 0 | 1) if self.module.class_index.contains_key("SystemExit") => {
+                let mut pre = Vec::new();
+                let code = match args.first() {
+                    Some(a) => vec![self.expr(a)?],
+                    None => Vec::new(),
+                };
+                self.raise_with("SystemExit", code, span, &mut pre);
+                self.hoisted.extend(pre);
+                return Ok(Val {
+                    node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+                    ty: Ty::None,
+                });
+            }
             ("zb_exit", 0) => {
                 return Ok(Val {
                     node: call("zb_exit", vec![int_lit(0, span)], Ty::None, span),
@@ -12714,14 +12770,14 @@ impl<'m> Lowerer<'m> {
             && matches!(&*inner.value, py::Expr::Name(m) if m.id.as_str() == "sys" && !self.is_variable("sys"))
             && inner.attr.as_str() == "stdout"
             && keywords.is_empty()
+            && matches!((a.attr.as_str(), args.len()), ("write", 1) | ("flush", 0))
         {
-            let node = match (a.attr.as_str(), args.len()) {
-                ("write", 1) => {
-                    let text = self.expr_as(&args[0], Ty::Str)?;
+            let node = match args.first() {
+                Some(text) => {
+                    let text = self.expr_as(text, Ty::Str)?;
                     call("zb_print_text", vec![text], Ty::None, span)
                 }
-                ("flush", 0) => node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
-                _ => return unsupported("this method of sys.stdout", c),
+                None => node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
             };
             return Ok(Val { node, ty: Ty::None });
         }
@@ -14607,17 +14663,46 @@ impl<'m> Lowerer<'m> {
             ty: Ty::Object,
         };
         let mut report = Vec::new();
-        let caught = self.hold(pending, &mut report, span);
+        let left = self.hold(pending, &mut report, span);
         let nothing = self.zero_of(Ty::Object, span);
         report.push(self.set_pending(nothing, span));
-        report.push(TypedNode::new(
-            TypedStatement::Expression(Box::new(call(
-                "zb_uncaught",
-                vec![caught.node],
-                Ty::None,
+        // SystemExit ends it with the status it holds instead.
+        if let Some(&k) = self.module.class_index.get("SystemExit") {
+            let class = py::Expr::Name(py::ExprName {
+                node_index: Default::default(),
+                range: Default::default(),
+                id: py::name::Name::new("SystemExit"),
+                ctx: py::ExprContext::Load,
+            });
+            let leaving = self.isinstance(left.clone(), &class, span)?.node;
+            report.append(&mut self.hoisted);
+            let error = Val {
+                node: self.trusted(left.clone(), Ty::Class(k as u16)),
+                ty: Ty::Class(k as u16),
+            };
+            let code = self.attribute(error, "code", span)?;
+            let code = self.coerce(code, Ty::Object);
+            let mut exit = std::mem::take(&mut self.hoisted);
+            exit.push(expression_stmt(
+                call("zb_exit_with", vec![code], Ty::None, span),
                 span,
-            ))),
-            Type::Unknown,
+            ));
+            report.push(TypedNode::new(
+                TypedStatement::If(TypedIf {
+                    condition: Box::new(leaving),
+                    then_block: TypedBlock {
+                        statements: exit,
+                        span,
+                    },
+                    else_block: None,
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            ));
+        }
+        report.push(expression_stmt(
+            call("zb_uncaught", vec![left.node], Ty::None, span),
             span,
         ));
         let pending_now = self.pending(span);
@@ -19254,22 +19339,33 @@ impl<'m> Lowerer<'m> {
     fn print(&mut self, args: &[py::Expr], keywords: &[py::Keyword], span: Span) -> Result<Val> {
         let mut sep = str_lit(" ", span);
         let mut end: Option<Node> = None;
-        let mut file: Option<Node> = None;
+        let mut file: Option<Val> = None;
         for k in keywords {
             match k.arg.as_ref().map(|a| a.as_str()) {
                 Some("sep") => sep = self.expr_as(&k.value, Ty::Str)?,
                 Some("end") => end = Some(self.expr_as(&k.value, Ty::Str)?),
                 // `file=f` writes the line to an open text file.
                 Some("file") => {
+                    // `sys.stdout` is where print writes already.
+                    if let py::Expr::Attribute(a) = &k.value
+                        && a.attr.as_str() == "stdout"
+                        && types::is_name(&a.value, "sys")
+                        && !self.is_variable("sys")
+                    {
+                        continue;
+                    }
                     let f = self.expr(&k.value)?;
-                    match f.ty {
-                        Ty::File(_) => file = Some(f.node),
-                        _ => {
-                            return unsupported(
-                                "print(..., file=) to something other than a file",
-                                k,
-                            );
-                        }
+                    let mut pre = Vec::new();
+                    file = Some(self.hold(f, &mut pre, span));
+                    self.hoisted.extend(pre);
+                }
+                // Text reaches the stream as it is written.
+                Some("flush") => {
+                    let v = self.expr(&k.value)?;
+                    if !matches!(k.value, py::Expr::BooleanLiteral(_)) {
+                        let mut pre = Vec::new();
+                        self.hold(v, &mut pre, span);
+                        self.hoisted.extend(pre);
                     }
                 }
                 Some(other) => {
@@ -19305,10 +19401,39 @@ impl<'m> Lowerer<'m> {
         }
         if let Some(file) = file {
             pieces.push(end.unwrap_or_else(|| str_lit("\n", span)));
-            let text = crate::format::concat_pieces(pieces, Ty::Str, span)
-                .unwrap_or_else(|| str_lit("", span));
+            let (writer, texts) = match file.ty {
+                Ty::File(_) => {
+                    let text = crate::format::concat_pieces(pieces, Ty::Str, span)
+                        .unwrap_or_else(|| str_lit("", span));
+                    ("zb_file_write", vec![text])
+                }
+                // An object is given each piece by itself, as Python does.
+                _ => (crate::prelude::PRINT_TO, pieces),
+            };
+            let file = match file.ty {
+                Ty::File(_) => file.node,
+                _ => {
+                    let mut pre = Vec::new();
+                    let boxed = Val {
+                        node: self.coerce(file, Ty::Object),
+                        ty: Ty::Object,
+                    };
+                    let held = self.hold(boxed, &mut pre, span);
+                    self.hoisted.extend(pre);
+                    held.node
+                }
+            };
+            for text in texts {
+                let written = Val {
+                    node: call(writer, vec![file.clone(), text], Ty::None, span),
+                    ty: Ty::None,
+                };
+                let mut pre = vec![expression_stmt(written.node, span)];
+                pre.push(self.pending_check(span));
+                self.hoisted.extend(pre);
+            }
             return Ok(Val {
-                node: call("zb_file_write", vec![file, text], Ty::None, span),
+                node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
                 ty: Ty::None,
             });
         }

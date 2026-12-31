@@ -4,15 +4,12 @@
 //! whole when it is closed.
 
 use crate::format::{Percent, parse_percent};
-use crate::lower::{Lowerer, Node, Stmt, Val, call, int_lit, node, str_lit, unsupported, var};
+use crate::lower::{Lowerer, Node, Val, call, int_lit, node, str_lit, unsupported};
 use crate::types::{Elem, Ty};
 use crate::{Error, Result, intern};
 use ruff_python_ast as py;
 use zyntax_typed_ast::source::Span;
-use zyntax_typed_ast::typed_ast::{
-    TypedExpression, TypedFieldAccess, TypedLet, TypedLiteral, TypedStatement,
-};
-use zyntax_typed_ast::{Mutability, Type, TypedNode};
+use zyntax_typed_ast::typed_ast::{TypedExpression, TypedFieldAccess, TypedLiteral};
 
 impl Lowerer<'_> {
     /// A bytes literal. UTF-8 bytes are a string literal, laid out in
@@ -123,76 +120,6 @@ impl Lowerer<'_> {
             ),
             ty: Ty::File(mode),
         })
-    }
-
-    /// `with open(...) as f: body`: the file bound, the body, the file
-    /// closed. Only files are context managers here.
-    pub(crate) fn with_stmt(
-        &mut self,
-        w: &py::StmtWith,
-        span: Span,
-        out: &mut Vec<Stmt>,
-    ) -> Result<()> {
-        if w.is_async {
-            return unsupported("async with", w);
-        }
-        let mut files = Vec::with_capacity(w.items.len());
-        for item in &w.items {
-            let v = self.expr(&item.context_expr)?;
-            let Ty::File(_) = v.ty else {
-                return Err(Error::unsupported(
-                    "`with` on a value that is not an open file or an object of a class of the program",
-                    &item.context_expr,
-                )
-                .with_help(
-                    "zypy compiles `with` for `open(...)` and for a class that defines both `__enter__` and `__exit__`. For anything else, call the cleanup yourself in `try`/`finally`.",
-                ));
-            };
-            let ty = v.ty;
-            // The open and its check run before the binding.
-            out.append(&mut self.hoisted);
-            let held = match item.optional_vars.as_deref() {
-                Some(target @ py::Expr::Name(n)) => {
-                    self.bind_after(target, v, span, out)?;
-                    var(self.local_symbol(n.id.as_str()), ty, span)
-                }
-                Some(target) => {
-                    return unsupported("`with ... as` a target that is not a name", target);
-                }
-                None => {
-                    let name = self.temp();
-                    out.push(TypedNode::new(
-                        TypedStatement::Let(TypedLet {
-                            name,
-                            ty: crate::lower::ir(ty),
-                            mutability: Mutability::Immutable,
-                            initializer: Some(Box::new(v.node)),
-                            span,
-                        }),
-                        Type::Unknown,
-                        span,
-                    ));
-                    var(name, ty, span)
-                }
-            };
-            files.push(held);
-        }
-        for s in &w.body {
-            self.stmt(s, out)?;
-        }
-        for f in files.into_iter().rev() {
-            out.push(TypedNode::new(
-                TypedStatement::Expression(Box::new(call(
-                    "zb_file_close",
-                    vec![f],
-                    Ty::None,
-                    span,
-                ))),
-                Type::Unknown,
-                span,
-            ));
-        }
-        Ok(())
     }
 
     /// `b"..." % values` with a literal format: the conversions are

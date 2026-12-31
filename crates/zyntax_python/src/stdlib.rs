@@ -240,10 +240,14 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("codecs", "decode") => func(&[Ty::Bytes, S], Ty::Bytes, "zb_codecs_decode"),
         // A file that is its buffer; the lowering fills in the empty form.
         ("io", "StringIO") => func(&[S], Ty::File(Mode::Text), "zb_stringio_new"),
-        // Where print writes: the process's stdout as None, or a file.
+        // The streams as files: the process's own, or what stands in.
         ("sys", "stdout") => Member::Value {
-            ty: Ty::Object,
+            ty: Ty::File(Mode::Text),
             zb: "zb_get_stdout",
+        },
+        ("sys", "stderr") => Member::Value {
+            ty: Ty::File(Mode::Text),
+            zb: "zb_get_stderr",
         },
         // The Mersenne Twister as CPython runs it; the lowering fills in
         // the forms with more arguments and the seed from the clock.

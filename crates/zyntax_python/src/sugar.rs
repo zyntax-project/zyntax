@@ -794,22 +794,6 @@ impl Rewriter {
             if self.imported_modules.contains(n.id.as_str()) || self.classes.contains(n.id.as_str()))
     }
 
-    /// Whether `with` on `e` may be a context manager the program
-    /// defines: not a file opened in place, nor a call of a module's.
-    fn is_program_context(&self, e: &py::Expr) -> bool {
-        match e {
-            py::Expr::Call(c) => match &*c.func {
-                py::Expr::Name(f) => f.id.as_str() != "open",
-                py::Expr::Attribute(a) => !matches!(
-                    &*a.value,
-                    py::Expr::Name(m) if self.imported_modules.contains(m.id.as_str())
-                ),
-                _ => true,
-            },
-            _ => true,
-        }
-    }
-
     /// `with a as x, b as y: body` as
     /// `m = a; x = m.__enter__(); try: ... except BaseException as e:
     /// seen = True; if not m.__exit__(type(e), e, None): raise;
@@ -1003,14 +987,9 @@ impl Transformer for Rewriter {
                 });
                 walk_stmt(self, s);
             }
-            // `with` on a context manager of the program's own is a try
-            // statement that calls its `__enter__` and `__exit__`.
-            py::Stmt::With(w)
-                if !w.is_async
-                    && w.items
-                        .iter()
-                        .all(|i| self.is_program_context(&i.context_expr)) =>
-            {
+            // `with` is a try statement that calls the manager's
+            // `__enter__` and `__exit__`.
+            py::Stmt::With(w) if !w.is_async => {
                 *s = self.desugar_with(w);
                 walk_stmt(self, s);
             }

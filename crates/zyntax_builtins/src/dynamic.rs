@@ -2488,9 +2488,28 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     anys.clone(),
                 ))],
             ),
+            // An open text file's items are the lines left in it.
+            when(
+                and(
+                    eq(tag(x.e()), int(FILE_TAG)),
+                    call("zb_file_is_text", vec![x.e()], boolean()),
+                ),
+                vec![ret(to_any(
+                    Kind::Str,
+                    call(
+                        "zb_str_splitlines_keep",
+                        vec![call(
+                            "zb_file_read",
+                            vec![call("zb_unbox_list_raw_any", vec![x.e()], anys.clone())],
+                            string(),
+                        )],
+                        list_of(list_type, string()),
+                    ),
+                ))],
+            ),
             when(
                 or(
-                    ne(cat.e(), int(CUSTOM)),
+                    or(ne(cat.e(), int(CUSTOM)), eq(tag(x.e()), int(FILE_TAG))),
                     eq(kind(x.e()), int(FUNC_TAG >> 8)),
                 ),
                 vec![type_error(add(

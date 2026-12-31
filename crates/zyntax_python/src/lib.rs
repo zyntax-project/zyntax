@@ -36,6 +36,7 @@ mod dataclass;
 mod decorators;
 mod diagnostics;
 mod enums;
+mod exceptions;
 mod format;
 mod host;
 mod host_bignum;
@@ -584,6 +585,9 @@ fn parse_program_once(
         main.insert(0, bigint::import());
     }
     let linked = modules::link(main, modules, hosts)?;
+    let prelude_source = prelude::source(
+        std::iter::once(source).chain(linked.modules.iter().map(|(_, text)| text.as_str())),
+    );
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
     let mut source_files = vec![zyntax_typed_ast::source::SourceFile::new(
@@ -607,7 +611,7 @@ fn parse_program_once(
     });
     // The prelude's declarations come first. `origins` names, for each
     // statement of the body, the program's module it came from.
-    let prelude = ruff_python_parser::parse_module(prelude::SOURCE)
+    let prelude = ruff_python_parser::parse_module(&prelude_source)
         .expect("the prelude parses")
         .into_syntax();
     // The prelude is a file of its own, so a span tells its declarations
@@ -615,7 +619,7 @@ fn parse_program_once(
     files.insert(PRELUDE.to_string(), source_files.len() as u32);
     source_files.push(zyntax_typed_ast::source::SourceFile::new(
         PRELUDE.to_string(),
-        prelude::SOURCE.to_string(),
+        prelude_source,
     ));
     let mut origins: Vec<Option<String>> = vec![Some(PRELUDE.to_string()); prelude.body.len()];
     let mut body = prelude.body;
@@ -635,6 +639,7 @@ fn parse_program_once(
     if big {
         bigint::rewrite(&mut statements, &origins)?;
     }
+    exceptions::rewrite(&mut statements, &mut origins);
     walrus::rewrite(&mut statements, &mut origins)?;
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);

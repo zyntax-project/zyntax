@@ -1,0 +1,8 @@
+hi 3
+hi 3
+'hi 3\n'
+['a', '-', 'b', '\n']
+shown
+'hi 3\ninto the buffer\n'
+'caught\n'
+direct

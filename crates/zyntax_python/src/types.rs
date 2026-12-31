@@ -10557,7 +10557,8 @@ impl Typer<'_> {
             Ty::File(mode) => match attr {
                 "read" | "readline" | "getvalue" => mode.content(),
                 "readlines" => Ty::List(Elem::of(mode.content())),
-                "write" | "close" | "flush" => Ty::None,
+                "write" | "close" | "flush" | "__exit__" => Ty::None,
+                "__enter__" => Ty::File(mode),
                 "tell" | "seek" | "truncate" => Ty::Int,
                 "readable" | "writable" | "seekable" | "isatty" => Ty::Bool,
                 _ => Ty::Object,

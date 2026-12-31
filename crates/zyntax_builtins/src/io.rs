@@ -49,6 +49,12 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             Some("$IO$print_dynamic"),
         ),
         extern_fn(
+            "zb_eprint",
+            &[("v", any())],
+            unit(),
+            Some("$IO$eprint_dynamic"),
+        ),
+        extern_fn(
             "zb_eprintln",
             &[("v", any())],
             unit(),
@@ -69,7 +75,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             unit(),
             vec![
                 when(
-                    ne(call("zb_get_stdout", vec![], any()), null(any())),
+                    ne(call("zb_stdout_file", vec![], any()), null(any())),
                     vec![
                         expr(call(
                             "zb_stdout_capture",
@@ -89,7 +95,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             unit(),
             vec![
                 when(
-                    ne(call("zb_get_stdout", vec![], any()), null(any())),
+                    ne(call("zb_stdout_file", vec![], any()), null(any())),
                     vec![
                         expr(call("zb_stdout_capture", vec![s.e()], unit())),
                         ret_void(),
@@ -128,6 +134,37 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![expr(call("zb_eprintln", vec![type_name], unit()))],
             ),
             expr(call("zb_exit", vec![int32(1)], unit())),
+            ret_void(),
+        ],
+    ));
+    // The program ends with the status `code` asks for: none is success,
+    // an integer is the status, and anything else is shown and is failure.
+    let code = local("code", any());
+    let cat = local("cat", i64());
+    let leave = |status: Expr| expr(call("zb_exit", vec![status], unit()));
+    out.push(define_cold(
+        "zb_exit_with",
+        &[&code],
+        unit(),
+        vec![
+            when(eq(code.e(), null(any())), vec![leave(int32(0)), ret_void()]),
+            cat.decl(call("zb_any_category", vec![code.e()], i64())),
+            when(
+                or(
+                    eq(cat.e(), int(crate::dynamic::INT)),
+                    eq(cat.e(), int(crate::dynamic::BOOL)),
+                ),
+                vec![
+                    leave(cast(call("zb_num_int", vec![code.e()], i64()), i32())),
+                    ret_void(),
+                ],
+            ),
+            expr(call(
+                "zb_eprintln",
+                vec![call("zb_any_str", vec![code.e()], string())],
+                unit(),
+            )),
+            leave(int32(1)),
             ret_void(),
         ],
     ));
