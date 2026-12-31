@@ -28,6 +28,7 @@ pub mod affine_loop; // Closed-form affine reduction loops (acc += invariant ove
 pub mod affine_version; // Closed forms of reduction loops behind a run-time exactness test
 pub mod aggregate_scalarize; // Aggregate SSA values built by insertvalue become their fields
 pub mod aggregate_split; // Replace struct round-trips with direct field Load/Store (HIR-level SROA)
+pub mod aggregate_storage; // Which held-by-address aggregates need storage of their own
 pub mod alloca_promote; // Alloca → Malloc promotion for escaping allocations (pairs with drop_insert)
 #[cfg(feature = "allocation-audit")]
 pub mod allocation_audit;

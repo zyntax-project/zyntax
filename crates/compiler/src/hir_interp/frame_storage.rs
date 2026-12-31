@@ -10,7 +10,8 @@ const MAX_FRAMES: usize = 32;
 #[derive(Default)]
 pub(super) struct FrameStorage {
     pub regs: Vec<ZyntaxValue>,
-    pub union_blocks: Vec<*mut u8>,
+    /// Storage reused each time the op it belongs to runs.
+    pub blocks: Vec<*mut u8>,
     pub visits: Vec<u32>,
     pub slots: Vec<*const AtomicU64>,
     pub deferred: Vec<Option<(u32, u32)>>,
@@ -38,10 +39,10 @@ impl Default for LoopSlot {
 }
 
 impl FrameStorage {
-    pub fn prepare(&mut self, registers: usize, unions: usize, sites: usize) {
+    pub fn prepare(&mut self, registers: usize, blocks: usize, sites: usize) {
         debug_assert!(self.regs.is_empty() && self.call_args.is_empty());
         self.regs.resize_with(registers, || ZyntaxValue::Undef);
-        self.union_blocks.resize(unions, std::ptr::null_mut());
+        self.blocks.resize(blocks, std::ptr::null_mut());
         self.visits.resize(sites, 0);
         self.slots.resize(sites, std::ptr::null());
         self.deferred.resize(sites, None);
@@ -53,7 +54,7 @@ impl FrameStorage {
         // Drop owned payloads, including arguments left by an error return.
         self.regs.clear();
         self.call_args.clear();
-        self.union_blocks.clear();
+        self.blocks.clear();
         self.visits.clear();
         self.slots.clear();
         self.deferred.clear();
@@ -64,7 +65,7 @@ impl FrameStorage {
     fn bytes(&self) -> usize {
         self.regs.capacity() * size_of::<ZyntaxValue>()
             + self.call_args.capacity() * size_of::<ZyntaxValue>()
-            + self.union_blocks.capacity() * size_of::<*mut u8>()
+            + self.blocks.capacity() * size_of::<*mut u8>()
             + self.visits.capacity() * size_of::<u32>()
             + self.slots.capacity() * size_of::<*const AtomicU64>()
             + self.deferred.capacity() * size_of::<Option<(u32, u32)>>()
@@ -112,7 +113,7 @@ mod tests {
             .push(ZyntaxValue::String("owned argument".into()));
         frame.visits[0] = 42;
         frame.slots[0] = std::ptr::dangling();
-        frame.union_blocks[0] = std::ptr::dangling_mut();
+        frame.blocks[0] = std::ptr::dangling_mut();
         frame.deferred[0] = Some((1, 12));
         frame.wanted[0] = true;
         let buffer = frame.regs.as_ptr();
@@ -124,7 +125,7 @@ mod tests {
         assert!(frame.regs.iter().all(|v| matches!(v, ZyntaxValue::Undef)));
         assert_eq!(frame.visits, [0]);
         assert_eq!(frame.slots, [std::ptr::null()]);
-        assert_eq!(frame.union_blocks, [std::ptr::null_mut()]);
+        assert_eq!(frame.blocks, [std::ptr::null_mut()]);
         assert_eq!(frame.deferred, [None]);
         assert_eq!(frame.wanted, [false]);
         assert_eq!(pool.bytes, 0);

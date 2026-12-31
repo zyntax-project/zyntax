@@ -92,6 +92,10 @@ pub struct LLVMBackend<'ctx> {
     /// Maps HIR phi result IDs to LLVM phi nodes (for adding incoming edges later)
     phi_map: IndexMap<HirId, PhiValue<'ctx>>,
 
+    /// Which aggregates of the function being compiled may not share the
+    /// storage an address names.
+    aggregate_storage: crate::aggregate_storage::AggregateStorage,
+
     /// Arms of the current function whose conditional branch is weighted
     /// as rarely taken.
     rare_arms: std::collections::HashSet<HirId>,
@@ -226,6 +230,7 @@ impl<'ctx> LLVMBackend<'ctx> {
             functions: IndexMap::new(),
             block_map: IndexMap::new(),
             phi_map: IndexMap::new(),
+            aggregate_storage: Default::default(),
             rare_arms: std::collections::HashSet::new(),
             current_function: None,
             globals_map: IndexMap::new(),
@@ -831,6 +836,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         // Clear block, value, and phi maps for this function
         self.block_map.clear();
         self.phi_map.clear();
+        self.aggregate_storage = crate::aggregate_storage::AggregateStorage::of(func);
         self.rare_arms = rare_fixup_arms(func);
         self.value_map.clear(); // Clear value_map between functions
         self.type_map.clear(); // Clear type_map between functions
@@ -1205,6 +1211,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         self.current_function = Some(helper);
         self.block_map.clear();
         self.phi_map.clear();
+        self.aggregate_storage = crate::aggregate_storage::AggregateStorage::of(func);
         self.rare_arms = rare_fixup_arms(func);
         self.value_map.clear();
         self.type_map.clear();
@@ -1903,19 +1910,22 @@ impl<'ctx> LLVMBackend<'ctx> {
             (HirType::Array(_, _), Some(p @ HirType::Ptr(_))) => p.clone(),
             _ => phi.ty.clone(),
         };
-        // A union meets as a value so loop-carried bytes outlive reused slots.
-        // Other aggregates held by reference meet here as their address:
-        // its incomings are addresses (a parameter, a box read, a call
-        // result) or values spilled to one when the edge is filled in.
-        let llvm_ty =
-            if crate::osr::is_held_by_reference(&chosen) && !matches!(chosen, HirType::Union(_)) {
-                self.context
-                    .i8_type()
-                    .ptr_type(AddressSpace::default())
-                    .into()
-            } else {
-                self.translate_type(&chosen)?
-            };
+        // A union, and an aggregate that needs storage of its own, meets as a
+        // value so loop-carried bytes outlive reused slots. Other aggregates
+        // held by reference meet here as their address: its incomings are
+        // addresses (a parameter, a box read, a call result) or values
+        // spilled to one when the edge is filled in.
+        let llvm_ty = if crate::osr::is_held_by_reference(&chosen)
+            && !matches!(chosen, HirType::Union(_))
+            && !self.aggregate_storage.copied_phis.contains(&phi.result)
+        {
+            self.context
+                .i8_type()
+                .ptr_type(AddressSpace::default())
+                .into()
+        } else {
+            self.translate_type(&chosen)?
+        };
 
         // Create the phi node
         let phi_value = self.builder.build_phi(llvm_ty, "phi")?;
@@ -2565,8 +2575,17 @@ impl<'ctx> LLVMBackend<'ctx> {
                 value,
                 indices,
             } => {
-                let current_agg = self.get_value(*aggregate)?;
+                let mut current_agg = self.get_value(*aggregate)?;
                 let val = self.get_value(*value)?;
+                // Others read what this address names: work on the value.
+                if current_agg.is_pointer_value()
+                    && self.aggregate_storage.copied_inserts.contains(result)
+                {
+                    let whole = self.translate_type(ty)?;
+                    current_agg =
+                        self.builder
+                            .build_load(whole, current_agg.into_pointer_value(), "own")?;
+                }
 
                 if indices.is_empty() {
                     return Err(CompilerError::CodeGen(
@@ -4027,23 +4046,22 @@ impl<'ctx> LLVMBackend<'ctx> {
                 .into());
         }
         if want.is_pointer_type() && (v.is_struct_value() || v.is_array_value()) {
-            let slot = match self
-                .current_function
-                .and_then(|f| f.get_first_basic_block())
-                .and_then(|entry| entry.get_first_instruction())
-            {
-                Some(first) => {
-                    let eb = self.context.create_builder();
-                    eb.position_before(&first);
-                    eb.build_alloca(v.get_type(), "phi.spill")?
-                }
-                None => b.build_alloca(v.get_type(), "phi.spill")?,
-            };
+            let slot = self.entry_alloca(v.get_type(), "phi.spill")?;
             b.build_store(slot, v)?;
             return Ok(slot.into());
         }
         if (want.is_struct_type() || want.is_array_type()) && v.is_pointer_value() {
-            return Ok(b.build_load(want, v.into_pointer_value(), "phi.read")?);
+            let address = v.into_pointer_value();
+            if address.is_null() {
+                return Ok(want.const_zero());
+            }
+            // A path that never builds the value hands over null, which is
+            // not read: a zeroed slot stands in for it.
+            let absent = self.entry_alloca(want, "phi.absent")?;
+            b.build_store(absent, want.const_zero())?;
+            let missing = b.build_is_null(address, "phi.missing")?;
+            let from = b.build_select(missing, absent, address, "phi.from")?;
+            return Ok(b.build_load(want, from.into_pointer_value(), "phi.read")?);
         }
         let out = if want.is_float_type() {
             let target = want.into_float_type();

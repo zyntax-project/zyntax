@@ -666,14 +666,24 @@ pub enum Op {
         idx: u32,
         ty: u32,
     },
-    /// Write `val` into the aggregate at `agg` in place; `dst` is that
-    /// same address.
+    /// Write `val` into the aggregate at `agg`; `dst` is its address.
+    /// In place where `slot` is `u32::MAX`, else into a copy in that
+    /// block of the frame (see [`crate::aggregate_storage`]).
     InsertValue {
         dst: Reg,
         agg: Reg,
         val: Reg,
         idx: u32,
         ty: u32,
+        slot: u32,
+    },
+    /// Move the aggregate the phi register `reg` names into the phi's own
+    /// storage, two blocks of the frame from `slot` on. They take turns:
+    /// another phi of the same header may still read the last value.
+    OwnPhi {
+        reg: Reg,
+        size: u32,
+        slot: u32,
     },
 
     // ── control flow ──
@@ -934,9 +944,9 @@ pub struct CompiledFunction {
     /// Which function each `FuncRef` result names, so a call that
     /// hands one straight to a runtime entry can name the callee.
     pub func_refs: HashMap<HirId, HirId>,
-    /// Blocks a frame keeps for the unions it rebuilds in place, one per
-    /// `MakeUnion` with a slot.
-    pub union_slots: u32,
+    /// Blocks a frame keeps for ops that reuse storage: one per
+    /// `MakeUnion` or `InsertValue` with a slot, two per `OwnPhi`.
+    pub block_slots: u32,
 }
 
 /// Bytes of stack [`clear_stack_below`] zeroes.
@@ -1582,9 +1592,13 @@ pub fn compile_function_with(
         set_bit(&mut always, *r as usize);
     }
     let mut read_sets = live_across_calls(func, &reg_of, &always, &header_sites);
-    let union_slot_of: IdHashMap<HirId, u32> =
-        confined_unions(func).into_iter().zip(0u32..).collect();
-    cf.union_slots = union_slot_of.len() as u32;
+    let storage = crate::aggregate_storage::AggregateStorage::of(func);
+    let slot_of: IdHashMap<HirId, u32> = confined_unions(func)
+        .into_iter()
+        .chain(storage.copied_inserts.iter().copied())
+        .zip(0u32..)
+        .collect();
+    cf.block_slots = slot_of.len() as u32;
     // Each call's ops, with the read set in force while they run.
     let mut call_ops: Vec<(usize, usize, u32)> = Vec::new();
 
@@ -1615,6 +1629,20 @@ pub fn compile_function_with(
             .get(bid)
             .ok_or_else(|| InterpError::Host(format!("missing block {:?}", bid)))?;
 
+        // Ahead of the header, whose resumed code takes the phis over.
+        for phi in &block.phis {
+            if storage.copied_phis.contains(&phi.result) {
+                cf.code.push(Op::OwnPhi {
+                    reg: *reg_of
+                        .get(&phi.result)
+                        .ok_or(InterpError::UndefinedSsaValue(phi.result))?,
+                    size: size_of_hir_ty(&phi.ty) as u32,
+                    slot: cf.block_slots,
+                });
+                cf.block_slots += 2;
+            }
+        }
+
         if let Some(&site) = header_sites.get(bid) {
             let at = cf.code.len();
             cf.code.push(Op::LoopHeader { site });
@@ -1629,7 +1657,7 @@ pub fn compile_function_with(
         // Lower each instruction.
         for (i, inst) in block.instructions.iter().enumerate() {
             let first = cf.code.len();
-            lower_inst(inst, &mut cf, &reg_of, &const_ints, &union_slot_of)?;
+            lower_inst(inst, &mut cf, &reg_of, &const_ints, &slot_of)?;
             if let Some(read) = read_sets.remove(&(*bid, i)) {
                 call_ops.push((first, cf.code.len(), cf.read_sets.len() as u32));
                 cf.read_sets.push(read);
@@ -1956,7 +1984,7 @@ fn lower_inst(
     cf: &mut CompiledFunction,
     reg_of: &IdHashMap<HirId, Reg>,
     const_ints: &IdHashMap<HirId, i64>,
-    union_slot_of: &IdHashMap<HirId, u32>,
+    slot_of: &IdHashMap<HirId, u32>,
 ) -> Result<(), InterpError> {
     let reg = |id: HirId| -> Result<Reg, InterpError> {
         reg_of
@@ -2133,7 +2161,7 @@ fn lower_inst(
                 payload_ty,
                 tag: variant.discriminant,
                 tag_ty,
-                slot: union_slot_of.get(result).copied().unwrap_or(u32::MAX),
+                slot: slot_of.get(result).copied().unwrap_or(u32::MAX),
             });
         }
         HirInstruction::GetUnionDiscriminant { result, union_val } => {
@@ -2306,6 +2334,7 @@ fn lower_inst(
                 val,
                 idx,
                 ty,
+                slot: slot_of.get(result).copied().unwrap_or(u32::MAX),
             });
         }
         HirInstruction::Call {
@@ -4671,12 +4700,12 @@ impl HirInterpreter {
         }
         storage.prepare(
             cf.n_regs as usize,
-            cf.union_slots as usize,
+            cf.block_slots as usize,
             cf.osr_sites.len(),
         );
         let FrameStorage {
             regs,
-            union_blocks,
+            blocks,
             visits,
             slots,
             deferred,
@@ -5061,7 +5090,7 @@ impl HirInterpreter {
                     tag_ty,
                     slot,
                 } => {
-                    let ptr = match union_blocks.get_mut(*slot as usize) {
+                    let ptr = match blocks.get_mut(*slot as usize) {
                         Some(held) if !held.is_null() => {
                             // SAFETY: the frame took `size` bytes for this op.
                             unsafe { std::ptr::write_bytes(*held, 0, *size as usize) };
@@ -5319,21 +5348,54 @@ impl HirInterpreter {
                     val,
                     idx,
                     ty,
+                    slot,
                 } => {
                     let indices = &cf.indices_pool[*idx as usize];
                     let agg_ty = &cf.type_pool[*ty as usize];
                     regs[*dst as usize] = match held(agg_ty) {
                         Held::Flattened | Held::Scalar => regs[*val as usize].clone(),
                         Held::ByReference => {
-                            // Written in place: the aggregate's storage
-                            // is the value, as it is in compiled code.
-                            let base = ptr_of(&regs[*agg as usize])?;
+                            let mut base = ptr_of(&regs[*agg as usize])?;
+                            if let Some(own) = blocks.get_mut(*slot as usize) {
+                                let size = size_of_hir_ty(agg_ty);
+                                if own.is_null() {
+                                    *own = self.frame_alloc(scratch, size.max(8));
+                                    if own.is_null() {
+                                        return Err(InterpError::OutOfMemory);
+                                    }
+                                }
+                                // SAFETY: both hold `size` bytes.
+                                unsafe { core::ptr::copy(base, *own, size) };
+                                base = *own;
+                            }
                             let (offset, leaf) = field_path(agg_ty, indices);
                             // SAFETY: `base` holds a value of `agg_ty`.
                             unsafe { write_typed(base.add(offset), &regs[*val as usize], &leaf) };
                             ZyntaxValue::Pointer(base)
                         }
                     };
+                    pc += 1;
+                }
+                Op::OwnPhi { reg, size, slot } => {
+                    let (last, next) = (*slot as usize, *slot as usize + 1);
+                    // A path that never builds the value hands over no
+                    // address; one carried round is already the phi's own.
+                    let source = match &regs[*reg as usize] {
+                        ZyntaxValue::Pointer(p) if !p.is_null() && *p != blocks[last] => Some(*p),
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        if blocks[next].is_null() {
+                            blocks[next] = self.frame_alloc(scratch, (*size).max(8) as usize);
+                            if blocks[next].is_null() {
+                                return Err(InterpError::OutOfMemory);
+                            }
+                        }
+                        // SAFETY: both hold `size` bytes.
+                        unsafe { core::ptr::copy(source, blocks[next], *size as usize) };
+                        blocks.swap(last, next);
+                        regs[*reg as usize] = ZyntaxValue::Pointer(blocks[last]);
+                    }
                     pc += 1;
                 }
                 Op::Gep {

@@ -139,7 +139,7 @@ fn emit_union_create(
         let value = value.ok_or_else(|| CompilerError::Backend("missing union payload".into()))?;
         if crate::abi::pass_of(&variant.ty) == crate::abi::Pass::Pointer {
             let dest = builder.ins().iadd_imm(ptr, layout.payload_offset as i64);
-            emit_union_copy(
+            emit_aggregate_copy(
                 builder,
                 config,
                 dest,
@@ -155,7 +155,7 @@ fn emit_union_create(
     Ok(ptr)
 }
 
-fn emit_union_copy(
+fn emit_aggregate_copy(
     builder: &mut FunctionBuilder,
     config: cranelift_codegen::isa::TargetFrontendConfig,
     dest: Value,
@@ -169,6 +169,28 @@ fn emit_union_copy(
         builder.call_memcpy(config, dest, src, size);
     }
 }
+
+/// [`emit_aggregate_copy`] of a phi's incoming value: a path that never
+/// builds it hands over a null address, and nothing is copied.
+fn copy_built_aggregate(
+    builder: &mut FunctionBuilder,
+    config: cranelift_codegen::isa::TargetFrontendConfig,
+    dest: Value,
+    src: Value,
+    size: u32,
+) {
+    let src = builder.ins().select(src, src, dest);
+    if size <= INLINE_COPY_MAX_BYTES {
+        emit_inline_aggregate_copy(builder, dest, src, size);
+    } else {
+        // The value may be the one already in `dest`.
+        let size = builder.ins().iconst(config.pointer_type(), size as i64);
+        builder.call_memmove(config, dest, src, size);
+    }
+}
+
+/// Alignment of a frame slot an aggregate is copied into, as a shift.
+const OWN_STORAGE_ALIGN_SHIFT: u8 = 4;
 
 /// Maximum aggregate size (in bytes) for which inline scalar copy is
 /// emitted in place of a libc `memcpy` thunk. Above this threshold the
@@ -3827,6 +3849,14 @@ impl CraneliftBackend {
                 }
             }
 
+            // Aggregates that need storage of their own, with its size.
+            let storage = crate::aggregate_storage::AggregateStorage::of(function);
+            let mut own_storage: HashMap<HirId, u32> = HashMap::default();
+            for id in storage.copied_inserts.iter().chain(&storage.copied_phis) {
+                let size = self.type_size(&function.values[id].ty)? as u32;
+                own_storage.insert(*id, size);
+            }
+
             // Pre-compute pointer type for use inside builder scope
             let pointer_type = self.module.target_config().pointer_type();
 
@@ -4245,34 +4275,47 @@ impl CraneliftBackend {
                     }
                 }
 
-                // Capture all incoming union values before reusing any phi storage.
-                let mut union_phis = Vec::new();
+                // Capture all incoming aggregates before reusing any phi storage.
+                let mut owned_phis = Vec::new();
                 for (i, phi) in hir_block.phis.iter().enumerate() {
-                    if let HirType::Union(u) = &phi.ty {
-                        let layout = crate::value_layout::union_layout(u);
-                        let mut slot = || {
-                            builder.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                layout.size as u32,
-                                layout.align.trailing_zeros() as u8,
-                            ))
-                        };
-                        let stage = slot();
-                        let dest = slot();
-                        let stage = builder.ins().stack_addr(pointer_type, stage, 0);
-                        let dest = builder.ins().stack_addr(pointer_type, dest, 0);
-                        emit_union_copy(
-                            &mut builder,
-                            self.module.target_config(),
-                            stage,
-                            block_params[i],
-                            layout.size as u32,
-                        );
-                        union_phis.push((phi.result, stage, dest, layout.size as u32));
+                    let (size, align) = match &phi.ty {
+                        HirType::Union(u) => {
+                            let layout = crate::value_layout::union_layout(u);
+                            (layout.size as u32, layout.align.trailing_zeros() as u8)
+                        }
+                        _ => match own_storage.get(&phi.result) {
+                            Some(size) => (*size, OWN_STORAGE_ALIGN_SHIFT),
+                            None => continue,
+                        },
+                    };
+                    owned_phis.push((phi.result, block_params[i], size, align));
+                }
+                let mut own_slot = |builder: &mut FunctionBuilder, size: u32, align: u8| {
+                    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        size.max(8),
+                        align,
+                    ));
+                    builder.ins().stack_addr(pointer_type, slot, 0)
+                };
+                let config = self.module.target_config();
+                // One phi may take another's last value; a single one has
+                // nothing to be read before it is written.
+                let staged = owned_phis.len() > 1;
+                for (_, value, size, align) in &mut owned_phis {
+                    if staged {
+                        let stage = own_slot(&mut builder, *size, *align);
+                        copy_built_aggregate(&mut builder, config, stage, *value, *size);
+                        *value = stage;
                     }
                 }
-                for (result, stage, dest, size) in union_phis {
-                    emit_union_copy(&mut builder, self.module.target_config(), dest, stage, size);
+                for (result, value, size, align) in owned_phis {
+                    let dest = own_slot(&mut builder, size, align);
+                    if staged {
+                        emit_aggregate_copy(&mut builder, config, dest, value, size);
+                    } else {
+                        copy_built_aggregate(&mut builder, config, dest, value, size);
+                    }
                     self.value_map.insert(result, dest);
                 }
 
@@ -6480,7 +6523,7 @@ impl CraneliftBackend {
                                     0,
                                 );
                                 let src = builder.ins().iadd_imm(ptr, offset as i64);
-                                emit_union_copy(
+                                emit_aggregate_copy(
                                     &mut builder,
                                     self.module.target_config(),
                                     copy,
@@ -7073,7 +7116,23 @@ impl CraneliftBackend {
                             }
 
                             // Standard case: aggregate is a POINTER to the struct/array
-                            let base_ptr = self.value_map[aggregate];
+                            let mut base_ptr = self.value_map[aggregate];
+                            if let Some(&size) = own_storage.get(result) {
+                                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                    StackSlotKind::ExplicitSlot,
+                                    size.max(8),
+                                    OWN_STORAGE_ALIGN_SHIFT,
+                                ));
+                                let own = builder.ins().stack_addr(pointer_type, slot, 0);
+                                emit_aggregate_copy(
+                                    &mut builder,
+                                    self.module.target_config(),
+                                    own,
+                                    base_ptr,
+                                    size,
+                                );
+                                base_ptr = own;
+                            }
                             let val = self.value_map[value];
                             let mut current_ptr = base_ptr;
 

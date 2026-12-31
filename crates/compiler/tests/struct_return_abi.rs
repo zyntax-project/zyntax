@@ -423,7 +423,7 @@ mod aggregate_entry {
     }
 
     /// `def bump(a: Vec3, k: i64): Vec3 { a.x += k; return Vec3 { x: a.x * 2,
-    /// y: a.y + k, z: a.z * k } }`: writes into the argument's storage, then
+    /// y: a.y + k, z: a.z * k } }`: changes its own copy of the argument, then
     /// returns a fresh struct through the destination.
     fn build_bump() -> HirFunction {
         let mut f = HirFunction::new(
@@ -567,8 +567,8 @@ mod aggregate_entry {
         f
     }
 
-    /// `a` is {11, 2, 3} after the call and `r` is {22, 12, 30}.
-    const BUMP_EXPECTED: i64 = 11_02_03_22_12_30;
+    /// `a` is still {1, 2, 3} after the call and `r` is {22, 12, 30}.
+    const BUMP_EXPECTED: i64 = 1_02_03_22_12_30;
 
     /// One call cell, entered first by Cranelift's code for `bump` and then
     /// by LLVM's, from the same Cranelift caller: the argument's storage and
