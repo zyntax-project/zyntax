@@ -2686,12 +2686,22 @@ impl LoweringContext {
                     if has_body {
                         Arc::make_mut(&mut self.symbols.body_fn_names).insert(func.name);
                     }
+                    // Two modules that declare one runtime symbol under one
+                    // name agree, so there is nothing to tell of.
+                    let same_symbol = func.is_external
+                        && !self.symbols.body_fn_names.contains(&func.name)
+                        && self
+                            .symbols
+                            .extern_link_names
+                            .get(&func.name)
+                            .map(String::as_str)
+                            == func.link_name.and_then(|link| link.as_str());
                     let displaced = if keeps_body {
                         self.symbols.functions.get(&func.name).copied()
                     } else {
                         Arc::make_mut(&mut self.symbols.functions).insert(func.name, func_id)
                     };
-                    if displaced.is_some() {
+                    if displaced.is_some() && !same_symbol {
                         let where_from = |module: Option<zyntax_typed_ast::InternedString>| {
                             module
                                 .and_then(|m| m.resolve_global())
