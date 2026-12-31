@@ -1328,16 +1328,7 @@ impl SsaBuilder {
         if parts.iter().all(|p| matches!(p.shape, Shape::Any)) {
             return Ok(vec![]);
         }
-        let payload = self.create_value(variant.ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block,
-            HirInstruction::ExtractUnionValue {
-                result: payload,
-                ty: variant.ty.clone(),
-                union_val: value,
-                variant_index: index as u32,
-            },
-        );
+        let payload = self.read_variant(block, value, variant, index);
         // Named fields are held as a struct even when there is one.
         let single = !matches!(
             &variant.ty,

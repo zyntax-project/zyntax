@@ -61,11 +61,7 @@ impl SsaBuilder {
         self.refuse_unfit_literal(expr, &lowered)?;
         let value = self.hold_at(*block, value, &lowered);
         let actual = self.hir_type_of(value);
-        // Pointers differ in what the frontend knew of the pointee.
-        let same = actual == lowered
-            || matches!((&actual, &lowered), (HirType::Ptr(_), HirType::Ptr(_)))
-            || lowered == HirType::Void;
-        if !same {
+        if !Self::held_alike(&actual, &lowered) {
             let found = self.type_from_value(&Type::Any, &actual);
             return Err(refuse(
                 expr.span,
@@ -77,6 +73,42 @@ impl SsaBuilder {
             ));
         }
         Ok(value)
+    }
+
+    /// The payload of `union`, which holds its variant at `index`.
+    pub(super) fn read_variant(
+        &mut self,
+        block: HirId,
+        union: HirId,
+        variant: &crate::hir::HirUnionVariant,
+        index: usize,
+    ) -> HirId {
+        let ty = variant.ty.clone();
+        if ty == HirType::Void {
+            return self.create_undef(ty);
+        }
+        let payload = self.create_value(ty.clone(), HirValueKind::Instruction);
+        self.add_instruction(
+            block,
+            HirInstruction::ExtractUnionValue {
+                result: payload,
+                ty,
+                union_val: union,
+                variant_index: index as u32,
+            },
+        );
+        payload
+    }
+
+    /// Whether a value of type `actual` can stand where `wanted` is laid
+    /// out. Pointers differ in what the frontend knew of the pointee,
+    /// and integers of one width in how they are read.
+    pub(super) fn held_alike(actual: &HirType, wanted: &HirType) -> bool {
+        let width = |ty| Self::int_type_width_and_sign(ty).map(|(width, _)| width);
+        actual == wanted
+            || *wanted == HirType::Void
+            || matches!((actual, wanted), (HirType::Ptr(_), HirType::Ptr(_)))
+            || width(actual).is_some_and(|w| width(wanted) == Some(w))
     }
 
     /// Build a value of `Option` or `Result`. `result_ty` is the type the
@@ -333,11 +365,15 @@ impl SsaBuilder {
             ));
         };
         let payload_ty = union.variants[index].ty.clone();
+        // One value given by position is the payload; others are held in
+        // a struct.
+        let by_itself = count == 1 && matches!(variants[index].fields, VariantFields::Tuple(_));
         let value = match (values.as_slice(), &payload_ty) {
             ([], _) => self.create_undef(HirType::Void),
-            ([value], ty) if self.hir_type_of(*value) == *ty => *value,
-            ([value], HirType::Ptr(_)) => *value,
-            (_, HirType::Struct(_)) => self.emit_aggregate(block, &payload_ty, &values),
+            ([value], ty) if by_itself && Self::held_alike(&self.hir_type_of(*value), ty) => *value,
+            (_, HirType::Struct(_)) if !by_itself => {
+                self.emit_aggregate(block, &payload_ty, &values)
+            }
             _ => {
                 return Err(refuse(
                     span,

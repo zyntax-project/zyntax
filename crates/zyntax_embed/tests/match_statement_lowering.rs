@@ -339,6 +339,39 @@ fn an_arm_may_assign_a_variable_another_arm_hides() {
     }
 }
 
+/// A computed i64 is held where the variant declares a usize.
+#[test]
+fn a_payload_as_wide_as_a_pointer_takes_an_i64() {
+    let mut b = TypedASTBuilder::new();
+    let name = b.intern("Shape");
+    let line = TypedVariant {
+        name: b.intern("Line"),
+        fields: TypedVariantFields::Tuple(vec![Type::Primitive(PrimitiveType::USize)]),
+        discriminant: None,
+        span: SPAN,
+    };
+    let declared = TypedNode::new(
+        TypedDeclaration::Enum(TypedEnum {
+            name,
+            type_params: vec![],
+            variants: vec![line],
+            visibility: Visibility::Public,
+            span: SPAN,
+        }),
+        Type::Any,
+        SPAN,
+    );
+    let (left, right) = (int(&mut b, 2), int(&mut b, 3));
+    let sum = b.binary(BinaryOp::Add, left, right, i64_ty(), SPAN);
+    let scrutinee = variant(&mut b, "Line", vec![sum]);
+    let x = bind(&mut b, "x");
+    let held = shape_pattern(&mut b, "Line", vec![x]);
+    let x = b.variable("x", Type::Any, SPAN);
+    let main_body = matching(scrutinee, vec![arm(held, None, returns(x))]);
+    let main = main_of(&mut b, vec![main_body]);
+    assert_eq!(run(b, vec![declared, main]), 5);
+}
+
 #[test]
 fn a_variant_the_enum_lacks_is_refused() {
     let mut b = TypedASTBuilder::new();

@@ -7,6 +7,7 @@
 use super::patterns::{refuse, text};
 use super::*;
 use zyntax_typed_ast::Span;
+use zyntax_typed_ast::type_registry::TypeKind;
 use zyntax_typed_ast::typed_ast::BinaryOp as FrontendOp;
 
 type Expr = TypedNode<TypedExpression>;
@@ -42,6 +43,14 @@ impl SsaBuilder {
             Type::Optional(_) | Type::Result { .. } => Some(ty.clone()),
             Type::Named { id, type_args, .. } => {
                 let def = self.type_registry.get_type_by_id(*id)?;
+                // A program may declare an enum of the same name, with
+                // its variants in another order.
+                if let TypeKind::Enum { variants } = &def.kind {
+                    let named: Vec<&str> = variants.iter().map(|v| text(v.name)).collect();
+                    if !matches!(named[..], ["None", "Some"] | ["Ok", "Err"]) {
+                        return None;
+                    }
+                }
                 match (text(def.name), type_args.as_slice()) {
                     ("Option", [inner]) => Some(Type::Optional(Box::new(inner.clone()))),
                     ("Result", [ok, err]) => Some(Type::Result {
@@ -83,21 +92,7 @@ impl SsaBuilder {
     /// The payload of the variant at `index`, in a block where the value
     /// holds that variant.
     fn outcome_payload(&mut self, block: HirId, outcome: &Outcome, index: usize) -> HirId {
-        let ty = outcome.union.variants[index].ty.clone();
-        if ty == HirType::Void {
-            return self.create_undef(ty);
-        }
-        let payload = self.create_value(ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block,
-            HirInstruction::ExtractUnionValue {
-                result: payload,
-                ty,
-                union_val: outcome.value,
-                variant_index: index as u32,
-            },
-        );
-        payload
+        self.read_variant(block, outcome.value, &outcome.union.variants[index], index)
     }
 
     /// Go on in a new block where each `(value, block)` ends up, with
@@ -127,11 +122,7 @@ impl SsaBuilder {
     fn as_payload(&mut self, block: HirId, value: HirId, wanted: &HirType) -> Option<HirId> {
         let value = self.coerce_scalar_to(block, value, wanted);
         let actual = self.hir_type_of(value);
-        // Pointers differ in what the frontend knew of the pointee.
-        let same = actual == *wanted
-            || *wanted == HirType::Void
-            || matches!((&actual, wanted), (HirType::Ptr(_), HirType::Ptr(_)));
-        same.then_some(value)
+        Self::held_alike(&actual, wanted).then_some(value)
     }
 
     /// Lower the operator that takes the value out of an optional or a
