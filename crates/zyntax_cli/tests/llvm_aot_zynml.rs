@@ -145,6 +145,38 @@ def main(): i64 {{
     assert_eq!(status, 0);
 }
 
+/// Strings compare by content in an executable that links no runtime.
+#[test]
+fn strings_compare_by_content() {
+    let source = format!(
+        "{PRINT_I64}
+def compare(a: String, b: String): i64 {{
+    let mut bits: i64 = 0
+    if a == b {{ bits = bits + 1 }}
+    if a != b {{ bits = bits + 2 }}
+    if a < b {{ bits = bits + 4 }}
+    if a <= b {{ bits = bits + 8 }}
+    if a > b {{ bits = bits + 16 }}
+    if a >= b {{ bits = bits + 32 }}
+    return bits
+}}
+
+def main(): i64 {{
+    print_i64(compare(\"ab\", \"ab\"))
+    print_i64(compare(\"ab\", \"b\"))
+    print_i64(compare(\"b\", \"ab\"))
+    print_i64(compare(\"a\", \"ab\"))
+    print_i64(compare(\"ab\", \"a\"))
+    print_i64(compare(\"\", \"a\"))
+    return 0
+}}
+"
+    );
+    let (stdout, status) = build_and_run("strings", &source);
+    assert_eq!(stdout, "41\n14\n50\n14\n50\n14\n");
+    assert_eq!(status, 0);
+}
+
 /// A `main` that returns nothing exits with status 0.
 #[test]
 #[ignore = "a void main leaves the exit status undefined; git-bug 5558584fa8dd059b27d5c043d5d9f49e92bb8b1f039b93c863c90cc4d8398fef"]

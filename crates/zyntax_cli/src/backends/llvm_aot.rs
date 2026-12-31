@@ -36,6 +36,81 @@ const LIBRARY_SEARCH_PATHS: &[&str] = &["C:\\Windows\\System32", "C:\\Program Fi
 ))]
 const LIBRARY_SEARCH_PATHS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 
+/// The runtime's string comparisons, which lowering calls by name. An
+/// executable links no runtime, so it carries them. A string's byte length
+/// is at its start and its bytes follow a header of
+/// `zrtl::string::STRING_HEADER_SIZE`; a null one sorts first.
+#[cfg(feature = "llvm-backend")]
+const STRING_COMPARISONS_IR: &str = r#"
+declare i32 @memcmp(ptr, ptr, i64)
+
+define linkonce_odr i32 @zrtl_string_compare(ptr %a, ptr %b) nounwind {
+entry:
+  %same = icmp eq ptr %a, %b
+  br i1 %same, label %equal, label %first
+first:
+  %no_a = icmp eq ptr %a, null
+  br i1 %no_a, label %before, label %second
+second:
+  %no_b = icmp eq ptr %b, null
+  br i1 %no_b, label %after, label %bytes
+bytes:
+  %a_len = load i32, ptr %a, align 4
+  %b_len = load i32, ptr %b, align 4
+  %shorter = icmp ult i32 %a_len, %b_len
+  %common = select i1 %shorter, i32 %a_len, i32 %b_len
+  %count = zext i32 %common to i64
+  %a_bytes = getelementptr i8, ptr %a, i64 16
+  %b_bytes = getelementptr i8, ptr %b, i64 16
+  %order = call i32 @memcmp(ptr %a_bytes, ptr %b_bytes, i64 %count)
+  %differ = icmp ne i32 %order, 0
+  br i1 %differ, label %ordered, label %lengths
+ordered:
+  ret i32 %order
+lengths:
+  %even = icmp eq i32 %a_len, %b_len
+  br i1 %even, label %equal, label %uneven
+uneven:
+  br i1 %shorter, label %before, label %after
+before:
+  ret i32 -1
+after:
+  ret i32 1
+equal:
+  ret i32 0
+}
+
+define linkonce_odr i32 @zrtl_string_equals(ptr %a, ptr %b) nounwind {
+  %order = call i32 @zrtl_string_compare(ptr %a, ptr %b)
+  %equal = icmp eq i32 %order, 0
+  %answer = zext i1 %equal to i32
+  ret i32 %answer
+}
+"#;
+
+/// Define the string comparisons in `module` where it calls them.
+#[cfg(feature = "llvm-backend")]
+fn define_string_comparisons(module: &inkwell::module::Module) -> Result<(), String> {
+    use zyntax_compiler::string_intrinsics::{STRING_COMPARE, STRING_EQUALS};
+    let called = [STRING_COMPARE, STRING_EQUALS]
+        .iter()
+        .any(|name| module.get_function(name).is_some());
+    if !called {
+        return Ok(());
+    }
+    let text = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+        STRING_COMPARISONS_IR.as_bytes(),
+        "string_comparisons",
+    );
+    let comparisons = module
+        .get_context()
+        .create_module_from_ir(text)
+        .map_err(|e| e.to_string())?;
+    module
+        .link_in_module(comparisons)
+        .map_err(|e| e.to_string())
+}
+
 /// Resolve a library path, searching standard locations if needed
 ///
 /// If the path exists as-is, returns it unchanged.
@@ -135,6 +210,9 @@ pub fn compile_llvm(
     let llvm_ir = backend
         .compile_module(&module)
         .map_err(|e| format!("Compilation failed: {}", e))?;
+
+    define_string_comparisons(backend.module())
+        .map_err(|e| format!("Failed to add the string comparisons: {}", e))?;
 
     if verbose {
         info!("Generated {} bytes of LLVM IR", llvm_ir.len());
