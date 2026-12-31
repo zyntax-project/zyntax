@@ -1,6 +1,9 @@
 //! An aggregate value keeps its contents for as long as it is read, on
-//! every backend, though two of them hold it by address in storage its
+//! every backend, though most of them hold it by address in storage its
 //! definition writes again.
+
+#[cfg(feature = "wasm-jit")]
+mod wasm_support;
 
 use zyntax_compiler::hir::*;
 use zyntax_typed_ast::InternedString;
@@ -218,6 +221,16 @@ impl Build {
             // SAFETY: as above.
             let main: extern "C" fn() -> i64 = unsafe { std::mem::transmute(entry) };
             assert_eq!(main(), expected, "LLVM");
+        }
+        #[cfg(feature = "wasm-jit")]
+        {
+            use wasm_support::{Outcome, call, run};
+            use zyntax_compiler::wasm_backend::WasmProgram;
+            let program = WasmProgram::standalone(&module, &[id]).expect("compile");
+            program.module.validate_full().expect("valid module");
+            if let Some(got) = run(&program.module.bytes, "{}", &[call("main", &[])]) {
+                assert_eq!(got, [Outcome::Big(expected)], "WebAssembly");
+            }
         }
     }
 }

@@ -12,16 +12,17 @@
 //! `call_indirect` against the table entry instead of stepping
 //! through bytecode.
 //!
-//! Modeled on `wren_lift/src/codegen/wasm.rs` but consuming our HIR
-//! directly:
+//! [`WasmProgram`] compiles a call graph: a function with every function it
+//! calls as one module of direct calls, each scalar in a local of its own
+//! type and each aggregate held by its address in linear memory. The same
+//! code makes a module that runs beside the interpreter
+//! ([`WasmProgram::hosted`]) and one that runs on its own, ahead of time
+//! ([`WasmProgram::standalone`]).
 //!
-//! * `WasmBackend::compile_function(func)` is the only public entry —
-//!   takes an `&HirFunction`, returns `Result<WasmModule>`.
-//! * `WasmModule::validate()` checks the magic + version; the
-//!   stronger `validate_full()` (gated on `cfg(test)`) runs the
-//!   full wasmparser pipeline.
+//! [`WasmBackend::compile_function`] compiles one function that calls
+//! nothing but its host, with every value an `i64` or an `f64`.
 //!
-//! Current coverage: primitive i64/f64 arithmetic; multi-block
+//! Coverage of `compile_function`: primitive i64/f64 arithmetic; multi-block
 //! control flow (`Return` / `Branch` / `CondBranch` / `Switch` over
 //! integer constants) as structured `block` / `loop` / `if`, see
 //! `control_flow`; phi nodes resolved out-of-SSA by a parallel copy
@@ -50,7 +51,15 @@ use crate::hir::{
 };
 use std::collections::HashMap;
 
+mod allocator;
+mod body;
 mod control_flow;
+mod program;
+mod repr;
+mod strings;
+
+pub use program::{WasmExport, WasmHost, WasmImport, WasmProgram};
+pub use repr::{Repr, signature_code};
 
 use control_flow::{Code, Exit};
 use wasm_encoder::{

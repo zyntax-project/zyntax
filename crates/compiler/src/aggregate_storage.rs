@@ -1,8 +1,8 @@
 //! Which storage an aggregate value held by address may share.
 //!
-//! The interpreter and the Cranelift backend hold a struct or an array as
-//! the address of storage belonging to the definition that made it, one
-//! block per definition for the whole frame. An SSA value then keeps its
+//! The interpreter and the Cranelift and WebAssembly backends hold a struct
+//! or an array as the address of storage belonging to the definition that
+//! made it, one block per definition for the whole frame. An SSA value then keeps its
 //! contents as long as two rules hold, and this module decides both, so
 //! the tiers agree:
 //!

@@ -244,14 +244,21 @@ pub fn destination_return_type(function: &HirFunction) -> Option<&HirType> {
     if function.signature.returns.len() != 1 {
         return None;
     }
-    match function.signature.returns.first()? {
-        ret @ HirType::Struct(s)
-            if struct_carried_as_its_field(s).is_none() && !is_growable_list_header(s) =>
-        {
-            Some(ret)
+    function
+        .signature
+        .returns
+        .first()
+        .filter(|ty| returns_through_destination(ty))
+}
+
+/// Whether a value of `ty` is returned through a destination.
+pub fn returns_through_destination(ty: &HirType) -> bool {
+    match ty {
+        HirType::Struct(s) => {
+            struct_carried_as_its_field(s).is_none() && !is_growable_list_header(s)
         }
-        ret @ HirType::Union(_) => Some(ret),
-        _ => None,
+        HirType::Union(_) => true,
+        _ => false,
     }
 }
 
