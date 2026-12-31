@@ -79,26 +79,43 @@ pub struct GrammarInterpreter<'g> {
 }
 
 /// The type of a bare integer literal: `i64` unless its context says
-/// otherwise. Lowering brings it to a declared width, and to that of a
-/// narrower operand beside it.
-const INTEGER_LITERAL_TYPE: Type = Type::Primitive(PrimitiveType::I64);
+/// otherwise, or the first wider type that holds the value. Lowering
+/// brings it to a declared width, and to that of a narrower operand
+/// beside it.
+fn integer_literal_type(value: i128) -> Type {
+    Type::Primitive(if i64::try_from(value).is_ok() {
+        PrimitiveType::I64
+    } else if u64::try_from(value).is_ok() {
+        PrimitiveType::U64
+    } else {
+        PrimitiveType::I128
+    })
+}
 
-/// An integer as source spells it: an optional sign, a `0x`, `0o` or `0b`
-/// radix, and `_` between digits.
-fn parse_integer_text(text: &str) -> Option<i64> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
+/// The integer `text` spells: a sign, then decimal digits, or `0x`,
+/// `0o` or `0b` and digits of that base, with `_` between digits.
+fn parse_integer(text: &str) -> Result<i128, String> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let prefixed = |lower: &str, upper: &str| {
+        digits
+            .strip_prefix(lower)
+            .or_else(|| digits.strip_prefix(upper))
     };
-    let (radix, digits) = match digits.get(..2) {
-        Some("0x") => (16, &digits[2..]),
-        Some("0o") => (8, &digits[2..]),
-        Some("0b") => (2, &digits[2..]),
-        _ => (10, digits),
+    let (radix, digits) = if let Some(rest) = prefixed("0x", "0X") {
+        (16, rest)
+    } else if let Some(rest) = prefixed("0o", "0O") {
+        (8, rest)
+    } else if let Some(rest) = prefixed("0b", "0B") {
+        (2, rest)
+    } else {
+        (10, digits)
     };
-    let digits: String = digits.chars().filter(|c| *c != '_').collect();
-    let magnitude = i128::from(u64::from_str_radix(&digits, radix).ok()?);
-    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+    let sign = if text.starts_with('-') { "-" } else { "" };
+    let digits: String = sign
+        .chars()
+        .chain(digits.chars().filter(|c| *c != '_'))
+        .collect();
+    i128::from_str_radix(&digits, radix).map_err(|_| format!("cannot parse '{text}' as integer"))
 }
 
 /// Whether the parsing machine runs, read once per process.
@@ -928,8 +945,8 @@ impl<'g> GrammarInterpreter<'g> {
     ) -> Result<ParsedValue, String> {
         let expr = match variant {
             "IntLiteral" => {
-                let value = self.get_field_as_int("value", fields, state)?;
-                TypedExpression::Literal(TypedLiteral::Integer(value as i128))
+                let value = self.get_field_as_wide_int("value", fields, state)?;
+                TypedExpression::Literal(TypedLiteral::Integer(value))
             }
             "FloatLiteral" => {
                 let value = self.get_field_as_float("value", fields, state)?;
@@ -1246,7 +1263,7 @@ impl<'g> GrammarInterpreter<'g> {
         // Determine the type based on the expression variant.
         // Assignment/context-driven inference can refine an integer literal later.
         let ty = match &expr {
-            TypedExpression::Literal(TypedLiteral::Integer(_)) => INTEGER_LITERAL_TYPE,
+            TypedExpression::Literal(TypedLiteral::Integer(value)) => integer_literal_type(*value),
             TypedExpression::Literal(TypedLiteral::Float(_)) => Type::Primitive(PrimitiveType::F64),
             TypedExpression::Literal(TypedLiteral::String(_)) => {
                 Type::Primitive(PrimitiveType::String)
@@ -1994,8 +2011,8 @@ impl<'g> GrammarInterpreter<'g> {
     ) -> Result<ParsedValue, String> {
         let lit = match variant {
             "Int" | "Integer" => {
-                let value = self.get_field_as_int("value", fields, state)?;
-                TypedLiteral::Integer(value as i128)
+                let value = self.get_field_as_wide_int("value", fields, state)?;
+                TypedLiteral::Integer(value)
             }
             "Float" => {
                 let value = self.get_field_as_float("value", fields, state)?;
@@ -2845,9 +2862,11 @@ impl<'g> GrammarInterpreter<'g> {
                     return Err("parse_int() requires exactly 1 argument".to_string());
                 }
                 let text = self.eval_expr_as_string(&args[0], state)?;
-                let value = parse_integer_text(&text)
-                    .ok_or_else(|| format!("cannot parse '{}' as integer", text))?;
-                Ok(ParsedValue::Int(value))
+                let value = parse_integer(&text)?;
+                Ok(match i64::try_from(value) {
+                    Ok(value) => ParsedValue::Int(value),
+                    Err(_) => ParsedValue::Literal(TypedLiteral::Integer(value)),
+                })
             }
             "parse_float" => {
                 if args.len() != 1 {
@@ -3793,6 +3812,24 @@ impl<'g> GrammarInterpreter<'g> {
         self.eval_expr_as_string(expr, state)
     }
 
+    /// An integer field of a literal, which may be wider than `i64`.
+    fn get_field_as_wide_int<'a>(
+        &self,
+        name: &str,
+        fields: &[(String, ExprIR)],
+        state: &mut ParserState<'a>,
+    ) -> Result<i128, String> {
+        let expr = self
+            .get_field(name, fields)
+            .ok_or_else(|| format!("missing field: {}", name))?;
+        match self.eval_expr(expr, state)? {
+            ParsedValue::Int(i) => Ok(i as i128),
+            ParsedValue::Literal(TypedLiteral::Integer(i)) => Ok(i),
+            ParsedValue::Text(s) => parse_integer(&s),
+            _ => Err(format!("field '{}' is not an integer", name)),
+        }
+    }
+
     fn get_field_as_int<'a>(
         &self,
         name: &str,
@@ -4627,7 +4664,7 @@ impl<'g> GrammarInterpreter<'g> {
             }
             ParsedValue::Int(i) => Ok(typed_node(
                 TypedExpression::Literal(TypedLiteral::Integer(i as i128)),
-                INTEGER_LITERAL_TYPE,
+                integer_literal_type(i as i128),
                 span,
             )),
             ParsedValue::Float(f) => Ok(typed_node(

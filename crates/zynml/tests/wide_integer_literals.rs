@@ -55,3 +55,33 @@ fn a_wide_literal_compares_by_its_whole_value() {
     let r = run("def main(): i64 { let x: i64 = 7\n if x > 4294967296 { return 1 }\n return 0 }");
     assert_eq!(r, "Int(0)");
 }
+
+#[test]
+fn a_literal_may_be_written_in_another_base() {
+    let r = run("def main(): i64 { return 0xFF + 0b1010_0101 + 0o17 + 0XfF }");
+    assert_eq!(r, "Int(690)");
+    let r = run("def main(): i64 { return -0x10 }");
+    assert_eq!(r, "Int(-16)");
+}
+
+#[test]
+fn a_literal_may_separate_its_digits() {
+    let r = run("def main(): i64 { return 1_000_000 + 0xFFFF_FFFF }");
+    assert_eq!(r, "Int(4295967295)");
+}
+
+#[test]
+fn an_unsigned_literal_above_the_signed_range_keeps_its_value() {
+    let r = run(
+        "def main(): i64 { a: u64 = 18446744073709551615\n b: u64 = 0xFFFF_FFFF_FFFF_FFFF\n if a == b { return (a / 2) as i64 }\n return 0 }",
+    );
+    assert_eq!(r, "Int(9223372036854775807)");
+}
+
+#[test]
+fn a_literal_pattern_may_be_written_in_another_base() {
+    let r = run(
+        "def main(): i64 { let x = 255\n match x { case 0xFF { return 1 } case _ { return 0 } }\n return 2 }",
+    );
+    assert_eq!(r, "Int(1)");
+}

@@ -2629,7 +2629,7 @@ pattern_range = { start:pattern_range_bound ~ ".." ~ end:pattern_range_bound }
       inclusive: false,
   }
 
-pattern_range_bound = { bound:float_literal | bound:int_literal }
+pattern_range_bound = { bound:float_literal | bound:radix_literal | bound:int_literal }
   -> bound
 
 // Rest/spread pattern: `..` (ignore remaining)
@@ -3385,14 +3385,15 @@ float_literal = @{
 }
   -> TypedExpression::FloatLiteral { value: parse_float(text()) }
 
-// Integer in another radix: 0xFF, 0o17, 0b1010_0001
-// Must come before suffixed_literal, which would read `0xFF` as 0 with a suffix
+// Integer in base 16, 8 or 2: 0xFF, 0o17, 0b1010_0101
+// Must come before suffixed_literal, which reads `0xFF` as 0 and a suffix
 radix_literal = @{
-    "-"? ~ (
-        "0x" ~ ASCII_HEX_DIGIT ~ ("_"? ~ ASCII_HEX_DIGIT)*
-      | "0o" ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)*
-      | "0b" ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)*
-    )
+    "-"? ~
+    (
+        ("0x" | "0X") ~ ASCII_HEX_DIGIT ~ ("_"* ~ ASCII_HEX_DIGIT)*
+      | ("0o" | "0O") ~ ('0'..'7') ~ ("_"* ~ ('0'..'7'))*
+      | ("0b" | "0B") ~ ('0'..'1') ~ ("_"* ~ ('0'..'1'))*
+    ) ~ !(ASCII_ALPHANUMERIC | "_")
 }
   -> TypedExpression::IntLiteral { value: parse_int(text()) }
 
@@ -3402,7 +3403,7 @@ suffixed_literal = @{ "-"? ~ ASCII_DIGIT+ ~ ASCII_ALPHA+ }
   -> TypedExpression::SuffixedLiteral { text: text() }
 
 // Integer: 42, -10, 0, 1_000_000
-int_literal = @{ "-"? ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)* }
+int_literal = @{ "-"? ~ ASCII_DIGIT+ ~ ("_"+ ~ ASCII_DIGIT+)* }
   -> TypedExpression::IntLiteral { value: parse_int(text()) }
 
 // Duration: 1h, 5m, 30s, 500ms, 2d (deprecated - use abstract types)
