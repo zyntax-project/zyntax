@@ -2312,7 +2312,12 @@ impl<'ctx> LLVMBackend<'ctx> {
                 .filter(|_| {
                     matches!(
                         ty,
-                        HirType::U8 | HirType::U16 | HirType::U32 | HirType::U64 | HirType::U128
+                        HirType::U8
+                            | HirType::U16
+                            | HirType::U32
+                            | HirType::U64
+                            | HirType::U128
+                            | HirType::USize
                     ) && left_val.is_int_value()
                         && right_val.is_int_value()
                         && left_val.get_type() == right_val.get_type()
