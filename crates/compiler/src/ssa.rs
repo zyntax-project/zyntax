@@ -5,6 +5,7 @@
 //! by Braun et al.
 
 mod closures;
+mod outcomes;
 mod patterns;
 mod variants;
 
@@ -48,17 +49,6 @@ enum ComputeKernelType {
     Reduce,
     /// No `@kernel` directive; fall back to runtime dispatch.
     Generic,
-}
-
-/// Classification of the type the `?` operator is applied to.
-/// Both forms compile to a CondBranch on the discriminant; they
-/// differ in what payload the error path's early return constructs.
-#[derive(Debug, Clone)]
-enum TryTarget {
-    /// `Result<T, E>` — early-return re-wraps the extracted Err value.
-    Result { ok: Type, err: Type },
-    /// `Option<T>` — early-return constructs a bare `None`.
-    Option { inner: Type },
 }
 
 /// Internal alias used when lowering `compute(...) { ... }` expressions.
@@ -3505,6 +3495,11 @@ impl SsaBuilder {
                     return self.translate_assignment(block_id, left, right);
                 }
 
+                // The right side runs only for an absent value.
+                if matches!(op, FrontendOp::Orelse) {
+                    return self.translate_or_else(block_id, left, right);
+                }
+
                 // `x == null` asks whether a reference is absent, which is
                 // a question about which variant it holds.
                 if matches!(op, FrontendOp::Eq | FrontendOp::Ne) {
@@ -6687,6 +6682,19 @@ impl SsaBuilder {
                     return Ok(intercepted);
                 }
 
+                if !is_static
+                    && let Some(value) = self.translate_outcome_method(
+                        block_id,
+                        &method_call.receiver,
+                        &receiver_type,
+                        method_call.method,
+                        &method_call.positional_args,
+                        expected.as_ref(),
+                    )?
+                {
+                    return Ok(value);
+                }
+
                 // Resolve method to mangled function name
                 let mangled_name =
                     self.resolve_method_to_function(&receiver_type, method_call.method)?;
@@ -7033,24 +7041,7 @@ impl SsaBuilder {
                 }
             }
 
-            TypedExpression::Try(try_expr) => {
-                // Gap 8 Phase 2: Rust-style ? operator for Result<T, E>
-                //
-                // Desugars: let value = operation()?;
-                // Into:     let tmp = operation();
-                //           let value = match tmp {
-                //               Ok(v) => v,
-                //               Err(e) => return Err(e),
-                //           };
-                //
-                // This is different from exception-based try-catch.
-                //
-                // LIMITATION: The ? operator creates multiple basic blocks (ok_block, err_block, continue_block).
-                // This works correctly, but subsequent instructions should ideally go into continue_block.
-                // For now, the CFG is correct but the block continuation might need refinement for complex expressions.
-                // This is fine for common cases like: let x = foo()?;
-                self.translate_try_operator(block_id, try_expr, &expr.ty)
-            }
+            TypedExpression::Try(operand) => self.translate_try_operator(block_id, operand),
 
             TypedExpression::Range(range) => {
                 // Range expressions create range objects
@@ -13530,6 +13521,10 @@ impl SsaBuilder {
     ) -> Type {
         use zyntax_typed_ast::typed_ast::TypedExpression;
 
+        if let Some(ty) = self.outcome_operator_type(&node.node) {
+            return ty;
+        }
+
         // If the parser already gave us a real type, use it — but
         // an `Array { element_type: Any|Unknown }` isn't a "real"
         // type for our purposes; the per-variant code below
@@ -13664,6 +13659,11 @@ impl SsaBuilder {
             // source, such as one a host module brings.
             TypedExpression::MethodCall(call) => {
                 let receiver = self.resolve_expr_type(&call.receiver);
+                if let Some(ty) =
+                    self.outcome_method_type(&receiver, call.method, &call.positional_args)
+                {
+                    return ty;
+                }
                 if !matches!(receiver, Type::Any | Type::Unknown)
                     && let Ok(function) = self.resolve_method_to_function(&receiver, call.method)
                     && let Some(ret_ty) = self.function_return_types.get(&function)
@@ -14562,262 +14562,6 @@ impl SsaBuilder {
         self.sealed_blocks.insert(end);
         self.continuation_block = Some(end);
         Ok(result)
-    }
-
-    /// Translate the ? operator for Result<T, E> error propagation
-    ///
-    /// Desugars: `operation()?`
-    /// Into:     ```
-    ///           let tmp = operation();
-    ///           match tmp {
-    ///               Ok(value) => value,
-    ///               Err(error) => return Err(error),
-    ///           }
-    ///           ```
-    ///
-    /// Gap 8 Phase 2 implementation.
-    ///
-    /// SIMPLIFIED VERSION: Instead of creating multiple blocks, this version:
-    /// 1. Checks if the result is an error
-    /// 2. If error, early returns
-    /// 3. If ok, extracts and returns the value
-    ///
-    /// All done in the same block to avoid SSA complications with loop variables.
-    fn translate_try_operator(
-        &mut self,
-        block_id: HirId,
-        try_expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        result_value_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        // Evaluate the inner expression (e.g., risky_operation())
-        let inner_result_val = self.translate_expression(block_id, try_expr)?;
-        let inner_result_ty = &try_expr.ty;
-
-        // Determine the target shape — Option<T> or Result<T, E>. Both
-        // are enum-like with two variants where index 0 carries the
-        // success payload and index 1 carries the error / none. The
-        // only structural difference: Option's None variant has no
-        // payload, so the early-return value is a bare None
-        // constructor instead of a re-wrapped Err(value).
-        let target = self.classify_try_target(inner_result_ty)?;
-        let (ok_ty, err_ty) = match &target {
-            TryTarget::Result { ok, err } => (ok.clone(), err.clone()),
-            TryTarget::Option { inner } => (
-                inner.clone(),
-                Type::Primitive(zyntax_typed_ast::PrimitiveType::Unit),
-            ),
-        };
-
-        // Convert types to HIR
-        let hir_ok_ty = self.convert_type(&ok_ty);
-        let hir_err_ty = self.convert_type(&err_ty);
-        let hir_result_ty = self.convert_type(inner_result_ty);
-
-        // Extract discriminant: Result is a union with discriminant 0 = Ok, 1 = Err
-        let discriminant_val = self.create_value(HirType::U32, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::ExtractValue {
-                result: discriminant_val,
-                ty: HirType::U32,
-                aggregate: inner_result_val,
-                indices: vec![0],
-            },
-        );
-
-        // Check if discriminant == 0 (Ok)
-        let zero_const = self.create_value(
-            HirType::U32,
-            HirValueKind::Constant(crate::hir::HirConstant::U32(0)),
-        );
-
-        let is_ok = self.create_value(HirType::Bool, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                op: crate::hir::BinaryOp::Eq,
-                result: is_ok,
-                ty: HirType::U32,
-                left: discriminant_val,
-                right: zero_const,
-            },
-        );
-
-        // Extract the Ok value unconditionally
-        // (This is safe because if it's an error, we'll return early)
-        let ok_value = self.create_value(hir_ok_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::ExtractValue {
-                result: ok_value,
-                ty: hir_ok_ty.clone(),
-                aggregate: inner_result_val,
-                indices: vec![1],
-            },
-        );
-
-        // Create error block for early return
-        let err_block_id = HirId::new();
-        self.function
-            .blocks
-            .insert(err_block_id, HirBlock::new(err_block_id));
-        self.definitions.insert(err_block_id, IdMap::default());
-
-        // Create continue block for success path
-        let continue_block_id = HirId::new();
-        self.function
-            .blocks
-            .insert(continue_block_id, HirBlock::new(continue_block_id));
-        self.definitions.insert(continue_block_id, IdMap::default());
-
-        // Set up predecessors/successors
-        {
-            let block = self.function.blocks.get_mut(&block_id).unwrap();
-            block.successors.push(continue_block_id);
-            block.successors.push(err_block_id);
-        }
-        {
-            let continue_block = self.function.blocks.get_mut(&continue_block_id).unwrap();
-            continue_block.predecessors.push(block_id);
-        }
-        {
-            let err_block = self.function.blocks.get_mut(&err_block_id).unwrap();
-            err_block.predecessors.push(block_id);
-        }
-
-        // Branch: if is_ok, continue; else, go to error block
-        self.term_dirty.push(block_id);
-        self.function.blocks.get_mut(&block_id).unwrap().terminator = HirTerminator::CondBranch {
-            condition: is_ok,
-            true_target: continue_block_id,
-            false_target: err_block_id,
-        };
-
-        // ERR BLOCK: build the early-return value.
-        //
-        // Result<T, E> path: extract the Err payload from the inner
-        // value's data field and re-wrap as `Err(payload)` so the
-        // function returns the same Result type it received.
-        //
-        // Option<T> path: no payload on the None variant — construct
-        // `None` directly. The bare-variant constructor uses Unit as
-        // the value type to match Option's `None` arm.
-        let return_err = self.create_value(hir_result_ty.clone(), HirValueKind::Instruction);
-        match target {
-            TryTarget::Result { .. } => {
-                let err_value = self.create_value(hir_err_ty.clone(), HirValueKind::Instruction);
-                self.add_instruction(
-                    err_block_id,
-                    HirInstruction::ExtractValue {
-                        result: err_value,
-                        ty: hir_err_ty.clone(),
-                        aggregate: inner_result_val,
-                        indices: vec![1],
-                    },
-                );
-                self.add_instruction(
-                    err_block_id,
-                    HirInstruction::CreateUnion {
-                        result: return_err,
-                        union_ty: hir_result_ty.clone(),
-                        variant_index: 1, // Err
-                        value: err_value,
-                    },
-                );
-            }
-            TryTarget::Option { .. } => {
-                // None has no payload; CreateUnion still requires a
-                // value slot, so feed it an empty-struct constant
-                // (the same shape `TypedLiteral::Unit` lowers to).
-                let unit_val = self.create_value(
-                    HirType::Void,
-                    HirValueKind::Constant(crate::hir::HirConstant::Struct(vec![])),
-                );
-                self.add_instruction(
-                    err_block_id,
-                    HirInstruction::CreateUnion {
-                        result: return_err,
-                        union_ty: hir_result_ty.clone(),
-                        variant_index: 1, // None
-                        value: unit_val,
-                    },
-                );
-            }
-        }
-
-        // Early return with the constructed Err / None
-        self.term_dirty.push(err_block_id);
-        self.function
-            .blocks
-            .get_mut(&err_block_id)
-            .unwrap()
-            .terminator = HirTerminator::Return {
-            values: vec![return_err],
-        };
-
-        // CONTINUE BLOCK: This block continues normal execution
-        // Set continuation_block so that subsequent statements in the same
-        // logical block are added to continue_block instead of the original block.
-        // This enables chained try expressions like:
-        //   const a = try get_a();
-        //   const b = try get_b();
-        // where the second try needs to be in continue_block from the first.
-        self.continuation_block = Some(continue_block_id);
-
-        // Since ok_value was extracted in block_id (before the branch),
-        // we return ok_value directly. This works because:
-        // 1. If control flows to continue_block (is_ok == true), ok_value is valid
-        // 2. If control flows to err_block, we early return, so ok_value isn't used
-
-        // Return the ok_value which was extracted in block_id
-        Ok(ok_value)
-    }
-
-    /// Classify the target of a `?` operator. Supports both
-    /// `Option<T>` (1 type arg, None has no payload) and
-    /// `Result<T, E>` (2 type args, Err carries the value).
-    fn classify_try_target(&self, ty: &Type) -> CompilerResult<TryTarget> {
-        match ty {
-            Type::Result { ok_type, err_type } => Ok(TryTarget::Result {
-                ok: ok_type.as_ref().clone(),
-                err: err_type.as_ref().clone(),
-            }),
-            Type::Optional(inner) => Ok(TryTarget::Option {
-                inner: inner.as_ref().clone(),
-            }),
-            Type::Named { type_args, id, .. } => {
-                let name = self
-                    .type_registry
-                    .get_type_by_id(*id)
-                    .and_then(|t| t.name.resolve_global());
-                match (name.as_deref(), type_args.len()) {
-                    (Some("Option"), 1) => Ok(TryTarget::Option {
-                        inner: type_args[0].clone(),
-                    }),
-                    (Some("Result"), 2) => Ok(TryTarget::Result {
-                        ok: type_args[0].clone(),
-                        err: type_args[1].clone(),
-                    }),
-                    // Fall back to legacy heuristic so existing
-                    // Result-using code that surfaces as 2-arg
-                    // Named still works without name resolution.
-                    (_, 2) => Ok(TryTarget::Result {
-                        ok: type_args[0].clone(),
-                        err: type_args[1].clone(),
-                    }),
-                    (_, 1) => Ok(TryTarget::Option {
-                        inner: type_args[0].clone(),
-                    }),
-                    _ => Err(crate::CompilerError::Lowering(format!(
-                        "? operator requires Option<T> or Result<T, E>, found type with {} args",
-                        type_args.len()
-                    ))),
-                }
-            }
-            _ => Err(crate::CompilerError::Lowering(
-                "? operator requires Option<T> or Result<T, E>".to_string(),
-            )),
-        }
     }
 
     /// A comparison of two strings, by content: a call to the runtime's

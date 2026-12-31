@@ -138,7 +138,13 @@ impl SsaBuilder {
         Ok(result)
     }
 
-    fn emit_union(&mut self, block: HirId, ty: HirType, index: u32, value: HirId) -> HirId {
+    pub(super) fn emit_union(
+        &mut self,
+        block: HirId,
+        ty: HirType,
+        index: u32,
+        value: HirId,
+    ) -> HirId {
         let result = self.create_value(ty.clone(), HirValueKind::Instruction);
         self.add_instruction(
             block,
