@@ -291,6 +291,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
                     .to_string()
             })
             .collect(),
+        exits_read_kind: exits_read_kind(body),
         with_items: Cell::new(0),
         map_items: Cell::new(0),
         folds: Folds::of(body, origins),
@@ -494,6 +495,8 @@ struct Rewriter {
     iter_is_builtin: bool,
     /// The names `import` binds to modules at the top of the program.
     imported_modules: HashSet<String>,
+    /// Whether an `__exit__` of the program reads the class it is given.
+    exits_read_kind: bool,
     /// `with` statements made into try statements so far.
     with_items: Cell<u32>,
     /// Comprehension targets made for `map` calls so far.
@@ -686,6 +689,47 @@ impl Folds {
     }
 }
 
+/// Whether an `__exit__` reads the first thing it is given after its
+/// receiver, the class of what was raised.
+fn exits_read_kind(body: &[py::Stmt]) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    struct V(Option<String>, bool);
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            let py::Stmt::FunctionDef(f) = s else {
+                return walk_stmt(self, s);
+            };
+            let inside = (f.name.as_str() == "__exit__").then(|| {
+                match (
+                    f.parameters.iter_non_variadic_params().nth(1),
+                    &f.parameters.vararg,
+                ) {
+                    (Some(p), _) => p.parameter.name.to_string(),
+                    (None, Some(rest)) => rest.name.to_string(),
+                    (None, None) => String::new(),
+                }
+            });
+            let outer = inside.map(|name| self.0.replace(name));
+            for s in &f.body {
+                self.visit_stmt(s);
+            }
+            if let Some(outer) = outer {
+                self.0 = outer;
+            }
+        }
+        fn visit_expr(&mut self, e: &'a py::Expr) {
+            self.1 |= matches!(e, py::Expr::Name(n)
+                if n.ctx.is_load() && self.0.as_deref() == Some(n.id.as_str()));
+            walk_expr(self, e);
+        }
+    }
+    let mut v = V(None, false);
+    for s in body {
+        v.visit_stmt(s);
+    }
+    v.1
+}
+
 /// The names an assignment target binds.
 fn target_names<'e>(t: &'e py::Expr, out: &mut Vec<&'e str>) {
     match t {
@@ -805,6 +849,11 @@ impl Rewriter {
         for item in items.into_iter().rev() {
             let n = self.with_items.get();
             self.with_items.set(n + 1);
+            let kind = if self.exits_read_kind {
+                "__class_of__"
+            } else {
+                "type"
+            };
             let source = format!(
                 "__with_mgr_{n} = None\n\
                  __with_target_{n} = __with_mgr_{n}.__enter__()\n\
@@ -812,7 +861,7 @@ impl Rewriter {
                  try:\n    pass\n\
                  except BaseException as __with_exc_{n}:\n\
                  \x20   __with_seen_{n} = True\n\
-                 \x20   if not __with_mgr_{n}.__exit__(type(__with_exc_{n}), __with_exc_{n}, None):\n\
+                 \x20   if not __with_mgr_{n}.__exit__({kind}(__with_exc_{n}), __with_exc_{n}, None):\n\
                  \x20       raise\n\
                  finally:\n\
                  \x20   if not __with_seen_{n}:\n\

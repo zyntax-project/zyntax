@@ -175,9 +175,21 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
     for s in body {
         v.visit_stmt(s);
     }
+    let bound: HashSet<String> = body
+        .iter()
+        .filter_map(|s| match s {
+            py::Stmt::FunctionDef(f) => crate::callables::bound_by(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let takers: HashSet<&str> = v.0.iter().map(|(n, _, _)| n.as_str()).collect();
+    // What a value or a function without `**kwargs` is passed is a dict,
+    // and so is what a binder passes on.
     let mut dicts: HashSet<String> =
         v.0.iter()
-            .filter(|(_, needs, _)| *needs)
+            .filter(|(n, needs, forwards)| {
+                *needs || bound.contains(n) || forwards.iter().any(|f| !takers.contains(f.as_str()))
+            })
             .map(|(n, _, _)| n.clone())
             .collect();
     loop {
@@ -564,7 +576,7 @@ impl Rewriter<'_> {
 
 /// `chain.from_iterable` of the bundled `itertools`, as the linked
 /// program names it.
-fn is_chain_from_iterable(a: &py::ExprAttribute) -> bool {
+pub(crate) fn is_chain_from_iterable(a: &py::ExprAttribute) -> bool {
     a.attr.as_str() == "from_iterable"
         && matches!(&*a.value, py::Expr::Name(n) if n.id.as_str() == "itertools$chain")
 }
@@ -712,7 +724,7 @@ impl Rewriter<'_> {
         let mut kept: Vec<py::Keyword> = Vec::new();
         let mut items: Vec<py::DictItem> = Vec::new();
         let mut put = |name: String, value: py::Expr, kept: &mut Vec<py::Keyword>| {
-            if v.named.contains(&name) {
+            if v.named.contains(&name) || v.rest.as_ref() == Some(&name) {
                 kept.push(py::Keyword {
                     range,
                     node_index: Default::default(),

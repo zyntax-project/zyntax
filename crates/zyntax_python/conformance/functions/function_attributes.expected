@@ -1,0 +1,12 @@
+area The area of a rectangle. None
+area bare <lambda>
+2 x True False
+None
+'function' object has no attribute 'missing'
+True True False
+True 1
+2 True False
+Point A point.
+6 30 [2, 4]
+8
+1

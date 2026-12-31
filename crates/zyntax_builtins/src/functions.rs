@@ -215,6 +215,140 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
+    // What a program sets on a function: a dynamic dict behind a missing
+    // marker, at the end of the record, past the cells and defaults the
+    // code reads by position.
+    let name = local("name", string());
+    let value = kept("value", any());
+    let size = local("size", i64());
+    let marked = |rec: &Local, size: &Local| {
+        call(
+            "zb_any_same",
+            vec![
+                idx(rec.e(), sub(size.e(), int(2)), any()),
+                call("zb_missing_arg", vec![], any()),
+            ],
+            boolean(),
+        )
+    };
+    let dict = crate::dicts::dict_type(list_type);
+    let attrs = local("attrs", dict.clone());
+    let opened = |rec: &Local, size: &Local| {
+        call(
+            "zb_dict_unbox",
+            vec![idx(rec.e(), sub(size.e(), int(1)), any())],
+            dict.clone(),
+        )
+    };
+    let boxed_name = || call("zb_box_str", vec![name.e()], any());
+    d.push(define(
+        "zb_func_attr",
+        &[&f, &name],
+        any(),
+        vec![
+            rec.decl(call("zb_func_unbox", vec![f.e()], anys.clone())),
+            size.decl(mcall(rec.e(), "len", vec![], i64())),
+            when(
+                ge(size.e(), int(4)),
+                vec![when(
+                    marked(&rec, &size),
+                    vec![
+                        attrs.decl(opened(&rec, &size)),
+                        ret(call(
+                            "zb_dict_get_default",
+                            vec![
+                                attrs.e(),
+                                boxed_name(),
+                                call("zb_missing_arg", vec![], any()),
+                            ],
+                            any(),
+                        )),
+                    ],
+                )],
+            ),
+            ret(call("zb_missing_arg", vec![], any())),
+        ],
+    ));
+    d.push(define(
+        "zb_func_set_attr",
+        &[&f, &name, &value],
+        unit(),
+        vec![
+            rec.decl(call("zb_func_unbox", vec![f.e()], anys.clone())),
+            size.decl(mcall(rec.e(), "len", vec![], i64())),
+            when(
+                ge(size.e(), int(4)),
+                vec![when(
+                    marked(&rec, &size),
+                    vec![
+                        attrs.decl(opened(&rec, &size)),
+                        expr(call(
+                            "zb_dict_set",
+                            vec![attrs.e(), boxed_name(), value.e()],
+                            unit(),
+                        )),
+                        ret_void(),
+                    ],
+                )],
+            ),
+            attrs.decl(call("zb_dict_new", vec![], dict.clone())),
+            expr(call(
+                "zb_dict_set",
+                vec![attrs.e(), boxed_name(), value.e()],
+                unit(),
+            )),
+            expr(mcall(
+                rec.e(),
+                "push",
+                vec![call("zb_missing_arg", vec![], any())],
+                unit(),
+            )),
+            expr(mcall(
+                rec.e(),
+                "push",
+                vec![call("zb_dict_box", vec![attrs.e()], any())],
+                unit(),
+            )),
+        ],
+    ));
+    // The function whose one parameter is the list of its arguments,
+    // called with any number of them.
+    d.push(define(
+        "zb_func_variadic",
+        &[&f],
+        any(),
+        vec![
+            rec.decl(call("zb_func_unbox", vec![f.e()], anys.clone())),
+            set_idx(
+                rec.e(),
+                int(1),
+                call("zb_box_i64", vec![int(VARIADIC_ARITY)], any()),
+            ),
+            ret(f.e()),
+        ],
+    ));
+
+    let packed = local("packed", anys.clone());
+    let packed_fp = local("packed_fp", code_type(list_type, 1));
+    d.push(define(
+        "zb_call_packed",
+        &[&f, &packed],
+        any(),
+        vec![
+            rec.decl(call("zb_func_unbox", vec![f.e()], anys.clone())),
+            packed_fp.decl(call(
+                "zb_unbox_fnptr_raw_1",
+                vec![idx(rec.e(), int(0), any())],
+                code_type(list_type, 1),
+            )),
+            ret(call(
+                "packed_fp",
+                vec![rec.e(), call("zb_list_box_any", vec![packed.e()], any())],
+                any(),
+            )),
+        ],
+    ));
+
     // One entry point per arity: check the arity, then jump to the code.
     // The code may keep or return any argument.
     let args: Vec<Local> = (0..MAX_CALL_ARITY)

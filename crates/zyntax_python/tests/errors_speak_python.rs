@@ -54,7 +54,7 @@ fn a_method_with_an_unsupported_argument_count_says_so_in_words() {
 
 #[test]
 fn a_keyword_argument_it_cannot_place_says_how_to_call_instead() {
-    let shown = render("def f(x):\n    return x\ng = f\nprint(g(1, key=2))\n");
+    let shown = render("print(\"a\".upper(key=2))\n");
     assert!(shown.contains("keyword arguments"), "got: {shown}");
     assert!(
         shown.contains("pass the arguments by position"),

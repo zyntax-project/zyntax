@@ -169,7 +169,41 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             and(named("abs"), eq(len(&given), int(1))),
             vec![ret(call("zb_any_abs", vec![first()], any()))],
         ),
+        when(
+            and(named("repr"), eq(len(&given), int(1))),
+            vec![ret(call(
+                "zb_box_str",
+                vec![call("zb_any_repr", vec![first()], string())],
+                any(),
+            ))],
+        ),
+        when(
+            and(named("round"), eq(len(&given), int(1))),
+            vec![ret(call("zb_any_round", vec![first()], any()))],
+        ),
     ];
+    // The least or greatest of the arguments, or of what a lone one
+    // iterates.
+    for (builtin, function) in [("min", "zb_list_min_any"), ("max", "zb_list_max_any")] {
+        body.push(when(
+            and(named(builtin), gt(len(&given), int(0))),
+            vec![
+                when(
+                    gt(len(&given), int(1)),
+                    vec![ret(call(function, vec![given.e()], any()))],
+                ),
+                ret(call(
+                    function,
+                    vec![call("zb_any_iter", vec![first()], anys.clone())],
+                    any(),
+                )),
+            ],
+        ));
+    }
+    let mut sorted = copied();
+    sorted.push(expr(call("zb_list_sort_any", vec![made.e()], unit())));
+    sorted.push(ret(call("zb_list_box_any", vec![made.e()], any())));
+    body.push(when(and(named("sorted"), eq(len(&given), int(1))), sorted));
     // list(x) and tuple(x) copy what x iterates.
     for (builtin, boxer) in [("list", "zb_list_box_any"), ("tuple", "zb_box_tuple")] {
         let mut arm = vec![when(none(), vec![ret(call(boxer, vec![empty()], any()))])];

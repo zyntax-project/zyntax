@@ -781,6 +781,161 @@ pub(crate) fn cast(value: Node, ty: Ty, span: Span) -> Node {
     )
 }
 
+/// `isinstance(x, t)` and `issubclass(c, t)` of a `t` held in a variable:
+/// a class, the name of a builtin type, or a tuple of them.
+pub(crate) const IS_A_HOOK: &str = "py$isinstance";
+/// Whether a class held in a variable is one of the pending exception's.
+pub(crate) const CATCHES: &str = "py$catches";
+pub(crate) const SUBCLASS_HOOK: &str = "py$issubclass";
+/// The class of an exception as a value, for `__exit__`.
+pub(crate) const CLASS_OF_HOOK: &str = "py$class";
+
+/// The function for `getattr`, `hasattr` or `setattr` given `count`
+/// arguments whose attribute name is known when it runs.
+pub(crate) fn named_attr_hook(builtin: &str, count: usize) -> String {
+    format!("py$named${builtin}${count}")
+}
+
+/// What constructing an instance of class `k` takes.
+fn constructor_sig(module: &Module, k: usize) -> Sig {
+    match module.method_sig(k, "__init__") {
+        Some((sig, _)) => without_self(sig),
+        None => Sig {
+            none_params: Vec::new(),
+            params: Vec::new(),
+            ret: Ty::None,
+            defaults: Vec::new(),
+        },
+    }
+}
+
+/// The function that gives the record of `code`, made the first time.
+fn held_name(code: &str) -> String {
+    format!("{code}$held")
+}
+
+/// The variable holding the record of `code`, and the function reading it.
+pub(crate) fn held_record(
+    module: &Module,
+    code: &str,
+    sig: &Sig,
+) -> Result<[zyntax_typed_ast::TypedDeclaration; 2]> {
+    let span = Span::new(0, 0);
+    let scope = Scope::default();
+    let mut lowerer = Lowerer::new(
+        module,
+        code,
+        sig.clone(),
+        Locals::default(),
+        &scope,
+        Vec::new(),
+        HashMap::default(),
+    );
+    lowerer.guards = false;
+    // The code of a class whose constructor has a binder takes the list
+    // of arguments; a binder itself is made so where it is defined.
+    let variadic = module
+        .classes
+        .iter()
+        .any(|c| class_adapter_name(&c.name) == code)
+        && module
+            .signatures
+            .borrow()
+            .get(code)
+            .is_some_and(|s| s.params.is_none());
+    let held = || var(intern(&format!("{code}$record")), Ty::Object, span);
+    let defaults = lowerer.default_values(sig)?;
+    let mut made = lowerer
+        .record(code, sig.params.len(), Vec::new(), defaults, span)
+        .node;
+    if variadic {
+        made = call("zb_func_variadic", vec![made], Ty::Object, span);
+    }
+    let mut make = std::mem::take(&mut lowerer.hoisted);
+    make.push(TypedNode::new(
+        TypedStatement::Expression(Box::new(binary(
+            BinaryOp::Assign,
+            held(),
+            made,
+            Ty::None,
+            span,
+        ))),
+        Type::Unknown,
+        span,
+    ));
+    let absent = binary(
+        BinaryOp::Eq,
+        as_addr(held(), span),
+        int_lit(0, span),
+        Ty::Bool,
+        span,
+    );
+    let statements = vec![
+        TypedNode::new(
+            TypedStatement::If(TypedIf {
+                condition: Box::new(absent),
+                then_block: TypedBlock {
+                    statements: make,
+                    span,
+                },
+                else_block: None,
+                span,
+            }),
+            Type::Unknown,
+            span,
+        ),
+        TypedNode::new(
+            TypedStatement::Return(Some(Box::new(held()))),
+            Type::Unknown,
+            span,
+        ),
+    ];
+    let function = TypedFunction {
+        name: intern(&held_name(code)),
+        annotations: Vec::new(),
+        effects: Vec::new(),
+        with_handlers: Vec::new(),
+        type_params: Vec::new(),
+        params: Vec::new(),
+        return_type: ir(Ty::Object),
+        body: Some(TypedBlock { statements, span }),
+        visibility: Visibility::Public,
+        is_async: false,
+        is_fiber: false,
+        is_pure: false,
+        is_external: false,
+        calling_convention: zyntax_typed_ast::type_registry::CallingConvention::Default,
+        link_name: None,
+        module: None,
+    };
+    let variable = zyntax_typed_ast::typed_ast::TypedVariable {
+        name: intern(&format!("{code}$record")),
+        ty: Type::Any,
+        mutability: Mutability::Mutable,
+        initializer: None,
+        visibility: Visibility::Public,
+    };
+    Ok([
+        zyntax_typed_ast::TypedDeclaration::Variable(variable),
+        zyntax_typed_ast::TypedDeclaration::Function(function),
+    ])
+}
+
+/// The function that gives a function value's name, parameters, which of
+/// them a call must give, and docstring.
+pub(crate) const SIGNATURE_HOOK: &str = "py$signature";
+
+/// The text of a body's docstring.
+pub(crate) fn docstring(body: &[py::Stmt]) -> Option<String> {
+    let Some(py::Stmt::Expr(e)) = body.first() else {
+        return None;
+    };
+    match &*e.value {
+        py::Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+        _ => None,
+    }
+}
+
 /// The name of a module function's value adapter.
 pub(crate) fn adapter_name(name: &str) -> String {
     format!("{name}$fn")
@@ -1094,15 +1249,9 @@ pub(crate) fn class_adapter(module: &Module, k: usize) -> TypedFunction {
     let span = Span::new(0, 0);
     let scope = Scope::default();
     let class = &module.classes[k];
-    let sig = match module.method_sig(k, "__init__") {
-        Some((sig, _)) => without_self(sig),
-        None => Sig {
-            none_params: Vec::new(),
-            params: Vec::new(),
-            ret: Ty::None,
-            defaults: Vec::new(),
-        },
-    };
+    let binder = crate::callables::binder_name(&class.name);
+    let bound = module.funcs.get(&binder);
+    let sig = bound.cloned().unwrap_or_else(|| constructor_sig(module, k));
     let mut lowerer = Lowerer::new(
         module,
         &class_adapter_name(&class.name),
@@ -1133,9 +1282,15 @@ pub(crate) fn class_adapter(module: &Module, k: usize) -> TypedFunction {
             *ty,
         ));
     }
-    let instance = Val {
-        node: call(&new_name(&class.name), args, Ty::Class(k as u16), span),
-        ty: Ty::Class(k as u16),
+    let instance = match bound {
+        Some(sig) => Val {
+            node: call(&binder, args, sig.ret, span),
+            ty: sig.ret,
+        },
+        None => Val {
+            node: call(&new_name(&class.name), args, Ty::Class(k as u16), span),
+            ty: Ty::Class(k as u16),
+        },
     };
     let boxed = lowerer.coerce(instance, Ty::Object);
     // What the conversions hold runs ahead of the value.
@@ -1171,7 +1326,10 @@ pub(crate) fn adapter(module: &Module, name: &str, sig: &Sig) -> TypedFunction {
     let mut lowerer = Lowerer::new(
         module,
         name,
-        sig.clone(),
+        Sig {
+            ret: Ty::Object,
+            ..sig.clone()
+        },
         Locals::default(),
         &scope,
         Vec::new(),
@@ -2540,6 +2698,24 @@ impl<'m> Lowerer<'m> {
                 self.global_read(&global, span)
             }
         }
+    }
+
+    /// The module function that is the static or class method `method` of
+    /// class `k`.
+    fn static_method_of(&self, k: usize, method: &str) -> Option<String> {
+        if self.module.field(k, method).is_some() || self.module.class_attr(k, method).is_some() {
+            return None;
+        }
+        let mut at = Some(k);
+        while let Some(c) = at {
+            let class = &self.module.classes[c];
+            let function = types::method_fn(&class.name, method);
+            if self.module.funcs.contains_key(&function) {
+                return Some(function);
+            }
+            at = class.base;
+        }
+        None
     }
 
     /// The class attribute `attr` of class `k`, or an error naming what
@@ -12505,6 +12681,22 @@ impl<'m> Lowerer<'m> {
         Ok(out)
     }
 
+    /// Whether `func` is a value rather than a function, class or method
+    /// known by name.
+    fn binds_late(&self, func: &py::Expr) -> bool {
+        match func {
+            py::Expr::Name(n) => self.is_variable(n.id.as_str()),
+            py::Expr::Attribute(a) => match self.ty_of(&a.value) {
+                Ty::Class(k) => self
+                    .module
+                    .method_sig(k as usize, a.attr.as_str())
+                    .is_none(),
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
     /// How many parameters a call of `func` with `given` positional
     /// arguments has left: from the function's or method's signature,
     /// or from the classes defining the method when they agree.
@@ -12583,6 +12775,20 @@ impl<'m> Lowerer<'m> {
         {
             let spread = match types::spread_starred(&c.arguments.args, |e| self.ty_of(e)) {
                 Some(spread) => spread,
+                None if self.binds_late(&c.func) => {
+                    let callee = self.expr(&c.func)?;
+                    let v = self.call_bound_late(
+                        callee,
+                        &c.arguments.args,
+                        &c.arguments.keywords,
+                        c,
+                        span,
+                    )?;
+                    return Ok(Val {
+                        node: self.coerce(v, ty),
+                        ty,
+                    });
+                }
                 None => self.spread_dynamic(c, span)?,
             };
             let expanded = py::ExprCall {
@@ -13063,6 +13269,18 @@ impl<'m> Lowerer<'m> {
                 };
                 return self.dynamic_method(receiver, a.attr.as_str(), args, span);
             }
+            // Which class the receiver is of, and so what its keywords
+            // name, is known when the call runs.
+            if receiver.ty == Ty::Object
+                && !keywords.is_empty()
+                && (0..self.module.classes.len()).any(|k| {
+                    self.module.method_sig(k, a.attr.as_str()).is_some()
+                        || self.module.field(k, a.attr.as_str()).is_some()
+                })
+            {
+                let callee = self.attribute(receiver, a.attr.as_str(), span)?;
+                return self.call_bound_late(callee, args, keywords, c, span);
+            }
             if receiver.ty == Ty::Object && !keywords.is_empty() {
                 return Err(Error::unsupported(
                     "keyword arguments in a call through a variable that holds a function",
@@ -13098,6 +13316,10 @@ impl<'m> Lowerer<'m> {
             && let Some(v) = self.iteration_builtin(n.id.as_str(), args, keywords, ty, c, span)?
         {
             return Ok(v);
+        }
+        if !keywords.is_empty() && !matches!(&*c.func, py::Expr::Name(_) | py::Expr::Attribute(_)) {
+            let callee = self.expr(&c.func)?;
+            return self.call_bound_late(callee, args, keywords, c, span);
         }
         if !keywords.is_empty() {
             return Err(Error::unsupported("keyword arguments", c)
@@ -13190,6 +13412,58 @@ impl<'m> Lowerer<'m> {
                 // an import of a module the program does not have becomes
                 // (`modules`). The name is the whole dotted path, and the
                 // module itself comes back whatever `fromlist` holds.
+                "__missing__" => {
+                    return Ok(Val {
+                        node: call("zb_missing_arg", vec![], Ty::Object, span),
+                        ty: Ty::Object,
+                    });
+                }
+                "__absent__" => {
+                    let v = self.expr_as(&args[0], Ty::Object)?;
+                    let missing = call("zb_missing_arg", vec![], Ty::Object, span);
+                    return Ok(Val {
+                        node: call("zb_any_same", vec![v, missing], Ty::Bool, span),
+                        ty: Ty::Bool,
+                    });
+                }
+                "__variadic__" => {
+                    let v = self.expr_as(&args[0], Ty::Object)?;
+                    return Ok(Val {
+                        node: call("zb_func_variadic", vec![v], Ty::Object, span),
+                        ty: Ty::Object,
+                    });
+                }
+                "__call_packed__" => {
+                    let f = self.expr_as(&args[0], Ty::Object)?;
+                    let packed = self.expr_as(&args[1], Ty::List(Elem::Object))?;
+                    let v = Val {
+                        node: call("zb_call_packed", vec![f, packed], Ty::Object, span),
+                        ty: Ty::Object,
+                    };
+                    return Ok(self.guard(v, span));
+                }
+                "__class_of__" => {
+                    let v = self.expr_as(&args[0], Ty::Object)?;
+                    self.module.class_values.set(true);
+                    // An exception of any class may be the one.
+                    if let Some(&base) = self.module.class_index.get("BaseException") {
+                        for k in self.module.class_range(base) {
+                            self.class_value(k, span)?;
+                        }
+                    }
+                    return Ok(Val {
+                        node: call(CLASS_OF_HOOK, vec![v], Ty::Object, span),
+                        ty: Ty::Object,
+                    });
+                }
+                "__signature__" => {
+                    self.module.signature_reads.set(true);
+                    let v = self.expr_as(&args[0], Ty::Object)?;
+                    return Ok(Val {
+                        node: call(SIGNATURE_HOOK, vec![v], Ty::Object, span),
+                        ty: Ty::Object,
+                    });
+                }
                 "__import__" if !args.is_empty() => {
                     let module = self.expr_as(&args[0], Ty::Str)?;
                     let v = Val {
@@ -13328,7 +13602,14 @@ impl<'m> Lowerer<'m> {
                 }
                 "issubclass" if args.len() == 2 && keywords.is_empty() => {
                     let Some(answer) = self.static_subclass(&args[0], &args[1]) else {
-                        return unsupported("issubclass() of classes that are not named", c);
+                        let class = self.expr_as(&args[0], Ty::Object)?;
+                        let of = self.expr_as(&args[1], Ty::Object)?;
+                        self.module.class_tests.set(true);
+                        let tested = Val {
+                            node: call(SUBCLASS_HOOK, vec![class, of], Ty::Bool, span),
+                            ty: Ty::Bool,
+                        };
+                        return Ok(self.guard(tested, span));
                     };
                     return Ok(Val {
                         node: node(
@@ -13370,6 +13651,33 @@ impl<'m> Lowerer<'m> {
                         } =>
                 {
                     return self.attribute_builtin(name, args, span);
+                }
+                "hasattr" | "getattr" | "setattr"
+                    if keywords.is_empty()
+                        && match name {
+                            "hasattr" => args.len() == 2,
+                            "getattr" => (2..=3).contains(&args.len()),
+                            _ => args.len() == 3,
+                        } =>
+                {
+                    self.module.named_attrs.set(true);
+                    let mut given = vec![
+                        self.expr_as(&args[0], Ty::Object)?,
+                        self.expr_as(&args[1], Ty::Str)?,
+                    ];
+                    if let Some(last) = args.get(2) {
+                        given.push(self.expr_as(last, Ty::Object)?);
+                    }
+                    let ret = match name {
+                        "hasattr" => Ty::Bool,
+                        "setattr" => Ty::None,
+                        _ => Ty::Object,
+                    };
+                    let v = Val {
+                        node: call(&named_attr_hook(name, args.len()), given, ret, span),
+                        ty: ret,
+                    };
+                    return Ok(self.guard(v, span));
                 }
                 "next" if !args.is_empty() && args.len() <= 2 => {
                     let g = self.expr(&args[0])?;
@@ -14611,21 +14919,41 @@ impl<'m> Lowerer<'m> {
 
     /// Whether the pending exception is an instance of the class named.
     fn exception_matches(&mut self, class: &py::Expr, span: Span) -> Result<Node> {
-        let py::Expr::Name(n) = class else {
-            return unsupported(
-                "an except clause naming something other than a class",
-                class,
-            );
-        };
-        if !self.module.class_index.contains_key(n.id.as_str()) {
+        if let py::Expr::Name(n) = class
+            && !self.is_variable(n.id.as_str())
+            && !self.module.class_index.contains_key(n.id.as_str())
+        {
             return unsupported(format!("except {}, which is not a class", n.id), class);
         }
         let pending = Val {
             node: var(intern(PENDING), Ty::Object, span),
             ty: Ty::Object,
         };
+        if let py::Expr::Tuple(t) = class {
+            let mut any = node(
+                TypedExpression::Literal(TypedLiteral::Bool(false)),
+                Ty::Bool,
+                span,
+            );
+            for member in &t.elts {
+                let test = self.exception_matches(member, span)?;
+                any = binary(BinaryOp::Or, any, test, Ty::Bool, span);
+            }
+            return Ok(any);
+        }
+        if !matches!(class, py::Expr::Name(n) if !self.is_variable(n.id.as_str())) {
+            let of = self.expr_as(class, Ty::Object)?;
+            self.module.class_tests.set(true);
+            return Ok(call(CATCHES, vec![of], Ty::Bool, span));
+        }
         let v = self.isinstance(pending, class, span)?;
         Ok(v.node)
+    }
+
+    /// The test of a value against a class only the run knows.
+    fn held_class_test(&mut self, value: Node, of: Node, span: Span) -> Node {
+        self.module.class_tests.set(true);
+        call(IS_A_HOOK, vec![value, of], Ty::Bool, span)
     }
 
     /// The entry function's statements: the module body in a loop of one
@@ -15453,8 +15781,19 @@ impl<'m> Lowerer<'m> {
             });
             return Ok(Val { node, ty: Ty::Bool });
         }
-        let py::Expr::Name(n) = ty_expr else {
-            return unsupported("isinstance() with anything but a type name", ty_expr);
+        let named = match ty_expr {
+            py::Expr::Name(n) if !self.is_variable(n.id.as_str()) => Some(n),
+            _ => None,
+        };
+        // A class held in a variable is known when the test runs.
+        let Some(n) = named else {
+            let value = self.coerce(v, Ty::Object);
+            let of = self.expr_as(ty_expr, Ty::Object)?;
+            let tested = Val {
+                node: self.held_class_test(value, of, span),
+                ty: Ty::Bool,
+            };
+            return Ok(self.guard(tested, span));
         };
         let lit = |b: bool| Val {
             node: node(
@@ -16140,6 +16479,16 @@ impl<'m> Lowerer<'m> {
         if let Some(arity) = types::bound_method_arity(self.module, object.ty, attr) {
             return self.bound_method(object, attr, arity, span);
         }
+        // A static or class method read through an instance.
+        if let Ty::Class(k) = object.ty
+            && let Some(function) = self.static_method_of(k as usize, attr)
+        {
+            let value = self.function_value(&function, span)?;
+            return Ok(Val {
+                node: Self::after_none(object.node, value.node, Ty::Object),
+                ty: Ty::Object,
+            });
+        }
         if let Ty::Classes(s) = object.ty {
             let members = types::class_set_members(s);
             if let Some(first) = self.shared_field(&members, attr) {
@@ -16184,7 +16533,7 @@ impl<'m> Lowerer<'m> {
                         let mut members: Vec<u16> = set
                             .iter()
                             .copied()
-                            .filter(|&c| has(c) && !self.module.classes[c].base.is_some_and(&has))
+                            .filter(|&c| has(c) && !self.module.classes[c].base.is_some_and(has))
                             .map(|c| c as u16)
                             .collect();
                         if !members.is_empty() {
@@ -16630,12 +16979,32 @@ impl<'m> Lowerer<'m> {
         let params: Vec<(String, Ty)> = (0..if variadic { 0 } else { arity as usize })
             .map(|i| (format!("a{i}"), Ty::Object))
             .collect();
+        let mut defaults = vec![None; params.len()];
+        if let Ty::Class(k) = receiver_ty
+            && let Some((declared, _)) = self.module.method_sig(k as usize, method)
+        {
+            let of_method = declared.defaults.get(1..).unwrap_or_default();
+            // A call may leave out only a run of arguments at the end.
+            let given = of_method.iter().take_while(|d| d.is_none()).count();
+            if of_method[given..].iter().all(Option::is_some) && of_method.len() == params.len() {
+                defaults = of_method.to_vec();
+            }
+            let taken: Vec<(String, bool)> = declared
+                .params
+                .iter()
+                .skip(1)
+                .zip(&defaults)
+                .map(|((name, _), default)| (name.clone(), default.is_none()))
+                .collect();
+            self.note_signature(&code, method, Some(taken), None);
+        }
         let sig = Sig {
             none_params: Vec::new(),
             params: params.clone(),
             ret: Ty::Object,
-            defaults: vec![None; params.len()],
+            defaults,
         };
+        let default_cells = self.default_values(&sig)?;
         let mut locals = Locals::default();
         locals.vars.extend(params.iter().cloned());
         let mut child = Lowerer::new(
@@ -16811,21 +17180,25 @@ impl<'m> Lowerer<'m> {
             Type::Unknown,
             span,
         ));
+        child.defaults_after_cells = 1;
         let mut function = child.lifted_function(&code, &params, body, span);
         if variadic {
             function.params.push(parameter("a0", Ty::Object, span));
         }
         self.module.lifted.borrow_mut().push(function);
-        let record_arity = arity;
+        let record_arity = if variadic {
+            arity
+        } else {
+            let most = arity as usize;
+            zyntax_builtins::functions::arity_word(most - default_cells.len(), most)
+        };
         let cell = self.coerce(receiver, Ty::Object);
-        let cells = self.list_of(
-            vec![Val {
-                node: cell,
-                ty: Ty::Object,
-            }],
-            Elem::Object,
-            span,
-        );
+        let mut cells = vec![Val {
+            node: cell,
+            ty: Ty::Object,
+        }];
+        cells.extend(default_cells);
+        let cells = self.list_of(cells, Elem::Object, span);
         Ok(Val {
             node: call(
                 "zb_func_new",
@@ -17386,6 +17759,43 @@ impl<'m> Lowerer<'m> {
         Ok(self.guard_named(v, &fn_name, span))
     }
 
+    /// A call through a value whose arguments are bound to its parameters
+    /// when it runs: one with keywords or `*` arguments.
+    fn call_bound_late(
+        &mut self,
+        callee: Val,
+        args: &[py::Expr],
+        keywords: &[py::Keyword],
+        c: &py::ExprCall,
+        span: Span,
+    ) -> Result<Val> {
+        if !self.module.funcs.contains_key(crate::callables::CALL_WITH) {
+            crate::callables::note_late();
+            return unsupported("a call through a value with these arguments", c);
+        }
+        let mut pre = Vec::new();
+        let callee = Val {
+            node: self.coerce(callee, Ty::Object),
+            ty: Ty::Object,
+        };
+        let callee = self.hold(callee, &mut pre, span);
+        self.hoisted.extend(pre);
+        let TypedExpression::Variable(name) = callee.node.node else {
+            unreachable!("a held value is a variable");
+        };
+        let id = name.resolve_global().expect("a temporary's name");
+        self.locals.vars.insert(id.clone(), Ty::Object);
+        let held = py::Expr::Name(py::ExprName {
+            node_index: Default::default(),
+            range: c.func.range(),
+            id: py::name::Name::new(id),
+            ctx: py::ExprContext::Load,
+        });
+        let general =
+            crate::callables::general_call(held, args.to_vec(), keywords.to_vec(), c.range());
+        self.expr(&general)
+    }
+
     /// A call through a function value: every argument boxed, the result
     /// dynamic.
     fn call_value(
@@ -17396,33 +17806,20 @@ impl<'m> Lowerer<'m> {
         c: &py::ExprCall,
         span: Span,
     ) -> Result<Val> {
-        if !keywords.is_empty() {
-            return Err(Error::unsupported(
-                "keyword arguments in a call through a variable that holds a function",
-                c,
-            )
-            .with_help(crate::diagnostics::KEYWORD_HELP));
-        }
-        if args.len() > zyntax_builtins::functions::MAX_CALL_ARITY {
-            return unsupported(
-                format!(
-                    "a call through a value with more than {} arguments",
-                    args.len()
-                ),
-                c,
-            );
+        if !keywords.is_empty()
+            || args.len() > zyntax_builtins::functions::MAX_CALL_ARITY
+            || args.iter().any(|a| matches!(a, py::Expr::Starred(_)))
+        {
+            return self.call_bound_late(callee, args, keywords, c, span);
         }
         let mut lowered = vec![self.coerce(callee, Ty::Object)];
         for a in args {
             lowered.push(self.expr_as(a, Ty::Object)?);
         }
-        // Where a class defines `__call__` at this arity, an instance
+        // Where a class defines `__call__`, an instance
         // goes to it and anything else to the function record.
-        let callable_class = (0..self.module.classes.len()).any(|c| {
-            self.module
-                .method_sig(c, "__call__")
-                .is_some_and(|(sig, _)| sig.params.len() == args.len() + 1)
-        });
+        let callable_class =
+            (0..self.module.classes.len()).any(|c| self.module.method_sig(c, "__call__").is_some());
         let node = if callable_class {
             let mut pre = Vec::new();
             let held: Vec<Node> = lowered
@@ -18491,31 +18888,44 @@ impl<'m> Lowerer<'m> {
     fn function_value(&mut self, name: &str, span: Span) -> Result<Val> {
         let sig = self.module.funcs[name].clone();
         self.module.adapters.borrow_mut().insert(name.to_string());
-        let defaults = self.default_values(&sig)?;
-        Ok(self.record(
+        self.note_function(
             &adapter_name(name),
-            sig.params.len(),
-            Vec::new(),
-            defaults,
-            span,
-        ))
+            name,
+            &sig,
+            self.module.docs.get(name).cloned(),
+        );
+        Ok(self.held_value(&adapter_name(name), sig, span))
     }
 
     /// A module class as a value: a record whose call constructs.
-    fn class_value(&mut self, k: usize, span: Span) -> Result<Val> {
-        let sig = match self.module.method_sig(k, "__init__") {
-            Some((sig, _)) => without_self(sig),
-            None => Sig {
-                none_params: Vec::new(),
-                params: Vec::new(),
-                ret: Ty::None,
-                defaults: Vec::new(),
-            },
-        };
+    pub(crate) fn class_value(&mut self, k: usize, span: Span) -> Result<Val> {
+        let class = self.module.classes[k].name;
+        let name = class_adapter_name(&class);
+        let binder = crate::callables::binder_name(&class);
+        let doc = self.module.docs.get(class.as_str()).cloned();
         self.module.class_adapters.borrow_mut().insert(k);
-        let defaults = self.default_values(&sig)?;
-        let name = class_adapter_name(&self.module.classes[k].name);
-        Ok(self.record(&name, sig.params.len(), Vec::new(), defaults, span))
+        // A constructor taking `*args` or keyword-only parameters is
+        // reached through its binder.
+        if let Some(sig) = self.module.funcs.get(&binder).cloned() {
+            self.note_signature(&name, &class, None, doc);
+            return Ok(self.held_value(&name, sig, span));
+        }
+        let sig = constructor_sig(self.module, k);
+        self.note_function(&name, &class, &sig, doc);
+        Ok(self.held_value(&name, sig, span))
+    }
+
+    /// The value of a module function or class: the one record made of
+    /// `code`, so that every reading of the name is the same object.
+    fn held_value(&mut self, code: &str, sig: Sig, span: Span) -> Val {
+        self.module
+            .held_values
+            .borrow_mut()
+            .insert(code.to_string(), sig);
+        Val {
+            node: call(&held_name(code), Vec::new(), Ty::Object, span),
+            ty: Ty::Object,
+        }
     }
 
     /// `struct.unpack(fmt, data)`: the buffer checked for the format's
@@ -18829,6 +19239,8 @@ impl<'m> Lowerer<'m> {
             let adapter = self.generator_starter(&starter, &fiber, &child.sig.clone(), span);
             self.module.lifted.borrow_mut().push(adapter);
             let cells = self.cells_of(&captured, span);
+            let sig = child.sig.clone();
+            self.note_function(&starter, f.name.as_str(), &sig, docstring(&f.body));
             return Ok(self.record(&starter, params.len(), cells, Vec::new(), span));
         }
         let mut body = Vec::new();
@@ -18839,8 +19251,39 @@ impl<'m> Lowerer<'m> {
         self.lift(&mut child, known.as_ref(), &lifted, &params, body, f)?;
         let cells = self.cells_of(&captured, span);
         let sig = child.sig.clone();
+        self.note_function(&lifted, f.name.as_str(), &sig, docstring(&f.body));
         let defaults = self.default_values(&sig)?;
         Ok(self.record(&lifted, params.len(), cells, defaults, span))
+    }
+
+    /// Keep how the function whose record holds `code` is named and what
+    /// it takes, for the calls that bind their arguments when they run.
+    fn note_signature(
+        &self,
+        code: &str,
+        name: &str,
+        params: Option<Vec<(String, bool)>>,
+        doc: Option<String>,
+    ) {
+        self.module.signatures.borrow_mut().insert(
+            code.to_string(),
+            types::Signature {
+                name: crate::callables::shown(name).to_string(),
+                params,
+                doc,
+            },
+        );
+    }
+
+    fn note_function(&self, code: &str, name: &str, sig: &Sig, doc: Option<String>) {
+        let params = (!crate::callables::is_binder(name)).then(|| {
+            sig.params
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| (p.clone(), sig.defaults.get(i).is_none_or(Option::is_none)))
+                .collect()
+        });
+        self.note_signature(code, name, params, doc);
     }
 
     /// The function a generator's record names: the shape every
@@ -18963,6 +19406,11 @@ impl<'m> Lowerer<'m> {
         let cells = self.cells_of(&captured, span);
         let sig = child.sig.clone();
         let defaults = self.default_values(&sig)?;
+        if matches!(sig.params.as_slice(), [(p, _)] if p == crate::callables::PACKED) {
+            self.note_signature(&lifted, "<lambda>", None, None);
+        } else {
+            self.note_function(&lifted, "<lambda>", &sig, None);
+        }
         Ok(self.record(&lifted, params.len(), cells, defaults, span))
     }
 
@@ -19132,6 +19580,19 @@ impl<'m> Lowerer<'m> {
         }
     }
 
+    /// What an adapter returns of the call `result`. The fields of a tuple
+    /// are not there to box when the call raised.
+    fn boxed_result(&mut self, result: Val, out: &mut Vec<Stmt>, span: Span) -> Node {
+        let result = if matches!(result.ty, Ty::Tuple(_) | Ty::MaybeTuple(_)) {
+            let held = self.hold(result, out, span);
+            out.push(self.pending_check(span));
+            held
+        } else {
+            result
+        };
+        self.coerce(result, Ty::Object)
+    }
+
     /// The adapter a record names for a closure with a typed entry: the
     /// shape every function value has, each argument read out of its
     /// box as the entry's parameter type, the result boxed.
@@ -19180,7 +19641,7 @@ impl<'m> Lowerer<'m> {
                 ty: ret,
             }
         };
-        let boxed = self.coerce(result, Ty::Object);
+        let boxed = self.boxed_result(result, &mut statements, span);
         statements.append(&mut self.hoisted);
         statements.push(TypedNode::new(
             TypedStatement::Return(Some(Box::new(boxed))),

@@ -1785,6 +1785,22 @@ pub(crate) struct Module {
     pub(crate) lifted: std::cell::RefCell<Vec<TypedFunction>>,
     /// Module functions used as values, which need an adapter.
     pub(crate) adapters: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// What a call by keyword needs of the functions made values, by the
+    /// name of the code their records hold; see [`Signature`].
+    pub(crate) signatures: std::cell::RefCell<std::collections::BTreeMap<String, Signature>>,
+    /// The module functions and classes whose records are kept, by the
+    /// name of their code.
+    pub(crate) held_values: std::cell::RefCell<std::collections::BTreeMap<String, Sig>>,
+    /// Whether anything tests a value against a class held in a variable.
+    pub(crate) class_tests: std::cell::Cell<bool>,
+    /// Whether anything asks for an exception's class as a value.
+    pub(crate) class_values: std::cell::Cell<bool>,
+    /// Whether an attribute is reached by a name known when it runs.
+    pub(crate) named_attrs: std::cell::Cell<bool>,
+    /// Whether anything asks for a value's signature.
+    pub(crate) signature_reads: std::cell::Cell<bool>,
+    /// The docstrings of module functions and classes.
+    pub(crate) docs: HashMap<String, String>,
     /// Classes used as values: called through a record, they construct.
     pub(crate) class_adapters: std::cell::RefCell<std::collections::BTreeSet<usize>>,
     /// Methods called on a class that only its subclasses define, by
@@ -3705,6 +3721,16 @@ pub(crate) fn declared_sig_in(
         ret,
         defaults,
     }
+}
+
+/// How a function value is named and what it takes.
+#[derive(Clone, Debug)]
+pub(crate) struct Signature {
+    pub(crate) name: String,
+    /// The parameters, each with whether a call must give it; `None` for
+    /// a function that takes the list of its arguments.
+    pub(crate) params: Option<Vec<(String, bool)>>,
+    pub(crate) doc: Option<String>,
 }
 
 /// Whether a body yields, making its function a generator. Nested
@@ -9699,6 +9725,10 @@ impl Typer<'_> {
                                     .module
                                     .class_attr(k as usize, a.attr.as_str())
                                     .is_some()
+                                || self
+                                    .module
+                                    .method_sig(k as usize, a.attr.as_str())
+                                    .is_some()
                         }) {
                             let ty = self.class_member_ty(&a.value, k, a.attr.as_str());
                             joined = match (joined.mask(), ty.mask()) {
@@ -10151,11 +10181,15 @@ impl Typer<'_> {
                     .class_attr(k as usize, attr)
                     .map(|a| self.module.class_attr_ty(a))
             })
-            .unwrap_or(if self.module.settled.get() {
-                Ty::Object
-            } else {
-                Ty::Unknown
-            })
+            // A method read as a value is a function, which no later pass
+            // learns more about.
+            .unwrap_or(
+                if self.module.settled.get() || self.module.method_sig(k as usize, attr).is_some() {
+                    Ty::Object
+                } else {
+                    Ty::Unknown
+                },
+            )
     }
 
     /// What a call of item `name` returns when it passes `arguments`
@@ -10269,6 +10303,9 @@ impl Typer<'_> {
         let arg = |i: usize| args.get(i).map(|a| self.expr(a)).unwrap_or(Ty::Unknown);
         match name {
             "print" => Ty::None,
+            "__absent__" => Ty::Bool,
+            "__missing__" | "__variadic__" | "__signature__" | "__call_packed__"
+            | "__class_of__" => Ty::Object,
             // A module of the embedding program's.
             "__import__" => args
                 .first()

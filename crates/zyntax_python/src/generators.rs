@@ -755,7 +755,7 @@ impl Pass<'_> {
         let range = e.range();
         let mut hold = parse_at(&format!("__held_{n} = _\n"), range);
         if let Some(py::Stmt::Assign(a)) = hold.first_mut() {
-            a.value = Box::new(std::mem::replace(e, name(&format!("__held_{n}"), range)));
+            *a.value = std::mem::replace(e, name(&format!("__held_{n}"), range));
         }
         out.extend(hold);
         Ok(())

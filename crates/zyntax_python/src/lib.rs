@@ -30,6 +30,7 @@ mod aliases;
 mod bigint;
 mod builtin_calls;
 mod bytes;
+mod callables;
 mod class_attrs;
 mod classes;
 mod dataclass;
@@ -501,18 +502,22 @@ fn parse_with_host(
     // program read again is built from the same library a single reading
     // would use.
     let mut kept: Option<Library> = None;
+    let mut late = false;
     loop {
         let readings = Readings {
             demoted: &demoted,
             held: &held,
+            late,
         };
         let result =
             parse_program_once(source, file, modules, hosts, readings, &mut kept, uncaught);
         records::watch(false);
+        let newly_late = callables::take_late() && !late;
+        late |= newly_late;
         let mut found = records::demoted();
         // A lowering that failed with records in the program is read
         // again without them: what it refused may be a record's use.
-        if found.is_empty() && result.is_err() {
+        if found.is_empty() && result.is_err() && !newly_late {
             found = records::all_shapes();
         }
         // Only a class the reading did not hold sends it round again.
@@ -522,7 +527,7 @@ fn parse_with_host(
             .into_iter()
             .filter(|c| !held.contains(c))
             .collect();
-        if found.is_empty() && !grew {
+        if found.is_empty() && !grew && !newly_late {
             return result;
         }
         if std::env::var_os("ZYNTAX_TRACE_TYPES").is_some() && !newly_held.is_empty() {
@@ -545,6 +550,8 @@ struct Readings<'a> {
     demoted: &'a HashSet<Vec<String>>,
     /// Classes held as dynamic values, by name.
     held: &'a HashSet<String>,
+    /// Whether a call binds its arguments when it runs.
+    late: bool,
 }
 
 fn parse_program_once(
@@ -556,7 +563,11 @@ fn parse_program_once(
     kept: &mut Option<Library>,
     uncaught: Uncaught,
 ) -> Result<TypedProgram> {
-    let Readings { demoted, held } = readings;
+    let Readings {
+        demoted,
+        held,
+        late,
+    } = readings;
     // `ZYNTAX_TRACE_LOWER_PHASES=1` times the frontend's steps on stderr,
     // the same switch the embedder's phase trace reads.
     let trace = std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some();
@@ -651,12 +662,15 @@ fn parse_program_once(
     decorators::rewrite(&mut statements, &mut origins)?;
     unpack::rewrite(&mut statements, &mut origins);
     builtin_calls::rewrite(&mut statements);
+    // A call through another name of a class binds its arguments as one of
+    // the class does.
+    aliases::rewrite(&mut statements);
+    callables::rewrite(&mut statements, &mut origins, late)?;
     varargs::rewrite(&mut statements)?;
     spreads::rewrite(&mut statements, &mut origins);
     kwargs::rewrite(&mut statements)?;
     sugar::rewrite(&mut statements, &mut origins);
     rebind::rebound_defs(&mut statements, &mut origins);
-    aliases::rewrite(&mut statements);
     rebind::rewrite(&mut statements);
     // A host may call any method of a value the program hands it.
     if matches!(uncaught, Uncaught::Report) && linked.hosts.is_empty() {
@@ -1235,6 +1249,15 @@ fn parse_program_once(
         }
         Ok(out)
     };
+    inferred.docs = module
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            py::Stmt::FunctionDef(f) => Some((f.name.to_string(), lower::docstring(&f.body)?)),
+            py::Stmt::ClassDef(c) => Some((c.name.to_string(), lower::docstring(&c.body)?)),
+            _ => None,
+        })
+        .collect();
     records::watch(true);
     lower_all(&inferred, &mut dropped)?;
     records::watch(false);
@@ -1249,6 +1272,8 @@ fn parse_program_once(
     inferred.dyn_methods.take();
     inferred.abstract_calls.take();
     inferred.class_adapters.take();
+    inferred.signatures.take();
+    inferred.held_values.take();
     inferred.counter.set(inferred.closures.borrow().len());
     // The lowering kept reads dict and set shapes as the first one left
     // them joined.
@@ -1318,6 +1343,28 @@ fn parse_program_once(
     // for a pending exception below.
     let mut unchecked = Vec::new();
     let adapters_from = declarations.len();
+    // A default may be a function value itself.
+    let mut held: HashSet<String> = HashSet::default();
+    loop {
+        let next: Vec<(String, types::Sig)> = inferred
+            .held_values
+            .borrow()
+            .iter()
+            .filter(|(code, _)| !held.contains(*code))
+            .map(|(code, sig)| (code.clone(), sig.clone()))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        for (code, sig) in next {
+            let made = lower::held_record(&inferred, &code, &sig)?;
+            declarations.extend(
+                made.into_iter()
+                    .map(|d| TypedNode::new(d, Type::Unknown, Span::new(0, 0))),
+            );
+            held.insert(code);
+        }
+    }
     for name in inferred.adapters.borrow().iter() {
         let sig = &inferred.funcs[name];
         declarations.push(TypedNode::new(
@@ -2121,6 +2168,7 @@ mod readings {
             let readings = Readings {
                 demoted: &demoted,
                 held: &held,
+                late: false,
             };
             parse_program_once(
                 source,
@@ -2134,6 +2182,10 @@ mod readings {
             .expect(source);
             records::watch(false);
             assert!(records::demoted().is_empty(), "{source}");
+            assert!(
+                !callables::take_late(),
+                "{source}: arguments bound when it runs"
+            );
             assert!(
                 !types::new_hold(),
                 "{source}: held {:?}",

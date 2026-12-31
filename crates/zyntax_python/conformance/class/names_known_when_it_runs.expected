@@ -1,0 +1,12 @@
+True True True False
+True False False True
+True False
+caught ValueError caught OSError
+passed on 3
+n True
+area True
+missing False
+3 9 0
+5 25
+'Shape' object has no attribute 'missing'
+['Dot', 'Shape']

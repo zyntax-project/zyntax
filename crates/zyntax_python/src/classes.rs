@@ -566,6 +566,28 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
             }
         }
     }
+    if module.named_attrs.get() {
+        // Any attribute the program's classes have may be the one named.
+        for (c, class) in module.classes.iter().enumerate() {
+            for (attr, _) in &class.fields {
+                module.attr_reads.borrow_mut().insert(attr.to_string());
+                module.attr_probes.borrow_mut().insert(attr.to_string());
+                module.attr_writes.borrow_mut().insert(attr.to_string());
+            }
+            for method in &class.methods {
+                if crate::types::bound_method_arity(module, Ty::Class(c as u16), method).is_some() {
+                    module.attr_reads.borrow_mut().insert(method.to_string());
+                    module.attr_probes.borrow_mut().insert(method.to_string());
+                }
+            }
+        }
+        let read = module.attr_reads.borrow().clone();
+        module.attr_probes.borrow_mut().extend(read);
+        for own in ["__name__", "__doc__"] {
+            module.attr_reads.borrow_mut().insert(own.to_string());
+            module.attr_probes.borrow_mut().insert(own.to_string());
+        }
+    }
     for attr in module.attr_reads.borrow().iter() {
         out.push(getattr(module, attr, span));
     }
@@ -581,6 +603,27 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
         } else {
             dynamic_call(module, method, *arity, span)
         });
+    }
+    if module.named_attrs.get() {
+        for (builtin, count) in [
+            ("getattr", 2),
+            ("getattr", 3),
+            ("hasattr", 2),
+            ("setattr", 3),
+        ] {
+            out.push(named_attribute(module, builtin, count, span));
+        }
+    }
+    if module.class_tests.get() {
+        out.push(is_a_hook(module, span));
+        out.push(catches_hook(span));
+        out.push(subclass_hook(module, span));
+    }
+    if module.class_values.get() {
+        out.push(class_of_hook(module, span));
+    }
+    if module.signature_reads.get() {
+        out.push(signature_hook(module, span));
     }
     for (name, (symbol, params, ret)) in module.native_externs.borrow().iter() {
         out.push(TypedFunction {
@@ -1168,6 +1211,713 @@ fn per_class(
     statements
 }
 
+/// [`attribute_error`] of a name known when it runs.
+fn attribute_error_named(x: Node, name: Node, span: Span) -> TypedNode<TypedStatement> {
+    let mut message = str_lit("'", span);
+    for part in [
+        call("zb_any_type", vec![x], Ty::Str, span),
+        str_lit("' object has no attribute '", span),
+        name,
+        str_lit("'", span),
+    ] {
+        message = binary(BinaryOp::Add, message, part, Ty::Str, span);
+    }
+    stmt(
+        call(
+            "zb_fatal",
+            vec![str_lit("AttributeError", span), message],
+            Ty::None,
+            span,
+        ),
+        span,
+    )
+}
+
+/// Whether the box `x` is a function value.
+fn is_function(x: Node, span: Span) -> Node {
+    binary(
+        BinaryOp::Eq,
+        call("zb_any_kind", vec![x], Ty::Int, span),
+        int_lit(zyntax_builtins::FUNC_TAG >> 8, span),
+        Ty::Bool,
+        span,
+    )
+}
+
+/// `held is not the missing-argument marker`.
+fn is_given(held: Node, span: Span) -> Node {
+    binary(
+        BinaryOp::Eq,
+        call(
+            "zb_any_same",
+            vec![held, call("zb_missing_arg", vec![], Ty::Object, span)],
+            Ty::Bool,
+            span,
+        ),
+        node(
+            TypedExpression::Literal(TypedLiteral::Bool(false)),
+            Ty::Bool,
+            span,
+        ),
+        Ty::Bool,
+        span,
+    )
+}
+
+/// What a function has by the name `attr`: what the program set, else
+/// what Python gives every function.
+fn function_attribute(
+    module: &Module,
+    attr: &str,
+    x: Node,
+    span: Span,
+) -> TypedNode<TypedStatement> {
+    let held = var(intern("held"), Ty::Object, span);
+    let mut then = vec![
+        let_(
+            "held",
+            Ty::Object,
+            call(
+                "zb_func_attr",
+                vec![x.clone(), str_lit(attr, span)],
+                Ty::Object,
+                span,
+            ),
+            span,
+        ),
+        when(is_given(held.clone(), span), vec![ret(held, span)], span),
+    ];
+    let own = match attr {
+        "__name__" | "__qualname__" => Some(0),
+        "__doc__" => Some(3),
+        _ => None,
+    };
+    if let Some(at) = own {
+        module.signature_reads.set(true);
+        let sig = call(
+            "zb_list_unbox_any",
+            vec![call(
+                crate::lower::SIGNATURE_HOOK,
+                vec![x.clone()],
+                Ty::Object,
+                span,
+            )],
+            Ty::List(crate::types::Elem::Object),
+            span,
+        );
+        then.push(ret(
+            call(
+                "zb_list_get_any",
+                vec![sig, int_lit(at, span)],
+                Ty::Object,
+                span,
+            ),
+            span,
+        ));
+    }
+    when(is_function(x, span), then, span)
+}
+
+/// `getattr`, `hasattr` or `setattr` by a name known when it runs: the
+/// dispatcher of each attribute there is, picked by the name.
+fn named_attribute(module: &Module, builtin: &str, count: usize, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let name = var(intern("name"), Ty::Str, span);
+    let last = var(intern("v"), Ty::Object, span);
+    let truth = |b: bool| {
+        node(
+            TypedExpression::Literal(TypedLiteral::Bool(b)),
+            Ty::Bool,
+            span,
+        )
+    };
+    let attrs = match builtin {
+        "getattr" if count == 2 => module.attr_reads.borrow().clone(),
+        "setattr" => module.attr_writes.borrow().clone(),
+        _ => module.attr_probes.borrow().clone(),
+    };
+    let reads = module.attr_reads.borrow().clone();
+    let mut statements = Vec::new();
+    for attr in &attrs {
+        let read = || call(&getattr_name(attr), vec![x.clone()], Ty::Object, span);
+        let has = || call(&hasattr_name(attr), vec![x.clone()], Ty::Bool, span);
+        let then = match (builtin, count) {
+            ("getattr", 2) => vec![ret(read(), span)],
+            ("getattr", _) if !reads.contains(attr) => continue,
+            ("getattr", _) => vec![
+                when(has(), vec![ret(read(), span)], span),
+                ret(last.clone(), span),
+            ],
+            ("hasattr", _) => vec![ret(has(), span)],
+            _ => vec![
+                stmt(
+                    call(
+                        &setattr_name(attr),
+                        vec![x.clone(), last.clone()],
+                        Ty::None,
+                        span,
+                    ),
+                    span,
+                ),
+                TypedNode::new(TypedStatement::Return(None), Type::Unknown, span),
+            ],
+        };
+        statements.push(when(
+            call(
+                "zb_str_eq",
+                vec![name.clone(), str_lit(attr, span)],
+                Ty::Bool,
+                span,
+            ),
+            then,
+            span,
+        ));
+    }
+    let of_function =
+        |then: Vec<TypedNode<TypedStatement>>| when(is_function(x.clone(), span), then, span);
+    let held = var(intern("held"), Ty::Object, span);
+    let own = let_(
+        "held",
+        Ty::Object,
+        call(
+            "zb_func_attr",
+            vec![x.clone(), name.clone()],
+            Ty::Object,
+            span,
+        ),
+        span,
+    );
+    match (builtin, count) {
+        ("hasattr", _) => {
+            statements.push(of_function(vec![own, ret(is_given(held, span), span)]));
+            statements.push(ret(truth(false), span));
+        }
+        ("setattr", _) => {
+            statements.push(of_function(vec![
+                stmt(
+                    call(
+                        "zb_func_set_attr",
+                        vec![x.clone(), name.clone(), last.clone()],
+                        Ty::None,
+                        span,
+                    ),
+                    span,
+                ),
+                TypedNode::new(TypedStatement::Return(None), Type::Unknown, span),
+            ]));
+            statements.push(attribute_error_named(x.clone(), name.clone(), span));
+        }
+        _ => {
+            statements.push(of_function(vec![
+                own,
+                when(is_given(held.clone(), span), vec![ret(held, span)], span),
+            ]));
+            if count == 3 {
+                statements.push(ret(last, span));
+            } else {
+                statements.push(attribute_error_named(x.clone(), name, span));
+                statements.push(ret(x, span));
+            }
+        }
+    }
+    let mut params = vec![param("x", Ty::Object, span), param("name", Ty::Str, span)];
+    if count == 3 {
+        params.push(param("v", Ty::Object, span));
+    }
+    function(
+        &lower::named_attr_hook(builtin, count),
+        params,
+        match builtin {
+            "hasattr" => Ty::Bool,
+            "setattr" => Ty::None,
+            _ => Ty::Object,
+        },
+        statements,
+        span,
+    )
+}
+
+/// The statements returning `found(k)` when the function value `t` is the
+/// class `k`.
+fn per_class_value(
+    module: &Module,
+    t: Node,
+    found: impl Fn(usize) -> Vec<TypedNode<TypedStatement>>,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    let mut out = vec![let_(
+        "code",
+        Ty::Int,
+        call("zb_func_code", vec![t], Ty::Int, span),
+        span,
+    )];
+    for &k in module.class_adapters.borrow().iter() {
+        let code = lower::class_adapter_name(&module.classes[k].name);
+        out.push(when(
+            binary(
+                BinaryOp::Eq,
+                var(intern("code"), Ty::Int, span),
+                cast(lower::code_of(&code, span), Ty::Int, span),
+                Ty::Bool,
+                span,
+            ),
+            found(k),
+            span,
+        ));
+    }
+    out
+}
+
+/// Whether the class numbered `tag` is `k` or derives from it.
+fn derives(module: &Module, tag: Node, k: usize, span: Span) -> Node {
+    let range = module.class_range(k);
+    binary(
+        BinaryOp::And,
+        binary(
+            BinaryOp::Ge,
+            tag.clone(),
+            int_lit(range.start as i64, span),
+            Ty::Bool,
+            span,
+        ),
+        binary(
+            BinaryOp::Lt,
+            tag,
+            int_lit(range.end as i64, span),
+            Ty::Bool,
+            span,
+        ),
+        Ty::Bool,
+        span,
+    )
+}
+
+/// What a class test answers for each member of the tuple `t`.
+fn any_member(hook: &str, x: Node, t: Node, span: Span) -> Vec<TypedNode<TypedStatement>> {
+    use zyntax_typed_ast::typed_ast::TypedWhile;
+    let objects = Ty::List(crate::types::Elem::Object);
+    let members = var(intern("members"), objects, span);
+    let i = var(intern("i"), Ty::Int, span);
+    let test = call(
+        hook,
+        vec![
+            x,
+            call(
+                "zb_list_get_any",
+                vec![members.clone(), i.clone()],
+                Ty::Object,
+                span,
+            ),
+        ],
+        Ty::Bool,
+        span,
+    );
+    let truth = |b: bool| {
+        node(
+            TypedExpression::Literal(TypedLiteral::Bool(b)),
+            Ty::Bool,
+            span,
+        )
+    };
+    vec![
+        let_(
+            "members",
+            objects,
+            call("zb_any_iter", vec![t], objects, span),
+            span,
+        ),
+        let_("i", Ty::Int, int_lit(0, span), span),
+        TypedNode::new(
+            TypedStatement::While(TypedWhile {
+                condition: Box::new(binary(
+                    BinaryOp::Lt,
+                    i.clone(),
+                    crate::lower::method_call(members, "len", vec![], Ty::Int, span),
+                    Ty::Bool,
+                    span,
+                )),
+                body: TypedBlock {
+                    statements: vec![
+                        when(test, vec![ret(truth(true), span)], span),
+                        stmt(
+                            binary(
+                                BinaryOp::Assign,
+                                i.clone(),
+                                binary(BinaryOp::Add, i, int_lit(1, span), Ty::Int, span),
+                                Ty::None,
+                                span,
+                            ),
+                            span,
+                        ),
+                    ],
+                    span,
+                },
+                span,
+            }),
+            Type::Unknown,
+            span,
+        ),
+        ret(truth(false), span),
+    ]
+}
+
+/// Whether the box `x` holds a string, which a builtin type is as a value.
+fn is_text(x: Node, span: Span) -> Node {
+    binary(
+        BinaryOp::Eq,
+        call("zb_any_category", vec![x], Ty::Int, span),
+        int_lit(5, span),
+        Ty::Bool,
+        span,
+    )
+}
+
+/// Whether a value whose type is named `ty` is one of the builtin type
+/// the box `t` names.
+fn named_type_test(ty: Node, t: Node, span: Span) -> Vec<TypedNode<TypedStatement>> {
+    let wanted = var(intern("wanted"), Ty::Str, span);
+    let same = |a: &Node, b: Node| call("zb_str_eq", vec![a.clone(), b], Ty::Bool, span);
+    let both = |a, b| binary(BinaryOp::And, a, b, Ty::Bool, span);
+    let either = |a, b| binary(BinaryOp::Or, a, b, Ty::Bool, span);
+    vec![
+        let_(
+            "wanted",
+            Ty::Str,
+            call("zb_any_as_str", vec![t], Ty::Str, span),
+            span,
+        ),
+        ret(
+            either(
+                either(
+                    same(&wanted, ty.clone()),
+                    same(&wanted, str_lit("object", span)),
+                ),
+                both(
+                    same(&wanted, str_lit("int", span)),
+                    same(&ty, str_lit("bool", span)),
+                ),
+            ),
+            span,
+        ),
+    ]
+}
+
+/// `py$isinstance(x, t)` of a class held in a variable.
+fn is_a_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let t = var(intern("t"), Ty::Object, span);
+    let tag = binary(
+        BinaryOp::Sub,
+        call("zb_any_kind", vec![x.clone()], Ty::Int, span),
+        int_lit(zyntax_builtins::INSTANCE_KIND_BASE, span),
+        Ty::Int,
+        span,
+    );
+    let ty = let_(
+        "ty",
+        Ty::Str,
+        call("zb_any_type", vec![x.clone()], Ty::Str, span),
+        span,
+    );
+    let mut by_name = vec![ty];
+    by_name.extend(named_type_test(
+        var(intern("ty"), Ty::Str, span),
+        t.clone(),
+        span,
+    ));
+    let mut of_class = vec![let_("tag", Ty::Int, tag, span)];
+    of_class.extend(per_class_value(
+        module,
+        t.clone(),
+        |k| {
+            vec![ret(
+                derives(module, var(intern("tag"), Ty::Int, span), k, span),
+                span,
+            )]
+        },
+        span,
+    ));
+    of_class.push(type_error_stmt(t.clone(), " object is not a class", span));
+    let mut statements = vec![
+        when(is_text(t.clone(), span), by_name, span),
+        when(is_function(t.clone(), span), of_class, span),
+    ];
+    statements.extend(any_member(lower::IS_A_HOOK, x, t, span));
+    class_test(lower::IS_A_HOOK, statements, span)
+}
+
+/// `py$catches(t)`: [`is_a_hook`] of the pending exception, which is set
+/// aside while the test runs. An error the test raises takes its place.
+fn catches_hook(span: Span) -> TypedFunction {
+    let pending = || var(intern(lower::PENDING), Ty::Object, span);
+    let set = |value: Node| {
+        stmt(
+            binary(BinaryOp::Assign, pending(), value, Ty::None, span),
+            span,
+        )
+    };
+    let nothing = node(
+        TypedExpression::Literal(TypedLiteral::Null),
+        Ty::Object,
+        span,
+    );
+    let caught = var(intern("caught"), Ty::Object, span);
+    let test = call(
+        lower::IS_A_HOOK,
+        vec![caught.clone(), var(intern("t"), Ty::Object, span)],
+        Ty::Bool,
+        span,
+    );
+    function(
+        lower::CATCHES,
+        vec![param("t", Ty::Object, span)],
+        Ty::Bool,
+        vec![
+            let_("caught", Ty::Object, pending(), span),
+            set(nothing),
+            let_("is_one", Ty::Bool, test, span),
+            set(caught),
+            ret(var(intern("is_one"), Ty::Bool, span), span),
+        ],
+        span,
+    )
+}
+
+/// `py$issubclass(x, t)` of classes held in variables.
+fn subclass_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let t = var(intern("t"), Ty::Object, span);
+    let tag = var(intern("tag"), Ty::Int, span);
+    let truth = |b: bool| {
+        node(
+            TypedExpression::Literal(TypedLiteral::Bool(b)),
+            Ty::Bool,
+            span,
+        )
+    };
+    let assign = |k: i64| {
+        stmt(
+            binary(
+                BinaryOp::Assign,
+                tag.clone(),
+                int_lit(k, span),
+                Ty::None,
+                span,
+            ),
+            span,
+        )
+    };
+    let mut names = vec![let_("tag", Ty::Int, int_lit(-1, span), span)];
+    names.push(when(
+        is_function(x.clone(), span),
+        per_class_value(module, x.clone(), |k| vec![assign(k as i64)], span),
+        span,
+    ));
+    let mut by_name = vec![when(
+        is_text(x.clone(), span),
+        {
+            let mut test = vec![let_(
+                "ty",
+                Ty::Str,
+                call("zb_any_as_str", vec![x.clone()], Ty::Str, span),
+                span,
+            )];
+            test.extend(named_type_test(
+                var(intern("ty"), Ty::Str, span),
+                t.clone(),
+                span,
+            ));
+            test
+        },
+        span,
+    )];
+    by_name.push(ret(
+        call(
+            "zb_str_eq",
+            vec![
+                call("zb_any_as_str", vec![t.clone()], Ty::Str, span),
+                str_lit("object", span),
+            ],
+            Ty::Bool,
+            span,
+        ),
+        span,
+    ));
+    let mut of_class = per_class_value(
+        module,
+        t.clone(),
+        |k| vec![ret(derives(module, tag.clone(), k, span), span)],
+        span,
+    );
+    of_class.push(ret(truth(false), span));
+    let mut statements = names;
+    statements.push(when(is_text(t.clone(), span), by_name, span));
+    statements.push(when(is_function(t.clone(), span), of_class, span));
+    statements.extend(any_member(lower::SUBCLASS_HOOK, x, t, span));
+    class_test(lower::SUBCLASS_HOOK, statements, span)
+}
+
+fn class_test(name: &str, statements: Vec<TypedNode<TypedStatement>>, span: Span) -> TypedFunction {
+    function(
+        name,
+        vec![param("x", Ty::Object, span), param("t", Ty::Object, span)],
+        Ty::Bool,
+        statements,
+        span,
+    )
+}
+
+/// `py$class(e)`: the class of an exception, as the value its name is.
+fn class_of_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |c| module.class_adapters.borrow().contains(&c),
+        |lowerer, c, _| {
+            let value = lowerer
+                .class_value(c, span)
+                .expect("its arguments were lowered before");
+            vec![ret(value.node, span)]
+        },
+        span,
+    );
+    statements.push(ret(x, span));
+    function(
+        lower::CLASS_OF_HOOK,
+        vec![param("x", Ty::Object, span)],
+        Ty::Object,
+        statements,
+        span,
+    )
+}
+
+/// `py$signature(f)`: the list of a function value's name, its
+/// parameters' names, which of them a call must give, and its docstring;
+/// for one that takes the list of its arguments the names are None. An
+/// instance answers for its `__call__`. None for anything else.
+fn signature_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let mut lowerer = scratch(module);
+    let none = |lowerer: &mut Lowerer<'_>| {
+        lowerer.coerce(
+            Val {
+                node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+                ty: Ty::None,
+            },
+            Ty::Object,
+        )
+    };
+    let text = |s: &str| Val {
+        node: str_lit(s, span),
+        ty: Ty::Str,
+    };
+    let boxed_list = |lowerer: &mut Lowerer<'_>, items: Vec<Val>| Val {
+        node: call(
+            "zb_list_box_any",
+            vec![lowerer.list_of(items, crate::types::Elem::Object, span)],
+            Ty::Object,
+            span,
+        ),
+        ty: Ty::Object,
+    };
+    let mut arms = vec![let_(
+        "code",
+        Ty::Int,
+        call("zb_func_code", vec![x.clone()], Ty::Int, span),
+        span,
+    )];
+    for (code, sig) in module.signatures.borrow().iter() {
+        let absent = Val {
+            node: none(&mut lowerer),
+            ty: Ty::Object,
+        };
+        let (names, required) = match &sig.params {
+            None => (
+                absent,
+                Val {
+                    node: none(&mut lowerer),
+                    ty: Ty::Object,
+                },
+            ),
+            Some(params) => {
+                let names = params.iter().map(|(n, _)| text(n)).collect();
+                let required = params
+                    .iter()
+                    .map(|(_, r)| Val {
+                        node: node(
+                            TypedExpression::Literal(TypedLiteral::Bool(*r)),
+                            Ty::Bool,
+                            span,
+                        ),
+                        ty: Ty::Bool,
+                    })
+                    .collect();
+                (
+                    boxed_list(&mut lowerer, names),
+                    boxed_list(&mut lowerer, required),
+                )
+            }
+        };
+        let doc = match &sig.doc {
+            Some(doc) => text(doc),
+            None => Val {
+                node: none(&mut lowerer),
+                ty: Ty::Object,
+            },
+        };
+        let made = boxed_list(&mut lowerer, vec![text(&sig.name), names, required, doc]);
+        let mut then = std::mem::take(&mut lowerer.hoisted);
+        then.push(ret(made.node, span));
+        arms.push(when(
+            binary(
+                BinaryOp::Eq,
+                var(intern("code"), Ty::Int, span),
+                cast(crate::lower::code_of(code, span), Ty::Int, span),
+                Ty::Bool,
+                span,
+            ),
+            then,
+            span,
+        ));
+    }
+    // A function nothing is known of still has a name. `False` for what
+    // a call must give tells it from one that takes a list.
+    let made = {
+        let absent = |lowerer: &mut Lowerer<'_>| Val {
+            node: none(lowerer),
+            ty: Ty::Object,
+        };
+        let unknown = Val {
+            node: node(
+                TypedExpression::Literal(TypedLiteral::Bool(false)),
+                Ty::Bool,
+                span,
+            ),
+            ty: Ty::Bool,
+        };
+        let items = vec![
+            text("function"),
+            absent(&mut lowerer),
+            unknown,
+            absent(&mut lowerer),
+        ];
+        boxed_list(&mut lowerer, items)
+    };
+    arms.append(&mut lowerer.hoisted);
+    arms.push(ret(made.node, span));
+    let mut statements = vec![when(is_function(x, span), arms, span)];
+    let nothing = none(&mut lowerer);
+    statements.push(ret(nothing, span));
+    function(
+        crate::lower::SIGNATURE_HOOK,
+        vec![param("x", Ty::Object, span)],
+        Ty::Object,
+        statements,
+        span,
+    )
+}
+
 /// What lowering `value` held ahead of it, then its return.
 fn returning(lowerer: &mut Lowerer<'_>, value: Node, span: Span) -> Vec<TypedNode<TypedStatement>> {
     let mut statements = std::mem::take(&mut lowerer.hoisted);
@@ -1272,6 +2022,7 @@ fn getattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
         span,
     );
     statements.extend(builtin_attribute_arms(module, attr, x.clone(), span));
+    statements.push(function_attribute(module, attr, x.clone(), span));
     statements.push(when(
         is_foreign(x.clone(), span),
         vec![ret(
@@ -1325,6 +2076,24 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
         true,
         true,
         x.clone(),
+        span,
+    ));
+    let on_function = if matches!(attr, "__name__" | "__qualname__" | "__doc__" | "__call__") {
+        truth(true)
+    } else {
+        is_given(
+            call(
+                "zb_func_attr",
+                vec![x.clone(), str_lit(attr, span)],
+                Ty::Object,
+                span,
+            ),
+            span,
+        )
+    };
+    statements.push(when(
+        is_function(x.clone(), span),
+        vec![ret(on_function, span)],
         span,
     ));
     if matches!(attr, "__next__" | "__iter__") {
@@ -1436,6 +2205,26 @@ fn setattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
         span,
     );
     statements.push(when(
+        is_function(x.clone(), span),
+        vec![
+            stmt(
+                call(
+                    "zb_func_set_attr",
+                    vec![
+                        x.clone(),
+                        str_lit(attr, span),
+                        var(intern("v"), Ty::Object, span),
+                    ],
+                    Ty::None,
+                    span,
+                ),
+                span,
+            ),
+            TypedNode::new(TypedStatement::Return(None), Type::Unknown, span),
+        ],
+        span,
+    ));
+    statements.push(when(
         is_foreign(x.clone(), span),
         vec![
             stmt(
@@ -1517,6 +2306,37 @@ fn dynamic_call(module: &Module, method: &str, arity: usize, span: Span) -> Type
     let args: Vec<Node> = (0..arity)
         .map(|i| var(intern(&format!("a{i}")), Ty::Object, span))
         .collect();
+    if arity <= zyntax_builtins::functions::MAX_CALL_ARITY {
+        // A function the program set on a function.
+        let held = var(intern("held"), Ty::Object, span);
+        let mut passed = vec![held.clone()];
+        passed.extend(args.iter().cloned());
+        statements.push(when(
+            is_function(x.clone(), span),
+            vec![
+                let_(
+                    "held",
+                    Ty::Object,
+                    call(
+                        "zb_func_attr",
+                        vec![x.clone(), str_lit(method, span)],
+                        Ty::Object,
+                        span,
+                    ),
+                    span,
+                ),
+                when(
+                    is_given(held, span),
+                    vec![ret(
+                        call(&format!("zb_call_{arity}"), passed, Ty::Object, span),
+                        span,
+                    )],
+                    span,
+                ),
+            ],
+            span,
+        ));
+    }
     statements.push(when(
         is_foreign(x.clone(), span),
         vec![ret(
