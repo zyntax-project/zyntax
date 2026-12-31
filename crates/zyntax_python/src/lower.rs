@@ -9076,7 +9076,15 @@ impl<'m> Lowerer<'m> {
                 call(f, lists, anys, span)
             }
             ("map", 2 | 3) => {
+                // Read before the sequence, which may bind the name anew.
                 let f = self.callable_value(&args[0])?;
+                let f = Val {
+                    node: f,
+                    ty: Ty::Object,
+                };
+                let mut pre = Vec::new();
+                let f = self.hold(f, &mut pre, span).node;
+                self.hoisted.extend(pre);
                 let mut lowered = vec![f];
                 for a in &args[1..] {
                     let v = self.expr(a)?;
@@ -9090,12 +9098,20 @@ impl<'m> Lowerer<'m> {
                 call(f, lowered, anys, span)
             }
             ("filter", 2) => {
-                let v = self.expr(&args[1])?;
-                let xs = self.iterable(v, span);
                 if matches!(&args[0], py::Expr::NoneLiteral(_)) {
+                    let v = self.expr(&args[1])?;
+                    let xs = self.iterable(v, span);
                     call("zb_list_filter_truthy", vec![xs], anys, span)
                 } else {
-                    let f = self.callable_value(&args[0])?;
+                    let f = Val {
+                        node: self.callable_value(&args[0])?,
+                        ty: Ty::Object,
+                    };
+                    let mut pre = Vec::new();
+                    let f = self.hold(f, &mut pre, span).node;
+                    self.hoisted.extend(pre);
+                    let v = self.expr(&args[1])?;
+                    let xs = self.iterable(v, span);
                     call("zb_list_filter", vec![f, xs], anys, span)
                 }
             }

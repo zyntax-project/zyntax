@@ -24,6 +24,7 @@
 
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::{Cell, RefCell};
@@ -272,6 +273,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         statics,
         method_of: RefCell::new(None),
         map_is_builtin: !binds_module_name(body, "map"),
+        names: Names::of(body),
         list_is_builtin: !binds_module_name(body, "list"),
         iter_is_builtin: !binds_module_name(body, "iter"),
         imported_modules: body
@@ -489,6 +491,7 @@ struct Rewriter {
     method_of: RefCell<Option<(String, String)>>,
     /// No module-level binding shadows the builtin `map`.
     map_is_builtin: bool,
+    names: Names,
     /// No module-level binding shadows the builtin `list`.
     list_is_builtin: bool,
     /// No module-level binding shadows the builtin `iter`.
@@ -1244,12 +1247,15 @@ impl Transformer for Rewriter {
                 });
             }
             // `map(f, xs)` is `[f(x) for x in xs]`: eager, as the
-            // frontend's `map` is, with `f` named once per element.
+            // frontend's `map` is, with `f` named once per element. One
+            // whose elements may rebind `f`, or that nothing binds, is
+            // read once, ahead of them.
             py::Expr::Call(c)
                 if self.map_is_builtin
                     && is_name(&c.func, "map")
                     && c.arguments.keywords.is_empty()
-                    && let [py::Expr::Name(_), xs] = &*c.arguments.args
+                    && let [py::Expr::Name(f), xs] = &*c.arguments.args
+                    && self.names.settled(f.id.as_str())
                     && !matches!(xs, py::Expr::Starred(_)) =>
             {
                 let range = c.range();
@@ -1291,6 +1297,84 @@ impl Transformer for Rewriter {
             }
             _ => walk_expr(self, e),
         }
+    }
+}
+
+/// How the program binds its names.
+struct Names {
+    /// Names bound anywhere, in any scope.
+    bound: HashSet<String>,
+    /// Names a function binds for the scope around it.
+    shared: HashSet<String>,
+    /// Whether an import binds names it does not list.
+    open: bool,
+}
+
+impl Names {
+    fn of(body: &[py::Stmt]) -> Self {
+        let mut names = Names {
+            bound: HashSet::default(),
+            shared: HashSet::default(),
+            open: false,
+        };
+        names.visit_body(body);
+        names
+    }
+
+    /// Whether `name` is one value for as long as a call mapping it runs.
+    fn settled(&self, name: &str) -> bool {
+        !self.shared.contains(name)
+            && (self.open || self.bound.contains(name) || crate::types::is_python_builtin(name))
+    }
+}
+
+impl<'a> Visitor<'a> for Names {
+    fn visit_stmt(&mut self, s: &'a py::Stmt) {
+        match s {
+            py::Stmt::FunctionDef(f) => {
+                self.bound.insert(f.name.to_string());
+            }
+            py::Stmt::ClassDef(c) => {
+                self.bound.insert(c.name.to_string());
+            }
+            py::Stmt::Global(g) => self.shared.extend(g.names.iter().map(|n| n.to_string())),
+            py::Stmt::Nonlocal(n) => self.shared.extend(n.names.iter().map(|n| n.to_string())),
+            _ => {}
+        }
+        visitor::walk_stmt(self, s);
+    }
+    fn visit_expr(&mut self, e: &'a py::Expr) {
+        if let py::Expr::Name(n) = e
+            && !n.ctx.is_load()
+        {
+            self.bound.insert(n.id.to_string());
+        }
+        visitor::walk_expr(self, e);
+    }
+    fn visit_parameter(&mut self, p: &'a py::Parameter) {
+        self.bound.insert(p.name.to_string());
+        visitor::walk_parameter(self, p);
+    }
+    fn visit_alias(&mut self, a: &'a py::Alias) {
+        self.open |= a.name.as_str() == "*";
+        let name = a.asname.as_ref().unwrap_or(&a.name);
+        self.bound.insert(name.to_string());
+    }
+    fn visit_except_handler(&mut self, h: &'a py::ExceptHandler) {
+        let py::ExceptHandler::ExceptHandler(inner) = h;
+        self.bound
+            .extend(inner.name.as_ref().map(|n| n.to_string()));
+        visitor::walk_except_handler(self, h);
+    }
+    fn visit_pattern(&mut self, p: &'a py::Pattern) {
+        let name = match p {
+            py::Pattern::MatchAs(m) => m.name.as_ref(),
+            py::Pattern::MatchStar(m) => m.name.as_ref(),
+            py::Pattern::MatchMapping(m) => m.rest.as_ref(),
+            _ => None,
+        };
+        self.bound.extend(name.map(|n| n.to_string()));
+        visitor::walk_pattern(self, p);
     }
 }
 
