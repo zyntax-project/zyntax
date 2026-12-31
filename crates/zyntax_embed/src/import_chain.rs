@@ -340,7 +340,10 @@ fn process_imports_inner(
             let source_hash = fnv1a(&source);
             let signatures_hash = plugin_signatures_fingerprint(plugin_signatures);
             let mut parsed_program = None;
-            for (_lang_name, grammar) in grammars.iter() {
+            // The language that imports it is the one whose complaint
+            // is reported when no grammar accepts the source.
+            let mut refusal: Option<String> = None;
+            for (lang_name, grammar) in grammars.iter() {
                 let cache_key = (
                     module_name.clone(),
                     source.len(),
@@ -363,24 +366,39 @@ fn process_imports_inner(
                 }
 
                 let started = web_time::Instant::now();
-                if let Ok(imported_program) =
-                    grammar.parse_with_signatures(&source, &module_name, plugin_signatures)
-                {
-                    if std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some() {
-                        eprintln!(
-                            "[IMPORT-PARSE] {module_name} {} bytes in {:.2} ms",
-                            source.len(),
-                            started.elapsed().as_secs_f64() * 1000.0
-                        );
+                match grammar.parse_with_signatures(&source, &module_name, plugin_signatures) {
+                    Err(error) => {
+                        if refusal.is_none() || importing_language.as_ref() == Some(lang_name) {
+                            refusal = Some(error.to_string());
+                        }
                     }
-                    if let Ok(mut cache) = grammar.parsed_imports().lock() {
-                        cache.insert(cache_key, imported_program.clone());
+                    Ok(imported_program) => {
+                        if std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some() {
+                            eprintln!(
+                                "[IMPORT-PARSE] {module_name} {} bytes in {:.2} ms",
+                                source.len(),
+                                started.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                        if let Ok(mut cache) = grammar.parsed_imports().lock() {
+                            cache.insert(cache_key, imported_program.clone());
+                        }
+                        parsed_program = Some(imported_program);
+                        break;
                     }
-                    parsed_program = Some(imported_program);
-                    break;
                 }
             }
+            if let (None, Some(refusal)) = (&parsed_program, refusal) {
+                return Err(RuntimeError::Execution(format!(
+                    "the imported module '{module_name}' does not parse: {refusal}"
+                )));
+            }
             parsed_program
+        } else if !import_resolvers.is_empty() {
+            // The host said where modules are found, and it is not there.
+            return Err(RuntimeError::Execution(format!(
+                "there is no module named '{module_name}' to import"
+            )));
         } else {
             None
         };

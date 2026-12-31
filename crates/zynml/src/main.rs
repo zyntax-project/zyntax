@@ -197,7 +197,7 @@ fn watch_program(
             .map_err(anyhow::Error::from)
     };
 
-    zynml.load_source(&read()?)?;
+    zynml.load_file(file)?;
     let mut last = mtime()?;
     loop {
         match zynml.call("main") {

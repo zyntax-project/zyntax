@@ -3074,6 +3074,17 @@ impl TieredRuntime {
     }
 
     pub fn load_module(&mut self, language: &str, source: &str) -> RuntimeResult<Vec<String>> {
+        self.load_module_named(language, source, &format!("<{language}>"))
+    }
+
+    /// [`Self::load_module`] of source that came from `filename`, which
+    /// its errors name.
+    fn load_module_named(
+        &mut self,
+        language: &str,
+        source: &str,
+        filename: &str,
+    ) -> RuntimeResult<Vec<String>> {
         let grammar = self.grammars.get(language).cloned().ok_or_else(|| {
             RuntimeError::Execution(format!(
                 "Unknown language '{}'. Registered languages: {:?}",
@@ -3084,7 +3095,7 @@ impl TieredRuntime {
 
         // Parse source to TypedAST with plugin signatures for proper extern declarations
         let mut typed_program = grammar
-            .parse_with_signatures(source, &format!("<{language}>"), &self.plugin_signatures)
+            .parse_with_signatures(source, filename, &self.plugin_signatures)
             .map_err(|e| RuntimeError::Execution(e.to_string()))?;
         capture_runtime_events_from_program(
             &mut typed_program,
@@ -3146,7 +3157,7 @@ impl TieredRuntime {
             RuntimeError::Execution(format!("Failed to read '{}': {}", path.display(), e))
         })?;
 
-        self.load_module(&language, &source)
+        self.load_module_named(&language, &source, &path.to_string_lossy())
     }
 
     /// Lower a TypedProgram to HirModule.

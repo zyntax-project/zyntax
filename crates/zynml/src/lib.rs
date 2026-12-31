@@ -264,6 +264,30 @@ pub struct ZynML {
     grammar: LanguageGrammar,
     /// Grammar2 for direct TypedAST parsing (optional, used for advanced workflows)
     grammar2: Option<Grammar2>,
+    /// The file being compiled, whose directory its imports are looked
+    /// for in. `None` for source that came from no file.
+    source_file: SourceFile,
+}
+
+type SourceFile = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
+
+/// A module's source from beside the file that imports it, in a file
+/// with the same extension.
+fn module_beside(source_file: &SourceFile, module: &str) -> Result<Option<String>, String> {
+    let source_file = source_file.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(importer) = source_file.as_deref() else {
+        return Ok(None);
+    };
+    let mut path = importer.with_file_name(module);
+    if let Some(extension) = importer.extension() {
+        path.set_extension(extension);
+    }
+    if !path.is_file() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 impl ZynML {
@@ -368,6 +392,14 @@ impl ZynML {
         .map_err(|e| ZynMLError::GrammarError(e.to_string()))?
         .ok_or_else(|| ZynMLError::GrammarError("the snapshot carries no grammar".to_string()))?;
 
+        let source_file = SourceFile::default();
+        let beside = std::sync::Arc::clone(&source_file);
+        let resolver = Box::new(move |module: &str| module_beside(&beside, module));
+        match &mut runtime {
+            RuntimeEngine::Classic(rt) => rt.add_import_resolver(resolver),
+            RuntimeEngine::Tiered(rt) => rt.add_import_resolver(resolver),
+        }
+
         // Share the already-decoded GrammarIR rather than parsing the grammar
         // a second time for the direct AST API.
         let grammar2 = grammar.direct_parser();
@@ -377,19 +409,24 @@ impl ZynML {
             config,
             grammar,
             grammar2,
+            source_file,
         })
     }
 
-    /// Load and compile a ZynML source file
+    /// Load and compile a ZynML source file. A module it imports that is
+    /// not a standard one is the file of that name beside it.
     pub fn load_file(&mut self, path: &Path) -> Result<Vec<String>> {
-        let source = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read file: {}", path.display()))?;
-
-        self.load_source(&source)
+        *self.source_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        match &mut self.runtime {
+            RuntimeEngine::Classic(rt) => rt.load_module_file(path),
+            RuntimeEngine::Tiered(rt) => rt.load_module_file(path),
+        }
+        .with_context(|| format!("Failed to load file: {}", path.display()))
     }
 
     /// Load and compile ZynML source code
     pub fn load_source(&mut self, source: &str) -> Result<Vec<String>> {
+        *self.source_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
         match &mut self.runtime {
             RuntimeEngine::Classic(rt) => rt.load_module("zynml", source),
             RuntimeEngine::Tiered(rt) => rt.load_module("zynml", source),
@@ -519,12 +556,7 @@ impl ZynML {
 
     /// Run a ZynML program from a file
     pub fn run_file(&mut self, path: &Path) -> Result<()> {
-        // Load the file with proper filename tracking for diagnostics
-        let functions = match &mut self.runtime {
-            RuntimeEngine::Classic(rt) => rt.load_module_file(path),
-            RuntimeEngine::Tiered(rt) => rt.load_module_file(path),
-        }
-        .with_context(|| format!("Failed to load file: {}", path.display()))?;
+        let functions = self.load_file(path)?;
 
         if self.config.verbose {
             println!("Loaded {} functions", functions.len());
