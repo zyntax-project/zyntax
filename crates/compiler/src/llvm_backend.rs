@@ -548,10 +548,9 @@ impl<'ctx> LLVMBackend<'ctx> {
 
         // Always-safe attributes for both fastcc internals and the
         // dlsym'd exports: we never emit `invoke` (effect-Resume is
-        // a plain call), and we want the inliner / loop-deleter to
-        // assume forward progress.
+        // a plain call). Not `mustprogress`: a loop with no effect and no
+        // exit is a valid program, which runs until it is stopped.
         add("nounwind");
-        add("mustprogress");
 
         if !is_dlsym_exported {
             // inlinehint: small + non-recursive only. The inliner

@@ -38,6 +38,29 @@ fn function(name: &str, param_ty: HirType) -> HirFunction {
     f
 }
 
+/// The module's IR after the optimizing pipeline.
+fn optimized(backend: &LLVMBackend<'_>) -> String {
+    zyntax_compiler::llvm_targets::initialize_host();
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).unwrap();
+    let machine = target
+        .create_target_machine(
+            &triple,
+            "generic",
+            "",
+            OptimizationLevel::Aggressive,
+            RelocMode::Default,
+            CodeModel::JITDefault,
+        )
+        .unwrap();
+    backend
+        .module()
+        .run_passes("default<O3>", &machine, PassBuilderOptions::create())
+        .unwrap();
+    backend.module().verify().unwrap();
+    backend.module().print_to_string().to_string()
+}
+
 #[test]
 fn llvm_eliminates_an_unobserved_pool_allocation() {
     let mut f = function("scalar", HirType::I64);
@@ -90,25 +113,7 @@ fn llvm_eliminates_an_unobserved_pool_allocation() {
     );
     assert!(!before.contains("nofree"), "{before}");
 
-    zyntax_compiler::llvm_targets::initialize_host();
-    let triple = TargetMachine::get_default_triple();
-    let target = Target::from_triple(&triple).unwrap();
-    let machine = target
-        .create_target_machine(
-            &triple,
-            "generic",
-            "",
-            OptimizationLevel::Aggressive,
-            RelocMode::Default,
-            CodeModel::JITDefault,
-        )
-        .unwrap();
-    backend
-        .module()
-        .run_passes("default<O3>", &machine, PassBuilderOptions::create())
-        .unwrap();
-    backend.module().verify().unwrap();
-    let after = backend.module().print_to_string().to_string();
+    let after = optimized(&backend);
     assert!(
         !after
             .lines()
@@ -141,4 +146,23 @@ fn releasing_an_argument_is_not_declared_nofree() {
     backend.module().verify().unwrap();
     assert!(ir.contains("call void @zyntax_free"), "{ir}");
     assert!(!ir.contains("nofree"), "{ir}");
+}
+
+/// A loop with no effect and no exit runs until the program is stopped,
+/// so optimizing may not treat it as unreachable.
+#[test]
+fn an_endless_loop_survives_optimization() {
+    let mut f = function("spin", HirType::I64);
+    let turn = f.create_block();
+    f.blocks.get_mut(&f.entry_block).unwrap().terminator = HirTerminator::Branch { target: turn };
+    f.blocks.get_mut(&turn).unwrap().terminator = HirTerminator::Branch { target: turn };
+    let mut module = HirModule::new(InternedString::new_global("spin"));
+    module.functions.insert(f.id, f);
+    let context = Context::create();
+    let mut backend = LLVMBackend::new(&context, "spin");
+    backend.compile_module(&module).unwrap();
+    backend.module().verify().unwrap();
+    let after = optimized(&backend);
+    assert!(after.contains("br label"), "{after}");
+    assert!(!after.contains("unreachable"), "{after}");
 }
