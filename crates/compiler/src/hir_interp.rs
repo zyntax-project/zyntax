@@ -2729,10 +2729,9 @@ fn lower_inst(
             // cooperative-await emit produces these (the krio
             // emitter's CreateClosure with captures=[] referring to
             // the SM's own poll fn). The closure value is the
-            // function's HirId hash so it can be re-dispatched
-            // through `ACTIVE_CLOSURE_FNS` in the wasm shim
-            // (Phase I.3). Native callers see the same shape and
-            // can transmute through the symbol table if needed.
+            // function's id, which an indirect call looks up. Native
+            // callers see the same shape and can transmute through
+            // the symbol table if needed.
             if !captures.is_empty() {
                 return Err(InterpError::UnsupportedInstruction(
                     "CreateClosure with captures".to_string(),
@@ -3424,39 +3423,12 @@ pub struct HirInterpreter {
     /// Functions whose address the module takes, per module (by
     /// address; modules are shared and stay put).
     address_taken: HashMap<usize, crate::hir::IdHashSet<HirId>>,
-    /// Wasm-JIT compile hook (Phase E.6 — wasm32 only path).
-    ///
-    /// Called the first time a function crosses
-    /// `wasm_jit_threshold` invocations. The host (zyntax_wasm
-    /// crate) wires this to:
-    ///   1. `WasmBackend::compile_function(func)` to produce wasm bytes,
-    ///   2. ship the bytes to JS via a wasm-bindgen extern,
-    ///   3. JS `WebAssembly.compile + instantiate`s + stashes the exported function in a funcref table,
-    ///   4. returns the table index as the `u32` handle.
-    ///
-    /// Returning `None` keeps the function in BC forever (clean
-    /// fallback for HIR shapes the wasm emitter can't lower yet).
-    #[allow(clippy::type_complexity)]
-    wasm_compile_hook: Option<Box<dyn FnMut(&HirFunction) -> Option<u32> + Send>>,
-    /// Wasm-JIT dispatch hook. Once a function has a cached handle,
-    /// every subsequent call routes through this hook instead of
-    /// the BC dispatch loop. The host implementation dispatches via
-    /// a wasm-bindgen extern that takes (handle, args).
-    ///
-    /// The args slice carries `ZyntaxValue`s in the same i64-/f64-
-    /// funneled form as `call_extern_symbol` (the FFI ABI); the
-    /// hook narrows / boxes them on the JS side per the function's
-    /// signature.
-    #[allow(clippy::type_complexity)]
-    wasm_dispatch_hook:
-        Option<Box<dyn FnMut(u32, &[ZyntaxValue]) -> Result<ZyntaxValue, InterpError> + Send>>,
-    /// Cached `u32` handles returned by the wasm compile hook,
-    /// keyed by HIR function id. Presence triggers dispatch via
-    /// `wasm_dispatch_hook`.
-    wasm_jit_handles: HashMap<HirId, u32>,
-    /// Hot threshold for the wasm tier-up. Defaults to 1 so the
-    /// demo path JITs on first reuse; tunable via
-    /// [`Self::set_wasm_jit_threshold`].
+    /// Compiles functions to WebAssembly, where the host can run it.
+    wasm_tier: Option<std::sync::Arc<dyn WasmTier>>,
+    /// What `wasm_tier` made of each function it was given: `None` when it
+    /// refused, so that it is asked once.
+    wasm_jit_handles: HashMap<HirId, Option<u32>>,
+    /// The call of a function that has it compiled.
     wasm_jit_threshold: u64,
     /// Makes every call through a pointer, in place of the interpreter.
     /// Without one a pointer to a function of the module calls that
@@ -3486,6 +3458,23 @@ pub struct HirInterpreter {
     error_flag_of: Option<(usize, Option<HirId>)>,
     /// Whether each function loads the error flag.
     reads_error_flag: IdMap<bool>,
+}
+
+/// Runs functions as WebAssembly for an interpreter that is WebAssembly
+/// itself, and so has no other native code to go to.
+///
+/// Values cross as 64-bit words: an integer extended by its sign, a float
+/// as its bits, an aggregate as its address.
+pub trait WasmTier: Send + Sync {
+    /// Compile `function` and what it calls, naming the result by a handle.
+    /// `None` leaves the function to the interpreter. Constants and globals
+    /// are placed in `memory`, which the compiled code shares.
+    fn compile(&self, module: &HirModule, function: HirId, memory: &mut Memory) -> Option<u32>;
+
+    /// Run a compiled function: `words` holds one word per parameter, and
+    /// the result replaces the first. The function can call back into the
+    /// interpreter.
+    fn call(&self, handle: u32, words: &mut [u64]) -> Result<(), InterpError>;
 }
 
 /// When a `tick_callback` returns one of these, the interpreter
@@ -3572,8 +3561,7 @@ impl HirInterpreter {
             thunks: HashMap::default(),
             shapes: IdMap::default(),
             address_taken: HashMap::default(),
-            wasm_compile_hook: None,
-            wasm_dispatch_hook: None,
+            wasm_tier: None,
             wasm_jit_handles: HashMap::default(),
             wasm_jit_threshold: 1,
             indirect_call_dispatcher: None,
@@ -3668,10 +3656,6 @@ impl HirInterpreter {
     /// pointers stay valid as long as the registering plugin's
     /// statics outlive the snapshot (always true for the
     /// `register_static_plugin` path on wasm32).
-    ///
-    /// Used by the wasm-JIT host to mirror the table into a
-    /// thread-local store that `_zyntax_call_extern_*` exports
-    /// dispatch through.
     pub fn symbol_table_snapshot(&self) -> Vec<(String, *const u8, u8)> {
         let shared = self.shared_symbols.as_deref().map(|s| &**s);
         let own = self
@@ -4316,37 +4300,68 @@ impl HirInterpreter {
         Ok(value_from_word(&sig.ret, word))
     }
 
-    /// Install the wasm-JIT compile hook. See `Self::wasm_compile_hook`
-    /// docs. Called at most once per function — the returned handle is
-    /// cached for all subsequent calls.
-    pub fn set_wasm_compile_hook(
-        &mut self,
-        hook: Box<dyn FnMut(&HirFunction) -> Option<u32> + Send>,
-    ) {
-        self.wasm_compile_hook = Some(hook);
+    /// What the program has allocated, for code that runs beside this
+    /// interpreter.
+    pub fn memory_mut(&mut self) -> &mut Memory {
+        &mut self.memory
     }
 
-    /// Install the wasm-JIT dispatch hook. Called every time a function
-    /// with a cached handle is invoked. See `Self::wasm_dispatch_hook`
-    /// docs.
-    pub fn set_wasm_dispatch_hook(
-        &mut self,
-        hook: Box<dyn FnMut(u32, &[ZyntaxValue]) -> Result<ZyntaxValue, InterpError> + Send>,
-    ) {
-        self.wasm_dispatch_hook = Some(hook);
+    /// Have `tier` run the functions it can.
+    pub fn set_wasm_tier(&mut self, tier: std::sync::Arc<dyn WasmTier>) {
+        self.wasm_tier = Some(tier);
+        self.wasm_jit_handles.clear();
     }
 
-    /// Tune the wasm-JIT hot threshold (default 1 — JIT on first
-    /// reuse). 0 means JIT eagerly on first call; large values keep
-    /// functions in BC longer.
+    /// Compile a function to WebAssembly at its `n`th call, the first by
+    /// default; that call already runs the compiled code.
     pub fn set_wasm_jit_threshold(&mut self, n: u64) {
         self.wasm_jit_threshold = n;
     }
 
-    /// Whether `func_id` has a cached wasm-JIT handle. Diagnostic /
-    /// test hook; production callers don't need to know.
+    /// Whether calls of `func_id` go to WebAssembly.
     pub fn has_wasm_jit_handle(&self, func_id: HirId) -> bool {
-        self.wasm_jit_handles.contains_key(&func_id)
+        matches!(self.wasm_jit_handles.get(&func_id), Some(Some(_)))
+    }
+
+    /// The compiled form of `func_id` at its `calls`th call.
+    fn wasm_handle(
+        &mut self,
+        tier: &dyn WasmTier,
+        module: &HirModule,
+        func_id: HirId,
+        calls: u64,
+    ) -> Option<u32> {
+        if let Some(known) = self.wasm_jit_handles.get(&func_id) {
+            return *known;
+        }
+        if calls < self.wasm_jit_threshold || !module.functions.contains_key(&func_id) {
+            return None;
+        }
+        let handle = tier.compile(module, func_id, &mut self.memory);
+        self.wasm_jit_handles.insert(func_id, handle);
+        handle
+    }
+
+    fn call_wasm(
+        &mut self,
+        tier: &dyn WasmTier,
+        handle: u32,
+        func: &HirFunction,
+        args: &[ZyntaxValue],
+    ) -> Result<ZyntaxValue, InterpError> {
+        let expected = func.signature.params.len();
+        if args.len() != expected {
+            return Err(InterpError::Host(format!(
+                "a call with {} arguments for {expected} parameters",
+                args.len()
+            )));
+        }
+        // One word at least, where the result goes.
+        let mut words: Vec<u64> = args.iter().map(word_of).collect();
+        words.resize(expected.max(1), 0);
+        tier.call(handle, &mut words)?;
+        let ty = func.signature.returns.first().unwrap_or(&HirType::Void);
+        Ok(value_from_word(ty, words[0]))
     }
 
     /// Profile snapshot for a function.
@@ -4494,18 +4509,11 @@ impl HirInterpreter {
             p.call_count
         };
 
-        // Wasm-JIT fast path. If we already have a handle, route
-        // straight to the host's dispatch hook — same role the
-        // native tick_callback plays for Cranelift / LLVM ptrs, but
-        // through an opaque u32 handle (a JS funcref table index)
-        // because wasm32 doesn't have addressable function ptrs.
-        if let Some(handle) = self.wasm_jit_handles.get(&func_id).copied() {
-            if let Some(cb) = self.wasm_dispatch_hook.as_mut() {
-                return cb(handle, args);
-            }
-            // Dispatch hook was uninstalled after compile fired —
-            // stale handle, drop it and fall back to BC.
-            self.wasm_jit_handles.remove(&func_id);
+        if let Some(tier) = self.wasm_tier.clone()
+            && let Some(func) = module.functions.get(&func_id)
+            && let Some(handle) = self.wasm_handle(&*tier, module, func_id, call_count)
+        {
+            return self.call_wasm(&*tier, handle, func, args);
         }
 
         // A native entry, once the tiers above have made one, takes the
@@ -4518,25 +4526,6 @@ impl HirInterpreter {
         };
         if let Some(entry) = native {
             return self.call_function_natively(module, func_id, entry, args, dest, top);
-        }
-
-        // Wasm-JIT hot detection. Once `call_count` crosses the
-        // threshold, hand the HirFunction to the host compile hook.
-        // Hook returns `Some(handle)` on success, `None` on failure
-        // (unsupported HIR shape) — in either case we still run the
-        // current call through BC; the JIT entry kicks in on the
-        // NEXT invocation.
-        if call_count >= self.wasm_jit_threshold
-            && !self.wasm_jit_handles.contains_key(&func_id)
-            && self.wasm_compile_hook.is_some()
-        {
-            if let Some(func) = module.functions.get(&func_id) {
-                if let Some(hook) = self.wasm_compile_hook.as_mut() {
-                    if let Some(handle) = hook(func) {
-                        self.wasm_jit_handles.insert(func_id, handle);
-                    }
-                }
-            }
         }
 
         // A frame of a function with loops holds the body its bytecode

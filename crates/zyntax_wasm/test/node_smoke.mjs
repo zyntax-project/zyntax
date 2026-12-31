@@ -63,63 +63,53 @@ async function main() {
         );
     }
 
-    // Phase E.8: hot-function tier-up smoke test. The interpreter's
-    // default `wasm_jit_threshold` is 1, so the SECOND call to a
-    // function should hit the wasm-encoder JIT. We can't observe
-    // the tier transition from the host today (no diagnostic
-    // counter export yet), but we CAN verify two things:
-    //   1. A program that calls `main()` once still works (already
-    //      covered by the cases above).
-    //   2. A program that calls a helper function twice from main
-    //      — exercising the second-call JIT path — still returns
-    //      the correct value. If the JIT install failed midway or
-    //      the dispatch hook returned a wrong value, this would
-    //      regress against the interpreter answer.
-    {
-        // Two calls to the same helper from `main` — the FIRST call
-        // installs the wasm-JIT handle (threshold = 1), the SECOND
-        // call routes through the JS dispatch shim. If JIT install
-        // or dispatch were broken we'd either crash here or get the
-        // wrong value back.
-        const src =
-            "def trivial(): i64 { return 99 }\n" +
-            "def main(): i64 { return trivial() + trivial() }\n";
-        const r = await run(src);
-        check("hot-function via helper call ok", r.ok === true, `output=${r.output}`);
-        check(
-            "hot-function tier-up preserves return value",
-            r.output === "198",
-            `got '${r.output}'`,
-        );
+    // Functions run as WebAssembly made during the run. Each case is one
+    // shape that has to cross between the two.
+    const programs = [
+        ["a call", "def trivial(): i64 { return 99 }\ndef main(): i64 { return trivial() + trivial() }\n", "198"],
+        [
+            "a host symbol",
+            "def hot(): i64 { return __zw_test_double(21) }\ndef main(): i64 { return hot() + hot() }\n",
+            "84",
+        ],
+        [
+            "recursion",
+            "def fib(n: i64): i64 {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\n" +
+                "def main(): i64 { return fib(24) }\n",
+            "46368",
+        ],
+        [
+            "a loop",
+            "def sum(n: i64): i64 {\n    let s = 0\n    let i = 0\n    while i < n {\n" +
+                "        s = s + i * i\n        i = i + 1\n    }\n    return s\n}\n" +
+                "def main(): i64 { return sum(1000) }\n",
+            "332833500",
+        ],
+        [
+            "floats",
+            "def mean(a: f64, b: f64): f64 { return (a + b) / 2.0 }\ndef main(): f64 { return mean(1.0, 2.5) }\n",
+            "1.75",
+        ],
+        [
+            "a string comparison",
+            "def compare(a: String, b: String): i64 {\n    let mut bits: i64 = 0\n    if a == b { bits = bits + 1 }\n    if a != b { bits = bits + 2 }\n    if a < b { bits = bits + 4 }\n    if a <= b { bits = bits + 8 }\n    if a > b { bits = bits + 16 }\n    if a >= b { bits = bits + 32 }\n    return bits\n}\n" +
+                "def main(): i64 {\n    return (compare(\"ab\", \"b\") * 100 + compare(\"b\", \"ab\")) * 100 + compare(\"ab\", \"ab\")\n}\n",
+            "145041",
+        ],
+    ];
+    for (const [label, source, expected] of programs) {
+        const r = await run(source);
+        check(`${label} runs`, r.ok === true, `output=${r.output}`);
+        check(`${label} gives ${expected}`, r.output === expected, `got '${r.output}'`);
     }
 
-    // Phase E.5 end-to-end: a hot function whose body calls a host-
-    // provided extern. The first call to `hot()` runs in BC and
-    // resolves `__zw_test_double` through the interpreter's symbol
-    // table (FFI path → registered Rust function). That call brings
-    // `hot()` to the JIT threshold; the second call runs the wasm-
-    // emitter output. The JIT'd module imports
-    // `extern.__zw_test_double@1`, which the JS dispatcher routes
-    // through `_zyntax_call_extern_1("__zw_test_double", 21)` →
-    // `ACTIVE_SYMBOLS` → transmute → host call → 42. Both calls
-    // return the same value, so `main()` returns 84.
-    //
-    // Regression target: if the wasm-emit, host-bridge, or JS
-    // dispatcher path were broken, this test would either get a
-    // RuntimeError or return a wrong number. The trivial-helper
-    // case above DOESN'T cover this because its hot function has
-    // no outgoing calls — pure constant return.
     {
-        const src =
-            "def hot(): i64 { return __zw_test_double(21) }\n" +
-            "def main(): i64 { return hot() + hot() }\n";
-        const r = await run(src);
-        check("extern-call hot fn ok", r.ok === true, `output=${r.output}`);
-        check(
-            "extern-call hot fn returns 84 (21*2 + 21*2 across BC + JIT)",
-            r.output === "84",
-            `got '${r.output}'`,
+        const r = await run(
+            "def quotient(a: i64, b: i64): i64 { return a / b }\ndef main(): i64 { return quotient(7, 0) }\n",
         );
+        check("a division by zero is not ok", r.ok === false, `output=${r.output}`);
+        check("it is a RuntimeError", r.errorKind === ErrorKind.RuntimeError, `(got ${r.errorKind})`);
+        check("its message says why", /by zero/.test(r.output), `got '${r.output}'`);
     }
 
     // A task that fails after it was parked reports its error.
@@ -139,6 +129,21 @@ async function main() {
             `(got ${r.errorKind})`,
         );
         check("its message says why", /by zero/.test(r.output), `got '${r.output}'`);
+    }
+
+    // Two tasks parked at once each resume in their own program.
+    {
+        const task = (ms, value) =>
+            "def twice(x: i64): i64 { return x * 2 }\n" +
+            "async def main(): i64 {\n" +
+            `    let v = ${value}\n` +
+            `    await sleep(${ms})\n` +
+            `    await sleep(${ms})\n` +
+            "    return twice(v)\n" +
+            "}\n";
+        const both = await Promise.all([call_async(task(20, 5)), call_async(task(5, 8))]);
+        const outputs = both.map((r) => r.output).join(",");
+        check("two parked tasks finish with their own values", outputs === "10,16", `got '${outputs}'`);
     }
 
     console.log("");

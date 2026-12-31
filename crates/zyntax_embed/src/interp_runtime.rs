@@ -69,7 +69,7 @@ use std::sync::Arc;
 use beadie::{Bead, TieredAdapter, TieredBound};
 use zyntax_compiler::hir::{HirId, HirModule};
 use zyntax_compiler::hir_interp::{
-    HirInterpreter, InterpError, ProfileSample, jit_dispatch_supported,
+    HirInterpreter, InterpError, Memory, ProfileSample, WasmTier, jit_dispatch_supported,
 };
 #[cfg(feature = "native")]
 use zyntax_compiler::tiered_backend::{TieredConfig, make_policies};
@@ -352,56 +352,44 @@ impl InterpRuntime {
         self.interp.symbol_table_snapshot()
     }
 
-    /// Install the wasm-JIT compile + dispatch hooks on the BC
-    /// interpreter (Phase E.6 — wasm32-target tier-up path).
-    ///
-    /// The compile hook is invoked the first time a function crosses
-    /// the interpreter's `wasm_jit_threshold` invocation count; the
-    /// host returns an opaque `u32` handle (a JS-side funcref table
-    /// index) or `None` to keep the function in BC. The dispatch
-    /// hook then routes all future calls to that function through
-    /// the matching JS extern.
-    ///
-    /// The corresponding native ladder uses `set_jit_compiler` (BC →
-    /// Cranelift → LLVM via fn pointers). The wasm path is split
-    /// out because wasm32 has no addressable function pointers —
-    /// dispatch has to go through a JS-owned funcref table.
-    #[allow(clippy::type_complexity)]
-    pub fn install_wasm_jit_hooks(
-        &mut self,
-        compile: Box<dyn FnMut(&zyntax_compiler::hir::HirFunction) -> Option<u32> + Send>,
-        dispatch: Box<
-            dyn FnMut(
-                    u32,
-                    &[zyntax_compiler::value::ZyntaxValue],
-                ) -> Result<
-                    zyntax_compiler::value::ZyntaxValue,
-                    zyntax_compiler::hir_interp::InterpError,
-                > + Send,
-        >,
-    ) {
-        self.interp.set_wasm_compile_hook(compile);
-        self.interp.set_wasm_dispatch_hook(dispatch);
+    /// Have `tier` compile functions to WebAssembly and run them there. This
+    /// is the one tier above the interpreter on wasm32, where the native
+    /// ladder of [`Self::set_jit_compiler`] does not exist.
+    pub fn install_wasm_tier(&mut self, tier: Arc<dyn WasmTier>) {
+        self.interp.set_wasm_tier(tier);
     }
 
-    /// Install the BC interpreter's IndirectCall dispatcher. The
-    /// host (e.g. `zyntax_wasm`) provides a closure that resolves a
-    /// runtime function-pointer / handle to a concrete dispatch.
-    /// See `HirInterpreter::set_indirect_call_dispatcher`.
-    #[allow(clippy::type_complexity)]
-    pub fn install_indirect_call_dispatcher(
+    /// What the program has allocated.
+    pub fn memory_mut(&mut self) -> &mut Memory {
+        self.interp.memory_mut()
+    }
+
+    /// Call `func_id` with one word per parameter and write the word of its
+    /// result to `out`, as [`HirInterpreter::call_from_native`] does.
+    pub fn call_words(
         &mut self,
-        dispatcher: Box<
-            dyn FnMut(
-                    i64,
-                    Vec<zyntax_compiler::value::ZyntaxValue>,
-                ) -> Result<
-                    zyntax_compiler::value::ZyntaxValue,
-                    zyntax_compiler::hir_interp::InterpError,
-                > + Send,
-        >,
-    ) {
-        self.interp.set_indirect_call_dispatcher(dispatcher);
+        func_id: HirId,
+        words: &[u64],
+        out: *mut u8,
+    ) -> Result<bool, InterpError> {
+        let module = self.installed()?;
+        self.interp.call_from_native(&module, func_id, words, out)
+    }
+
+    /// Call the function `func_id`, which need not have a name of its own.
+    pub fn call_function_id(
+        &mut self,
+        func_id: HirId,
+        args: Vec<zyntax_compiler::value::ZyntaxValue>,
+    ) -> Result<zyntax_compiler::value::ZyntaxValue, InterpError> {
+        let module = self.installed()?;
+        self.interp.call_function(&module, func_id, args)
+    }
+
+    fn installed(&self) -> Result<Arc<HirModule>, InterpError> {
+        self.module
+            .clone()
+            .ok_or_else(|| InterpError::Host("no module compiled".to_string()))
     }
 
     /// Install the BC interpreter's symbol-call escape hatch (wasm32).
@@ -577,11 +565,7 @@ impl InterpRuntime {
         name: &str,
         args: Vec<zyntax_compiler::value::ZyntaxValue>,
     ) -> Result<zyntax_compiler::value::ZyntaxValue, InterpError> {
-        let module = self
-            .module
-            .as_ref()
-            .ok_or_else(|| InterpError::Host("no module compiled".to_string()))?
-            .clone();
+        let module = self.installed()?;
         self.interp.call(&module, name, args)
     }
 

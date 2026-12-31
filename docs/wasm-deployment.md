@@ -8,8 +8,8 @@ common static-hosting setups. The required headers are
 to put the page into a *cross-origin isolated* execution context.
 
 Zyntax's runtime works on a single thread without isolation
-(`Zyntax.run` returns the program's result; the wasm-emitting JIT
-still operates). Isolation matters for future surface area:
+(`Zyntax.run` returns the program's result, and functions still run
+as WebAssembly compiled during the run). Isolation matters for future surface area:
 
 - `SharedArrayBuffer`, `Atomics.wait` / `Atomics.notify` — the
   primitives a worker-pool runtime would use.

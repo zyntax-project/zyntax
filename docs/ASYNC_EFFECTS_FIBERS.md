@@ -438,7 +438,7 @@ Task ids are indices into the slice a driver was given. Async handler drives use
 
 ### 6.7 wasm
 
-The wasm path (`crates/zyntax_wasm/src/lib.rs`) has no `ZyntaxRuntime` or `ZyntaxPromise`; it compiles with `use_krio_async` and runs the result in the bytecode interpreter. On wasm32, the poll pointer stored in a promise or a parked future is an interpreter closure handle, so `resolve_future` polls through `WASM_POLL_DISPATCH`, installed by the shim. `__zyntax_async_set_timeout` is routed to a JS `setTimeout` that calls the exported `_zyntax_resolve_future`, and completion reaches JS through `set_complete_task_callback`. The JS event loop plays the role of the timer queue and `drive_until`.
+The wasm path (`crates/zyntax_wasm/src/lib.rs`) has no `ZyntaxRuntime` or `ZyntaxPromise`; it compiles with `use_krio_async` and runs the result as WebAssembly made during the run, with the bytecode interpreter for the functions that have no such form. On wasm32, the poll pointer stored in a promise or a parked future is a function id, so `resolve_future` polls through the dispatcher the shim installs with `set_poll_dispatcher`. A poll that fails ends its task through `set_fail_task_callback`. `__zyntax_async_set_timeout` is routed to a JS `setTimeout` that calls the exported `_zyntax_resolve_future`, and completion reaches JS through `set_complete_task_callback`. The JS event loop plays the role of the timer queue and `drive_until`.
 
 ## 7. Fibers
 
@@ -602,7 +602,7 @@ The table describes code after the krio and fiber passes, which is what the tier
 
 **OSR** (`crates/compiler/src/osr.rs`). `layout_supports` whitelists the instructions a loop may reach before an OSR entry is built; `PerformEffect`, the slot ops, `IndirectCall` and `CreateClosure` are not on it, so such loops are not entered mid-flight.
 
-**wasm backend** (`crates/compiler/src/wasm_backend.rs`) lowers the slot ops and calls. The wasm JIT hook in `crates/zyntax_wasm/src/lib.rs` takes only parameterless functions returning `i64`, so poll functions stay in the interpreter.
+**wasm backend** (`crates/compiler/src/wasm_backend/`) lowers the slot ops and calls. In the browser a poll function that parks stays in the interpreter, because `__zyntax_register_future` takes pointers and the tier passes a symbol only 64-bit words; the functions it calls are compiled. A function with an effect or fiber operation is refused: `WasmProgram::hosted` leaves it to the interpreter, and `WasmProgram::standalone` reports it.
 
 ## 11. Composition
 

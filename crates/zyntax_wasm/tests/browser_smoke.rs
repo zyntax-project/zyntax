@@ -25,32 +25,11 @@ use zyntax_wasm::{
     version,
 };
 
-// JS-side host shims are normally installed by `web/zynml.mjs::
-// installJitHost()` before the wasm module instantiates. The
-// wasm-bindgen-test runner loads the wasm module directly without
-// going through zynml.mjs, so the wasm code's `globalThis.
-// _zyntax_jit_install` and friends are undefined and the first
-// call into them throws.
-//
-// Install no-op stubs at the start of any test that exercises the
-// interpreter (run / run_async). Tests that only touch the
-// FutureTable exports don't need this.
+// `web/zynml.mjs` installs the page's side of the runtime. The test runner
+// loads the wasm module without it, so a test that runs a program installs
+// what that program can reach.
 fn install_host_stubs() {
     let global = js_sys::global();
-    // _zyntax_jit_install: returns 0xFFFFFFFF to signal "JIT not
-    // available, keep the function in BC." `_zyntax_jit_install`
-    // is the only one called eagerly via the compile hook; the
-    // others (_zyntax_jit_call_*, _zyntax_complete_task) are only
-    // hit on tier-up which doesn't happen in these short tests.
-    let install_fn = Closure::wrap(Box::new(|_bytes: js_sys::Uint8Array| -> u32 { u32::MAX })
-        as Box<dyn Fn(js_sys::Uint8Array) -> u32>);
-    let _ = js_sys::Reflect::set(
-        &global,
-        &JsValue::from_str("_zyntax_jit_install"),
-        install_fn.as_ref().unchecked_ref(),
-    );
-    install_fn.forget();
-
     // _zyntax_complete_task stub — Phase H's wasm side calls this
     // when a sync task completes. We don't need to observe the
     // call here (the test reads the returned RunResult directly),
@@ -105,6 +84,71 @@ fn parse_error_classifies_as_compile_error() {
     let r = run("def main(): i64 { return 7");
     assert!(!r.ok());
     assert!(matches!(r.error_kind(), ErrorKind::CompileError));
+}
+
+// ----- Compiled functions ----------------------------------------
+
+/// Run `source` and compare what `main` returned.
+fn gives(source: &str, expected: &str) {
+    install_host_stubs();
+    let r = run(source);
+    assert!(r.ok(), "output={}", r.output());
+    assert_eq!(r.output(), expected);
+}
+
+#[wasm_bindgen_test]
+fn a_recursive_function_with_parameters() {
+    gives(
+        "def fib(n: i64): i64 {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\ndef main(): i64 { return fib(20) }\n",
+        "6765",
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_loop_over_floats() {
+    gives(
+        "def half_sum(n: i64): f64 {\n    let s = 0.0\n    let i = 0\n    while i < n {\n        s = s + 0.5\n        i = i + 1\n    }\n    return s\n}\ndef main(): f64 { return half_sum(1001) }\n",
+        "500.5",
+    );
+}
+
+#[wasm_bindgen_test]
+fn strings_compare_by_content() {
+    gives(
+        "def compare(a: String, b: String): i64 {\n    let mut bits: i64 = 0\n    if a == b { bits = bits + 1 }\n    if a != b { bits = bits + 2 }\n    if a < b { bits = bits + 4 }\n    if a <= b { bits = bits + 8 }\n    if a > b { bits = bits + 16 }\n    if a >= b { bits = bits + 32 }\n    return bits\n}\ndef main(): i64 {\n    return (compare(\"ab\", \"b\") * 100 + compare(\"b\", \"ab\")) * 100 + compare(\"ab\", \"ab\")\n}\n",
+        "145041",
+    );
+}
+
+#[wasm_bindgen_test]
+fn compiled_code_calls_a_host_symbol() {
+    gives(
+        "def twice(x: i64): i64 { return __zw_test_double(x) }\ndef main(): i64 { return twice(21) + twice(4) }\n",
+        "50",
+    );
+}
+
+#[wasm_bindgen_test]
+fn an_error_in_compiled_code_is_the_error_of_the_run() {
+    install_host_stubs();
+    let r = run(
+        "def quotient(a: i64, b: i64): i64 { return a / b }\ndef main(): i64 { return quotient(7, 0) }\n",
+    );
+    assert!(!r.ok(), "output={}", r.output());
+    assert!(matches!(r.error_kind(), ErrorKind::RuntimeError));
+    assert!(r.output().contains("by zero"), "output={}", r.output());
+    // The next run is not affected.
+    gives("def main(): i64 { return 6 * 7 }", "42");
+}
+
+#[wasm_bindgen_test]
+fn println_f64_prints_the_number() {
+    install_host_stubs();
+    let lines = install_console_capture();
+    let r = run("def main(): i64 {\n    println_f64(2.5)\n    return 0\n}\n");
+    assert!(r.ok(), "output={}", r.output());
+    let printed = lines.get(0).as_string().unwrap_or_default();
+    assert_eq!(printed, "2.5");
 }
 
 // ----- _zyntax_run_async — Phase H Promise-routed entry ----------
