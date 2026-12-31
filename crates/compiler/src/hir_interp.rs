@@ -93,8 +93,9 @@ pub fn unsupported_constructs(module: &HirModule) -> Vec<(String, &'static str)>
 }
 
 use crate::hir::{
-    BinaryOp, CastOp, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule,
-    HirTerminator, HirType, HirValueKind, IdHashMap, UnaryOp, VectorMinMaxKind, VectorUnaryKind,
+    BinaryOp, CastOp, HirCallable, HirConstant, HirFunction, HirGlobal, HirId, HirInstruction,
+    HirModule, HirTerminator, HirType, HirValueKind, IdHashMap, UnaryOp, VectorMinMaxKind,
+    VectorUnaryKind,
 };
 use crate::value::ZyntaxValue;
 
@@ -1476,28 +1477,11 @@ pub fn compile_function_with(
             // ZRTL string pointer and reads it the same way as a
             // runtime-allocated one.
             if let Some(global) = module.globals.get(global_id) {
-                // Another tier's storage first, a string constant's
-                // included: that tier reads the global from there.
-                if let Some(ptr) = memory.bound_global(*global_id) {
-                    let idx = cf.const_pool.len() as u32;
-                    cf.const_pool.push(ZyntaxValue::Pointer(ptr));
-                    cf.code.push(Op::LoadConst { dst: r, c: idx });
-                    cf.global_consts.push((*global_id, idx));
-                } else if let Some(HirConstant::String(interned)) = &global.initializer {
-                    let s = interned.resolve_global().unwrap_or_default();
-                    let ptr = memory.string_constant(s.as_bytes());
-                    let idx = cf.const_pool.len() as u32;
-                    cf.const_pool.push(ZyntaxValue::Pointer(ptr));
-                    cf.code.push(Op::LoadConst { dst: r, c: idx });
-                    cf.global_consts.push((*global_id, idx));
-                } else {
-                    // A variable: one zeroed slot for the whole module.
-                    let ptr = memory.global_slot(*global_id, size_of_hir_ty(&global.ty));
-                    let idx = cf.const_pool.len() as u32;
-                    cf.const_pool.push(ZyntaxValue::Pointer(ptr));
-                    cf.code.push(Op::LoadConst { dst: r, c: idx });
-                    cf.global_consts.push((*global_id, idx));
-                }
+                let ptr = memory.global_address(global);
+                let idx = cf.const_pool.len() as u32;
+                cf.const_pool.push(ZyntaxValue::Pointer(ptr));
+                cf.code.push(Op::LoadConst { dst: r, c: idx });
+                cf.global_consts.push((*global_id, idx));
             }
         }
     }
@@ -3258,6 +3242,30 @@ impl Memory {
         ptr
     }
 
+    /// The storage of `global`, made on first use. Another tier's storage
+    /// comes first, a string constant's included: that tier reads the
+    /// global from there.
+    pub fn global_address(&mut self, global: &HirGlobal) -> *mut u8 {
+        if let Some(ptr) = self.bound_global(global.id) {
+            return ptr;
+        }
+        let Some(initializer) = &global.initializer else {
+            return self.global_slot(global.id, size_of_hir_ty(&global.ty));
+        };
+        let ptr = if let HirConstant::String(text) = initializer {
+            self.string_constant(text.resolve_global().unwrap_or_default().as_bytes())
+        } else {
+            let mut bytes = vec![0u8; size_of_hir_ty(&global.ty).max(8)];
+            write_constant(initializer, &global.ty, &mut bytes);
+            let ptr = self.alloc_zeroed(bytes.len());
+            // SAFETY: the slot was made with this size.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+            ptr
+        };
+        self.globals.insert(global.id, ptr);
+        ptr
+    }
+
     /// Bind a module global to storage owned by another execution tier.
     /// The caller keeps `ptr` alive while bytecode using this global runs.
     pub fn bind_global_slot(&mut self, id: HirId, ptr: *mut u8) {
@@ -3450,16 +3458,10 @@ pub struct HirInterpreter {
     /// demo path JITs on first reuse; tunable via
     /// [`Self::set_wasm_jit_threshold`].
     wasm_jit_threshold: u64,
-    /// IndirectCall dispatcher. The HIR `IndirectCall { func_ptr,
-    /// args, return_ty }` instruction reads `func_ptr` from a
-    /// register; on wasm32 the value carries a 32-bit-truncated
-    /// closure handle (Phase I.3's `HirId::to_handle_hash()` →
-    /// `ZyntaxValue::Pointer((hash as usize) as *mut u8)`). The
-    /// host runtime (`zyntax_wasm`) installs a dispatcher here
-    /// that resolves the handle through `ACTIVE_CLOSURE_FNS` and
-    /// re-enters `call_function`. Native callers can install a
-    /// transmute-based dispatcher instead; without one, IndirectCall
-    /// returns `InterpError::UnsupportedInstruction("indirect call")`.
+    /// Makes every call through a pointer, in place of the interpreter.
+    /// Without one a pointer to a function of the module calls that
+    /// function, and any other goes to native code when there is a tier to
+    /// call it with.
     #[allow(clippy::type_complexity)]
     indirect_call_dispatcher:
         Option<Box<dyn FnMut(i64, Vec<ZyntaxValue>) -> Result<ZyntaxValue, InterpError> + Send>>,
@@ -4356,14 +4358,27 @@ impl HirInterpreter {
         &mut self,
         module: &HirModule,
         name: &str,
-        mut args: Vec<ZyntaxValue>,
+        args: Vec<ZyntaxValue>,
     ) -> Result<ZyntaxValue, InterpError> {
         let func = module
             .functions
             .values()
             .find(|f| f.name.as_str() == Some(name))
             .ok_or_else(|| InterpError::UnknownFunction(name.to_string()))?;
-        let func_id = func.id;
+        self.call_function(module, func.id, args)
+    }
+
+    /// Call the function `func_id` for the host.
+    pub fn call_function(
+        &mut self,
+        module: &HirModule,
+        func_id: HirId,
+        mut args: Vec<ZyntaxValue>,
+    ) -> Result<ZyntaxValue, InterpError> {
+        let func = module
+            .functions
+            .get(&func_id)
+            .ok_or_else(|| InterpError::UnknownFunction(format!("{func_id:?}")))?;
         // A struct handed back through a destination needs storage that
         // outlives the callee's frame.
         let dest = match crate::abi::destination_return_type(func) {
@@ -6109,15 +6124,18 @@ impl HirInterpreter {
                     // function of another module (one the program
                     // compiled while running) is native code as far as
                     // this module knows.
-                    let own = if handle != 0 && self.indirect_call_dispatcher.is_none() {
-                        self.address_source
-                            .as_ref()
-                            .and_then(|f| f(handle as usize))
-                            .filter(|id| module.functions.contains_key(id))
+                    let own = if handle == 0 || self.indirect_call_dispatcher.is_some() {
+                        None
+                    } else if let Some(source) = &self.address_source {
+                        source(handle as usize)
+                    } else if self.entry_source.is_none() {
+                        // With no native tier a function's address is its id.
+                        u32::try_from(handle).ok().map(HirId::from_raw)
                     } else {
                         None
                     };
-                    // A host dispatcher (wasm) resolves the handle itself;
+                    let own = own.filter(|id| module.functions.contains_key(id));
+                    // A host dispatcher resolves the handle itself;
                     // otherwise the handle is native code.
                     let result = if let Some(target) = own {
                         let away = Self::away(top);
