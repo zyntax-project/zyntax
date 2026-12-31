@@ -3700,6 +3700,68 @@ fn arithmetic() -> Vec<Decl> {
             ret(fr.e()),
         ],
     ));
+    // A remainder that is zero has the sign of the divisor, and a
+    // quotient is the whole number the remainder leaves: the rounded
+    // quotient is that one except where it came out whole, since rounding
+    // crosses no whole number.
+    let (q, whole) = (local("q", f64()), local("whole", f64()));
+    let signed_zero = |like: Expr| {
+        if_expr(
+            lt(div(float(1.0), like), float(0.0)),
+            float(-0.0),
+            float(0.0),
+        )
+    };
+    d.push(define(
+        "zb_rem_f64",
+        &[&fa, &fb],
+        f64(),
+        vec![
+            fr.decl(call("zb_mod_f64", vec![fa.e(), fb.e()], f64())),
+            when(
+                eq(fr.e(), float(0.0)),
+                vec![ret(if_expr(
+                    lt(fb.e(), float(0.0)),
+                    float(-0.0),
+                    float(0.0),
+                ))],
+            ),
+            ret(fr.e()),
+        ],
+    ));
+    d.push(define(
+        "zb_floordiv_f64",
+        &[&fa, &fb],
+        f64(),
+        vec![
+            q.decl(div(fa.e(), fb.e())),
+            whole.decl(call("floor", vec![q.e()], f64())),
+            when(ne(whole.e(), q.e()), vec![ret(whole.e())]),
+            fr.decl(rem(fa.e(), fb.e())),
+            q.set(div(sub(fa.e(), fr.e()), fb.e())),
+            when(
+                sign_differs(fr.e(), fb.e(), float(0.0)),
+                vec![q.set(sub(q.e(), float(1.0)))],
+            ),
+            when(
+                eq(q.e(), float(0.0)),
+                vec![
+                    q.set(div(fa.e(), fb.e())),
+                    ret(if_expr(
+                        eq(q.e(), float(0.0)),
+                        signed_zero(q.e()),
+                        mul(q.e(), float(0.0)),
+                    )),
+                ],
+            ),
+            whole.set(call("floor", vec![q.e()], f64())),
+            when(
+                gt(sub(q.e(), whole.e()), float(0.5)),
+                vec![ret(add(whole.e(), float(1.0)))],
+            ),
+            ret(whole.e()),
+        ],
+    ));
     // An int against a float, exactly: the float is brought to an int
     // when it has one in range, otherwise its side of the range decides.
     // An int within 2^53 compares as a float.
@@ -3901,15 +3963,15 @@ fn arithmetic() -> Vec<Decl> {
             when(
                 is_code(4),
                 vec![ret(box_f64(call(
-                    "floor",
-                    vec![div(fa.e(), fb.e())],
+                    "zb_floordiv_f64",
+                    vec![fa.e(), fb.e()],
                     f64(),
                 )))],
             ),
             when(
                 is_code(5),
                 vec![ret(box_f64(call(
-                    "zb_mod_f64",
+                    "zb_rem_f64",
                     vec![fa.e(), fb.e()],
                     f64(),
                 )))],

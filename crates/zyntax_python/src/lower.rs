@@ -10374,6 +10374,10 @@ impl<'m> Lowerer<'m> {
                 operand_ty,
                 span,
             )
+        } else if operand_ty == Ty::Float && op == py::Operator::FloorDiv {
+            call("zb_floordiv_f64", vec![l, r], Ty::Float, span)
+        } else if operand_ty == Ty::Float && op == py::Operator::Mod {
+            call("zb_rem_f64", vec![l, r], Ty::Float, span)
         } else {
             binary(bin, l, r, operand_ty, span)
         };
