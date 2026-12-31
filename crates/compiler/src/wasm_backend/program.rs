@@ -4,9 +4,24 @@
 //! its memory, stack, heap, function table, constants and string
 //! comparisons, and imports only the other runtime symbols the program
 //! names. A hosted one runs beside the interpreter: it uses the host's
-//! memory and stack, reads the constants the interpreter placed, and reaches
-//! a function that has no WebAssembly form through an import that interprets
-//! it.
+//! memory and stack, reads the constants the interpreter placed, and has
+//! the host interpret a function that has no WebAssembly form.
+//!
+//! A hosted module and its host exchange 64-bit words, integers extended by
+//! their sign and floats as their bits. The module exports
+//! `entry(words)`: it reads one word per parameter at the address `words`
+//! and writes the result to the first. It imports from `host`
+//!
+//! * `memory`, the mutable global `stack_pointer` and the global
+//!   `stack_limit` below which the stack does not go;
+//! * `malloc(size)`, which gives zeroed memory, `free(address)` and
+//!   `realloc(address, size)`;
+//! * `call(function, words, count)`, which calls a function by its address
+//!   the way `entry` is called, and returns zero unless it failed, when the
+//!   module traps;
+//! * `math_sin` and the like, on `f64`;
+//!
+//! and from `extern` each runtime symbol, taking and returning words.
 //!
 //! Functions call each other directly. A call through a pointer goes to a
 //! table of entries that all take and return 64-bit values, because the
@@ -18,9 +33,9 @@
 use super::allocator::{FREE_LISTS_SIZE, Heap, Routine};
 use super::body::{self, Compiled};
 use super::control_flow::Code;
-use super::repr::{self, Repr, by_address, int_constant, signature_code};
+use super::repr::{self, Repr, by_address, int_constant};
 use super::strings;
-use super::{Result, WasmEmitError, WasmModule, compact_locals, host_bridge_wasm_name};
+use super::{Result, WasmEmitError, WasmModule, compact_locals};
 use crate::abi::{
     is_growable_list_header, returns_through_destination, struct_carried_as_its_field,
 };
@@ -60,6 +75,9 @@ pub trait WasmHost {
     fn global(&mut self, id: HirId) -> Option<u32>;
     /// The address of a string constant holding `bytes`.
     fn string(&mut self, bytes: &[u8]) -> Option<u32>;
+    /// Whether the runtime symbol `name` takes integers as words and returns
+    /// a word.
+    fn symbol(&mut self, name: &str) -> bool;
 }
 
 /// A function of a [`WasmProgram`] its user can call.
@@ -198,6 +216,17 @@ enum Callee {
     /// The table entry of a function.
     Entry(HirId),
     Import(WasmImport),
+    /// A runtime symbol of a hosted module, by the types of the call.
+    Symbol {
+        name: String,
+        params: Vec<Repr>,
+        result: Option<Repr>,
+    },
+    /// A call through a function address with this many arguments, in a
+    /// hosted module.
+    Through(usize),
+    /// The export of a hosted module.
+    WordEntry,
     Malloc,
     Free,
     Realloc,
@@ -323,7 +352,7 @@ impl<'m> Linker<'m> {
         let signature = Signature::of(func)?;
         if func.is_external {
             let name = func.link_name.clone().unwrap_or_else(|| name_of(func));
-            let slot = self.symbol(&name, signature.params.clone(), signature.result);
+            let slot = self.symbol(&name, signature.params.clone(), signature.result)?;
             return Ok((slot, signature, false));
         }
         self.wanted.insert(id);
@@ -331,44 +360,52 @@ impl<'m> Linker<'m> {
     }
 
     /// The runtime symbol `name` as the target of a call.
-    pub(super) fn symbol(&mut self, name: &str, params: Vec<Repr>, result: Option<Repr>) -> u32 {
-        let (module, name) = match self.link {
-            Link::Standalone { .. } => ("env", name.to_string()),
-            Link::Hosted { .. } => {
-                let code = signature_code(&params, result);
-                match host_bridge_wasm_name(name) {
-                    Some(bridge) => {
-                        let bridge = bridge.strip_prefix("host.").unwrap_or(&bridge);
-                        ("host", format!("{bridge}@{code}"))
-                    }
-                    None => ("extern", format!("{name}@{code}")),
-                }
+    pub(super) fn symbol(
+        &mut self,
+        name: &str,
+        params: Vec<Repr>,
+        result: Option<Repr>,
+    ) -> Result<u32> {
+        if let Link::Hosted { host } = &mut self.link {
+            if !host.symbol(name) {
+                return Err(WasmEmitError::Unsupported(format!(
+                    "the runtime symbol {name}, which the host does not pass words to"
+                )));
             }
-        };
-        self.slot(Callee::Import(WasmImport {
-            module,
-            name,
+            if params.iter().any(|p| p.is_float() || *p == Repr::V128) {
+                return Err(WasmEmitError::Unsupported(format!(
+                    "a number that is not an integer passed to the runtime symbol {name}"
+                )));
+            }
+            return Ok(self.slot(Callee::Symbol {
+                name: name.to_string(),
+                params,
+                result,
+            }));
+        }
+        Ok(self.slot(Callee::Import(WasmImport {
+            module: "env",
+            name: name.to_string(),
             params,
             result,
-        }))
+        })))
     }
 
     /// A service of the host itself, such as `math_sin`.
     fn host(&mut self, name: &str, params: Vec<Repr>, result: Option<Repr>) -> u32 {
-        let name = format!("{name}@{}", signature_code(&params, result));
         self.slot(Callee::Import(WasmImport {
             module: "host",
-            name,
+            name: name.to_string(),
             params,
             result,
         }))
     }
 
     /// The C math function `name`, on `f64`.
-    pub(super) fn math(&mut self, name: &str, params: usize) -> u32 {
+    pub(super) fn math(&mut self, name: &str, params: usize) -> Result<u32> {
         let params = vec![Repr::F64; params];
         if self.hosted() {
-            self.host(&format!("math_{name}"), params, Some(Repr::F64))
+            Ok(self.host(&format!("math_{name}"), params, Some(Repr::F64)))
         } else {
             self.symbol(name, params, Some(Repr::F64))
         }
@@ -411,9 +448,7 @@ impl<'m> Linker<'m> {
     /// arguments, leaving a 64-bit result.
     pub(super) fn call_through(&mut self, out: &mut Code, params: usize) {
         if self.hosted() {
-            let mut all = vec![repr::I64; params];
-            all.push(Repr::Address);
-            let slot = self.host("indirect_call", all, Some(repr::I64));
+            let slot = self.slot(Callee::Through(params));
             out.push(WasmInst::Call(slot));
         } else {
             let type_index = self.type_index(vec![ValType::I64; params], vec![ValType::I64]);
@@ -467,20 +502,19 @@ impl<'m> Linker<'m> {
     }
 
     pub(super) fn string_address(&mut self, text: &str) -> Result<u32> {
-        match &mut self.link {
+        if let Some(address) = self.strings.get(text.as_bytes()) {
+            return Ok(*address);
+        }
+        let address = match &mut self.link {
             Link::Hosted { host } => host.string(text.as_bytes()).ok_or_else(|| {
                 WasmEmitError::Unsupported("a string constant the host has no address for".into())
-            }),
+            })?,
             Link::Standalone { data, .. } => {
-                let strings = &mut self.strings;
-                if let Some(address) = strings.get(text.as_bytes()) {
-                    return Ok(*address);
-                }
-                let address = data.place(&zrtl::string::encode_constant(text.as_bytes()), 16);
-                strings.insert(text.as_bytes().to_vec(), address);
-                Ok(address)
+                data.place(&zrtl::string::encode_constant(text.as_bytes()), 16)
             }
-        }
+        };
+        self.strings.insert(text.as_bytes().to_vec(), address);
+        Ok(address)
     }
 
     /// Bytes nothing writes to, where this module can hold them.
@@ -704,12 +738,22 @@ impl<'m> Linker<'m> {
             let entry = self.table_entry(id)?;
             defined.push(entry);
         }
+        if self.hosted() {
+            self.host_stubs(&mut defined, &refused)?;
+            let entry = self.word_entry(entries[0])?;
+            defined.push(entry);
+        }
         let start = !initializers.is_empty();
         if start {
             let entry = self.start(&initializers)?;
             defined.push(entry);
         }
-        self.write(&roots, defined, refused, start)
+        // Only what is still called from the module, in the order found.
+        let interpreted = kept
+            .iter()
+            .filter_map(|id| refused.remove(id).map(|why| (*id, why)))
+            .collect();
+        self.write(&roots, defined, interpreted, start)
     }
 
     /// The function a pointer to `id` reaches: it takes the 64-bit
@@ -732,6 +776,172 @@ impl<'m> Linker<'m> {
             slot: self.slot(Callee::Entry(id)),
             type_index: self.type_index(vec![ValType::I64; params.len()], vec![ValType::I64]),
             name: format!("{} (by address)", name_of(func)),
+            locals: Vec::new(),
+            code,
+        })
+    }
+
+    /// Define what the code of a hosted module calls that is the host's:
+    /// each with the types of its callers, handing the host words.
+    fn host_stubs(
+        &mut self,
+        defined: &mut Vec<Defined>,
+        refused: &IdHashMap<HirId, String>,
+    ) -> Result<()> {
+        let mut called: IdHashSet<u32> = IdHashSet::default();
+        for inst in defined.iter().flat_map(|f| &f.code) {
+            if let WasmInst::Call(slot) = inst {
+                called.insert(*slot);
+            }
+        }
+        for slot in 0..self.callees.len() as u32 {
+            if !called.contains(&slot) {
+                continue;
+            }
+            let stub = match self.callees[slot as usize].clone() {
+                Callee::Function(id) if refused.contains_key(&id) => {
+                    let func = self.function(id)?;
+                    let signature = Signature::of(func)?;
+                    let address = vec![WasmInst::I32Const(id.as_u32() as i32)];
+                    let name = name_of(func);
+                    self.host_call(slot, name, &signature.params, signature.result, address, 0)?
+                }
+                Callee::Through(count) => {
+                    // The address follows the arguments.
+                    let address = vec![WasmInst::LocalGet(count as u32)];
+                    let params = vec![repr::I64; count];
+                    let name = format!("call by address, {count}");
+                    self.host_call(slot, name, &params, Some(repr::I64), address, 1)?
+                }
+                Callee::Symbol {
+                    name,
+                    params,
+                    result,
+                } => {
+                    let import = self.slot(Callee::Import(WasmImport {
+                        module: "extern",
+                        name: name.clone(),
+                        params: vec![repr::I64; params.len()],
+                        result: Some(repr::I64),
+                    }));
+                    let mut code = Code::new();
+                    for (i, param) in params.iter().enumerate() {
+                        code.push(WasmInst::LocalGet(i as u32));
+                        repr::to_bits(&mut code, *param)?;
+                    }
+                    code.push(WasmInst::Call(import));
+                    match result {
+                        Some(result) => repr::from_bits(&mut code, result)?,
+                        None => code.push(WasmInst::Drop),
+                    }
+                    Defined {
+                        slot,
+                        type_index: self.type_index(
+                            params.iter().map(|p| p.val_type()).collect(),
+                            result.iter().map(|r| r.val_type()).collect(),
+                        ),
+                        name,
+                        locals: Vec::new(),
+                        code,
+                    }
+                }
+                _ => continue,
+            };
+            defined.push(stub);
+        }
+        Ok(())
+    }
+
+    /// A function that spills its parameters as words and has the host call
+    /// the function whose address `address` pushes. `extra` `i32`
+    /// parameters follow `params`.
+    fn host_call(
+        &mut self,
+        slot: u32,
+        name: String,
+        params: &[Repr],
+        result: Option<Repr>,
+        address: Code,
+        extra: usize,
+    ) -> Result<Defined> {
+        let frame = (params.len() + extra) as u32;
+        let size = (8 * params.len().max(1) as u32).next_multiple_of(16);
+        let call = self.host("call", vec![Repr::Address; 3], Some(repr::BOOL));
+        let mut code = Code::new();
+        self.check_stack(&mut code, size);
+        code.extend([
+            WasmInst::GlobalGet(STACK_POINTER),
+            WasmInst::I32Const(size as i32),
+            WasmInst::I32Sub,
+            WasmInst::LocalTee(frame),
+            WasmInst::GlobalSet(STACK_POINTER),
+        ]);
+        for (i, param) in params.iter().enumerate() {
+            code.push(WasmInst::LocalGet(frame));
+            code.push(WasmInst::LocalGet(i as u32));
+            repr::to_bits(&mut code, *param)?;
+            repr::store(&mut code, repr::I64, 8 * i as u32);
+        }
+        code.extend(address);
+        code.extend([
+            WasmInst::LocalGet(frame),
+            WasmInst::I32Const(params.len() as i32),
+            WasmInst::Call(call),
+            WasmInst::If(wasm_encoder::BlockType::Empty),
+            WasmInst::Unreachable,
+            WasmInst::End,
+        ]);
+        if let Some(result) = result {
+            code.push(WasmInst::LocalGet(frame));
+            repr::load(&mut code, repr::I64, 0);
+            repr::from_bits(&mut code, result)?;
+        }
+        code.extend([
+            WasmInst::LocalGet(frame),
+            WasmInst::I32Const(size as i32),
+            WasmInst::I32Add,
+            WasmInst::GlobalSet(STACK_POINTER),
+        ]);
+        let mut types: Vec<ValType> = params.iter().map(|p| p.val_type()).collect();
+        types.extend(std::iter::repeat_n(ValType::I32, extra));
+        Ok(Defined {
+            slot,
+            type_index: self.type_index(types, result.iter().map(|r| r.val_type()).collect()),
+            name,
+            locals: vec![ValType::I32],
+            code,
+        })
+    }
+
+    /// The export of a hosted module: `id` called with the words at an
+    /// address, its result written over the first.
+    fn word_entry(&mut self, id: HirId) -> Result<Defined> {
+        let func = self.function(id)?;
+        let (callee, signature, _) = self.callee(id)?;
+        if signature.destination.is_some() {
+            return Err(in_function(
+                func,
+                WasmEmitError::Unsupported("an aggregate returned to the host".into()),
+            ));
+        }
+        let mut code = Code::new();
+        if signature.result.is_some() {
+            code.push(WasmInst::LocalGet(0));
+        }
+        for (i, param) in signature.params.iter().enumerate() {
+            code.push(WasmInst::LocalGet(0));
+            repr::load(&mut code, repr::I64, 8 * i as u32);
+            repr::from_bits(&mut code, *param).map_err(|e| in_function(func, e))?;
+        }
+        code.push(WasmInst::Call(callee));
+        if let Some(result) = signature.result {
+            repr::to_bits(&mut code, result).map_err(|e| in_function(func, e))?;
+            repr::store(&mut code, repr::I64, 0);
+        }
+        Ok(Defined {
+            slot: self.slot(Callee::WordEntry),
+            type_index: self.type_index(vec![ValType::I32], vec![]),
+            name: format!("{} (from the host)", name_of(func)),
             locals: Vec::new(),
             code,
         })
@@ -766,35 +976,18 @@ impl<'m> Linker<'m> {
         mut self,
         roots: &[HirId],
         mut defined: Vec<Defined>,
-        refused: IdHashMap<HirId, String>,
+        interpreted: Vec<(HirId, String)>,
         start: bool,
     ) -> Result<WasmProgram> {
         // The imports the code calls, by slot.
         let mut imports: Vec<(u32, WasmImport)> = Vec::new();
-        let mut interpreted: Vec<(HirId, String)> = Vec::new();
         let mut called: IdHashSet<u32> = IdHashSet::default();
         for inst in defined.iter().flat_map(|f| &f.code) {
             let WasmInst::Call(slot) = inst else { continue };
-            if !called.insert(*slot) {
-                continue;
-            }
-            match &self.callees[*slot as usize] {
-                Callee::Import(import) => imports.push((*slot, import.clone())),
-                Callee::Function(id) => {
-                    if let Some(why) = refused.get(id) {
-                        let signature = Signature::of(self.function(*id)?)?;
-                        let code = signature_code(&signature.params, signature.result);
-                        let import = WasmImport {
-                            module: "internal",
-                            name: format!("{}@{code}", id.to_hex()),
-                            params: signature.params,
-                            result: signature.result,
-                        };
-                        imports.push((*slot, import));
-                        interpreted.push((*id, why.clone()));
-                    }
-                }
-                _ => {}
+            if called.insert(*slot)
+                && let Callee::Import(import) = &self.callees[*slot as usize]
+            {
+                imports.push((*slot, import.clone()));
             }
         }
 
@@ -925,25 +1118,35 @@ impl<'m> Linker<'m> {
         for id in roots {
             let func = self.function(*id)?;
             let signature = Signature::of(func)?;
-            let name = if self.hosted() {
-                "entry".to_string()
+            let export = if self.hosted() {
+                WasmExport {
+                    id: *id,
+                    name: "entry".to_string(),
+                    params: vec![Repr::Address],
+                    result: None,
+                }
             } else {
-                name_of(func)
+                WasmExport {
+                    id: *id,
+                    name: name_of(func),
+                    params: signature.all_params(),
+                    result: signature.result,
+                }
             };
-            let taken = |name: &str| ["memory", "zyntax_alloc", "zyntax_free"].contains(&name);
-            if taken(&name) || exports.iter().any(|e| e.name == name) {
+            let name = &export.name;
+            let taken = ["memory", "zyntax_alloc", "zyntax_free"].contains(&name.as_str());
+            if taken || exports.iter().any(|e| e.name == *name) {
                 return Err(WasmEmitError::Unsupported(format!(
                     "two exports named `{name}`"
                 )));
             }
-            let slot = self.slot(Callee::Function(*id));
-            export_section.export(&name, ExportKind::Func, index_of(slot)?);
-            exports.push(WasmExport {
-                id: *id,
-                name,
-                params: signature.all_params(),
-                result: signature.result,
+            let slot = self.slot(if self.hosted() {
+                Callee::WordEntry
+            } else {
+                Callee::Function(*id)
             });
+            export_section.export(name, ExportKind::Func, index_of(slot)?);
+            exports.push(export);
         }
 
         if let Link::Standalone { data, .. } = &self.link {

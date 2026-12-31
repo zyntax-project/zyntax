@@ -1202,7 +1202,7 @@ impl<'l, 'm> Body<'l, 'm> {
                     out.push(WasmInst::F64PromoteF32);
                     out.push(WasmInst::LocalGet(right));
                     out.push(WasmInst::F64PromoteF32);
-                    out.push(WasmInst::Call(self.linker.math("fmod", 2)));
+                    out.push(WasmInst::Call(self.linker.math("fmod", 2)?));
                     WasmInst::F32DemoteF64
                 }
                 _ => return Err(unsupported()),
@@ -1218,7 +1218,7 @@ impl<'l, 'm> Body<'l, 'm> {
                 B::Le | B::FLe => WasmInst::F64Le,
                 B::Gt | B::FGt => WasmInst::F64Gt,
                 B::Ge | B::FGe => WasmInst::F64Ge,
-                B::Rem | B::FRem => WasmInst::Call(self.linker.math("fmod", 2)),
+                B::Rem | B::FRem => WasmInst::Call(self.linker.math("fmod", 2)?),
                 _ => return Err(unsupported()),
             },
             Repr::V128 => return Err(unsupported()),
@@ -1628,14 +1628,9 @@ impl<'l, 'm> Body<'l, 'm> {
             .iter()
             .map(|arg| Repr::of(self.type_of(*arg)?))
             .collect::<Result<Vec<_>>>()?;
-        if self.linker.hosted() && params.contains(&Repr::V128) {
-            return Err(WasmEmitError::Unsupported(format!(
-                "a vector passed to the runtime symbol {name}"
-            )));
-        }
         let (_, returned) = Signature::returning(self.result_type(result)?, true)?;
         let returned = returned.or_else(|| self.linker.symbol_result(name));
-        let slot = self.linker.symbol(name, params.clone(), returned);
+        let slot = self.linker.symbol(name, params.clone(), returned)?;
         for (arg, param) in args.iter().zip(params) {
             self.push_as(out, *arg, param)?;
         }
@@ -1808,7 +1803,7 @@ impl<'l, 'm> Body<'l, 'm> {
                     Intrinsic::Exp => "exp",
                     _ => "pow",
                 };
-                out.push(WasmInst::Call(self.linker.math(name, wants)));
+                out.push(WasmInst::Call(self.linker.math(name, wants)?));
                 Some(Repr::F64)
             }
             Intrinsic::Ctpop | Intrinsic::Ctlz | Intrinsic::Cttz | Intrinsic::Bswap => {

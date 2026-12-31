@@ -1159,8 +1159,48 @@ impl WasmHost for Placed {
     fn string(&mut self, _bytes: &[u8]) -> Option<u32> {
         None
     }
+
+    fn symbol(&mut self, name: &str) -> bool {
+        name == "twice"
+    }
 }
 
+/// The host side of a hosted module, in JavaScript: one page of memory with
+/// 5 in the global at 128, and `call`, which knows two functions.
+fn host_script(slow: HirId, by_address: HirId) -> String {
+    format!(
+        r#"(() => {{
+  const memory = new WebAssembly.Memory({{ initial: 1 }});
+  const view = new DataView(memory.buffer);
+  view.setBigInt64(128, 5n, true);
+  const stack_pointer = new WebAssembly.Global({{ value: 'i32', mutable: true }}, 4096);
+  const stack_limit = new WebAssembly.Global({{ value: 'i32', mutable: false }}, 1024);
+  const call = (id, words, count) => {{
+    const n = view.getBigInt64(words, true);
+    if (id === {slow} && count === 2) {{
+      if (n < 0n) return 1;
+      view.setBigInt64(words, n * BigInt(view.getFloat64(words + 8, true) * 200), true);
+      return 0;
+    }}
+    if (id === {by_address} && count === 1) {{
+      view.setBigInt64(words, n + 1000n, true);
+      return 0;
+    }}
+    return 2;
+  }};
+  const twice = (n) => 2n * n;
+  const poke = (n) => {{ view.setBigInt64(256, n, true); stack_pointer.value = 4096; }};
+  const peek = () => view.getBigInt64(256, true);
+  globalThis.host = {{ poke, peek, stack_pointer }};
+  return {{ host: {{ memory, stack_pointer, stack_limit, call }}, extern: {{ twice }} }};
+}})()"#,
+        slow = slow.as_u32(),
+        by_address = by_address.as_u32(),
+    )
+}
+
+/// `hot(n)` reaches a global and its own stack, a function with no
+/// WebAssembly form, one by address and a runtime symbol.
 #[test]
 fn a_hosted_module_leaves_what_it_cannot_run_to_its_host() {
     let cell = global(HirType::I64, None);
@@ -1168,6 +1208,9 @@ fn a_hosted_module_leaves_what_it_cannot_run_to_its_host() {
     let value = slow.param(0);
     slow.push(HirInstruction::FiberYield { value });
     slow.ret(value);
+    let mut other = Fun::new("other", &[HirType::I64], HirType::I64);
+    let value = other.param(0);
+    other.ret(value);
 
     let mut b = Fun::new("hot", &[HirType::I64], HirType::I64);
     let n = b.param(0);
@@ -1177,46 +1220,67 @@ fn a_hosted_module_leaves_what_it_cannot_run_to_its_host() {
     b.store(slot, held);
     let x = b.constant(HirType::F64, HirConstant::F64(0.5));
     let answer = b.call(HirType::I64, HirCallable::Function(slow.id()), &[n, x]);
+    let address = b.call(ptr(HirType::Void), HirCallable::FuncRef(other.id()), &[]);
+    let far = b.call(HirType::I64, HirCallable::Indirect(address), &[n]);
+    let narrow = b.cast(CastOp::Trunc, HirType::I32, n);
+    let twice = b.call(HirType::I32, HirCallable::Symbol("twice".into()), &[narrow]);
+    let twice = b.cast(CastOp::SExt, HirType::I64, twice);
     let held = b.load(HirType::I64, slot);
-    let sum = b.bin(BinaryOp::Add, HirType::I64, answer, held);
+    let mut sum = held;
+    for part in [answer, far, twice] {
+        sum = b.bin(BinaryOp::Add, HirType::I64, sum, part);
+    }
+    b.store(at, sum);
     b.ret(sum);
 
-    let slow_id = slow.id();
+    let (slow_id, other_id) = (slow.id(), other.id());
     let mut host = Placed::default();
     host.globals.insert(cell.id, 128);
-    let module = module(vec![slow.finish(), b.finish()]);
+    let module = module(vec![slow.finish(), other.finish(), b.finish()]);
     let program = WasmProgram::hosted(&module, id_of(&module, "hot"), &mut host).expect("compile");
     program.module.validate_full().expect("valid module");
     let refused: Vec<HirId> = program.interpreted.iter().map(|(id, _)| *id).collect();
     assert_eq!(refused, [slow_id]);
-    let internal = format!("{}@IF>I", slow_id.to_hex());
-    assert!(
-        program
-            .imports
-            .iter()
-            .any(|i| i.module == "internal" && i.name == internal),
-        "{:?}",
-        program.imports
-    );
-    let imports = format!(
-        r#"(() => {{
-  const memory = new WebAssembly.Memory({{ initial: 1 }});
-  new DataView(memory.buffer).setBigInt64(128, 5n, true);
-  const stack_pointer = new WebAssembly.Global({{ value: 'i32', mutable: true }}, 4096);
-  const stack_limit = new WebAssembly.Global({{ value: 'i32', mutable: false }}, 1024);
-  return {{
-    host: {{ memory, stack_pointer, stack_limit }},
-    internal: {{ '{internal}': (n, x) => n * BigInt(x * 200) + BigInt(4096 - stack_pointer.value > 0) }},
-  }};
-}})()"#
-    );
-    if let Some(got) = run(
+    let names: Vec<(&str, &str)> = program
+        .imports
+        .iter()
+        .map(|i| (i.module, i.name.as_str()))
+        .collect();
+    assert!(names.contains(&("host", "call")), "{names:?}");
+    assert!(names.contains(&("extern", "twice")), "{names:?}");
+
+    // The words of the call are at 256; `poke` and `peek` reach them.
+    let imports = host_script(slow_id, other_id);
+    let entry = |n: i64| {
+        format!(
+            "(() => {{ host.poke({n}n); api.entry(256); \
+             if (host.stack_pointer.value !== 4096) throw new Error('stack'); \
+             return host.peek(); }})()"
+        )
+    };
+    let Some(got) = evaluate(
         &program.module.bytes,
         &imports,
-        &[call("entry", &longs(&[3]))],
-    ) {
-        assert_eq!(got, [Outcome::Big(306)]);
-    }
+        &[entry(3), entry(4), entry(-1)],
+    ) else {
+        return;
+    };
+    // 5 + 300 + 1003 + 6, then that total stands in the global.
+    assert_eq!(got[0], Outcome::Big(1314));
+    assert_eq!(got[1], Outcome::Big(1314 + 400 + 1004 + 8));
+    assert!(matches!(got[2], Outcome::Trap(_)), "{:?}", got[2]);
+}
+
+#[test]
+fn a_symbol_the_host_does_not_pass_words_to_is_refused() {
+    let mut b = Fun::new("hot", &[HirType::I64], HirType::I64);
+    let n = b.param(0);
+    let answer = b.call(HirType::I64, HirCallable::Symbol("other".into()), &[n]);
+    b.ret(answer);
+    let module = module(vec![b.finish()]);
+    let error = WasmProgram::hosted(&module, id_of(&module, "hot"), &mut Placed::default())
+        .expect_err("refused");
+    assert!(error.to_string().contains("other"), "{error}");
 }
 
 /// The interpreter cannot fill an aggregate for a caller outside it, so

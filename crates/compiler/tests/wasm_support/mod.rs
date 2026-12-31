@@ -316,6 +316,27 @@ pub fn call(export: &str, args: &[Arg]) -> Call {
 /// functions may use the instance's exports as `api`, and make `calls` in
 /// order. `None` when there is no engine here.
 pub fn run(bytes: &[u8], imports: &str, calls: &[Call]) -> Option<Vec<Outcome>> {
+    let calls: Vec<String> = calls
+        .iter()
+        .map(|call| {
+            let args: Vec<String> = call
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::I32(v) => format!("{v}"),
+                    Arg::I64(v) => format!("{v}n"),
+                    Arg::F64(v) => format!("bits(0x{:x}n)", v.to_bits()),
+                })
+                .collect();
+            format!("api[{:?}]({})", call.export, args.join(","))
+        })
+        .collect();
+    evaluate(bytes, imports, &calls)
+}
+
+/// Instantiate `bytes` as [`run`] does and evaluate each JavaScript
+/// expression in turn.
+pub fn evaluate(bytes: &[u8], imports: &str, calls: &[String]) -> Option<Vec<Outcome>> {
     let have = std::process::Command::new("node")
         .arg("--version")
         .output()
@@ -335,15 +356,7 @@ pub fn run(bytes: &[u8], imports: &str, calls: &[Call]) -> Option<Vec<Outcome>> 
     std::fs::write(dir.join("m.wasm"), bytes).expect("write module");
     let mut list = String::new();
     for call in calls {
-        let _ = write!(list, "[{:?},[", call.export);
-        for arg in &call.args {
-            let _ = match arg {
-                Arg::I32(v) => write!(list, "{v},"),
-                Arg::I64(v) => write!(list, "{v}n,"),
-                Arg::F64(v) => write!(list, "bits(0x{:x}n),", v.to_bits()),
-            };
-        }
-        list.push_str("]],\n");
+        let _ = writeln!(list, "() => {call},");
     }
     let script = format!(
         r#"
@@ -360,9 +373,9 @@ let api;
 const imports = {imports};
 const compiled = new WebAssembly.Module(fs.readFileSync(__dirname + '/m.wasm'));
 api = new WebAssembly.Instance(compiled, imports).exports;
-for (const [name, args] of [{list}]) {{
+for (const call of [{list}]) {{
   let line;
-  try {{ line = show(api[name](...args)); }}
+  try {{ line = show(call()); }}
   catch (e) {{ line = 'trap ' + String(e.message).split('\n')[0]; }}
   fs.writeSync(1, line + '\n');
 }}
