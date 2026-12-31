@@ -41,8 +41,7 @@ pub(crate) struct Inputs<'a> {
     /// Keep reached snapshot bodies encoded for TieredRuntime's lazy
     /// interpreter and compiler path.
     pub defer_prelowered_bodies: bool,
-    /// Retain generic templates when producing a reusable library snapshot.
-    pub keep_generic_templates: bool,
+    pub generics: Generics,
     /// Functions and globals of lowered imports already installed where
     /// the program is going, which it links rather than brings.
     pub linked: Arc<std::collections::HashSet<zyntax_compiler::hir::HirId>>,
@@ -58,6 +57,21 @@ pub(crate) struct Inputs<'a> {
     /// The language's pending-error global; see
     /// `TieredRuntime::set_error_flag_global`.
     pub error_flag_global: Option<InternedString>,
+    /// Whether misuse of an owned value is an error; see
+    /// `TieredRuntime::set_ownership_check`.
+    pub check_ownership: bool,
+}
+
+/// What becomes of the generic functions of a module.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Generics {
+    /// Each instance the program calls is built, and the templates go.
+    Instantiate,
+    /// The instances are built, and the templates stay for the programs
+    /// that import the module.
+    InstantiateAndKeep,
+    /// Only the templates are built. Such a module is for reading.
+    Templates,
 }
 
 /// A lowered program.
@@ -120,9 +134,12 @@ pub(crate) fn lower_typed_program_in_place(
     // `self` synthesized before the registry snapshot.
     crate::runtime::synthesize_handler_state(program);
 
-    // Rebuild type registry from declarations
+    // A frontend that types its own declarations has registered its
+    // classes; they are registered again under what the program says.
     for decl_node in &program.declarations {
-        if let TypedDeclaration::Class(class) = &decl_node.node {
+        if let TypedDeclaration::Class(class) = &decl_node.node
+            && decl_node.ty != zyntax_typed_ast::Type::Never
+        {
             let type_id = if let zyntax_typed_ast::Type::Named { id, .. } = &decl_node.ty {
                 *id
             } else {
@@ -185,7 +202,10 @@ pub(crate) fn lower_typed_program_in_place(
         }
     }
 
+    // A grammar's parser types no declaration: it refers to a type by a
+    // placeholder, which the declaration fills in here.
     let mut type_registry = program.type_registry.clone();
+    crate::import_chain::register_decl_types(program, &mut type_registry)?;
     lap("registry", &mut at);
 
     // Imports first, so what they declare is in the program before
@@ -277,14 +297,20 @@ pub(crate) fn lower_typed_program_in_place(
     lowering_ctx.display_diagnostics(&program);
     lap("lower_program", &mut at);
 
-    let specialize = if inputs.keep_generic_templates {
-        zyntax_compiler::monomorphize_library
-    } else {
-        zyntax_compiler::monomorphize_module
+    let specialized = match inputs.generics {
+        Generics::Instantiate => zyntax_compiler::monomorphize_module(&mut module),
+        Generics::InstantiateAndKeep => zyntax_compiler::monomorphize_library(&mut module),
+        Generics::Templates => Ok(()),
     };
-    specialize(&mut module)
-        .map_err(|e| RuntimeError::Execution(format!("Monomorphization error: {:?}", e)))?;
+    specialized.map_err(|e| RuntimeError::Execution(format!("Monomorphization error: {:?}", e)))?;
     lap("monomorphize", &mut at);
+
+    if inputs.check_ownership && inputs.generics == Generics::Instantiate {
+        zyntax_compiler::borrow_check::check_ownership(&module)
+            .and_then(|result| zyntax_compiler::borrow_check::validate_borrow_check(&result))
+            .map_err(|e| RuntimeError::Execution(format!("{e:?}")))?;
+        lap("ownership", &mut at);
+    }
 
     Ok(Lowered {
         module,

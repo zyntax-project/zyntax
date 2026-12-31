@@ -158,6 +158,9 @@ pub struct TieredRuntime {
     /// Whether a function value may carry an environment. See
     /// [`Self::set_function_environments`].
     function_environments: bool,
+    /// Whether misuse of an owned value is an error. See
+    /// [`Self::set_ownership_check`].
+    check_ownership: bool,
     /// Whether this runtime turned the collector on, and so turns it
     /// off again when it goes.
     collecting: bool,
@@ -529,6 +532,7 @@ impl TieredRuntime {
             type_descriptors: std::sync::Mutex::new(TypeDescriptors::default()),
             pattern_rewrites: true,
             function_environments: true,
+            check_ownership: false,
             collecting: false,
             import_resolvers: Vec::new(),
             compiled_import_resolvers: Vec::new(),
@@ -1460,6 +1464,14 @@ impl TieredRuntime {
         self.function_environments = on;
     }
 
+    /// Whether a program that uses a value after giving it away, or
+    /// releases it twice, is refused. Off by default: it is for a
+    /// language whose parameters say whether they consume their
+    /// argument.
+    pub fn set_ownership_check(&mut self, on: bool) {
+        self.check_ownership = on;
+    }
+
     /// What reclaims the storage the compiler cannot prove dead. The
     /// collector runs on the thread this is called from, and the
     /// program's code must run natively on it: see
@@ -1826,12 +1838,13 @@ impl TieredRuntime {
                 closed: false,
                 prelowered: Vec::new(),
                 defer_prelowered_bodies: false,
-                keep_generic_templates: false,
+                generics: crate::lower::Generics::Instantiate,
                 linked: Arc::clone(&self.installed),
                 selective: true,
                 pattern_rewrites: self.pattern_rewrites,
                 function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
+                check_ownership: self.check_ownership,
             },
         )?;
         let mut hir_module = lowered.module;
@@ -1918,12 +1931,13 @@ impl TieredRuntime {
                 entry_names: entries.unwrap_or_default(),
                 prelowered: Vec::new(),
                 defer_prelowered_bodies: false,
-                keep_generic_templates: true,
+                generics: crate::lower::Generics::InstantiateAndKeep,
                 linked: Arc::default(),
                 selective: false,
                 pattern_rewrites: self.pattern_rewrites,
                 function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
+                check_ownership: self.check_ownership,
             },
         )?;
         // The linked HIR holds dependency bodies and initializer order.
@@ -3190,12 +3204,13 @@ impl TieredRuntime {
                 closed,
                 prelowered: Vec::new(),
                 defer_prelowered_bodies: closed,
-                keep_generic_templates: false,
+                generics: crate::lower::Generics::Instantiate,
                 linked: Arc::default(),
                 selective: true,
                 pattern_rewrites: self.pattern_rewrites,
                 function_environments: self.function_environments && !self.collecting,
                 error_flag_global: self.error_flag_global,
+                check_ownership: self.check_ownership,
             },
         )?;
         if zyntax_compiler::host_heap::is_installed() {

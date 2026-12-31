@@ -1266,7 +1266,7 @@ pub(crate) fn register_struct_declarations(
 ) -> RuntimeResult<()> {
     use zyntax_typed_ast::TypeId;
     use zyntax_typed_ast::type_registry::{
-        FieldDef, TypeDefinition, TypeKind, TypeMetadata, TypeParam, Variance, Visibility,
+        FieldDef, TypeDefinition, TypeKind, TypeMetadata, TypeParam, Variance,
     };
     use zyntax_typed_ast::typed_ast::TypedDeclaration;
 
@@ -1308,18 +1308,16 @@ pub(crate) fn register_struct_declarations(
             let fields: Vec<FieldDef> = class_decl
                 .fields
                 .iter()
-                .map(|f| {
-                    FieldDef {
-                        name: f.name,
-                        ty: f.ty.clone(),
-                        visibility: Visibility::Public, // Simplified
-                        mutability: f.mutability.clone(),
-                        is_static: false,
-                        span: f.span,
-                        getter: None,
-                        setter: None,
-                        is_synthetic: false,
-                    }
+                .map(|f| FieldDef {
+                    name: f.name,
+                    ty: f.ty.clone(),
+                    visibility: f.visibility,
+                    mutability: f.mutability,
+                    is_static: f.is_static,
+                    span: f.span,
+                    getter: None,
+                    setter: None,
+                    is_synthetic: false,
                 })
                 .collect();
 
@@ -1465,9 +1463,7 @@ pub(crate) fn register_enum_declarations(
 }
 
 /// Run the full struct + enum decl-type registration pass.
-/// Convenience over the individual `register_struct_declarations` /
-/// `register_enum_declarations` calls; matches what
-/// `ZyntaxRuntime::lower_typed_program` does inline.
+/// Run on the program itself and on every module it imports.
 pub(crate) fn register_decl_types(
     program: &zyntax_typed_ast::TypedProgram,
     type_registry: &mut zyntax_typed_ast::TypeRegistry,

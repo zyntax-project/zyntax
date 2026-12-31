@@ -397,7 +397,10 @@ impl ZynML {
         let resolver = Box::new(move |module: &str| module_beside(&beside, module));
         match &mut runtime {
             RuntimeEngine::Classic(rt) => rt.add_import_resolver(resolver),
-            RuntimeEngine::Tiered(rt) => rt.add_import_resolver(resolver),
+            RuntimeEngine::Tiered(rt) => {
+                rt.set_ownership_check(true);
+                rt.add_import_resolver(resolver)
+            }
         }
 
         // Share the already-decoded GrammarIR rather than parsing the grammar

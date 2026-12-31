@@ -13,7 +13,7 @@ use super::types::{
 };
 use super::{
     apply_krio_async_lowering, apply_krio_effect_lowering, apply_krio_fiber_lowering,
-    capture_runtime_events_from_program, export_conflicts, synthesize_handler_state,
+    capture_runtime_events_from_program, export_conflicts,
 };
 use crate::convert::FromZyntax;
 use crate::error::ZyntaxError;
@@ -26,7 +26,6 @@ use zyntax_compiler::{
     CompilationConfig, CompilerError,
     cranelift_backend::CraneliftBackend,
     hir::{HirId, HirModule},
-    lowering::AstLowering,
     runtime::{Executor, Waker as RuntimeWaker},
     zrtl::DynamicValue,
 };
@@ -427,7 +426,7 @@ impl ZyntaxRuntime {
         program: zyntax_typed_ast::TypedProgram,
         builtins: indexmap::IndexMap<String, String>,
     ) -> RuntimeResult<HirModule> {
-        self.lower_typed_program_with(program, builtins, true)
+        self.lower_typed_program_with(program, builtins, crate::lower::Generics::Instantiate)
     }
 
     /// [`Self::lower_typed_program`] before specialization: generic
@@ -439,503 +438,42 @@ impl ZyntaxRuntime {
         program: zyntax_typed_ast::TypedProgram,
         builtins: indexmap::IndexMap<String, String>,
     ) -> RuntimeResult<HirModule> {
-        self.lower_typed_program_with(program, builtins, false)
+        self.lower_typed_program_with(program, builtins, crate::lower::Generics::Templates)
     }
 
+    /// Both runtimes lower through [`crate::lower`], so a program means
+    /// the same in either.
     fn lower_typed_program_with(
         &self,
-        mut program: zyntax_typed_ast::TypedProgram,
+        program: zyntax_typed_ast::TypedProgram,
         builtins: indexmap::IndexMap<String, String>,
-        specialize: bool,
+        generics: crate::lower::Generics,
     ) -> RuntimeResult<HirModule> {
-        use zyntax_compiler::lowering::{LoweringConfig, LoweringContext};
-        use zyntax_typed_ast::{
-            AstArena, InternedString, TypeRegistry, TypedDeclaration, type_registry::*,
-        };
-        let fn_start = web_time::Instant::now();
-
-        // Handler state (Phase 3): a `handler H for E { var s: T = init; ... }`
-        // gets a synthesized `@reference` struct `H$state` holding its fields,
-        // an `H$new()` constructor that allocates+initialises it, and an
-        // implicit `self: H$state` prepended to every non-resumable op so the
-        // body's `self.field` reads/writes go through the state region. This
-        // MUST run before the registry is snapshotted into an immutable Arc
-        // below — the later algebraic-effects pass can't register new types.
-        synthesize_handler_state(&mut program);
-
-        // Rebuild type registry from declarations (TypeRegistry is not serializable)
-        // Scan for struct definitions (TypedDeclaration::Class) and register them
-        // IMPORTANT: Only register types that don't already exist (abstract types are pre-registered by parser)
-        for decl_node in &program.declarations {
-            let decl_kind = match &decl_node.node {
-                TypedDeclaration::Function(f) => {
-                    format!("Function({})", f.name.resolve_global().unwrap_or_default())
-                }
-                TypedDeclaration::Class(c) => {
-                    format!("Class({})", c.name.resolve_global().unwrap_or_default())
-                }
-                TypedDeclaration::Impl(_) => "Impl".to_string(),
-                TypedDeclaration::Variable(_) => "Variable".to_string(),
-                TypedDeclaration::Import(_) => "Import".to_string(),
-                TypedDeclaration::Enum(_) => "Enum".to_string(),
-                _ => "Other".to_string(),
-            };
-            if let TypedDeclaration::Class(class) = &decl_node.node {
-                // Check if type is already registered (e.g., abstract types from parser)
-                // If it exists but has 0 fields and the new one has fields, update it
-                // (generic types like List<T> may be pre-registered as placeholders without fields)
-                if let Some(existing) = program.type_registry.get_type_by_name(class.name) {
-                    if existing.fields.is_empty() && !class.fields.is_empty() {
-                        // Pre-registered placeholder with no fields - update with actual fields
-                        let existing_id = existing.id;
-                        let field_defs: Vec<FieldDef> = class
-                            .fields
-                            .iter()
-                            .map(|f| FieldDef {
-                                name: f.name,
-                                ty: f.ty.clone(),
-                                visibility: f.visibility,
-                                mutability: f.mutability,
-                                is_static: f.is_static,
-                                span: f.span,
-                                getter: None,
-                                setter: None,
-                                is_synthetic: false,
-                            })
-                            .collect();
-
-                        let type_params: Vec<TypeParam> = class
-                            .type_params
-                            .iter()
-                            .map(|tp| TypeParam {
-                                name: tp.name,
-                                bounds: vec![],
-                                variance: Variance::Invariant,
-                                default: tp.default.clone(),
-                                span: tp.span,
-                                is_const: tp.is_const,
-                                const_ty: tp.const_ty.clone(),
-                            })
-                            .collect();
-
-                        // Strict V1 reference-class lowering: propagate
-                        // `@reference` annotation through the
-                        // placeholder-update path so generic / pre-registered
-                        // types (e.g. `List<T>`) still pick up reference
-                        // semantics when annotated.
-                        let is_reference = class.annotations.iter().any(|ann| {
-                            ann.name
-                                .resolve_global()
-                                .as_deref()
-                                .map(|n| n == "reference")
-                                .unwrap_or(false)
-                        });
-                        let mut metadata: zyntax_typed_ast::type_registry::TypeMetadata =
-                            Default::default();
-                        metadata.is_reference = is_reference;
-
-                        let type_def = TypeDefinition {
-                            id: existing_id,
-                            module: None,
-                            name: class.name,
-                            kind: TypeKind::Struct {
-                                fields: field_defs.clone(),
-                                is_tuple: false,
-                            },
-                            type_params,
-                            constraints: vec![],
-                            fields: field_defs,
-                            methods: vec![],
-                            constructors: vec![],
-                            metadata,
-                            span: class.span,
-                        };
-                        program.type_registry.register_type(type_def);
-                    }
-                    continue;
-                }
-
-                // Register the struct type. Use the TypeId from the declaration
-                // node if available, otherwise generate a fresh one (Grammar2
-                // parser sets ty: Type::Never instead of Type::Named).
-                let type_id = if let zyntax_typed_ast::Type::Named { id, .. } = &decl_node.ty {
-                    *id
-                } else {
-                    TypeId::next()
-                };
-
-                let field_defs: Vec<FieldDef> = class
-                    .fields
-                    .iter()
-                    .map(|f| FieldDef {
-                        name: f.name,
-                        ty: f.ty.clone(),
-                        visibility: f.visibility,
-                        mutability: f.mutability,
-                        is_static: f.is_static,
-                        span: f.span,
-                        getter: None,
-                        setter: None,
-                        is_synthetic: false,
-                    })
-                    .collect();
-
-                let type_params: Vec<TypeParam> = class
-                    .type_params
-                    .iter()
-                    .map(|tp| TypeParam {
-                        name: tp.name,
-                        bounds: vec![],
-                        variance: Variance::Invariant,
-                        default: tp.default.clone(),
-                        span: tp.span,
-                        is_const: tp.is_const,
-                        const_ty: tp.const_ty.clone(),
-                    })
-                    .collect();
-
-                // Strict V1 reference-class lowering: propagate `@reference`
-                // annotation on fresh registration.
-                let is_reference = class.annotations.iter().any(|ann| {
-                    ann.name
-                        .resolve_global()
-                        .as_deref()
-                        .map(|n| n == "reference")
-                        .unwrap_or(false)
-                });
-                let mut metadata: zyntax_typed_ast::type_registry::TypeMetadata =
-                    Default::default();
-                metadata.is_reference = is_reference;
-
-                let type_def = TypeDefinition {
-                    id: type_id,
-                    module: None,
-                    name: class.name,
-                    kind: TypeKind::Struct {
-                        fields: field_defs.clone(),
-                        is_tuple: false,
-                    },
-                    type_params,
-                    constraints: vec![],
-                    fields: field_defs,
-                    methods: vec![],
-                    constructors: vec![],
-                    metadata,
-                    span: class.span,
-                };
-                program.type_registry.register_type(type_def);
-            }
-
-            // Register enum types
-            if let TypedDeclaration::Enum(enum_decl) = &decl_node.node {
-                if program
-                    .type_registry
-                    .get_type_by_name(enum_decl.name)
-                    .is_none()
-                {
-                    let type_id = if let zyntax_typed_ast::Type::Named { id, .. } = &decl_node.ty {
-                        *id
-                    } else {
-                        TypeId::next()
-                    };
-
-                    let variants: Vec<zyntax_typed_ast::type_registry::VariantDef> = enum_decl
-                        .variants
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            use zyntax_typed_ast::type_registry::VariantFields as VF;
-                            use zyntax_typed_ast::typed_ast::TypedVariantFields as TVF;
-                            let fields = match &v.fields {
-                                TVF::Unit => VF::Unit,
-                                TVF::Tuple(types) => VF::Tuple(types.clone()),
-                                TVF::Named(fields) => VF::Named(
-                                    fields
-                                        .iter()
-                                        .map(|f| FieldDef {
-                                            name: f.name,
-                                            ty: f.ty.clone(),
-                                            visibility: Visibility::Public,
-                                            mutability: f.mutability,
-                                            is_static: false,
-                                            span: f.span,
-                                            getter: None,
-                                            setter: None,
-                                            is_synthetic: false,
-                                        })
-                                        .collect(),
-                                ),
-                            };
-                            zyntax_typed_ast::type_registry::VariantDef {
-                                name: v.name,
-                                fields,
-                                discriminant: Some(i as i64),
-                                span: v.span,
-                            }
-                        })
-                        .collect();
-
-                    let type_params: Vec<TypeParam> = enum_decl
-                        .type_params
-                        .iter()
-                        .map(|param| TypeParam {
-                            name: param.name,
-                            bounds: vec![],
-                            variance: Variance::Invariant,
-                            default: param.default.clone(),
-                            span: param.span,
-                            is_const: param.is_const,
-                            const_ty: param.const_ty.clone(),
-                        })
-                        .collect();
-
-                    let type_def = TypeDefinition {
-                        id: type_id,
-                        module: None,
-                        name: enum_decl.name,
-                        kind: TypeKind::Enum { variants },
-                        type_params,
-                        constraints: vec![],
-                        fields: vec![],
-                        methods: vec![],
-                        constructors: vec![],
-                        metadata: Default::default(),
-                        span: enum_decl.span,
-                    };
-                    program.type_registry.register_type(type_def);
-                }
-            }
-        }
-
-        let arena = AstArena::new();
-        // The module a program lowers under is the file it came from.
-        // Naming every program `main` put them all in one module, which
-        // is the wrong answer for anything that qualifies a name by the
-        // module holding it.
-        let module_name = program
-            .source_files
-            .first()
-            .map(|file| crate::grammar::module_name_of(&file.name))
-            .or_else(|| program.type_registry.current_module())
-            .unwrap_or_else(|| InternedString::new_global("module"));
-        let mut type_registry = program.type_registry.clone();
-
-        // Process imports FIRST to load stdlib traits and impls
-        // This merges declarations from imported modules into the program
-        // and registers their opaque types in the type registry
-        let t_imports = web_time::Instant::now();
-        let mut prelowered = Vec::new();
-        self.process_imports_for_traits(&mut program, &mut type_registry, &mut prelowered)?;
-        let imports_ms = t_imports.elapsed().as_secs_f64() * 1000.0;
-
-        // Now process extern declarations from the merged program (main + imports)
-        // to ensure all opaque types are registered (needs &mut)
-        let t_externs = web_time::Instant::now();
-        self.process_extern_declarations_mut(&program, &mut type_registry)?;
-        let externs_ms = t_externs.elapsed().as_secs_f64() * 1000.0;
-
-        // IMPORTANT: Resolve all Type::Unresolved in the TypedAST before lowering
-        // This mutates the program to replace Unresolved types with actual types from TypeRegistry
-        // The compiler's type checker and SSA builder need resolved types
-        let t_resolve = web_time::Instant::now();
-        self.resolve_unresolved_types(&mut program, &type_registry);
-        let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
-
-        // IMPORTANT: Sync the program's type_registry with our local copy that has merged imports
-        // This is needed because process_imports_for_traits merges into `type_registry` not `program.type_registry`
-        program.type_registry = type_registry;
-
-        // Register impl blocks before lowering
-        zyntax_compiler::register_impl_blocks(&mut program).map_err(|e| {
-            RuntimeError::Execution(format!("Failed to register impl blocks: {:?}", e))
-        })?;
-
-        // Generate automatic trait implementations for abstract types
-        zyntax_compiler::generate_abstract_trait_impls(&mut program).map_err(|e| {
-            RuntimeError::Execution(format!("Failed to generate abstract trait impls: {:?}", e))
-        })?;
-
-        // Register the generated impl blocks
-        zyntax_compiler::register_impl_blocks(&mut program).map_err(|e| {
-            RuntimeError::Execution(format!("Failed to register generated impl blocks: {:?}", e))
-        })?;
-
-        // Wrap program's type registry in Arc for sharing (it now includes registered traits and impls)
-        let type_registry_arc = std::sync::Arc::new(program.type_registry.clone());
-
-        // Compiler-known built-in types route their static method
-        // calls through the same mangled-symbol path stdlib
-        // extern-struct methods do. For Fiber<T> the only
-        // intercepted static method today is `Fiber.abort(err)` —
-        // Wren-style abort from inside a fiber body — which maps to
-        // the `krio_fiber_abort_with` runtime stub. Inject the
-        // alias so the dot-static rewrite's
-        // `resolve_associated_function_to_mangled` finds
-        // `Fiber$abort` and emits a Call.
-        let mut builtins = builtins;
-        builtins
-            .entry("Fiber$abort".to_string())
-            .or_insert_with(|| "krio_fiber_abort_with".to_string());
-
-        // Create LoweringConfig with builtins for extern call resolution
-        let lowering_config = LoweringConfig {
-            defer_prelowered_bodies: false,
-            builtins,
-            use_krio_async: cfg!(feature = "krio-async-backend"),
-            // Where a program can begin, so lowering can skip the
-            // bodies an import brought in that nothing reaches. The
-            // same names the backend filters codegen against.
-            entry_names: self.entry_names(),
-            prelowered,
-            ..LoweringConfig::default()
-        };
-
-        // Phase timings for the compile-time work, behind an env var so
-        // an ordinary run stays quiet. `lower_typed_program` is the
-        // largest slice of a cold compile, and it is three phases with
-        // very different costs, which a single number hides.
-        let phase_trace = std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some();
-        let prologue_ms = fn_start.elapsed().as_secs_f64() * 1000.0;
-        let engine_start = web_time::Instant::now();
-
-        // Run pattern engine (term-rewriting passes on TypedAST)
-        zyntax_compiler::module_init::prepare(&mut program);
-        {
-            let mut engine = pattern_engine::PatternEngine::new(pattern_engine::EngineConfig {
-                target: pattern_engine::LoweringTarget::Cpu,
-                max_iterations: 64,
-                trace: cfg!(debug_assertions),
-                verify_after: false,
-            });
-            engine.register_pass(normalization_pass::Pass);
-            engine.register_pass(algebraic_effects_pass::Pass);
-            engine.finalize().map_err(|e| {
-                RuntimeError::Execution(format!("Pattern engine finalize error: {}", e))
-            })?;
-            let result = engine.run(&mut program, &type_registry_arc);
-            if result.changed {
-                log::debug!(
-                    "[pattern_engine] {} rewrites fired in {} iterations",
-                    result.rewrites_fired.len(),
-                    result.iterations
-                );
-            }
-        }
-
-        let engine_elapsed = engine_start.elapsed();
-
-        let mut lowering_ctx = LoweringContext::new(
-            module_name,
-            type_registry_arc.clone(),
-            std::sync::Arc::new(std::sync::Mutex::new(arena)),
-            lowering_config,
-        );
-
-        // Snapshot the runtime's wrapper-class registry (defaults +
-        // any embedder-registered classes) into the lowering ctx so
-        // every per-function SsaBuilder dispatches against the same
-        // built-in set.
-        lowering_ctx.set_builtin_registry(self.snapshot_builtin_registry());
-
-        let lower_start = web_time::Instant::now();
-        let mut hir_module = lowering_ctx
-            .lower_program(&mut program)
-            .map_err(|e| RuntimeError::Execution(format!("Lowering error: {:?}", e)))?;
-        if phase_trace {
-            let engine_ms = engine_elapsed.as_secs_f64() * 1000.0;
-            let lower_ms = lower_start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "[LOWER-PHASES] prologue = {prologue_ms:.2} ms (imports {imports_ms:.2}, \
-                 externs {externs_ms:.2}, resolve_types {resolve_ms:.2})  \
-                 pattern_engine = {engine_ms:.2} ms  lower_program = {lower_ms:.2} ms"
-            );
-        }
-        let epilogue_start = web_time::Instant::now();
-
-        // Display lowering diagnostics (type inference warnings, etc.)
-        lowering_ctx.display_diagnostics(&program);
-        if !specialize {
-            return Ok(hir_module);
-        }
-
-        // Monomorphization
-        let mono_start = web_time::Instant::now();
-        zyntax_compiler::monomorphize_module(&mut hir_module)
-            .map_err(|e| RuntimeError::Execution(format!("Monomorphization error: {:?}", e)))?;
-        if phase_trace {
-            eprintln!(
-                "[LOWER-PHASES]   diagnostics = {:.2} ms  monomorphize = {:.2} ms  TOTAL = {:.2} ms",
-                (mono_start - epilogue_start).as_secs_f64() * 1000.0,
-                mono_start.elapsed().as_secs_f64() * 1000.0,
-                fn_start.elapsed().as_secs_f64() * 1000.0,
-            );
-        }
-
-        // Ownership, where the embedding language asked for it. A
-        // language that states which parameters consume their argument
-        // gets the misuse reported here; one that does not leaves the
-        // flag off and is unaffected.
-        if self.config.enable_borrow_check {
-            let result = zyntax_compiler::borrow_check::check_ownership(&hir_module)
-                .map_err(|e| RuntimeError::Execution(format!("{e:?}")))?;
-            zyntax_compiler::borrow_check::validate_borrow_check(&result)
-                .map_err(|e| RuntimeError::Execution(format!("{e:?}")))?;
-        }
-
-        Ok(hir_module)
-    }
-
-    /// Process import declarations to load stdlib traits and implementations.
-    /// Thin wrapper over [`crate::import_chain::process_imports_for_traits`] —
-    /// the actual logic is shared with `TieredRuntime`.
-    fn process_imports_for_traits(
-        &self,
-        program: &mut zyntax_typed_ast::TypedProgram,
-        type_registry: &mut zyntax_typed_ast::TypeRegistry,
-        prelowered: &mut Vec<std::sync::Arc<zyntax_compiler::bytecode::LazyModule>>,
-    ) -> RuntimeResult<()> {
-        crate::import_chain::process_imports_for_traits(
-            &self.grammars,
-            &self.plugin_signatures,
-            &self.import_resolvers,
-            &self.compiled_import_resolvers,
-            &self.snapshot_modules,
+        let lowered = crate::lower::lower_typed_program(
             program,
-            type_registry,
-            prelowered,
-            false,
-        )
-    }
-
-    /// Resolve all `Type::Unresolved` in the program. Wrapper over
-    /// [`crate::import_chain::resolve_unresolved_types`].
-    fn resolve_unresolved_types(
-        &self,
-        program: &mut zyntax_typed_ast::TypedProgram,
-        type_registry: &zyntax_typed_ast::TypeRegistry,
-    ) {
-        crate::import_chain::resolve_unresolved_types(program, type_registry)
-    }
-
-    /// Process extern declarations to register opaque types in the
-    /// `TypeRegistry`. Wrapper over
-    /// [`crate::import_chain::process_extern_declarations_mut`].
-    fn process_extern_declarations_mut(
-        &self,
-        program: &zyntax_typed_ast::TypedProgram,
-        type_registry: &mut zyntax_typed_ast::TypeRegistry,
-    ) -> RuntimeResult<()> {
-        crate::import_chain::process_extern_declarations_mut(program, type_registry)
-    }
-
-    /// Register struct types from `TypedDeclaration::Class`. Wrapper over
-    /// [`crate::import_chain::register_struct_declarations`].
-    fn register_struct_declarations(
-        &self,
-        program: &zyntax_typed_ast::TypedProgram,
-        type_registry: &mut zyntax_typed_ast::TypeRegistry,
-    ) -> RuntimeResult<()> {
-        crate::import_chain::register_struct_declarations(program, type_registry)
+            crate::lower::Inputs {
+                grammars: &self.grammars,
+                plugin_signatures: &self.plugin_signatures,
+                import_resolvers: &self.import_resolvers,
+                compiled_import_resolvers: &self.compiled_import_resolvers,
+                host_modules: &[],
+                snapshot_modules: &self.snapshot_modules,
+                builtins,
+                builtin_registry: self.snapshot_builtin_registry(),
+                entry_names: self.entry_names(),
+                closed: false,
+                prelowered: Vec::new(),
+                defer_prelowered_bodies: false,
+                generics,
+                linked: std::sync::Arc::default(),
+                selective: false,
+                pattern_rewrites: true,
+                function_environments: true,
+                error_flag_global: None,
+                check_ownership: self.config.enable_borrow_check,
+            },
+        )?;
+        Ok(lowered.module)
     }
 
     /// Get a function pointer by name

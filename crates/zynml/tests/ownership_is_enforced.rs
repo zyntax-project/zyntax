@@ -4,11 +4,22 @@
 //! be rejected by `load_source`, not by a checker a test remembered to
 //! call.
 
-use zynml::ZynML;
+use zynml::{ZynML, ZynMLConfig, ZynMLRuntimeProfile};
 
-fn load(src: &str) -> Result<Vec<String>, String> {
-    let mut rt = ZynML::new().map_err(|e| e.to_string())?;
+fn load_under(profile: ZynMLRuntimeProfile, src: &str) -> Result<Vec<String>, String> {
+    let mut rt = ZynML::with_config(ZynMLConfig {
+        runtime_profile: profile,
+        ..ZynMLConfig::default()
+    })
+    .map_err(|e| e.to_string())?;
     rt.load_source(src).map_err(|e| format!("{e:?}"))
+}
+
+/// What every runtime profile says of `src`: the first acceptance, or
+/// the last refusal when all refuse.
+fn load(src: &str) -> Result<Vec<String>, String> {
+    load_under(ZynMLRuntimeProfile::Classic, src)
+        .or_else(|_| load_under(ZynMLRuntimeProfile::TieredDevelopment, src))
 }
 
 /// Releasing the same buffer twice does not compile.

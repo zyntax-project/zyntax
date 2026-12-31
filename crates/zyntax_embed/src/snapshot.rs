@@ -1000,7 +1000,7 @@ pub fn lower_for_snapshot_releasing(
             closed: false,
             prelowered,
             defer_prelowered_bodies: false,
-            keep_generic_templates: true,
+            generics: crate::lower::Generics::InstantiateAndKeep,
             linked: Arc::default(),
             selective: false,
             pattern_rewrites: true,
@@ -1008,6 +1008,7 @@ pub fn lower_for_snapshot_releasing(
             // build closures of their own.
             function_environments: false,
             error_flag_global: None,
+            check_ownership: false,
         },
     )
     .map_err(|e| SnapshotError::Lowering {
