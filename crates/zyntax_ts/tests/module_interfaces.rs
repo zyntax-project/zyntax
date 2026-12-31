@@ -349,14 +349,19 @@ fn execute(snapshot_mode: bool, reexport: bool, namespace: bool) {
         body.blocks
             .values()
             .flat_map(|b| &b.instructions)
-            .filter(|i| matches!(
-                i,
+            .map(|i| match i {
                 HirInstruction::Call {
                     callee: HirCallable::Intrinsic(Intrinsic::Free),
                     ..
-                }
-            ))
-            .count(),
+                } => 1,
+                // Frees the buffer and the header.
+                HirInstruction::Call {
+                    callee: HirCallable::Symbol(name),
+                    ..
+                } if name == "zyntax_list_free" => 2,
+                _ => 0,
+            })
+            .sum::<usize>(),
         3,
         "the object, array header and array buffer each have one owner"
     );

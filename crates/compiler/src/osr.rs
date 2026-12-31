@@ -1249,10 +1249,7 @@ fn live_in_release_symbol(
                 }
                 match callee {
                     crate::hir::HirCallable::Symbol(name)
-                        if matches!(
-                            name.as_str(),
-                            "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
-                        ) =>
+                        if crate::drop_insert::known_release_symbol(name).is_some() =>
                     {
                         Some(name.clone())
                     }
@@ -1292,10 +1289,9 @@ fn live_in_ownership(
                     crate::hir::HirCallable::Intrinsic(
                         crate::hir::Intrinsic::Free | crate::hir::Intrinsic::Drop,
                     ) => true,
-                    crate::hir::HirCallable::Symbol(name) => matches!(
-                        name.as_str(),
-                        "zyntax_box_free" | "$IO$string_free" | "$Foreign$release_word"
-                    ),
+                    crate::hir::HirCallable::Symbol(name) => {
+                        crate::drop_insert::known_release_symbol(name).is_some()
+                    }
                     _ => false,
                 }
             })

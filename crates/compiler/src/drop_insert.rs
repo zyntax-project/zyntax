@@ -76,13 +76,18 @@ const STRING_FREE: &str = "$IO$string_free";
 const STRING_COPY: &str = "$IO$string_copy";
 /// Releases a dynamic box and whatever it owns.
 const BOX_FREE: &str = "zyntax_box_free";
+/// Releases a growable list's elements and header; a null one is nothing
+/// to release.
+const LIST_FREE: &str = "zyntax_list_free";
 /// Releases one ownership claim on an opaque foreign-object word.
 const FOREIGN_WORD_FREE: &str = "$Foreign$release_word";
 
-fn known_release_symbol(name: &str) -> Option<&'static str> {
+/// The runtime symbol `name`, if it releases its argument.
+pub(crate) fn known_release_symbol(name: &str) -> Option<&'static str> {
     match name {
         STRING_FREE => Some(STRING_FREE),
         BOX_FREE => Some(BOX_FREE),
+        LIST_FREE => Some(LIST_FREE),
         FOREIGN_WORD_FREE => Some(FOREIGN_WORD_FREE),
         _ => None,
     }
@@ -752,7 +757,15 @@ fn release_owned_phis(func: &mut HirFunction, facts: &ModuleFacts) -> usize {
                 .get(position as usize)
                 .and_then(|p| p.attributes.release_symbol.as_deref())
                 .and_then(known_release_symbol)
-                .map(Release::Symbol);
+                .map(|name| match name {
+                    LIST_FREE => Release::List,
+                    name => Release::Symbol(name),
+                });
+            // An aggregate arrives by value: what it holds is owned, the
+            // aggregate itself is no allocation.
+            if declared.is_none() && !may_be_allocation(&value.ty) {
+                continue;
+            }
             sites
                 .entry(value.id)
                 .or_insert_with(|| declared.unwrap_or_else(|| release_for(func, value.id, facts)));
@@ -1589,8 +1602,10 @@ fn params_returned_by(func: &HirFunction, index: &FnIndex, facts: &ModuleFacts) 
 /// callees, so the answer stands until one of them changes.
 fn returns_owned_storage(func: &HirFunction, index: &FnIndex, facts: &ModuleFacts) -> bool {
     {
-        // A scalar result is never storage, whatever the body allocates.
-        if !func.signature.returns.iter().any(may_be_storage) {
+        // A scalar result is never storage, whatever the body allocates,
+        // and a result returned by value may hold allocations but is not
+        // one the caller can release.
+        if !func.signature.returns.iter().any(may_be_allocation) {
             return false;
         }
         let sites = owned_sites(func, &index.malloc_sites, &index.calls, facts);
@@ -1726,6 +1741,19 @@ fn may_be_storage(ty: &HirType) -> bool {
             | HirType::USize
             | HirType::ISize
     )
+}
+
+/// Whether a value of `ty` can be the address of one allocation, which is
+/// what every release takes. A growable list is its header's address. Any
+/// other struct, array, union or vector crosses a call by value: the
+/// address standing for it is the frame's own copy.
+fn may_be_allocation(ty: &HirType) -> bool {
+    crate::ssa::is_list_header(ty)
+        || may_be_storage(ty)
+            && !matches!(
+                ty,
+                HirType::Struct(_) | HirType::Array(..) | HirType::Union(_) | HirType::Vector(..)
+            )
 }
 
 /// The functions each of `keys` calls directly.
@@ -3027,7 +3055,7 @@ fn classify_derived_use(inst: &HirInstruction, derived: &IdSet, facts: &ModuleFa
 fn is_release(callee: &HirCallable, facts: &ModuleFacts) -> bool {
     match callee {
         HirCallable::Intrinsic(Intrinsic::Free) => true,
-        HirCallable::Symbol(name) => name == STRING_FREE || name == BOX_FREE,
+        HirCallable::Symbol(name) => name == STRING_FREE || name == BOX_FREE || name == LIST_FREE,
         HirCallable::Function(id) => facts.glue.values().any(|g| g == id),
         _ => false,
     }
@@ -3243,6 +3271,17 @@ fn insert_free_after(
     }
 }
 
+/// Whether `value` is an allocation `func` itself makes, so never null.
+fn allocated_here(func: &HirFunction, value: HirId) -> bool {
+    func.blocks.values().flat_map(|b| &b.instructions).any(|i| {
+        matches!(i, HirInstruction::Call {
+            result: Some(result),
+            callee: HirCallable::Intrinsic(Intrinsic::Malloc),
+            ..
+        } if *result == value)
+    })
+}
+
 /// The instructions that release `value`, in order.
 fn release_instructions(
     func: &mut HirFunction,
@@ -3261,6 +3300,11 @@ fn release_instructions(
         Release::Intrinsic => vec![call(HirCallable::Intrinsic(Intrinsic::Free), value)],
         Release::Symbol(name) => vec![call(HirCallable::Symbol(name.to_string()), value)],
         Release::Glue(id) => vec![call(HirCallable::Function(id), value)],
+        // A list from elsewhere may be the null a callee that raised hands
+        // back.
+        Release::List if !allocated_here(func, value) => {
+            vec![call(HirCallable::Symbol(LIST_FREE.to_string()), value)]
+        }
         Release::List => {
             // The element storage is whatever the header's first field
             // holds at this point, since growing the list replaces it.
@@ -3903,6 +3947,115 @@ mod tests {
             "expected a release in the caller, got {:?}",
             block.instructions
         );
+    }
+
+    /// An aggregate returned by value carries the allocations put into it
+    /// and is none itself: a caller freeing it would free its own frame.
+    #[test]
+    fn a_caller_does_not_release_an_aggregate_returned_by_value() {
+        let ptr_ty = HirType::Ptr(std::sync::Arc::new(HirType::I64));
+        let pair = HirType::Struct(crate::hir::HirStructType {
+            name: None,
+            fields: vec![ptr_ty.clone(), HirType::I64].into(),
+            packed: false,
+        });
+
+        let mut make = build_constructor();
+        make.signature.returns = vec![pair.clone()];
+        let undef = HirId::new();
+        make.values.insert(
+            undef,
+            HirValue {
+                id: undef,
+                ty: pair.clone(),
+                kind: HirValueKind::Undef,
+                span: None,
+            },
+        );
+        let built = add_inst_val(&mut make, pair.clone());
+        let block = make.blocks.values_mut().next().unwrap();
+        let HirTerminator::Return { values } = &mut block.terminator else {
+            unreachable!()
+        };
+        let boxed = std::mem::replace(&mut values[0], built);
+        block.instructions.push(HirInstruction::InsertValue {
+            result: built,
+            ty: pair.clone(),
+            aggregate: undef,
+            value: boxed,
+            indices: vec![0],
+        });
+        let make_key = HirId::new();
+
+        // `fn take() -> i64 { let p = make(); return load(p.0) }`
+        let mut take = build_caller(make_key);
+        let field = add_inst_val(&mut take, ptr_ty.clone());
+        let block = take.blocks.values_mut().next().unwrap();
+        let got = block.instructions[0].result_id().unwrap();
+        block.instructions.insert(
+            1,
+            HirInstruction::ExtractValue {
+                result: field,
+                ty: ptr_ty,
+                aggregate: got,
+                indices: vec![0],
+            },
+        );
+        if let HirInstruction::Load { ptr, .. } = &mut block.instructions[2] {
+            *ptr = field;
+        }
+        take.values.get_mut(&got).unwrap().ty = pair;
+        let take_key = HirId::new();
+
+        for automatic_release in [false, true] {
+            let mut m = HirModule::new(InternedString::new_global("pair"));
+            m.automatic_release = automatic_release;
+            m.functions.insert(make_key, make.clone());
+            m.functions.insert(take_key, take.clone());
+            run_module(&mut m);
+            assert!(
+                !caller_frees(&m, take_key),
+                "an aggregate is not an allocation (automatic release {automatic_release})"
+            );
+        }
+    }
+
+    /// A growable list is returned as its header's address, so a caller
+    /// releases it, through the symbol that takes a null one.
+    #[test]
+    fn a_caller_releases_a_list_it_was_handed() {
+        let list = crate::ssa::list_header_type();
+        let mut make = build_constructor();
+        make.signature.returns = vec![list.clone()];
+        let HirTerminator::Return { values } = &make.blocks.values().next().unwrap().terminator
+        else {
+            unreachable!()
+        };
+        let made = values[0];
+        make.values.get_mut(&made).unwrap().ty = list.clone();
+        let make_key = HirId::new();
+
+        let mut take = build_caller(make_key);
+        let got = take.blocks.values().next().unwrap().instructions[0]
+            .result_id()
+            .unwrap();
+        take.values.get_mut(&got).unwrap().ty = list;
+        let take_key = HirId::new();
+
+        let mut m = HirModule::new(InternedString::new_global("list"));
+        m.automatic_release = true;
+        m.functions.insert(make_key, make);
+        m.functions.insert(take_key, take);
+        run_module(&mut m);
+        let released = m.functions[&take_key]
+            .blocks
+            .values()
+            .flat_map(|b| &b.instructions)
+            .any(|i| {
+                matches!(i, HirInstruction::Call { callee: HirCallable::Symbol(name), args, .. }
+                    if name == LIST_FREE && args[..] == [got])
+            });
+        assert!(released, "the caller holds the only reference");
     }
 
     /// A function handing back something it was given owns nothing, so

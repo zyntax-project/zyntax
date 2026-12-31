@@ -151,16 +151,19 @@ fn array_headers_and_buffers_share_one_owner_through_returns_and_aliases() {
             .blocks
             .values()
             .flat_map(|b| &b.instructions)
-            .filter(|i| {
-                matches!(
-                    i,
-                    HirInstruction::Call {
-                        callee: HirCallable::Intrinsic(Intrinsic::Free),
-                        ..
-                    }
-                )
+            .map(|i| match i {
+                HirInstruction::Call {
+                    callee: HirCallable::Intrinsic(Intrinsic::Free),
+                    ..
+                } => 1,
+                // Frees the buffer and the header.
+                HirInstruction::Call {
+                    callee: HirCallable::Symbol(name),
+                    ..
+                } if name == "zyntax_list_free" => 2,
+                _ => 0,
             })
-            .count();
+            .sum::<usize>();
         let name = f.name.resolve_global().unwrap();
         assert_eq!(
             frees,
