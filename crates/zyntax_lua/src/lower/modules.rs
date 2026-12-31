@@ -14,7 +14,7 @@ pub(super) fn load_required(first: &[String], main_file: &str) -> Result<(Vec<Lo
         .unwrap_or_default();
     let mut loaded: Vec<Loaded> = Vec::new();
     let mut queue: Vec<String> = first.to_vec();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let mut all_found = true;
     while let Some(name) = queue.pop() {
         if !seen.insert(name.clone())
@@ -148,15 +148,15 @@ pub(super) fn chunk_module(
         bounded: None,
         functions: RefCell::new(Vec::new()),
         module_vars: RefCell::new(Vec::new()),
-        facts: RefCell::new(HashMap::new()),
-        fresh_classes: RefCell::new(HashMap::new()),
-        fresh_fields: RefCell::new(HashMap::new()),
-        argument_fields: RefCell::new(HashMap::new()),
-        fresh_locals: RefCell::new(HashSet::new()),
-        returns_first: RefCell::new(HashSet::new()),
-        finders: RefCell::new(HashMap::new()),
-        reentrant_helpers: RefCell::new(HashSet::new()),
-        sorts: RefCell::new(HashMap::new()),
+        facts: RefCell::new(HashMap::default()),
+        fresh_classes: RefCell::new(HashMap::default()),
+        fresh_fields: RefCell::new(HashMap::default()),
+        argument_fields: RefCell::new(HashMap::default()),
+        fresh_locals: RefCell::new(HashSet::default()),
+        returns_first: RefCell::new(HashSet::default()),
+        finders: RefCell::new(HashMap::default()),
+        reentrant_helpers: RefCell::new(HashSet::default()),
+        sorts: RefCell::new(HashMap::default()),
         debug: debug.info(),
         layouts: shape_layouts(inferred, chunk_index, slots),
         runs_once: false,

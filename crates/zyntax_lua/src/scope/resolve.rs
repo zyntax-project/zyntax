@@ -28,12 +28,12 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
     let mut w = Walker {
         out: Scopes::default(),
         frames: Vec::new(),
-        metatable_callees: HashSet::new(),
-        debug_calls: HashSet::new(),
-        tables_indexed: HashSet::new(),
-        debug_aliases: HashSet::new(),
+        metatable_callees: HashSet::default(),
+        debug_calls: HashSet::default(),
+        tables_indexed: HashSet::default(),
+        debug_aliases: HashSet::default(),
         requiring_debug: false,
-        require_calls: HashSet::new(),
+        require_calls: HashSet::default(),
         no_module_vars,
     };
     w.out.funcs.push(FuncInfo {
@@ -51,7 +51,7 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
     });
     w.frames.push(Frame {
         id: CHUNK,
-        blocks: vec![HashMap::new()],
+        blocks: vec![HashMap::default()],
         labels: Vec::new(),
     });
     w.stmts(ast.nodes(), true);

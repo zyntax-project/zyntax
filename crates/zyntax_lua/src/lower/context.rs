@@ -79,7 +79,7 @@ pub(super) fn bounded_functions(
         .collect();
     // A function on a cycle of direct calls.
     for f in facts.keys() {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut todo: Vec<FuncId> = facts[f].callees.iter().copied().collect();
         while let Some(g) = todo.pop() {
             if g == *f {
@@ -363,13 +363,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         Lowerer {
             m,
             func,
-            storage: HashMap::new(),
+            storage: HashMap::default(),
             varargs: None,
             returns,
             temps: 0,
-            bound: std::collections::HashSet::new(),
+            bound: std::collections::HashSet::default(),
             raised: false,
-            raise_callees: HashSet::new(),
+            raise_callees: HashSet::default(),
             line_needed: false,
             entry_line: false,
             tbc: Vec::new(),
@@ -383,8 +383,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             tail_span: None,
             end_span: None,
             present: BTreeSet::new(),
-            exact_classes: HashMap::new(),
-            field_values: HashMap::new(),
+            exact_classes: HashMap::default(),
+            field_values: HashMap::default(),
         }
     }
 

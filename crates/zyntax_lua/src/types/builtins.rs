@@ -111,7 +111,7 @@ pub(super) fn non_nil_vars(scopes: &Scopes, ast: &ast::Ast) -> HashSet<VarId> {
     }
     let mut walk = Walk {
         scopes,
-        out: HashSet::new(),
+        out: HashSet::default(),
     };
     full_moon::visitors::Visitor::visit_ast(&mut walk, ast);
     walk.out

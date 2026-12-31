@@ -61,7 +61,7 @@ impl<'a> Round<'a> {
         let line = t.braces().tokens().0.token().start_position().line();
         let make = |shapes: &mut Vec<ShapeInfo>, keys: &[String]| {
             let id = ShapeId(shapes.len() as u32);
-            let mut fields = IndexMap::new();
+            let mut fields = IndexMap::default();
             for k in keys {
                 fields.entry(k.clone()).or_insert(Ty::Unknown);
             }

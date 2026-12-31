@@ -68,7 +68,7 @@ pub(super) fn expr_stmt(e: Node) -> St {
 
 impl NamedReferences {
     pub(super) fn start() -> Self {
-        let previous = NAMED.with(|named| named.replace(Some(HashSet::new())));
+        let previous = NAMED.with(|named| named.replace(Some(HashSet::default())));
         Self {
             previous,
             active: true,

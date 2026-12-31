@@ -36,7 +36,7 @@ impl Walker {
         self.out.func_at.insert(pos, id);
         self.frames.push(Frame {
             id,
-            blocks: vec![HashMap::new()],
+            blocks: vec![HashMap::default()],
             labels: Vec::new(),
         });
         let mut params = Vec::new();

@@ -164,6 +164,11 @@ impl Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// The frontend's maps and sets, hashed with Fx, which is quicker than
+/// the default hasher on the short keys they hold.
+pub(crate) type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub(crate) type HashSet<K> = rustc_hash::FxHashSet<K>;
+
 /// The function a chunk's statements become. A host runs a Lua program
 /// by calling this.
 pub const ENTRY: &str = "lua$main";

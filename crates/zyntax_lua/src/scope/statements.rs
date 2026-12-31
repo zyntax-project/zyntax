@@ -4,14 +4,14 @@ use super::*;
 
 impl Walker {
     pub(super) fn block(&mut self, block: &Block) {
-        self.frame().blocks.push(HashMap::new());
+        self.frame().blocks.push(HashMap::default());
         self.stmts(block, false);
         self.frame().blocks.pop();
     }
 
     pub(super) fn stmts(&mut self, block: &Block, _top: bool) {
         // The block's labels, numbered before its statements are walked.
-        let mut labels = HashMap::new();
+        let mut labels = HashMap::default();
         let depth = self.frame().labels.len() + 1;
         for stmt in block.stmts() {
             if let Stmt::Label(l) = stmt {
@@ -274,7 +274,7 @@ impl Walker {
                 for e in f.expressions() {
                     self.expr(e);
                 }
-                self.frame().blocks.push(HashMap::new());
+                self.frame().blocks.push(HashMap::default());
                 for name in f.names() {
                     self.declare(name, None);
                 }
@@ -353,14 +353,14 @@ impl Walker {
                 if let Some(step) = f.step() {
                     self.expr(step);
                 }
-                self.frame().blocks.push(HashMap::new());
+                self.frame().blocks.push(HashMap::default());
                 self.declare(f.index_variable(), None);
                 self.block(f.block());
                 self.frame().blocks.pop();
             }
             Stmt::Repeat(r) => {
                 // The condition sees the body's locals.
-                self.frame().blocks.push(HashMap::new());
+                self.frame().blocks.push(HashMap::default());
                 self.stmts(r.block(), false);
                 self.expr(r.until());
                 self.frame().blocks.pop();

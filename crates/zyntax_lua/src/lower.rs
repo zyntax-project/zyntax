@@ -12,8 +12,9 @@
 //! value has, whose code adapts the record's dynamic arguments to the
 //! typed entry. Closures capture through cells or copies in the record.
 
+use crate::{HashMap, HashSet};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use full_moon::ast::{self, BinOp, Block, Expression, Prefix, Stmt, Suffix, UnOp, Var};
@@ -589,7 +590,7 @@ enum Compare {
 thread_local! {
     /// Every name a chunk being lowered refers to, while one is: what
     /// it needs declared of the library.
-    static NAMED: std::cell::RefCell<Option<std::collections::HashSet<InternedString>>> =
+    static NAMED: std::cell::RefCell<Option<HashSet<InternedString>>> =
         const { std::cell::RefCell::new(None) };
 }
 

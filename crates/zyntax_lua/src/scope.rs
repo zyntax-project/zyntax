@@ -16,7 +16,8 @@ mod statements;
 pub(crate) use names::*;
 pub(crate) use resolve::*;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use full_moon::ast::{self, Block, Expression, FunctionBody, Prefix, Stmt, Suffix, Var};
 use full_moon::node::Node;
@@ -322,7 +323,7 @@ impl Scopes {
             .map(|(i, f)| (f.body.0, f.body.1, FuncId(i as u32)))
             .collect();
         spans.sort();
-        let mut parent: HashMap<FuncId, FuncId> = HashMap::new();
+        let mut parent: HashMap<FuncId, FuncId> = HashMap::default();
         let mut open: Vec<(usize, FuncId)> = Vec::new();
         for &(start, end, id) in &spans {
             while open.last().is_some_and(|(e, _)| *e < start) {
@@ -348,7 +349,7 @@ impl Scopes {
             }
             id
         };
-        let mut uses: HashMap<VarId, Vec<FuncId>> = HashMap::new();
+        let mut uses: HashMap<VarId, Vec<FuncId>> = HashMap::default();
         for (at, binding) in &self.names {
             let v = match binding {
                 Binding::Local(v) | Binding::Upvalue(v) | Binding::Field(v, ..) => *v,

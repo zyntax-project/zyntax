@@ -124,14 +124,14 @@ pub fn infer(scopes: &Scopes, ast: &ast::Ast) -> Inferred {
                 out: Inferred::default(),
                 func: CHUNK,
                 returns: None,
-                blind_reads: HashSet::new(),
+                blind_reads: HashSet::default(),
                 blind_keyed_reads: Reads::default(),
                 loop_iterator: None,
                 blind_getmetatable: false,
                 loops: 0,
                 chunk_jumps: false,
             },
-            named: HashMap::new(),
+            named: HashMap::default(),
         };
         full_moon::visitors::Visitor::visit_ast(&mut visitor, ast);
         known.shapes = visitor.round.out.shapes;
@@ -144,7 +144,7 @@ pub fn infer(scopes: &Scopes, ast: &ast::Ast) -> Inferred {
     // take anything, and notes what else escapes; the outer one adds
     // those and types again. An escape is thus always read off a
     // settled typing, never off a round that had a type wrong.
-    let mut escaping: HashSet<FuncId> = HashSet::new();
+    let mut escaping: HashSet<FuncId> = HashSet::default();
     loop {
         known = infer_given(scopes, ast, &known, &escaping);
         if known.escaping.is_subset(&escaping) {
@@ -196,7 +196,7 @@ pub(super) fn infer_given(
             out: Inferred::default(),
             func: CHUNK,
             returns: None,
-            blind_reads: HashSet::new(),
+            blind_reads: HashSet::default(),
             blind_keyed_reads: Reads::default(),
             loop_iterator: None,
             blind_getmetatable: false,

@@ -25,7 +25,8 @@ pub(crate) use infer::*;
 pub(crate) use keys::*;
 pub(crate) use operators::*;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use full_moon::ast::{self, BinOp, Block, Expression, Prefix, Stmt, Suffix, UnOp, Var};
 use indexmap::IndexMap;
@@ -209,7 +210,7 @@ pub enum MetaReceiver {
 pub struct ShapeInfo {
     /// The fields in slot order: the constructor's keys, then those
     /// that stores add; each with the join of what is stored in it.
-    pub fields: IndexMap<String, Ty>,
+    pub fields: IndexMap<String, Ty, rustc_hash::FxBuildHasher>,
     /// How many of the fields every constructor sets: the first
     /// `born` are present from birth, the rest may be absent.
     pub born: usize,
