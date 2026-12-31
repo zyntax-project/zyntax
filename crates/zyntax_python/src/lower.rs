@@ -13943,6 +13943,46 @@ impl<'m> Lowerer<'m> {
                         ty: Ty::Object,
                     });
                 }
+                // `type(x)` compared with a value: an instance's class as
+                // the value its name is, anything else's type by name.
+                "__type_of__" => {
+                    let v = self.expr(&args[0])?;
+                    let mut pre = Vec::new();
+                    let boxed = Val {
+                        node: self.coerce(v, Ty::Object),
+                        ty: Ty::Object,
+                    };
+                    let x = self.hold(boxed, &mut pre, span).node;
+                    self.hoisted.extend(pre);
+                    self.module.class_values.set(true);
+                    let name = Val {
+                        node: call("zb_any_type", vec![x.clone()], Ty::Str, span),
+                        ty: Ty::Str,
+                    };
+                    let picked = node(
+                        TypedExpression::If(TypedIfExpr {
+                            condition: Box::new(call(
+                                "zb_any_is_instance",
+                                vec![x.clone()],
+                                Ty::Bool,
+                                span,
+                            )),
+                            then_branch: Box::new(call(CLASS_OF_HOOK, vec![x], Ty::Object, span)),
+                            else_branch: Box::new(self.coerce(name, Ty::Object)),
+                        }),
+                        Ty::Object,
+                        span,
+                    );
+                    return Ok(Val {
+                        node: picked,
+                        ty: Ty::Object,
+                    });
+                }
+                "__class_text__" => {
+                    let v = self.expr(&args[0])?;
+                    let node = self.class_text(v, span);
+                    return Ok(Val { node, ty: Ty::Str });
+                }
                 "__signature__" => {
                     self.module.signature_reads.set(true);
                     let v = self.expr_as(&args[0], Ty::Object)?;
@@ -14975,6 +15015,15 @@ impl<'m> Lowerer<'m> {
                 }
                 "type" if args.len() == 1 => {
                     let v = self.expr(&args[0])?;
+                    // The operand runs even where its type is known.
+                    let v = if matches!(args[0], py::Expr::Name(_)) || args[0].is_literal_expr() {
+                        v
+                    } else {
+                        let mut pre = Vec::new();
+                        let held = self.hold(v, &mut pre, span);
+                        self.hoisted.extend(pre);
+                        held
+                    };
                     let node = self.type_name_of(&v, span);
                     return Ok(Val { node, ty: Ty::Str });
                 }
@@ -19546,6 +19595,40 @@ impl<'m> Lowerer<'m> {
             }
         };
         str_lit(known, span)
+    }
+
+    /// `str(type(v))`: a class of the program shows the module it is in.
+    fn class_text(&mut self, v: Val, span: Span) -> Node {
+        let mut pre = Vec::new();
+        let v = self.hold(v, &mut pre, span);
+        self.hoisted.extend(pre);
+        let qualified: String = self
+            .module
+            .classes
+            .iter()
+            .filter(|c| !crate::prelude::EXCEPTION_KINDS.contains(&c.name.to_string().as_str()))
+            .map(|c| format!("{} ", c.name))
+            .collect();
+        let name = match v.ty {
+            Ty::List(Elem::Array(_)) => return str_lit("<class 'array.array'>", span),
+            Ty::Class(_) | Ty::Classes(_) | Ty::Object if !qualified.is_empty() => {
+                let boxed = self.coerce(v, Ty::Object);
+                call("zb_any_type", vec![boxed], Ty::Str, span)
+            }
+            _ => {
+                let name = self.type_name_of(&v, span);
+                return [str_lit("<class '", span), name, str_lit("'>", span)]
+                    .into_iter()
+                    .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
+                    .expect("three parts");
+            }
+        };
+        call(
+            "zb_class_text",
+            vec![name, str_lit(&format!(" {qualified}"), span)],
+            Ty::Str,
+            span,
+        )
     }
 
     /// `instance op other`, or `other op instance` when `reflected`, the

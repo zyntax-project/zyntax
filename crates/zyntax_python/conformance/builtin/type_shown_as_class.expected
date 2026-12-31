@@ -1,0 +1,18 @@
+<class 'int'> <class 'int'>|<class 'int'> <class 'int'> <class 'int'> int
+<class 'str'> <class 'str'>|<class 'str'> <class 'str'> <class 'str'> str
+<class '__main__.A'> <class '__main__.A'>|<class '__main__.A'> <class '__main__.A'> <class '__main__.A'> A
+<class '__main__.B'> <class '__main__.B'>|<class '__main__.B'> <class '__main__.B'> <class '__main__.B'> B
+<class 'NoneType'> <class 'NoneType'>|<class 'NoneType'> <class 'NoneType'> <class 'NoneType'> NoneType
+<class 'ValueError'> <class 'ValueError'>|<class 'ValueError'> <class 'ValueError'> <class 'ValueError'> ValueError
+<class 'list'> <class 'list'>|<class 'list'> <class 'list'> <class 'list'> list
+<class 'dict'> <class 'dict'>|<class 'dict'> <class 'dict'> <class 'dict'> dict
+ran
+ran
+<class 'int'> int
+<class '__main__.A'> <class '__main__.B'>
+(True, True, False, True) (False, False, True, False) (True, True, False, True) (False, False, True, False) (True, True, False, True) (False, False, True, False)
+True False
+<class 'int'> <class 'str'> <class 'float'> <class 'bool'> <class 'NoneType'> <class 'list'> <class 'dict'> <class 'tuple'> <class 'set'> <class 'bytes'>
+True False True
+True
+True False True

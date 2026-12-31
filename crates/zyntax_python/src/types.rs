@@ -10477,7 +10477,8 @@ impl Typer<'_> {
             "__absent__" => Ty::Bool,
             crate::protocol::RAW_SET => Ty::None,
             "__missing__" | "__variadic__" | "__signature__" | "__call_packed__"
-            | "__class_of__" => Ty::Object,
+            | "__class_of__" | "__type_of__" => Ty::Object,
+            "__class_text__" => Ty::Str,
             // A module of the embedding program's.
             "__import__" => args
                 .first()

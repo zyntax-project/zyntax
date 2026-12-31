@@ -4264,6 +4264,26 @@ fn arithmetic() -> Vec<Decl> {
     .map(|(c, sym)| when(is_code(c as i64), vec![ret(text(sym))]))
     .collect();
     symbols.push(ret(text(">>")));
+    // `str(type(x))` from the type's name; `own` lists, between spaces,
+    // the names of the classes the program's own module holds.
+    let (type_text, own) = (local("name", string()), local("own", string()));
+    let spaced = || add(add(text(" "), type_text.e()), text(" "));
+    d.push(define_cold(
+        "zb_class_text",
+        &[&type_text, &own],
+        string(),
+        vec![ret(add(
+            add(
+                if_expr(
+                    call("zb_str_contains", vec![own.e(), spaced()], boolean()),
+                    text("<class '__main__."),
+                    text("<class '"),
+                ),
+                type_text.e(),
+            ),
+            text("'>"),
+        ))],
+    ));
     d.push(define_cold("zb_arith_op_text", &[&code], string(), symbols));
 
     d.push(define(

@@ -311,6 +311,16 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         method_of: RefCell::new(None),
         map_is_builtin: !binds_module_name(body, "map"),
         names: Names::of(body),
+        imported_names: body
+            .iter()
+            .filter_map(|s| match s {
+                py::Stmt::ImportFrom(i) => Some(i),
+                _ => None,
+            })
+            .flat_map(|i| i.names.iter())
+            .map(|a| a.asname.as_ref().unwrap_or(&a.name).to_string())
+            .collect(),
+        type_is_builtin: !binds_module_name(body, "type"),
         list_is_builtin: !binds_module_name(body, "list"),
         iter_is_builtin: !binds_module_name(body, "iter"),
         imported_modules: body
@@ -463,6 +473,12 @@ fn is_type_call(e: &py::Expr) -> bool {
             && c.arguments.keywords.is_empty())
 }
 
+fn rename_call(e: &mut py::Expr, name: &str) {
+    if let py::Expr::Call(c) = e {
+        *c.func = name_expr(name, c.func.range());
+    }
+}
+
 fn name_expr(id: &str, range: ruff_text_size::TextRange) -> py::Expr {
     py::Expr::Name(py::ExprName {
         node_index: Default::default(),
@@ -537,6 +553,9 @@ struct Rewriter {
     /// No module-level binding shadows the builtin `map`.
     map_is_builtin: bool,
     names: Names,
+    type_is_builtin: bool,
+    /// What `from m import` binds.
+    imported_names: HashSet<String>,
     /// No module-level binding shadows the builtin `list`.
     list_is_builtin: bool,
     /// No module-level binding shadows the builtin `iter`.
@@ -969,7 +988,37 @@ impl Rewriter {
     }
 }
 
+impl Rewriter {
+    /// Whether `e` is a value that may be a class, rather than the name
+    /// of one or another `type(x)`.
+    fn is_class_value(&self, e: &py::Expr) -> bool {
+        match e {
+            py::Expr::Name(n) => {
+                !self.classes.contains(n.id.as_str())
+                    && !crate::types::is_python_builtin(n.id.as_str())
+                    && !crate::prelude::EXCEPTION_KINDS.contains(&n.id.as_str())
+                    && !self.imported_names.contains(n.id.as_str())
+            }
+            py::Expr::Attribute(a) => !self.names_module_or_class(&a.value),
+            py::Expr::Subscript(_) => true,
+            _ => false,
+        }
+    }
+}
+
 impl Transformer for Rewriter {
+    fn visit_interpolated_string_element(&self, part: &mut py::InterpolatedStringElement) {
+        if let py::InterpolatedStringElement::Interpolation(i) = part
+            && self.type_is_builtin
+            && is_type_call(&i.expression)
+        {
+            rename_call(&mut i.expression, "__class_text__");
+            // Its repr is the same text, without quotes.
+            i.conversion = py::ConversionFlag::None;
+        }
+        visitor::transformer::walk_interpolated_string_element(self, part);
+    }
+
     fn visit_stmt(&self, s: &mut py::Stmt) {
         match s {
             py::Stmt::FunctionDef(f) => {
@@ -1098,6 +1147,25 @@ impl Transformer for Rewriter {
 
     fn visit_expr(&self, e: &mut py::Expr) {
         match e {
+            // `type(x) == t` for a `t` that names no class here.
+            py::Expr::Compare(c)
+                if self.type_is_builtin
+                    && let [op] = &*c.ops
+                    && matches!(
+                        op,
+                        py::CmpOp::Eq | py::CmpOp::NotEq | py::CmpOp::Is | py::CmpOp::IsNot
+                    )
+                    && (is_type_call(&c.left) && self.is_class_value(&c.comparators[0])
+                        || is_type_call(&c.comparators[0]) && self.is_class_value(&c.left)) =>
+            {
+                let named = if is_type_call(&c.left) {
+                    &mut *c.left
+                } else {
+                    &mut c.comparators[0]
+                };
+                rename_call(named, "__type_of__");
+                walk_expr(self, e);
+            }
             // `type(x) is C` compares the name `type(x)` evaluates to
             // with the name of `C`.
             py::Expr::Compare(c)
@@ -1204,6 +1272,25 @@ impl Transformer for Rewriter {
                     elts: Vec::new(),
                     ctx: py::ExprContext::Load,
                 });
+            }
+            // `print(type(x))`, `str(type(x))` and `repr(type(x))` show the
+            // class, which is its name everywhere else.
+            py::Expr::Call(c)
+                if self.type_is_builtin
+                    && matches!(&*c.func, py::Expr::Name(n)
+                        if matches!(n.id.as_str(), "print" | "str" | "repr"))
+                    && c.arguments.args.iter().any(is_type_call) =>
+            {
+                for arg in c.arguments.args.iter_mut() {
+                    if is_type_call(arg) {
+                        rename_call(arg, "__class_text__");
+                    }
+                }
+                // The repr of a class is the same text, without quotes.
+                if is_name(&c.func, "repr") && c.arguments.args.len() == 1 {
+                    *e = c.arguments.args[0].clone();
+                }
+                self.visit_expr(e);
             }
             // `reduce(f, xs, start)` is a call of a fold function.
             py::Expr::Call(c)
