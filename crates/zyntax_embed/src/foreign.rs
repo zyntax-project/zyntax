@@ -266,9 +266,9 @@ pub const FUNC_TAG: u32 = (17 << 8) | 0xFF;
 /// `zyntax_builtins::MAX_CALL_ARITY` says.
 pub const MAX_CALL_ARITY: usize = 8;
 
-/// The arity word of a function whose code takes its arguments packed in
-/// one list.
-const VARIADIC_ARITY: i64 = -1;
+/// The most-arguments half of the arity word of a function whose code
+/// takes its arguments packed in one list.
+const VARIADIC_ARITY: i64 = 0xFFFF;
 
 /// Whether `any` is a function value.
 ///
@@ -307,11 +307,11 @@ pub unsafe fn function_arity(f: Any) -> Option<(usize, usize)> {
     let Value::Int(word) = read(*items.get(1)?) else {
         return None;
     };
-    if word == VARIADIC_ARITY {
+    if word & 0xFFFF == VARIADIC_ARITY {
         return None;
     }
     let most = (word & 0xFFFF) as usize;
-    let least = match word >> 16 {
+    let least = match (word >> 16) & 0xFFFF {
         0 => most,
         n => n as usize - 1,
     };

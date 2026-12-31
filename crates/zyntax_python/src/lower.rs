@@ -1057,6 +1057,13 @@ pub(crate) fn code_of(name: &str, span: Span) -> Node {
     TypedNode::new(TypedExpression::Variable(intern(name)), addr_type(), span)
 }
 
+/// The number of the code `name` a function record may hold.
+pub(crate) fn code_number(module: &Module, name: &str) -> u16 {
+    let mut numbers = module.code_numbers.borrow_mut();
+    let next = numbers.len() as u16 + 1;
+    *numbers.entry(name.to_string()).or_insert(next)
+}
+
 /// The function reading a box back as an instance of class set `s`.
 pub(crate) fn class_set_unbox_name(s: u16) -> String {
     format!("py$classes$unbox${s}")
@@ -17425,7 +17432,7 @@ impl<'m> Lowerer<'m> {
             function.params.push(parameter("a0", Ty::Object, span));
         }
         self.module.lifted.borrow_mut().push(function);
-        let record_arity = if variadic {
+        let word = if variadic {
             arity
         } else {
             let most = arity as usize;
@@ -17435,6 +17442,7 @@ impl<'m> Lowerer<'m> {
             let number = *names.entry(method.to_string()).or_insert(next);
             zyntax_builtins::functions::bound_word(word, number)
         };
+        let word = zyntax_builtins::functions::numbered_word(word, code_number(self.module, &code));
         let cell = self.coerce(receiver, Ty::Object);
         let mut cells = vec![Val {
             node: cell,
@@ -17445,7 +17453,7 @@ impl<'m> Lowerer<'m> {
         Ok(Val {
             node: call(
                 "zb_func_new",
-                vec![code_of(&code, span), int_lit(record_arity, span), cells],
+                vec![code_of(&code, span), int_lit(word, span), cells],
                 Ty::Object,
                 span,
             ),
@@ -18808,7 +18816,10 @@ impl<'m> Lowerer<'m> {
         let least = arity - defaults.len();
         cells.extend(defaults);
         let cells = self.list_of(cells, Elem::Object, span);
-        let word = zyntax_builtins::functions::arity_word(least, arity);
+        let word = zyntax_builtins::functions::numbered_word(
+            zyntax_builtins::functions::arity_word(least, arity),
+            code_number(self.module, code),
+        );
         Val {
             node: call(
                 "zb_func_new",
@@ -18834,7 +18845,7 @@ impl<'m> Lowerer<'m> {
     }
 
     /// A call through a value holding one of the module functions
-    /// `members`: the code address its record holds picks the function,
+    /// `members`: the code number its record holds picks the function,
     /// called by its name as a known function value is. The last is the
     /// one left when none before it matched.
     fn call_func_set(
@@ -18872,7 +18883,7 @@ impl<'m> Lowerer<'m> {
             let test = binary(
                 BinaryOp::Eq,
                 code.node.clone(),
-                cast(code_of(&adapter_name(name), span), Ty::Int, span),
+                int_lit(code_number(self.module, &adapter_name(name)).into(), span),
                 Ty::Bool,
                 span,
             );

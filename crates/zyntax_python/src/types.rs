@@ -1787,6 +1787,9 @@ pub(crate) struct Module {
     pub(crate) adapters: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// A number for each method the program binds, by name.
     pub(crate) bound_names: std::cell::RefCell<HashMap<String, u16>>,
+    /// A number for the code of each function record, by its name; what
+    /// a record is told apart by.
+    pub(crate) code_numbers: std::cell::RefCell<HashMap<String, u16>>,
     /// What a call by keyword needs of the functions made values, by the
     /// name of the code their records hold; see [`Signature`].
     pub(crate) signatures: std::cell::RefCell<std::collections::BTreeMap<String, Signature>>,

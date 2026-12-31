@@ -1459,7 +1459,7 @@ fn per_class_value(
             binary(
                 BinaryOp::Eq,
                 var(intern("code"), Ty::Int, span),
-                cast(lower::code_of(&code, span), Ty::Int, span),
+                int_lit(lower::code_number(module, &code).into(), span),
                 Ty::Bool,
                 span,
             ),
@@ -1875,7 +1875,7 @@ fn signature_hook(module: &Module, span: Span) -> TypedFunction {
             binary(
                 BinaryOp::Eq,
                 var(intern("code"), Ty::Int, span),
-                cast(crate::lower::code_of(code, span), Ty::Int, span),
+                int_lit(lower::code_number(module, code).into(), span),
                 Ty::Bool,
                 span,
             ),
