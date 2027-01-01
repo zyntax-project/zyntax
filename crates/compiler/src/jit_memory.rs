@@ -16,17 +16,17 @@ use cranelift_jit::JITMemoryProvider;
 pub const RESERVATION: usize = (2 << 30) - (1 << 20);
 
 /// The memory provider for a new module: a reservation of `bytes`, or
-/// `None`, leaving cranelift-jit's default, when none can be had.
+/// pieces mapped one by one when none can be had.
 #[cfg(unix)]
-pub(crate) fn provider(bytes: usize) -> Option<Box<dyn JITMemoryProvider + Send>> {
+pub(crate) fn provider(bytes: usize) -> Box<dyn JITMemoryProvider + Send> {
     match reserved::Reserved::new(bytes) {
-        Ok(reserved) => Some(Box::new(reserved)),
+        Ok(reserved) => Box::new(reserved),
         Err(e) => {
             log::warn!(
                 "no {} MiB JIT range could be reserved ({e}); code and data are mapped piece by piece",
                 bytes >> 20
             );
-            None
+            Box::new(kept::Kept::new())
         }
     }
 }
@@ -48,13 +48,69 @@ pub(crate) fn end_code_writes() {
     reserved::jit_code_writes(false);
 }
 
-/// Windows keeps cranelift-jit's default provider. The one here is built
-/// on mmap and mprotect, and cranelift-jit's own arena reserves through
-/// `region`, which on Windows commits the whole range at once and so
-/// takes its full size from the commit limit.
+/// Windows places pieces as cranelift-jit's default provider does. The
+/// one above is built on mmap and mprotect, and cranelift-jit's own arena
+/// reserves through `region`, which on Windows commits the whole range at
+/// once and so takes its full size from the commit limit.
 #[cfg(not(unix))]
-pub(crate) fn provider(_bytes: usize) -> Option<Box<dyn JITMemoryProvider + Send>> {
-    None
+pub(crate) fn provider(_bytes: usize) -> Box<dyn JITMemoryProvider + Send> {
+    Box::new(kept::Kept::new())
+}
+
+mod kept {
+    use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider, SystemMemoryProvider};
+    use cranelift_module::ModuleResult;
+    use std::io;
+    use std::mem::ManuallyDrop;
+
+    /// The default provider, whose pieces all stay mapped after the module
+    /// is gone. Dropped, it unmaps the data pages it was still filling,
+    /// which code that outlives the module uses and a collector reads as
+    /// roots.
+    pub(super) struct Kept(ManuallyDrop<SystemMemoryProvider>);
+
+    impl Kept {
+        pub(super) fn new() -> Self {
+            Self(ManuallyDrop::new(SystemMemoryProvider::new()))
+        }
+    }
+
+    impl JITMemoryProvider for Kept {
+        fn allocate(
+            &mut self,
+            size: usize,
+            align: u64,
+            kind: JITMemoryKind,
+        ) -> io::Result<*mut u8> {
+            self.0.allocate(size, align, kind)
+        }
+
+        unsafe fn free_memory(&mut self) {
+            // SAFETY: the caller's promise is the one this asks for.
+            unsafe { self.0.free_memory() }
+        }
+
+        fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
+            self.0.finalize(branch_protection)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn data_stays_mapped_after_its_module() {
+            let mut memory = Kept::new();
+            let data = memory.allocate(8, 8, JITMemoryKind::Writable).unwrap() as *mut u64;
+            // SAFETY: eight writable bytes of the provider's.
+            unsafe { data.write(7) };
+            memory.finalize(BranchProtection::None).unwrap();
+            drop(memory);
+            // SAFETY: the provider unmaps nothing as it drops.
+            assert_eq!(unsafe { data.read_volatile() }, 7);
+        }
+    }
 }
 
 #[cfg(unix)]

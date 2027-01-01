@@ -921,9 +921,7 @@ fn jit_builder(
     table: &SymbolTable,
 ) -> JITBuilder {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    if let Some(memory) = crate::jit_memory::provider(reservation) {
-        builder.memory_provider(memory);
-    }
+    builder.memory_provider(crate::jit_memory::provider(reservation));
     // OSR runtime symbols are always available: tier-0 codegen emits
     // probe call sites unconditionally for any loop header. In paths
     // that don't use beadie (Classic runtime), the probe returns null
