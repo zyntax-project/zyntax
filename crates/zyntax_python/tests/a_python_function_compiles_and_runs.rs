@@ -143,8 +143,9 @@ fn an_error_renders_against_its_source() {
         "should show the line, got: {shown}"
     );
 
-    let source = "def f():\n    pass\n\ntype T = int\n";
-    let err = zyntax_python::parse_program(source).expect_err("type aliases are not in the subset");
+    let source = "x = 1\ndef f():\n    pass\n    type T = int\nf()\n";
+    let err = zyntax_python::parse_program(source)
+        .expect_err("type aliases of a function are not in the subset");
     let shown = err.render("prog.py", source, false);
     assert!(shown.contains("not supported yet"), "got: {shown}");
     assert!(

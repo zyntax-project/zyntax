@@ -75,7 +75,7 @@ fn a_with_of_a_class_without_the_protocol_names_the_protocol() {
 
 #[test]
 fn a_statement_is_labelled_as_python_names_it() {
-    let shown = render("def f():\n    pass\n\ntype T = int\n");
+    let shown = render("def f():\n    type T = int\nf()\n");
     assert!(shown.contains("type alias"), "got: {shown}");
 }
 
@@ -105,9 +105,8 @@ fn a_special_method_nothing_calls_is_named() {
 
 #[test]
 fn a_comparison_method_returning_more_than_a_truth_is_named() {
-    let shown = render(
-        "class A:\n    def __eq__(self, other):\n        return 'yes'\nprint(A() == 1)\n",
-    );
+    let shown =
+        render("class A:\n    def __eq__(self, other):\n        return 'yes'\nprint(A() == 1)\n");
     assert!(
         shown.contains("`__eq__` returning something other than a bool"),
         "got: {shown}"
@@ -116,9 +115,7 @@ fn a_comparison_method_returning_more_than_a_truth_is_named() {
 
 #[test]
 fn a_second_class_of_one_name_is_named() {
-    let shown = render(
-        "class A:\n    x = 1\na = A()\nclass A:\n    x = 2\nprint(a.x, A().x)\n",
-    );
+    let shown = render("class A:\n    x = 1\na = A()\nclass A:\n    x = 2\nprint(a.x, A().x)\n");
     assert!(shown.contains("a second class named `A`"), "got: {shown}");
 }
 
