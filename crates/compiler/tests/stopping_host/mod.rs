@@ -410,6 +410,14 @@ pub fn entered() -> Vec<String> {
     world().threads.values().map(|t| t.name.clone()).collect()
 }
 
+/// Whether the entered thread `name` is between `thread_block` and
+/// `thread_unblock`.
+pub fn blocked(name: &str) -> bool {
+    let w = world();
+    let mut threads = w.threads.values();
+    threads.any(|t| t.name == name && t.state == State::Blocked)
+}
+
 /// Threads held in `thread_enter`.
 pub fn entering() -> usize {
     world().entering

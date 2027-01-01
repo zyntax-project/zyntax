@@ -329,32 +329,22 @@ fn sum_in_bands() {
     assert_eq!(sum.load(Ordering::Relaxed), 499_500);
 }
 
-#[test]
-fn the_world_stops_while_the_band_pool_is_idle() {
-    let _turn = turn();
-    assert!(BandPool::shared().workers() > 1);
-    for _ in 0..20 {
-        sum_in_bands();
-        stop_the_world().expect("an idle band pool");
-    }
+unsafe extern "C" fn runs_here(_lo: i64, _hi: i64, env: *mut u8) {
+    let dispatcher = unsafe { &*(env as *const ThreadId) };
+    assert_eq!(std::thread::current().id(), *dispatcher);
 }
 
-/// A dispatch does not wait for a pool thread that a collection holds: the
-/// dispatching thread takes the bands itself.
+/// A band can collect, and this table has no slots that tell the host its
+/// dispatcher waits, so the dispatcher runs the range and waits for nobody.
 #[test]
-fn a_dispatch_ends_while_the_pool_waits_to_enter() {
+fn a_dispatch_runs_on_the_thread_that_makes_it() {
     let _turn = turn();
+    assert_eq!(BandPool::shared().workers(), 1);
+    let dispatcher = std::thread::current().id();
+    let env = &dispatcher as *const ThreadId as *mut u8;
+    unsafe { zyntax_parallel_for(0, 1000, 1, runs_here, env) };
     sum_in_bands();
-    for _ in 0..20 {
-        until("the pool's idling", |w| {
-            w.entered.is_empty() && w.held.is_empty()
-        });
-        close_heap();
-        on_a_thread("a dispatch", sum_in_bands);
-        until("a pool thread's wait", |w| !w.held.is_empty());
-        open_heap();
-    }
-    sum_in_bands();
+    stop_the_world().expect("after a dispatch");
 }
 
 /// Collections run while a thread of the host's dispatches.

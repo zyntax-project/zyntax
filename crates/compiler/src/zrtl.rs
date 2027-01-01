@@ -2467,9 +2467,6 @@ struct Job {
     chunk: i64,
     /// The pool's threads the dispatch waits for.
     remaining: AtomicUsize,
-    /// Each thread counts itself in `remaining` once it is in the heap,
-    /// rather than all being counted from the start.
-    joined: bool,
 }
 
 // The env pointer is the caller's, and the caller is blocked for the
@@ -2538,6 +2535,13 @@ thread_local! {
 /// a pointer into a frame that had gone. Anything of that shape has to
 /// wait for captured environments to be heap-allocated when they
 /// escape.
+///
+/// A band runs program code, so it can start a collection, which waits
+/// for every thread in the heap. An idle thread and a dispatching one
+/// wait in blocking regions, so it does not wait for them. Under a host's
+/// heap whose table has no slots for a wait there are no threads, and the
+/// dispatching one runs the range: waiting for a band that collects, it
+/// would hold that collection up.
 pub struct BandPool {
     queues: Vec<std::sync::mpsc::Sender<Arc<Job>>>,
     done: Arc<(Mutex<()>, Condvar)>,
@@ -2547,6 +2551,9 @@ pub struct BandPool {
 /// How many threads to run. One per core the machine reports, capped so
 /// a very large machine does not pay more in dispatch than it saves.
 fn worker_count() -> usize {
+    if crate::host_heap::blocking_counts_as_running() {
+        return 1;
+    }
     std::env::var("ZYNTAX_PARALLEL_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2572,26 +2579,13 @@ impl BandPool {
             queues.push(send);
             let done = Arc::clone(&done);
             std::thread::spawn(move || {
-                let mut heap = crate::host_heap::ThreadGuard::enter();
+                let _heap = crate::host_heap::ThreadGuard::enter();
                 // Bands run program code, so a collection reads this
                 // thread before its first job, not at its first allocation.
                 crate::host_heap::attach();
                 // No job is held across the wait, and a job's environment
                 // is the dispatcher's to keep.
-                loop {
-                    let next = if crate::host_heap::blocking_counts_as_running() {
-                        heap.idle(|| recv.recv().ok())
-                    } else {
-                        crate::host_heap::blocking(|| recv.recv().ok())
-                    };
-                    let Some(job) = next else {
-                        return;
-                    };
-                    if job.joined {
-                        job.remaining.fetch_add(1, Ordering::Relaxed);
-                        // Ahead of the claims: see `parallel_for`.
-                        std::sync::atomic::fence(Ordering::Release);
-                    }
+                while let Ok(job) = crate::host_heap::blocking(|| recv.recv()) {
                     run_bands(&job);
                     // The last thread out wakes whoever is waiting.
                     if job.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -2656,18 +2650,13 @@ impl BandPool {
         } else {
             (total / (claimants * 8)).max(8).min(total)
         };
-        // A thread entering a host's heap can be held by a collection that
-        // waits for this thread, so this one must not wait for it: only
-        // threads that are in take part.
-        let joined = crate::host_heap::blocking_counts_as_running();
         let job = Arc::new(Job {
             band,
             env: env as usize,
             cursor: AtomicI64::new(lo),
             hi,
             chunk,
-            remaining: AtomicUsize::new(if joined { 0 } else { self.queues.len() }),
-            joined,
+            remaining: AtomicUsize::new(self.queues.len()),
         });
         for q in &self.queues {
             // A thread that has gone away leaves its share on the
@@ -2678,12 +2667,6 @@ impl BandPool {
         // The dispatching thread takes bands too rather than waiting
         // idle for threads it just woke.
         run_bands(&job);
-        if joined {
-            // The cursor is spent. With the fence each thread makes before
-            // it claims, one that got a band is counted by now; one that
-            // comes later finds none and touches nothing of the caller's.
-            std::sync::atomic::fence(Ordering::Acquire);
-        }
 
         // By the time this thread runs out of bands to claim, what is
         // left is one straggler finishing the band it already has. That
@@ -2697,7 +2680,8 @@ impl BandPool {
         }
         // Past that the wait is no longer short, and holding a core to
         // watch for it would take one away from whoever is still
-        // working.
+        // working. A thread that has not taken the job yet may be held by
+        // a collection, which this one must not hold up in turn.
         let (lock, cv) = &*self.done;
         crate::host_heap::blocking(|| {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
