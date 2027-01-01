@@ -231,9 +231,7 @@ impl Walker {
             self.out.names.insert(pos_of(g), binding);
             if name == "rawget" {
                 self.global_value(&member);
-                if crate::library::stdlib::LIBS.contains(&member.as_str()) {
-                    self.library_escapes(member.clone());
-                }
+                self.global_escapes(&member);
             }
             self.out.mentioned.insert(member.clone());
             self.out.globals.insert(member.clone());

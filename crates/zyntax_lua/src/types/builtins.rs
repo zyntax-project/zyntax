@@ -143,6 +143,14 @@ pub fn preset_global(name: &str) -> bool {
         || matches!(name, "arg" | "_VERSION")
 }
 
+/// The globals that are library functions and tables.
+pub fn preset_globals() -> impl Iterator<Item = &'static str> {
+    let functions = BUILTINS.iter().filter(|b| b.lib.is_empty());
+    functions
+        .map(|b| b.name)
+        .chain(crate::library::stdlib::LIBS.iter().copied())
+}
+
 /// The library function `lib.name` is, when nothing in the program may
 /// put another there.
 pub fn builtin_member(scopes: &Scopes, lib: &str, name: &str) -> Option<&'static Builtin> {

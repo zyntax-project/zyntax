@@ -61,13 +61,17 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
     w.frames.pop();
     // A debug library that goes anywhere may set the strings' metatable.
     w.out.replaced.string_methods |= w.out.replaced.libraries.contains("debug");
-    w.out.replaced.globals = w
+    let written: Vec<String> = w
         .out
         .global_writes
         .keys()
         .filter(|name| crate::types::preset_global(name))
         .cloned()
         .collect();
+    w.out.replaced.globals.extend(written);
+    if w.out.global_writes.contains_key("_G") {
+        w.every_global();
+    }
     // A local function capturing itself.
     let self_captures: Vec<VarId> = w
         .out

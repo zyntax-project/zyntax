@@ -1,0 +1,2 @@
+e	a	HELLO	no trim
+false	string_metatable_held.lua:10: attempt to index a string value (upvalue 'word')

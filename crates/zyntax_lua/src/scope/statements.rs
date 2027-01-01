@@ -241,7 +241,7 @@ impl Walker {
                         Binding::Local(v) | Binding::Upvalue(v) => {
                             self.out.vars[v.0 as usize].assigned = true;
                         }
-                        Binding::Field(..) => {}
+                        Binding::Field(_, name, _) => self.replace_global(name),
                     }
                     self.out.names.insert(pos_of(token), binding.clone());
                     let id = self.function(f.body(), is_method, fname.clone());

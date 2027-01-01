@@ -408,10 +408,12 @@ impl Walker {
                 // then an entry of a real table.
                 if name == "_ENV" {
                     self.out.dynamic_globals = true;
+                    self.every_global();
                 }
                 global = Some(name.clone());
             }
-            Binding::Field(..) => {}
+            // The environment may be the globals table.
+            Binding::Field(_, name, _) => self.replace_global(name),
         }
         self.out.names.insert(pos_of(token), binding);
         global

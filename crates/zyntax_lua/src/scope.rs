@@ -190,9 +190,8 @@ pub struct Scopes {
     /// The library functions the program may replace: this chunk's own
     /// doing, until the program's assembly joins its other files'.
     pub replaced: Replaced,
-    /// The locals declared as a library function, by its library (empty
-    /// for a global) and name.
-    library_locals: HashMap<VarId, (String, String)>,
+    /// The locals declared as a library function.
+    library_locals: HashMap<VarId, libraries::LibraryFunction>,
     /// Whether `_G` or `_ENV` is used as a value anywhere: then the
     /// globals live in a real table and every global is dynamic.
     pub dynamic_globals: bool,
@@ -465,15 +464,14 @@ impl Scopes {
     }
 
     /// The library function a local holds for good: declared as it and
-    /// never assigned.
+    /// never assigned, nor is a local it is declared through.
     pub fn library_local(&self, binding: &Binding) -> Option<(&str, &str)> {
-        match binding {
-            Binding::Local(v) | Binding::Upvalue(v) if !self.var(*v).assigned => self
-                .library_locals
-                .get(v)
-                .map(|(lib, name)| (lib.as_str(), name.as_str())),
-            _ => None,
-        }
+        let (Binding::Local(v) | Binding::Upvalue(v)) = binding else {
+            return None;
+        };
+        let held = self.library_locals.get(v)?;
+        let mut locals = held.through.iter().chain([v]);
+        (!locals.any(|v| self.var(*v).assigned)).then_some((&held.named.0, &held.named.1))
     }
 }
 
@@ -505,8 +503,8 @@ struct Walker {
     debug_aliases: HashSet<VarId>,
     /// Whether the expression being walked initializes such a local.
     requiring_debug: bool,
-    /// The locals declared as a library's table, by the library.
-    library_aliases: HashMap<VarId, String>,
+    /// The locals declared as a library's table, or as what leads to one.
+    library_aliases: HashMap<VarId, libraries::Alias>,
     /// The tokens, by offset, heading an expression whose value goes no
     /// further than where it stands.
     library_reads: HashSet<usize>,
@@ -641,6 +639,11 @@ mod tests {
             "local s = string; s.upper = f",
             "local s = require 'string'; function s.upper() end",
             "getmetatable('').__index.upper = f",
+            "local p = package; p.loaded.string.upper = f",
+            "local g = _G; function g.string.upper() end",
+            "local m = getmetatable(x); m.__index.upper = f",
+            "local get = getmetatable; local i = get(x).__index; i.upper = f",
+            "local _ENV = e; string.upper = f",
         ] {
             let r = scopes(source).replaced;
             assert!(r.member("string", "upper"), "{source}");
@@ -655,12 +658,18 @@ mod tests {
             "string[k] = f",
             "rawset(string, 'upper', f)",
             "setmetatable(t, {__index = string})",
-            "local p = package; p.loaded.string.upper = f",
             "package.loaded[k].upper = f",
             "patch(string)",
             "local t = {string}",
             "local s = x or string",
-            "local m = getmetatable('')",
+            "m = getmetatable(x)",
+            "patch(_G)",
+            "local g = _G; local t = {g}",
+            "for _, l in pairs(_G) do end",
+            "_G[k] = f",
+            "_ENV = e",
+            "patch(debug.getregistry())",
+            "pcall(require, 'string')",
             "for _, l in pairs(package.loaded) do end",
             "local s = rawget(_G, 'string')",
         ] {
@@ -676,10 +685,35 @@ mod tests {
         );
         for source in [
             "debug.setmetatable('', m)",
+            "debug.setmetatable(...)",
             "local d = require 'debug'; d.setmetatable(s, m)",
             "local set = debug.setmetatable",
+            "local m = getmetatable(x); m.__index = f",
+            "local m = getmetatable(x); m[k] = f",
         ] {
             assert!(scopes(source).replaced.string_methods, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_global_stored_through_another_name_is_replaced() {
+        for source in [
+            "print = f",
+            "local g = _G; g.print = f",
+            "function _G.print() end",
+            "require('_G').print = f",
+            "package.loaded._G.print = f",
+            "local _ENV = e; print = f",
+            "local _ENV = e; function print() end",
+            "patch(_G)",
+            "local n, env = debug.getupvalue(f, 1)",
+            "pcall(debug.getupvalue, f, 1)",
+            "pcall(debug.getupvalue, ...)",
+        ] {
+            let s = scopes(source);
+            assert!(s.replaced.globals.contains("print"), "{source}");
+            let whole = source == "patch(_G)" || source.contains("getupvalue");
+            assert_eq!(s.replaced.globals.contains("type"), whole, "{source}");
         }
     }
 
@@ -701,6 +735,8 @@ mod tests {
             is("string", "byte")
         );
         assert_eq!(held("local f = table.insert; f = g"), None);
+        assert_eq!(held("local s = string; s = g; local f = s.byte"), None);
+        assert_eq!(held("local f = getmetatable('').__index.byte"), None);
         assert_eq!(held("local pairs = g; local f = pairs"), None);
         assert_eq!(held("local f = table[k]"), None);
     }
@@ -719,12 +755,18 @@ mod tests {
             "local string = {}; string.upper = f",
             "string.trim.x = 1",
             "debug.setmetatable(1, m)",
+            "local m = getmetatable(x); print(m, m.__name, m.__index == c)",
+            "setmetatable(copy, getmetatable(x))",
+            "getmetatable(x).count = 1",
+            "local g = _G; g.x = g.y; print(g[k] == nil, g[k](1))",
+            "pcall(require, 'file')",
+            "debug.getupvalue(1, 1)",
+            "pcall(debug.getupvalue, 1, 1)",
         ] {
             let r = scopes(source).replaced;
             assert!(!r.member("string", "upper"), "{source}");
             assert!(!r.string_methods, "{source}");
         }
-        assert!(scopes("print = f").replaced.globals.contains("print"));
     }
 
     #[test]
