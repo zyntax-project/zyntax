@@ -124,3 +124,11 @@ fn a_builtin_record_taken_as_a_value_is_named() {
     let shown = render("x = Ellipsis\nprint(x)\n");
     assert!(shown.contains("Ellipsis"), "got: {shown}");
 }
+
+/// No slice value exists for its `__getitem__` to take.
+#[test]
+fn a_slice_of_an_instance_is_named() {
+    let shown =
+        render("class S:\n    def __getitem__(self, k):\n        return k\nprint(S()[1:2])\n");
+    assert!(shown.contains("slicing an instance of `S`"), "got: {shown}");
+}

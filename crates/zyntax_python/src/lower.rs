@@ -12215,6 +12215,12 @@ impl<'m> Lowerer<'m> {
         }
         let seq = self.expr_list_read(&sub.value, "'NoneType' object is not subscriptable")?;
         if let py::Expr::Slice(sl) = &*sub.slice {
+            if let Ty::Class(k) = seq.ty
+                && !crate::records::is_record(k as usize)
+            {
+                let class = &self.module.classes[k as usize].name;
+                return unsupported(format!("slicing an instance of `{class}`"), sub);
+            }
             let mut mask = 0;
             let mut bound =
                 |this: &mut Self, e: &Option<Box<py::Expr>>, bit: i64| -> Result<Node> {

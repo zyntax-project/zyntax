@@ -4162,6 +4162,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     text(" object is not subscriptable"),
                 ))],
             ),
+            // No slice value exists to hand its `__getitem__`.
+            when(
+                is_instance(x.e()),
+                vec![type_error(add(
+                    add(text("slicing a "), quoted(type_name(x.e()))),
+                    text(" object is not supported"),
+                ))],
+            ),
             when(
                 is_tuple(x.e()),
                 vec![ret(call(
