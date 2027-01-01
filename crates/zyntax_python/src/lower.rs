@@ -792,6 +792,8 @@ pub(crate) const CATCHES: &str = "py$catches";
 pub(crate) const SUBCLASS_HOOK: &str = "py$issubclass";
 /// The class of an exception as a value, for `__exit__`.
 pub(crate) const CLASS_OF_HOOK: &str = "py$class";
+/// What `str()` of an instance's class is.
+pub(crate) const CLASS_TEXT_HOOK: &str = "py$class_text";
 
 /// `op=` on a value that may be an instance with a method in place.
 pub(crate) const IN_PLACE_HOOK: &str = "py$inplace";
@@ -9243,7 +9245,7 @@ impl<'m> Lowerer<'m> {
             Ty::Tuple(_) | Ty::TupleOf(_) => "tuple".to_string(),
             Ty::Dict(_) => "dict".to_string(),
             Ty::Set(_) => "set".to_string(),
-            Ty::Class(k) => self.module.classes[k as usize].name.to_string(),
+            Ty::Class(k) => self.module.class_label(k as usize),
             _ => "object".to_string(),
         }
     }
@@ -14717,6 +14719,9 @@ impl<'m> Lowerer<'m> {
                 }
                 "isinstance" if args.len() == 2 => {
                     let v = self.expr(&args[0])?;
+                    // The answer may not read the value, which is still
+                    // evaluated.
+                    let v = self.hold_unless_plain(v, &args[0], span);
                     return self.isinstance(v, &args[1], span);
                 }
                 "issubclass" if args.len() == 2 && keywords.is_empty() => {
@@ -20204,7 +20209,7 @@ impl<'m> Lowerer<'m> {
             Ty::Set(_) => "set",
             // A class with subclasses holds an instance of any of them.
             Ty::Class(k) if self.module.classes[k as usize].descendants <= 1 => {
-                return str_lit(&self.module.classes[k as usize].name, span);
+                return str_lit(&self.module.class_label(k as usize), span);
             }
             _ => {
                 let boxed = self.coerce(v.clone(), Ty::Object);
@@ -20219,36 +20224,38 @@ impl<'m> Lowerer<'m> {
         let mut pre = Vec::new();
         let v = self.hold(v, &mut pre, span);
         self.hoisted.extend(pre);
-        let qualified: String = self
-            .module
-            .classes
-            .iter()
-            .filter(|c| {
-                !crate::prelude::EXCEPTION_KINDS.contains(&c.name.as_str())
-                    && !crate::lazy::is_view_class(&c.name)
-            })
-            .map(|c| format!("{} ", c.name))
-            .collect();
-        let name = match v.ty {
-            Ty::List(Elem::Array(_)) => return str_lit("<class 'array.array'>", span),
-            Ty::Class(_) | Ty::Classes(_) | Ty::Object if !qualified.is_empty() => {
-                let boxed = self.coerce(v, Ty::Object);
-                call("zb_any_type", vec![boxed], Ty::Str, span)
+        let bare = |name: Node| {
+            [str_lit("<class '", span), name, str_lit("'>", span)]
+                .into_iter()
+                .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
+                .expect("three parts")
+        };
+        match v.ty {
+            Ty::List(Elem::Array(_)) => str_lit("<class 'array.array'>", span),
+            Ty::Class(k) if self.module.classes[k as usize].descendants <= 1 => str_lit(
+                &crate::classes::class_shown(&self.module.classes[k as usize].name),
+                span,
+            ),
+            Ty::Class(_) | Ty::Classes(_) | Ty::Object if !self.module.classes.is_empty() => {
+                self.module.class_texts.set(true);
+                let x = self.coerce(v, Ty::Object);
+                let class = call(CLASS_TEXT_HOOK, vec![x.clone()], Ty::Str, span);
+                let name = call("zb_any_type", vec![x.clone()], Ty::Str, span);
+                node(
+                    TypedExpression::If(TypedIfExpr {
+                        condition: Box::new(call("zb_any_is_instance", vec![x], Ty::Bool, span)),
+                        then_branch: Box::new(class),
+                        else_branch: Box::new(bare(name)),
+                    }),
+                    Ty::Str,
+                    span,
+                )
             }
             _ => {
                 let name = self.type_name_of(&v, span);
-                return [str_lit("<class '", span), name, str_lit("'>", span)]
-                    .into_iter()
-                    .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
-                    .expect("three parts");
+                bare(name)
             }
-        };
-        call(
-            "zb_class_text",
-            vec![name, str_lit(&format!(" {qualified}"), span)],
-            Ty::Str,
-            span,
-        )
+        }
     }
 
     /// `instance op other`, or `other op instance` when `reflected`, the
@@ -20294,7 +20301,7 @@ impl<'m> Lowerer<'m> {
         };
         let none = unsupported(str_lit("NoneType", span));
         let missing = |this: &mut Self, k: u16| {
-            unsupported(str_lit(&this.module.classes[k as usize].name, span))
+            unsupported(str_lit(&this.module.class_label(k as usize), span))
         };
         self.class_set_dispatch_raising(
             instance,

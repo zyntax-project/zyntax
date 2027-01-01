@@ -635,6 +635,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     if module.class_values.get() {
         out.push(class_of_hook(module, span));
     }
+    if module.class_texts.get() {
+        out.push(class_text_hook(module, span));
+    }
     if module.signature_reads.get() {
         out.push(signature_hook(module, span));
     }
@@ -1827,6 +1830,31 @@ fn class_test(name: &str, statements: Vec<TypedNode<TypedStatement>>, span: Span
     )
 }
 
+/// `py$class_text(x)`: what `str(type(x))` is of an instance.
+fn class_text_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let mut statements = per_class(
+        module,
+        x,
+        |_| true,
+        |_, c, _| {
+            vec![ret(
+                str_lit(&class_shown(&module.classes[c].name), span),
+                span,
+            )]
+        },
+        span,
+    );
+    statements.push(ret(str_lit("<class 'object'>", span), span));
+    function(
+        lower::CLASS_TEXT_HOOK,
+        vec![param("x", Ty::Object, span)],
+        Ty::Str,
+        statements,
+        span,
+    )
+}
+
 /// `py$class(e)`: the class of an exception, as the value its name is.
 fn class_of_hook(module: &Module, span: Span) -> TypedFunction {
     let x = var(intern("x"), Ty::Object, span);
@@ -2729,7 +2757,7 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
 
 /// `str()` of a class named `name`: a class of the program shows the
 /// module it is in.
-fn class_shown(name: &str) -> String {
+pub(crate) fn class_shown(name: &str) -> String {
     if crate::prelude::EXCEPTION_KINDS.contains(&name) || crate::lazy::is_view_class(name) {
         return format!("<class '{name}'>");
     }
@@ -2915,7 +2943,7 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         module,
         x.clone(),
         |_| true,
-        |_, c, _| vec![ret(str_lit(&module.classes[c].name, span), span)],
+        |_, c, _| vec![ret(str_lit(&module.class_label(c), span), span)],
         span,
     );
     statements.push(ret(str_lit("object", span), span));
@@ -4937,7 +4965,7 @@ fn hash_hook(module: &Module, span: Span) -> TypedFunction {
         |c| module.method_sig(c, "__hash__").is_some() || module.method_sig(c, "__eq__").is_some(),
         |lowerer, c, obj| {
             if module.method_sig(c, "__hash__").is_none() {
-                let name = str_lit(&module.classes[c].name, span);
+                let name = str_lit(&module.class_label(c), span);
                 return vec![
                     stmt(call("zb_unhashable", vec![name], Ty::None, span), span),
                     ret(int_lit(0, span), span),

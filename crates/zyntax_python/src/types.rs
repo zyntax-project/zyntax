@@ -1800,6 +1800,8 @@ pub(crate) struct Module {
     pub(crate) class_tests: std::cell::Cell<bool>,
     /// Whether anything asks for an exception's class as a value.
     pub(crate) class_values: std::cell::Cell<bool>,
+    /// Whether the class of an instance is shown.
+    pub(crate) class_texts: std::cell::Cell<bool>,
     /// Whether an attribute is reached by a name known when it runs.
     pub(crate) named_attrs: std::cell::Cell<bool>,
     /// Whether anything asks for a value's signature.
@@ -3002,6 +3004,25 @@ impl Module {
     /// The field as held by instances of exactly class `k`.
     pub(crate) fn field_exact(&self, k: usize, name: &str) -> Option<(usize, Ty)> {
         self.field_via(k..k + 1, name)
+    }
+
+    /// What class `k` is called where a program sees it: its own name,
+    /// with its module's where another class has the same.
+    pub(crate) fn class_label(&self, k: usize) -> String {
+        let own = |name: &str| name.rsplit('$').next().unwrap_or(name).to_string();
+        let name = &self.classes[k].name;
+        let short = own(name);
+        let shared = self
+            .classes
+            .iter()
+            .filter(|c| own(&c.name) == short)
+            .count()
+            > 1;
+        if shared {
+            name.replace('$', ".")
+        } else {
+            short
+        }
     }
 
     /// The classes an instance typed `Class(k)` may be.

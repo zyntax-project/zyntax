@@ -1,0 +1,5 @@
+<class '__main__.Plain'> True
+<class 'int'> False
+<class 'str'> False
+<class 'dict_keys'> False
+True False True
