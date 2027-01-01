@@ -2683,7 +2683,7 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    fn ty_of(&self, e: &py::Expr) -> Ty {
+    pub(crate) fn ty_of(&self, e: &py::Expr) -> Ty {
         self.typer().expr(e)
     }
 

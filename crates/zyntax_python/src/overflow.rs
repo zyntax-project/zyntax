@@ -220,7 +220,10 @@ impl Lowerer<'_> {
 
     /// Notes the operators under `e` whose wrapped word is as good as the
     /// exact result: what reads them takes the result modulo a power of two.
-    pub(crate) fn note_modular(&mut self, e: &py::Expr) {
+    /// An operand may wrap only where the operator over it is one on ints: a
+    /// float or an instance beside it reads the whole value. `masked` says
+    /// that the reader is a `&`, which takes no float.
+    fn note_modular(&mut self, e: &py::Expr, masked: bool) {
         match e {
             py::Expr::BinOp(b)
                 if matches!(
@@ -234,16 +237,32 @@ impl Lowerer<'_> {
                 ) =>
             {
                 self.note_wraps(e);
-                self.note_modular(&b.left);
-                self.note_modular(&b.right);
+                if self.beside_int(&b.right, masked) {
+                    self.note_modular(&b.left, masked);
+                }
+                if self.beside_int(&b.left, masked) {
+                    self.note_modular(&b.right, masked);
+                }
             }
             py::Expr::BinOp(b)
                 if b.op == py::Operator::LShift
                     && types::int_literal(&b.right).is_some_and(|c| (0..64).contains(&c)) =>
             {
                 self.note_wraps(e);
-                self.note_modular(&b.left);
+                self.note_modular(&b.left, masked);
             }
+    /// Whether an int operator with the operand `e` is one on ints, as far
+    /// as its result is read: `e` is an int, or under a `&` a value that
+    /// can be no instance with operators of its own.
+    fn beside_int(&self, e: &py::Expr, masked: bool) -> bool {
+        match self.ty_of(e) {
+            Ty::Int | Ty::Bool => true,
+            Ty::Num(_) => masked,
+            Ty::Object => masked && !self.module.overloads_arithmetic(),
+            _ => false,
+        }
+    }
+
             _ => {}
         }
     }
@@ -255,13 +274,13 @@ impl Lowerer<'_> {
         match b.op {
             py::Operator::BitAnd => {
                 if value(&b.right).is_some_and(|m| m >= 0) {
-                    self.note_modular(&b.left);
+                    self.note_modular(&b.left, true);
                 } else if value(&b.left).is_some_and(|m| m >= 0) {
-                    self.note_modular(&b.right);
+                    self.note_modular(&b.right, true);
                 }
             }
             py::Operator::Mod if value(&b.right).is_some_and(|m| m > 0 && m & (m - 1) == 0) => {
-                self.note_modular(&b.left);
+                self.note_modular(&b.left, false);
             }
             _ => {}
         }

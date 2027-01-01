@@ -3248,6 +3248,21 @@ impl Module {
         while let Some(c) = at {
             let defines = |name: &str| self.classes[c].methods.iter().any(|m| m == name);
             if defines("__hash__") {
+    /// Whether some class answers an arithmetic or a bitwise operator.
+    pub(crate) fn overloads_arithmetic(&self) -> bool {
+        const OPERATORS: [&str; 6] = ["add", "sub", "mul", "and", "or", "xor"];
+        self.classes.iter().any(|c| {
+            c.methods.iter().any(|m| {
+                m.strip_prefix("__")
+                    .and_then(|m| m.strip_suffix("__"))
+                    .is_some_and(|m| {
+                        OPERATORS.contains(&m)
+                            || m.strip_prefix('r').is_some_and(|m| OPERATORS.contains(&m))
+                    })
+            })
+        })
+    }
+
                 return Some(true);
             }
             if defines("__eq__") || self.class_attrs.is_none(c, "__hash__") {

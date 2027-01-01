@@ -146,7 +146,9 @@ def mix(values):
 
 
 print(mix([1, 2, 3]), mix([2**62, 5, True, 2**61]), mix([d[0], d[1], d[3]]))
-print((d[0] * d[3]) & 255, (d[3] * 3 + d[0]) % 1024, (d[1] * 2) & -1)
+print((d[0] * d[3]) & 255, (d[3] * 3) % 1024, (d[1] * 2) & -1)
+# `d[0]` could be a float, which would read the whole product.
+print(right(lambda: (d[3] * 3 + d[0]) % 1024, '1021'))
 
 
 print('ranges')
