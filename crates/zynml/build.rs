@@ -11,10 +11,20 @@ use zyntax_embed::{LanguageGrammar, SnapshotBuilder};
 /// through the executable's exports, and every symbol dyld need not
 /// coalesce or bind is time before `main`. Linux exports nothing from
 /// an executable by default and drops unused dylibs on its own.
+///
+/// On Windows the main thread gets the stack other systems give it and
+/// more, set here because a program that opens a window has to run on it.
 fn emit_link_flags(out: &std::path::Path) -> Result<(), BuildError> {
     let os = env::var("CARGO_CFG_TARGET_OS")?;
     if cfg!(feature = "llvm-backend") {
         zrtl_native::build::emit_startup_layout(out)?;
+    }
+    if os == "windows" {
+        let flag = match env::var("CARGO_CFG_TARGET_ENV")?.as_str() {
+            "msvc" => "/STACK:",
+            _ => "-Wl,--stack,",
+        };
+        println!("cargo:rustc-link-arg-bins={flag}{MAIN_STACK_BYTES}");
     }
     if os != "macos" {
         return Ok(());
@@ -28,6 +38,9 @@ fn emit_link_flags(out: &std::path::Path) -> Result<(), BuildError> {
     println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
     Ok(())
 }
+
+/// The stack of the main thread on Windows, deep enough to compile on.
+const MAIN_STACK_BYTES: usize = 64 << 20;
 
 /// The stack the build runs on. Parsing the grammar and the library
 /// recurses as deep as they nest, and a Windows main thread has 1 MB.
