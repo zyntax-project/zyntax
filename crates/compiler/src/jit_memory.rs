@@ -112,6 +112,11 @@ mod reserved {
     /// the system places a hinted JIT range where asked, but not a
     /// hinted reservation next to a JIT range. `None` when the two cannot
     /// be mapped that way.
+    ///
+    /// The two are mapped as one reservation first, which finds room for
+    /// both, and the code's part is given back for the JIT range to take:
+    /// the system refuses a JIT range at a fixed address. Another thread
+    /// may take the room in between, so this is tried a few times.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn map_jit_code(size: usize, page: usize) -> Option<(usize, usize, usize)> {
         let code_size = (size / 4).next_multiple_of(page);
@@ -120,47 +125,48 @@ mod reserved {
             // SAFETY: a mapping made below and handed to nothing.
             unsafe { libc::munmap(at as *mut libc::c_void, len) };
         };
-        // SAFETY: a fresh anonymous mapping where the system chooses,
-        // inaccessible until pieces are placed in it.
-        let data = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                data_size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if data == libc::MAP_FAILED {
-            return None;
-        }
-        let data = data as usize;
-        // SAFETY: as above, asked for the addresses right after the data.
-        let code = unsafe {
-            libc::mmap(
-                (data + data_size) as *mut libc::c_void,
-                code_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
-        if code == libc::MAP_FAILED {
+        for _ in 0..8 {
+            // SAFETY: a fresh anonymous mapping where the system chooses,
+            // inaccessible until pieces are placed in it.
+            let data = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if data == libc::MAP_FAILED {
+                return None;
+            }
+            let data = data as usize;
+            let after = data + data_size;
+            unmap(after, code_size);
+            // SAFETY: as above, asked for the addresses just given back.
+            let code = unsafe {
+                libc::mmap(
+                    after as *mut libc::c_void,
+                    code_size,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                    -1,
+                    0,
+                )
+            };
+            if code == libc::MAP_FAILED {
+                unmap(data, data_size);
+                return None;
+            }
+            if code as usize == after {
+                JIT_CODE.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Some((after, code_size, data));
+            }
+            unmap(code as usize, code_size);
             unmap(data, data_size);
-            return None;
         }
-        let code = code as usize;
-        let lo = code.min(data);
-        let hi = (code + code_size).max(data + data_size);
-        if hi - lo > size {
-            unmap(code, code_size);
-            unmap(data, data_size);
-            return None;
-        }
-        JIT_CODE.store(true, std::sync::atomic::Ordering::Relaxed);
-        Some((code, code_size, data))
+        None
     }
 
     /// One reservation, handed out in page-aligned segments, one open
