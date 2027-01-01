@@ -3204,6 +3204,28 @@ impl Module {
         self.class_attrs.lookup(&bases, k, name)
     }
 
+    /// The classes of `set` under `k` that find `name` elsewhere than the
+    /// class they derive from does: in an attribute of their own, or in a
+    /// field of the instance. Derived classes come before their bases, so
+    /// the first an instance is of is the one that answers for it.
+    pub(crate) fn attr_overrides(&self, set: &[usize], k: usize, name: &str) -> Vec<u16> {
+        let found = |c: usize| {
+            let own = self.field(c, name).is_none();
+            own.then(|| self.class_attr(c, name).map(|a| a.global.as_str()))
+        };
+        set.iter()
+            .rev()
+            .copied()
+            .filter(|&c| {
+                c != k
+                    && self.classes[c]
+                        .base
+                        .is_some_and(|base| found(c) != found(base))
+            })
+            .map(|c| c as u16)
+            .collect()
+    }
+
     /// The type a class attribute has here: its constant's, else its
     /// module variable's.
     pub(crate) fn class_attr_ty(&self, attr: &crate::class_attrs::ClassAttr) -> Ty {
@@ -10442,19 +10464,28 @@ impl Typer<'_> {
     /// The type of attribute `attr` read from `receiver`, an instance of
     /// class `k`: its field, else its class attribute.
     fn class_member_ty(&self, receiver: &py::Expr, k: u16, attr: &str) -> Ty {
+        let set = self.module.receiver_set(receiver, k as usize);
         self.module
-            .field_via(
-                self.module
-                    .receiver_set(receiver, k as usize)
-                    .iter()
-                    .copied(),
-                attr,
-            )
+            .field_via(set.iter().copied(), attr)
             .map(|(_, ty)| ty)
             .or_else(|| {
-                self.module
-                    .class_attr(k as usize, attr)
-                    .map(|a| self.module.class_attr_ty(a))
+                let own = self.module.class_attr(k as usize, attr)?;
+                let mut joined = self.module.class_attr_ty(own);
+                for c in self.module.attr_overrides(&set, k as usize, attr) {
+                    let c = c as usize;
+                    let ty = match self.module.class_attr(c, attr) {
+                        Some(a) => self.module.class_attr_ty(a),
+                        None => self
+                            .module
+                            .field_via(self.module.class_range(c), attr)
+                            .map_or(Ty::Unknown, |(_, ty)| ty),
+                    };
+                    joined = match (joined.mask(), ty.mask()) {
+                        (Some(_), Some(_)) => joined.join_num(ty),
+                        _ => self.module.join_classes(joined, ty),
+                    };
+                }
+                Some(joined)
             })
             // A method read as a value is a function, which no later pass
             // learns more about.

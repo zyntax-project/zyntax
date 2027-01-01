@@ -54,6 +54,7 @@ mod lower;
 mod modules;
 mod name;
 mod namedtuple;
+mod overrides;
 mod patterns;
 mod prelude;
 mod protocol;
@@ -706,6 +707,9 @@ fn parse_program_once(
     // the class does.
     aliases::rewrite(&mut statements);
     inherited::rewrite(&mut statements)?;
+    overrides::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    })?;
     callables::rewrite(&mut statements, &mut origins, late)?;
     varargs::rewrite(&mut statements)?;
     spreads::rewrite(&mut statements, &mut origins);

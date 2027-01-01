@@ -18279,6 +18279,34 @@ impl<'m> Lowerer<'m> {
                             );
                         }
                     }
+                    // A derived class may have the attribute anew, or keep
+                    // a field of the name.
+                    let mut members = self.module.attr_overrides(&set, k as usize, attr);
+                    if !members.is_empty() {
+                        members.push(k);
+                        let answers = members.clone();
+                        return self.class_set_dispatch(
+                            object,
+                            &members,
+                            attr,
+                            span,
+                            |this, receiver| {
+                                // The classes that read it as this one does.
+                                let alike = set
+                                    .iter()
+                                    .copied()
+                                    .filter(|d| {
+                                        let of = answers.iter().find(|&&m| {
+                                            this.module.class_range(m as usize).contains(d)
+                                        });
+                                        of.is_some_and(|&m| receiver.ty == Ty::Class(m))
+                                    })
+                                    .collect();
+                                this.attribute_via(receiver, attr, Some(alike), span)
+                                    .map(Some)
+                            },
+                        );
+                    }
                     // The class's attribute, once the instance is known
                     // not to be None.
                     let class_attr = self.class_attr_of(k as usize, attr, span)?;

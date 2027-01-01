@@ -102,6 +102,13 @@ impl ClassAttrs {
         None
     }
 
+    /// Whether the body of class `k` itself declares `name` as None.
+    pub(crate) fn is_none(&self, k: usize, name: &str) -> bool {
+        self.index
+            .get(&(k, name.to_string()))
+            .is_some_and(|&i| self.attrs[i].constant == Some(Constant::None))
+    }
+
     /// The module variables the attributes not fixed as constants live in.
     pub(crate) fn globals(&self) -> impl Iterator<Item = &str> {
         self.attrs
@@ -190,28 +197,10 @@ pub(crate) fn collect(
             finder.visit_stmt(s);
         }
     }
-    let located = |e: Error, module: &Option<String>| match module {
-        Some(m) => e.in_module(m),
-        None => e,
-    };
     // Body declarations, in class order, constants folded as they go.
     for def in defs {
         let k = class_index[&def.name];
         for decl in &def.attrs {
-            if let Some(base) = bases[k]
-                && table.lookup(bases, base, &decl.name).is_some()
-            {
-                return Err(located(
-                    Error::unsupported(
-                        format!(
-                            "class attribute `{}` of {}, which a base class declares too",
-                            decl.name, def.name
-                        ),
-                        decl.value,
-                    ),
-                    &def.module,
-                ));
-            }
             let written_elsewhere = writes.contains_key(&(k, decl.name.clone()));
             let constant = if written_elsewhere {
                 None
