@@ -74,8 +74,20 @@ fn the_string_metatable_joins_a_program_that_did_not_bring_it() {
 }
 
 #[test]
+fn a_file_of_unknown_type_has_its_methods() {
+    let trace = answers("file_methods_dynamic");
+    assert!(!joined(&trace, "file"), "{trace}");
+}
+
+#[test]
+fn the_file_metatable_joins_a_program_that_did_not_bring_it() {
+    let trace = answers("file_meta_only");
+    assert!(joined(&trace, "file"), "{trace}");
+}
+
+#[test]
 fn one_library_call_does_not_carry_the_libraries_behind_metatables() {
     let plain = carried("plain", "local x = 1\n");
     let one = carried("concat", "local t = table.concat({1, 2})\n");
-    assert!(one < plain + 170, "{one} functions against {plain}");
+    assert!(one < plain + 100, "{one} functions against {plain}");
 }

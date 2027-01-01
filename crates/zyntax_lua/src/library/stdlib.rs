@@ -140,12 +140,21 @@ pub struct SharedMeta {
 }
 
 pub const STRING_META: usize = 0;
-pub const SHARED_METAS: &[SharedMeta] = &[SharedMeta {
-    make: "zl_string_meta_make",
-    entry: "lua$string_meta",
-    methods: "string",
-    library: "string",
-}];
+pub const FILE_META: usize = 1;
+pub const SHARED_METAS: &[SharedMeta] = &[
+    SharedMeta {
+        make: "zl_string_meta_make",
+        entry: "lua$string_meta",
+        methods: "string",
+        library: "string",
+    },
+    SharedMeta {
+        make: "zl_file_meta_make",
+        entry: "lua$file_meta",
+        methods: "file",
+        library: "io",
+    },
+];
 
 /// The body of a function giving the metatable `SHARED_METAS[which]`:
 /// what its global holds, or what the host makes.

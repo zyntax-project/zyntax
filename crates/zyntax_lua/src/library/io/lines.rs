@@ -272,36 +272,37 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
     // sit beside it, as the reference lays them out.
     d.push(global_var("zl_file_meta", any()));
     d.push(define(
-        "zl_file_metatable",
+        stdlib::SHARED_METAS[stdlib::FILE_META].make,
         &[],
         any(),
         vec![
-            when(
-                is_nil(read_global("zl_file_meta", any())),
+            tb.decl(unbox_table(
+                call(&stdlib::lib_table_fn("filemeta"), vec![], any()),
+                t,
+            )),
+            expr(call(
+                "zl_rawset_str",
                 vec![
-                    tb.decl(unbox_table(
-                        call(&stdlib::lib_table_fn("filemeta"), vec![], any()),
-                        t,
-                    )),
-                    expr(call(
-                        "zl_rawset_str",
-                        vec![
-                            tb.e(),
-                            text("__index"),
-                            call(&stdlib::lib_table_fn("file"), vec![], any()),
-                        ],
-                        unit(),
-                    )),
-                    expr(call(
-                        "zl_rawset_str",
-                        vec![tb.e(), text("__name"), box_str(text("FILE*"))],
-                        unit(),
-                    )),
-                    set_global("zl_file_meta", box_table(tb.e())),
+                    tb.e(),
+                    text("__index"),
+                    call(&stdlib::lib_table_fn("file"), vec![], any()),
                 ],
-            ),
+                unit(),
+            )),
+            expr(call(
+                "zl_rawset_str",
+                vec![tb.e(), text("__name"), box_str(text("FILE*"))],
+                unit(),
+            )),
+            set_global("zl_file_meta", box_table(tb.e())),
             ret(read_global("zl_file_meta", any())),
         ],
+    ));
+    d.push(define(
+        "zl_file_metatable",
+        &[],
+        any(),
+        stdlib::shared_metatable(stdlib::FILE_META, read_global("zl_file_meta", any())),
     ));
     // `f.name`: the method, through the metatable's `__index`.
     d.push(define(
