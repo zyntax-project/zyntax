@@ -1,0 +1,10 @@
+((), {'a': 1}) ((1,), {'a': 2}) ((), {'a': 3, 'b': 4}) ((), {'k': 5, 'a': 6})
+(1, (), 2, {'args': 3}) (1, (), 2, {'args': 3}) (1, (), 5, {'args': (7,)})
+(1, (), {'args': 2}) (1, (2,), {'args': 3})
+((), {'args': 9, 'x': 1}) ((1,), {'args': 9, 'x': 1})
+((), {'args': 1}) ((1,), {'args': 2}) ((), {'args': 4})
+('info', (), {'args': 3}) ('warn', (), {'args': 4})
+((), {'a': 1}) (1, (), {'args': 3}) ((1,), {'kw': 2})
+(1, (), {'args': 2}) (1, (), {'args': (2,)})
+plain() got an unexpected keyword argument 'rest'
+plain() got an unexpected keyword argument 'rest'

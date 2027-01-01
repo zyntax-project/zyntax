@@ -704,6 +704,7 @@ impl Transformer for Rewriter<'_> {
             }
         }
         c.arguments.args = flat.into_boxed_slice();
+        let mut named_rest = None;
         if let Some(rest) = &v.rest {
             let mut args = std::mem::take(&mut c.arguments.args).into_vec();
             let packed = match args
@@ -731,7 +732,7 @@ impl Transformer for Rewriter<'_> {
             };
             if args.len() < fixed {
                 // The parameters before the tuple are given by keyword.
-                c.arguments.keywords.push(py::Keyword {
+                named_rest = Some(py::Keyword {
                     range,
                     node_index: Default::default(),
                     arg: Some(py::Identifier::new(rest.as_str(), range)),
@@ -745,6 +746,10 @@ impl Transformer for Rewriter<'_> {
         if let Some(kw) = &v.kw {
             self.keywords(c, &v, kw, range);
         }
+        // Last, so it is not taken for a keyword the program wrote.
+        if let Some(packed) = named_rest {
+            c.arguments.keywords.push(packed);
+        }
     }
 }
 
@@ -755,7 +760,7 @@ impl Rewriter<'_> {
         let mut kept: Vec<py::Keyword> = Vec::new();
         let mut items: Vec<py::DictItem> = Vec::new();
         let mut put = |name: String, value: py::Expr, kept: &mut Vec<py::Keyword>| {
-            if v.named.contains(&name) || v.rest.as_ref() == Some(&name) {
+            if v.named.contains(&name) {
                 kept.push(py::Keyword {
                     range,
                     node_index: Default::default(),
