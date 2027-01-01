@@ -14948,6 +14948,13 @@ impl<'m> Lowerer<'m> {
                     };
                     return Ok(self.guard(ok, span));
                 }
+                "id" if args.len() == 1 => {
+                    let x = self.expr_as(&args[0], Ty::Object)?;
+                    return Ok(Val {
+                        node: call("zb_any_id", vec![x], Ty::Int, span),
+                        ty: Ty::Int,
+                    });
+                }
                 "chr" if args.len() == 1 => {
                     let v = self.expr(&args[0])?;
                     let code = self.coerce(v, Ty::Int);

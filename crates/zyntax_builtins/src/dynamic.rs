@@ -1900,6 +1900,23 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(call("zb_any_eq", vec![a.e(), b.e()], boolean())),
         ],
     ));
+    // A number for what [`zb_any_is`] tells apart: a heap object's address,
+    // and an odd number for a value, which no address is.
+    d.push(define_cold(
+        "zb_any_id",
+        &[&a],
+        i64(),
+        vec![
+            when(
+                eq(category(a.e()), int(CUSTOM)),
+                vec![ret(cast(raw_any(a.e()), i64()))],
+            ),
+            ret(add(
+                mul(call("zb_any_hash", vec![a.e()], i64()), int(2)),
+                int(1),
+            )),
+        ],
+    ));
     let container = local("container", any());
     let item = local("item", any());
     d.push(define(
