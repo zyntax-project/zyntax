@@ -25,9 +25,7 @@ def make_scale():
     return scale
 "#;
 
-// One runtime for every case: a function reached by its pointer compiles
-// on its first call through the process's lazy compiler, which is one
-// runtime's at a time.
+// One runtime serves every case.
 #[test]
 fn a_host_calls_function_values_a_program_made() {
     let rt = load(SOURCE);

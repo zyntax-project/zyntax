@@ -69,7 +69,7 @@ fn run(entry: *const u8) -> i32 {
     f(0)
 }
 
-/// One test: the lazy compiler and warm-up configuration are process-wide.
+/// One test: the warm-up configuration is process-wide.
 #[test]
 fn a_hot_static_loop_starts_on_lowered_ir_without_waiting_for_compilation() {
     // No worker can win the race and publish native code before the first call.

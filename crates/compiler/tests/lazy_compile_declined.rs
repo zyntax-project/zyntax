@@ -47,7 +47,7 @@ fn wide_vector_function() -> HirFunction {
     f
 }
 
-/// One test: the lazy compiler a backend installs is the process's.
+/// One test: the environment it sets is the process's.
 #[test]
 fn a_hot_call_to_a_function_that_does_not_compile_runs_interpreted() {
     // No worker: the hot call compiles on its own thread.

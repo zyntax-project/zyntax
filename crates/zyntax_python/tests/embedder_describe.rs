@@ -1,9 +1,5 @@
 //! A host describes what a module it imported raised, with the module's
 //! own description: the exception's type and its text.
-//!
-//! One test in its own process: a function reached by its pointer compiles
-//! on its first call through the process's lazy compiler, which serves one
-//! runtime at a time.
 
 use zyntax_embed::{TieredConfig, TieredRuntime, ZyntaxValue};
 

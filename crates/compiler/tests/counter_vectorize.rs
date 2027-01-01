@@ -5,9 +5,6 @@ mod common;
 use zyntax_compiler::{auto_vectorize, hir::*, hir_interp::HirInterpreter, value::ZyntaxValue};
 use zyntax_typed_ast::InternedString;
 
-// Tiered backends install process-wide lazy-compiler callbacks.
-static TIERED_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn fixture(ty: HirType, inclusive: Option<i64>) -> (HirModule, HirId) {
     let mut sig = common::counted_loop().0.signature;
     sig.params.clear();
@@ -274,7 +271,6 @@ fn inclusive_bound_overflow_and_loop_local_liveouts_are_rejected() {
 /// whichever tier is the last, and the interpreter runs it as it is.
 #[test]
 fn lazy_counter_vectors_are_shared_by_every_tier() {
-    let _guard = TIERED_TEST.lock().unwrap();
     use zyntax_compiler::tiered_backend::{Tier2Backend, TieredBackend, TieredConfig};
 
     for (tier, vectorized) in [
@@ -325,7 +321,6 @@ fn lazy_counter_vectors_are_shared_by_every_tier() {
 
 #[test]
 fn interpreted_counter_loops_resume_in_the_final_cranelift_tier() {
-    let _guard = TIERED_TEST.lock().unwrap();
     use zyntax_compiler::{
         osr,
         tiered_backend::{Tier2Backend, TieredBackend, TieredConfig},
