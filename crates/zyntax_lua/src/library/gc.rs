@@ -52,6 +52,9 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
     let saved = local("saved", any());
     let line = local("line", i64());
     let varinfo = local("varinfo", i64());
+    let due = local("due", boolean());
+    let later_fn = kept("later_fn", any());
+    let later_args = kept("later_args", any());
     let mut d = vec![
         extern_fn(
             "zl_gc",
@@ -207,6 +210,10 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
             saved.decl(pending()),
             line.decl(read_global(LINE, i64())),
             varinfo.decl(read_global(VARINFO, i64())),
+            due.decl(read_global(TAIL_DUE, boolean())),
+            later_fn.decl(read_global(TAIL_CALLEE, any())),
+            later_args.decl(read_global(TAIL_ARGS, any())),
+            set_global(TAIL_DUE, bool(false)),
             set_global(PENDING, nil()),
             p.decl(call("zl_gc_next_finalizer", vec![], i64())),
             while_(
@@ -241,6 +248,9 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
             set_global(PENDING, saved.e()),
             set_global(LINE, line.e()),
             set_global(VARINFO, varinfo.e()),
+            set_global(TAIL_CALLEE, later_fn.e()),
+            set_global(TAIL_ARGS, later_args.e()),
+            set_global(TAIL_DUE, due.e()),
             expr(call("zl_gc_finalizing", vec![int(0)], i64())),
             ret_void(),
         ],

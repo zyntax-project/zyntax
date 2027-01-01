@@ -222,6 +222,10 @@ struct Module<'a> {
     /// through direct calls and no call through a value or the
     /// library. They keep no count of their depth.
     bounded: Option<HashSet<FuncId>>,
+    /// The program's functions that may return with a tail call put off
+    /// (see `library::TAIL_DEPTH`), once a first lowering has found out:
+    /// whoever waits for what one returns makes that call.
+    putting_off: Option<HashSet<FuncId>>,
     /// Functions lowered so far, in the order they were reached.
     functions: RefCell<Vec<TypedFunction>>,
     /// Module-level variables: globals, and chunk locals every function
@@ -460,6 +464,10 @@ struct RaiseFact {
     checks_depth: bool,
     dynamic: bool,
     callees: HashSet<FuncId>,
+    /// The functions it calls in tail position directly, and whether it
+    /// calls one there through a value.
+    tail_callees: HashSet<FuncId>,
+    tail_value: bool,
 }
 
 /// A function being lowered.
@@ -480,6 +488,9 @@ struct Lowerer<'m, 'a> {
     /// The program functions this one calls directly and that may
     /// raise into it.
     raise_callees: HashSet<FuncId>,
+    /// See [`RaiseFact::tail_callees`].
+    tail_callees: HashSet<FuncId>,
+    tail_value: bool,
     /// Whether the statement being lowered checks for an error, so its
     /// line is recorded ahead of it.
     line_needed: bool,

@@ -12,6 +12,7 @@ const DENIED: &[&str] = &[
     "zl_table_index_key",
     "zl_shape_index",
     "zl_apply_",
+    "zl_tail_",
     "lua$value$",
     "lua$miss$",
 ];

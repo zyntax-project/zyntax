@@ -189,6 +189,17 @@ pub const CCALLS: &str = "zl_ccalls";
 pub const CCALLS_LIMIT: i64 = 200;
 #[allow(dead_code)]
 pub const MAX_DEPTH: i64 = 200_000;
+/// How deep the stack is before a tail call is put off: it leaves its
+/// frame, and those of the tail calls that led to it, for the nearest
+/// caller that waits for a result to make. A run of tail calls thus
+/// never reaches `MAX_DEPTH`.
+pub const TAIL_DEPTH: i64 = 20_000;
+/// Set while a tail call put off waits to be made; an error is pending
+/// then too, so every frame on the way leaves as for an error.
+pub const TAIL_DUE: &str = "zl_tail_due";
+/// The function that call is of, and its arguments, packed.
+pub const TAIL_CALLEE: &str = "zl_tail_callee";
+pub const TAIL_ARGS: &str = "zl_tail_args";
 pub const LINE_BITS: i64 = 32;
 /// The line every statement of a chunk loaded without debug
 /// information is on: positions show it as `-1`.

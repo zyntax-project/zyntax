@@ -210,6 +210,7 @@ pub(super) fn chunk_module(
         reentrant: Names(crate::fallible::REENTRANT),
         raising: None,
         bounded: None,
+        putting_off: None,
         functions: RefCell::new(Vec::new()),
         module_vars: RefCell::new(Vec::new()),
         assigned_vars: RefCell::new(HashSet::default()),
@@ -263,6 +264,8 @@ pub(super) fn chunk_module(
                 checks_depth: false,
                 dynamic: true,
                 callees: main.raise_callees.clone(),
+                tail_callees: main.tail_callees.clone(),
+                tail_value: main.tail_value,
             },
         );
         Ok(statements)
@@ -272,6 +275,7 @@ pub(super) fn chunk_module(
         module.inferred.escaping.contains(&f) || module.scopes.func(f).escapes
     });
     let raising = raising_functions(&module.facts.borrow(), &bounded);
+    module.putting_off = Some(functions_putting_off(&module.facts.borrow(), &bounded));
     module.bounded = Some(bounded);
     module.raising = Some(raising);
     module.functions.borrow_mut().clear();

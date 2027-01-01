@@ -266,7 +266,9 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
             )),
         ]
     };
-    d.push(define("zl_apply_packed", &[&f, &args], any(), {
+    // `zl_tail_*` return what the callee returned, a tail call it put
+    // off still due; `zl_apply_*` make that call before they return.
+    d.push(define("zl_tail_packed", &[&f, &args], any(), {
         let mut st = vec![
             rec.decl(call("zl_callee", vec![f.e(), args.e()], anys.clone())),
             // Nothing callable: the error is raised, the call is nil.
@@ -300,30 +302,96 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
         st.push(ret(nil()));
         st
     }));
+    // A tail call put off: whether `f` is something a call through a
+    // value reaches a function by. Anything else is called in place,
+    // where its error names what the site called.
+    d.push(define_cold(
+        "zl_tail_later",
+        &[&f, &args],
+        boolean(),
+        vec![
+            when(
+                not(is_func(f.e())),
+                vec![
+                    h.decl(call("zl_meta_of", vec![f.e(), text("__call")], any())),
+                    when(not(is_func(h.e())), vec![ret(bool(false))]),
+                ],
+            ),
+            set_global(TAIL_CALLEE, f.e()),
+            set_global(TAIL_ARGS, call("zb_box_tuple", vec![args.e()], any())),
+            set_global(VARINFO, int(0)),
+            set_global(PENDING, box_bool(bool(true))),
+            set_global(TAIL_DUE, bool(true)),
+            ret(bool(true)),
+        ],
+    ));
+    // The tail call that is due, made here, and the one it may put off
+    // in turn, until one returns or raises. With none due an error is
+    // pending, which stays.
+    d.push(define_cold(
+        "zl_tail_run",
+        &[],
+        any(),
+        vec![
+            y.decl(nil()),
+            while_(
+                read_global(TAIL_DUE, boolean()),
+                vec![
+                    h.decl(read_global(TAIL_CALLEE, any())),
+                    args.decl(tuple_items(read_global(TAIL_ARGS, any()))),
+                    set_global(TAIL_DUE, bool(false)),
+                    set_global(TAIL_CALLEE, nil()),
+                    set_global(TAIL_ARGS, nil()),
+                    set_global(PENDING, nil()),
+                    y.set(call("zl_tail_packed", vec![h.e(), args.e()], any())),
+                ],
+            ),
+            ret(y.e()),
+        ],
+    ));
+    let made = || {
+        vec![
+            when(
+                not(is_nil(pending())),
+                vec![ret(call("zl_tail_run", vec![], any()))],
+            ),
+            ret(y.e()),
+        ]
+    };
+    d.push(define("zl_apply_packed", &[&f, &args], any(), {
+        let mut st = vec![y.decl(call("zl_tail_packed", vec![f.e(), args.e()], any()))];
+        st.extend(made());
+        st
+    }));
     // A method call, `obj:name(...)`, through a value that is not a
     // program function of the site's arity: a library function reached
     // this way is told so, as it names its first argument `self`. A
     // library function's record is variadic and has no cells; a
     // function of the program's always has its key.
-    d.push(define(
-        "zl_apply_method_packed",
-        &[&f, &args],
-        any(),
-        vec![
-            when(
-                is_func(f.e()),
-                vec![
-                    rec.decl(call("zb_unbox_list_raw_any", vec![f.e()], anys.clone())),
-                    arity.decl(call("zb_box_get_i64", vec![at(rec.e(), int(1))], i64())),
-                    when(
-                        and(eq(arity.e(), int(VARIADIC_ARITY)), eq(len(rec.e()), int(2))),
-                        vec![set_global(METHOD_CALL, bool(true))],
-                    ),
-                ],
-            ),
-            ret(call("zl_apply_packed", vec![f.e(), args.e()], any())),
-        ],
-    ));
+    for (entry, packed) in [
+        ("zl_apply_method_packed", "zl_apply_packed"),
+        ("zl_tail_method_packed", "zl_tail_packed"),
+    ] {
+        d.push(define(
+            entry,
+            &[&f, &args],
+            any(),
+            vec![
+                when(
+                    is_func(f.e()),
+                    vec![
+                        rec.decl(call("zb_unbox_list_raw_any", vec![f.e()], anys.clone())),
+                        arity.decl(call("zb_box_get_i64", vec![at(rec.e(), int(1))], i64())),
+                        when(
+                            and(eq(arity.e(), int(VARIADIC_ARITY)), eq(len(rec.e()), int(2))),
+                            vec![set_global(METHOD_CALL, bool(true))],
+                        ),
+                    ],
+                ),
+                ret(call(packed, vec![f.e(), args.e()], any())),
+            ],
+        ));
+    }
     // One entry per argument count, for a plain call and a method call:
     // the common case, a record of that arity, is a tag check and the
     // call; anything else goes through the packed entry.
@@ -333,9 +401,11 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
             kept(name, any())
         })
         .collect();
-    for (entry, packed) in [
-        ("zl_apply", "zl_apply_packed"),
-        ("zl_apply_method", "zl_apply_method_packed"),
+    for (entry, packed, tail) in [
+        ("zl_apply", "zl_apply_packed", false),
+        ("zl_apply_method", "zl_apply_method_packed", false),
+        ("zl_tail", "zl_tail_packed", true),
+        ("zl_tail_method", "zl_tail_method_packed", true),
     ] {
         for n in 0..=MAX_CALL_ARITY {
             let code_ty = code_type(t.list_type, n);
@@ -344,6 +414,13 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
             sig.extend(params[..n].iter());
             let mut direct = vec![rec.e()];
             direct.extend(params[..n].iter().map(|p| p.e()));
+            let mut called = vec![fp.decl(call(&fp_name(n), vec![at(rec.e(), int(0))], code_ty))];
+            if tail {
+                called.push(ret(call("fp", direct, any())));
+            } else {
+                called.push(y.decl(call("fp", direct, any())));
+                called.extend(made());
+            }
             d.push(define(
                 &format!("{entry}_{n}"),
                 &sig,
@@ -354,13 +431,7 @@ pub(super) fn declarations(t: &Types) -> Vec<Decl> {
                         vec![
                             rec.decl(call("zb_unbox_list_raw_any", vec![f.e()], anys.clone())),
                             arity.decl(call("zb_box_get_i64", vec![at(rec.e(), int(1))], i64())),
-                            when(
-                                eq(arity.e(), int(n as i64)),
-                                vec![
-                                    fp.decl(call(&fp_name(n), vec![at(rec.e(), int(0))], code_ty)),
-                                    ret(call("fp", direct, any())),
-                                ],
-                            ),
+                            when(eq(arity.e(), int(n as i64)), called),
                         ],
                     ),
                     ret(call(

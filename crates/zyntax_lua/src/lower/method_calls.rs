@@ -214,6 +214,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                             ty: Ty::Str,
                         },
                     ];
+                    // The lookup is no tail call, whatever the call is.
+                    let tail = self.tail_span.take();
                     let multi = self.direct_call_vals(
                         f,
                         Some(record),
@@ -223,6 +225,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                         &Some("metamethod 'index'".to_string()),
                         span,
                     );
+                    self.tail_span = tail;
                     let ty = ty.settled();
                     let first = self.first_of(multi, span);
                     let first = self.coerce(first, ty);

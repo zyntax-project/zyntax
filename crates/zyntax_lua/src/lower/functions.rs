@@ -114,6 +114,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 checks_depth: child.counts_depth,
                 dynamic,
                 callees: child.raise_callees.clone(),
+                tail_callees: child.tail_callees.clone(),
+                tail_value: child.tail_value,
             },
         );
         self.m.functions.borrow_mut().push(function);

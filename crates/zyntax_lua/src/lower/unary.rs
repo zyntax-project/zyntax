@@ -303,6 +303,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 &mut pre,
             );
             let record = self.slot_read(&meta.node, layout, &slot, span);
+            // An operator's result is the function's only in part.
+            let tail = self.tail_span.take();
             let multi = self.direct_call_vals(
                 f,
                 Some(record),
@@ -312,6 +314,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 &metamethod,
                 span,
             );
+            self.tail_span = tail;
             let first = match multi {
                 Multi::Fixed(vals) => vals
                     .into_iter()

@@ -82,15 +82,19 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         method: bool,
         span: Span,
     ) -> Multi {
-        let entry = if method {
-            "zl_apply_method"
-        } else {
-            "zl_apply"
+        let later = self.is_tail_call(span);
+        let entry = match (method, later) {
+            (false, false) => "zl_apply",
+            (true, false) => "zl_apply_method",
+            (false, true) => "zl_tail",
+            (true, true) => "zl_tail_method",
         };
         // A call site that keeps the debug library's record evaluates
-        // everything ahead of storing its number.
+        // everything ahead of storing its number, and a tail call ahead
+        // of whether it is put off.
         let frames = self.frames;
-        let f = if pre.is_empty() && !frames {
+        let ahead = frames || later;
+        let f = if pre.is_empty() && !ahead {
             f
         } else {
             self.hold(
@@ -102,13 +106,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             )
             .node
         };
-        let vals: Vec<Val> = if frames {
+        let vals: Vec<Val> = if ahead {
             vals.into_iter().map(|v| self.hold(v, &mut pre)).collect()
         } else {
             vals
         };
         let tail = match tail {
-            Some(t) if frames => Some(
+            Some(t) if ahead => Some(
                 self.hold(
                     Val {
                         node: t,
@@ -120,6 +124,14 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             ),
             t => t,
         };
+        if later {
+            self.tail_value = true;
+            let more = tail
+                .clone()
+                .map(|t| call("zl_values", vec![t], self.m.anys(), span));
+            let put_off = self.tail_later(f.clone(), &vals, more, span);
+            pre.push(put_off);
+        }
         let descs = Described::callee(desc.clone());
         let called = if tail.is_none() && vals.len() <= zyntax_builtins::functions::MAX_CALL_ARITY {
             let mut lowered = vec![f];

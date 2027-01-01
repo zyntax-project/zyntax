@@ -136,6 +136,21 @@ pub(super) fn raising_functions(
     }
 }
 
+/// The functions that may put a tail call off: those that make one
+/// through a value or of a function whose depth is not bounded.
+pub(super) fn functions_putting_off(
+    facts: &HashMap<FuncId, RaiseFact>,
+    bounded: &HashSet<FuncId>,
+) -> HashSet<FuncId> {
+    facts
+        .iter()
+        .filter(|(_, fact)| {
+            fact.tail_value || fact.tail_callees.iter().any(|f| !bounded.contains(f))
+        })
+        .map(|(f, _)| *f)
+        .collect()
+}
+
 impl<'a> Module<'a> {
     pub(super) fn typer(&self) -> Typer<'_> {
         Typer {
@@ -167,6 +182,14 @@ impl<'a> Module<'a> {
             Some(set) => set.contains(&f),
             None => true,
         }
+    }
+
+    /// Whether a program function may return with a tail call put off;
+    /// none is known to until a first lowering has looked.
+    pub(super) fn puts_off(&self, f: FuncId) -> bool {
+        self.putting_off
+            .as_ref()
+            .is_some_and(|set| set.contains(&f))
     }
 
     /// The struct of each slotted shape, declared and registered, and
@@ -370,6 +393,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             bound: std::collections::HashSet::default(),
             raised: false,
             raise_callees: HashSet::default(),
+            tail_callees: HashSet::default(),
+            tail_value: false,
             line_needed: false,
             entry_line: false,
             tbc: Vec::new(),

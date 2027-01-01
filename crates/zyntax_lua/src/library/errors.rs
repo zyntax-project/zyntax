@@ -80,6 +80,9 @@ pub(super) fn raising(t: &Types) -> Vec<Decl> {
         global_var(OVERFLOWED, boolean()),
         global_var(HANDLING_OVERFLOW, boolean()),
         global_var(METHOD_CALL, boolean()),
+        global_var(TAIL_DUE, boolean()),
+        global_var(TAIL_CALLEE, any()),
+        global_var(TAIL_ARGS, any()),
         global_var(EXIT_ERROR, any()),
         global_var(ARR_EMPTY, any()),
     ];

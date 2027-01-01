@@ -1,0 +1,24 @@
+300000
+true	false
+ground
+300001	steps
+1	nil	three	nil
+first
+3	0
+300001.5
+a	b
+called
+done
+300001	-300000	300000
+300000	300001
+300000 300001 
+true	300000
+true	300000
+300000	300001	300002
+1 2 3
+<300000>
+300000
+300000	200000	100000	last
+false	tail_calls.lua:89: at the end
+false	tail_calls.lua:91: attempt to call a nil value (global 'nowhere')
+300000
