@@ -343,6 +343,11 @@ impl CraneliftBackend {
     pub fn declined_functions(&self) -> &HashSet<HirId> {
         &self.declined_functions
     }
+
+    /// Why `id` has no code, when this backend tried to compile it.
+    pub fn failure(&self, id: HirId) -> Option<&str> {
+        self.failures.get(&id).map(String::as_str)
+    }
 }
 
 /// Number of function bodies skipped by Cranelift due to recoverable codegen errors.
@@ -436,6 +441,8 @@ pub struct CraneliftBackend {
     /// backend that does can compile exactly these and leave the rest
     /// alone.
     declined_functions: HashSet<HirId>,
+    /// Why a function this backend could not compile has no code.
+    failures: HashMap<HirId, String>,
     /// JIT module for code generation
     module: JITModule,
     /// Address space each JIT module this backend makes reserves for its
@@ -1596,6 +1603,7 @@ impl CraneliftBackend {
         let runtime_symbol_names = runtime_symbols.iter().map(|(n, _)| n.clone()).collect();
         Ok(Self {
             declined_functions: HashSet::default(),
+            failures: HashMap::default(),
             module,
             jit_reservation,
             isa: isa_shared,
@@ -1941,6 +1949,7 @@ impl CraneliftBackend {
                             eprintln!("[CRANELIFT-SKIP] '{name}': {e:?}");
                         }
                     }
+                    self.failures.insert(*id, e.to_string());
                     // Remove from function_map to prevent later lookup failures.
                     // Portable code keeps the declaration: callers reach the
                     // function through its cell, compiled where it is placed.

@@ -483,6 +483,18 @@ impl ZyntaxRuntime {
             .and_then(|id| self.backend.get_function_ptr(*id))
     }
 
+    /// The error of a call to `name`, which has no code: what compiling it
+    /// failed with, when it did.
+    fn no_code(&self, name: &str) -> RuntimeError {
+        self.function_ids
+            .get(name)
+            .and_then(|id| self.backend.failure(*id))
+            .map_or_else(
+                || RuntimeError::FunctionNotFound(name.to_string()),
+                |why| RuntimeError::Execution(format!("'{name}' could not be compiled: {why}")),
+            )
+    }
+
     /// Call a function by name with the given arguments
     ///
     /// Arguments are automatically converted from `ZyntaxValue` and the result
@@ -516,7 +528,7 @@ impl ZyntaxRuntime {
         }
         let entry = self
             .get_function_ptr(name)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+            .ok_or_else(|| self.no_code(name))?;
         crate::ZyntaxFiber::from_entry(entry)
     }
 
@@ -531,7 +543,7 @@ impl ZyntaxRuntime {
         }
         let ptr = self
             .get_function_ptr(name)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+            .ok_or_else(|| self.no_code(name))?;
 
         // If we have a recorded HIR-derived signature, the function uses the
         // native scalar/pointer ABI (i64/f64/etc. returns), not the
@@ -625,7 +637,7 @@ impl ZyntaxRuntime {
                 // Native dispatch via the underlying Cranelift JIT.
                 let ptr = self
                     .get_function_ptr(name)
-                    .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+                    .ok_or_else(|| self.no_code(name))?;
                 // SAFETY: caller-supplied signature must match the
                 // JIT-compiled function. Same contract as the original
                 // `call_function` before the interpreter took over the
@@ -1004,7 +1016,7 @@ impl ZyntaxRuntime {
         let id = self
             .function_ids
             .get(name)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+            .ok_or_else(|| self.no_code(name))?;
 
         self.backend.hot_reload_function(*id, function)?;
         Ok(())
@@ -1671,7 +1683,7 @@ impl ZyntaxRuntime {
         // Get the function pointer from our function_ids map
         let ptr = self
             .get_function_ptr(name)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+            .ok_or_else(|| self.no_code(name))?;
 
         // Check for conflict and warn
         if let Some(existing) = self.backend.check_export_conflict(name) {
