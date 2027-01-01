@@ -184,6 +184,42 @@ jobs:
             exit 1
           fi
 
+  macos-launch:
+    name: macOS launch of the language executables
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM 21
+        run: |
+          brew install llvm@21
+          echo "LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)" >> "$GITHUB_ENV"
+
+      # One build for each: the features of packages built together unify.
+      - name: Build zynml, zylua and zypy
+        run: |
+          cargo build -p zynml --features llvm-backend --bin zynml
+          cargo build -p zyntax_lua --features llvm-backend --bin zylua
+          cargo build -p zyntax_python --features llvm-backend --bin zypy
+
+      - name: Check that launch loads system libraries only and runs no initialiser
+        run: >-
+          .github/scripts/check_macos_launch.sh
+          target/debug/zynml target/debug/zylua target/debug/zypy
+
+      # LLVM's initialisers then run on the way into the LLVM tier.
+      - name: Run a program on the LLVM tier
+        run: |
+          RUST_MIN_STACK=134217728 cargo test -p zynml --features llvm-backend --test string_comparison -- --nocapture
+
   parse-conformance:
     name: parse conformance
     runs-on: ubuntu-latest
