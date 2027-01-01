@@ -11157,6 +11157,36 @@ impl<'m> Lowerer<'m> {
         answer
     }
 
+    /// `nothing op right` for an equality, `nothing` being None: it asks
+    /// the right operand, typed where its class is known.
+    fn compare_none(
+        &mut self,
+        op: py::CmpOp,
+        nothing: Val,
+        right: Val,
+        span: Span,
+    ) -> Result<Node> {
+        let Ty::Class(j) = right.ty else {
+            return Ok(self.compare_boxed(op, nothing, right, span));
+        };
+        let j = j as usize;
+        if self.compares_boxed(op, j, Ty::None) {
+            return Ok(self.compare_boxed(op, nothing, right, span));
+        }
+        if self.module.method_owner(j, "__eq__").is_some()
+            || self.module.method_owner(j, "__ne__").is_some()
+        {
+            return self.compare_one(op, right, nothing, span);
+        }
+        let op = if op == py::CmpOp::Eq {
+            BinaryOp::Eq
+        } else {
+            BinaryOp::Ne
+        };
+        let address = as_addr(right.node, span);
+        Ok(binary(op, address, int_lit(0, span), Ty::Bool, span))
+    }
+
     /// Whether `left op right`, `left` an instance of class `k`, is left to
     /// [`Self::compare_boxed`]: its method may decline, or only the right
     /// operand, or a derived class, has one.
@@ -11241,7 +11271,7 @@ impl<'m> Lowerer<'m> {
                     node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
                     ty: Ty::None,
                 };
-                let absent = self.compare_boxed(op, nothing, right.clone(), span);
+                let absent = self.compare_none(op, nothing, right.clone(), span)?;
                 let when_absent = std::mem::take(&mut self.hoisted);
                 let temp = self.temp();
                 self.assume_instance(temp);
