@@ -185,11 +185,9 @@ extern def host_signal_cell_set(c: SignalCell, v: Any)
 /// `Any` parameter. All three box; the tags differ, and that is the
 /// point.
 ///
-/// A bare literal boxes as i32 (`tag=0x302, size=4`) while a value
-/// bound as `let v: i64` boxes as i64 (`tag=0x402, size=8`), because
-/// the literal takes the default integer type. An emitter should
-/// therefore type its bindings rather than let a literal decide the
-/// element type of a signal.
+/// A bare literal boxes as i64 (`tag=0x402, size=8`), the default
+/// integer type, as a value bound as `let v: i64` does. An emitter whose
+/// signal holds another width should type its bindings.
 ///
 /// Reported as (tag, size) rather than asserted on an exact tag: an
 /// unboxed value would show tag 0 with the raw value in `size`, which
@@ -247,17 +245,16 @@ fn which_construct_actually_boxes_into_an_any_parameter() {
         );
     }
     // The widths are the emitter-facing fact: a bare literal takes the
-    // default integer type, so a signal declared i64 would be minted
-    // i32 if the emitter let a literal decide.
+    // default integer type.
     let widths: Vec<(&str, u32)> = seen.iter().map(|(l, _, size)| (*l, *size)).collect();
     assert_eq!(
         widths,
         vec![
-            ("direct argument", 4),
+            ("direct argument", 8),
             ("via `let b: Any = v`", 8),
             ("explicit zyntax_box_i64", 8),
         ],
-        "a bare literal boxes as i32; a typed binding as i64",
+        "a bare literal and a typed binding both box as i64",
     );
 }
 

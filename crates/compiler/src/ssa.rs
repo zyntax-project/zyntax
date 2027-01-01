@@ -185,7 +185,7 @@ pub(crate) fn hir_ty_size(ty: &HirType) -> usize {
 }
 
 /// Whether a declared list element type may override what the literal
-/// infers about itself. An integer literal types as i32 and a float
+/// infers about itself. An integer literal types as i64 and a float
 /// literal as f64, so the annotation is what says how wide the slots
 /// really are, but it may only say so within one class of scalar: a
 /// `List<Body>` annotation over float elements describes a different
@@ -4348,7 +4348,7 @@ impl SsaBuilder {
                 }
 
                 let (left_val, right_val) =
-                    self.literal_at_operand_width(left, left_val, right, right_val);
+                    self.literal_at_operand_width(op, left, left_val, right, right_val);
                 let result_type = self
                     .untyped_integer_result(expr, left, left_val, right_val)
                     .unwrap_or_else(|| self.convert_type(&expr.ty));
@@ -4503,9 +4503,8 @@ impl SsaBuilder {
                 //
                 // Triggered when the typed AST lowered a literal as a
                 // narrower int than the variable it interacts with
-                // (e.g. `let i: i64 = 0; while i < 100000000` — the
-                // literal lands as i32 by default — or `n = n * 2`
-                // where `n: i64` and the multiplier defaults to i32).
+                // (e.g. `n * 2` where `n: i64` and the frontend types
+                // the multiplier i32).
                 //
                 // Float ops are unaffected: the helper bails on the
                 // first non-int operand.
@@ -5365,8 +5364,8 @@ impl SsaBuilder {
                     for (i, arg) in args.iter().enumerate() {
                         // A list literal is laid out as it is translated, so
                         // what it is being passed into has to be known
-                        // first: `[2, 3]` is a list of i32 on its own and a
-                        // `List<i64>` parameter needs it strided eight bytes
+                        // first: `[2, 3]` is a list of i64 on its own and a
+                        // `List<i32>` parameter needs it strided four bytes
                         // apart, which no coercion afterwards can undo.
                         // Same reasoning as the annotated binding.
                         let saved_expected = self.expected_elem_ty.take();
@@ -5384,15 +5383,10 @@ impl SsaBuilder {
                                 let target = params[i].clone();
                                 let value = self.coerce_for_transfer(block_id, value, arg, &target);
                                 // And at the width the parameter declares.
-                                // An integer literal types itself `i32`, so
-                                // `f(0)` handed four bytes to a function
-                                // compiled to take eight. Cranelift widens
-                                // it on the way in; LLVM reads the same IR
-                                // as a call that does not match its own
-                                // callee and refuses the module.
+                                // LLVM refuses a call whose argument is not
+                                // as wide as its callee takes.
                                 if matches!(target, Type::Primitive(_)) {
-                                    let want = self.convert_type(&target);
-                                    self.coerce_scalar_to(block_id, value, &want)
+                                    self.bind_at_declared_width(block_id, value, &target)
                                 } else {
                                     value
                                 }
@@ -10047,6 +10041,7 @@ impl SsaBuilder {
     /// on two of them.
     fn literal_at_operand_width(
         &mut self,
+        op: &zyntax_typed_ast::BinaryOp,
         left: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
         left_val: HirId,
         right: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
@@ -10060,7 +10055,13 @@ impl SsaBuilder {
                 )
             )
         };
+        // The operand a shift moves by says nothing of the width it moves at.
+        let shift = matches!(
+            op,
+            zyntax_typed_ast::BinaryOp::Shl | zyntax_typed_ast::BinaryOp::Shr
+        );
         let adapted = match (literal(&left.node), literal(&right.node)) {
+            (true, false) if shift => None,
             (true, false) => self.constant_narrowed_to(left_val, right_val),
             (false, true) => self.constant_narrowed_to(right_val, left_val),
             _ => None,
@@ -11227,6 +11228,9 @@ impl SsaBuilder {
         if &src == target {
             return value;
         }
+        let address_sized = [&src, target]
+            .iter()
+            .any(|ty| matches!(ty, HirType::ISize | HirType::USize));
         let op = match (Self::scalar_class(&src), Self::scalar_class(target)) {
             (Some((true, sw, _)), Some((true, tw, _))) => {
                 if sw > tw {
@@ -11237,7 +11241,7 @@ impl SsaBuilder {
                     return value;
                 }
             }
-            (Some((false, sw, s_signed)), Some((false, tw, _))) => {
+            (Some((false, sw, s_signed)), Some((false, tw, t_signed))) => {
                 if sw > tw {
                     crate::hir::CastOp::Trunc
                 } else if sw < tw {
@@ -11246,8 +11250,13 @@ impl SsaBuilder {
                     } else {
                         crate::hir::CastOp::ZExt
                     }
+                } else if s_signed != t_signed && !address_sized {
+                    // Division, shifts and comparisons read the sign off
+                    // the value's type, so the value takes the new one.
+                    // An address does not: passes follow a pointer
+                    // through the integer that holds it.
+                    crate::hir::CastOp::Bitcast
                 } else {
-                    // Same-width integers share a representation.
                     return value;
                 }
             }
@@ -14540,10 +14549,9 @@ impl SsaBuilder {
                                 },
                             );
 
-                            // Match the slot's declared width: an integer
-                            // literal types as i32, and storing that into an
-                            // i64 field leaves the high half holding whatever
-                            // was there.
+                            // Match the slot's declared width: a narrower
+                            // value stored into an i64 field leaves the high
+                            // half holding whatever was there.
                             let value = self.coerce_scalar_to(block_id, value, &field_ty);
                             self.add_instruction(
                                 block_id,

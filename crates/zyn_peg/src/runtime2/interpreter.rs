@@ -78,45 +78,10 @@ pub struct GrammarInterpreter<'g> {
     machine_rules: Vec<&'g RuleIR>,
 }
 
-/// The type a bare integer literal carries until its context refines it:
-/// `i32`, or `i64` when the value does not fit, so no bits are dropped
-/// before the context is known.
-fn integer_literal_type(value: i128) -> Type {
-    let fits = i32::try_from(value).is_ok();
-    Type::Primitive(if fits {
-        PrimitiveType::I32
-    } else {
-        PrimitiveType::I64
-    })
-}
-
-/// Whether `expr` is made of integer literals alone. Nothing in such an
-/// expression names a width, so a binding that declares none either
-/// takes the default one, `i64`, rather than a literal's provisional one.
-fn is_integer_constant(expr: &TypedNode<TypedExpression>) -> bool {
-    use zyntax_typed_ast::BinaryOp as Op;
-    match &expr.node {
-        TypedExpression::Literal(TypedLiteral::Integer(_)) => true,
-        TypedExpression::Unary(unary) => is_integer_constant(&unary.operand),
-        TypedExpression::Binary(binary) => {
-            matches!(
-                binary.op,
-                Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Div
-                    | Op::Rem
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-            ) && is_integer_constant(&binary.left)
-                && is_integer_constant(&binary.right)
-        }
-        _ => false,
-    }
-}
+/// The type of a bare integer literal: `i64` unless its context says
+/// otherwise. Lowering brings it to a declared width, and to that of a
+/// narrower operand beside it.
+const INTEGER_LITERAL_TYPE: Type = Type::Primitive(PrimitiveType::I64);
 
 /// An integer as source spells it: an optional sign, a `0x`, `0o` or `0b`
 /// radix, and `_` between digits.
@@ -789,12 +754,7 @@ impl<'g> GrammarInterpreter<'g> {
                     .unwrap_or(false);
 
                 // `Any` leaves the type to be inferred from the initializer.
-                let ty = type_annotation.unwrap_or_else(|| match &initializer {
-                    Some(value) if is_integer_constant(value) => {
-                        Type::Primitive(PrimitiveType::I64)
-                    }
-                    _ => Type::Any,
-                });
+                let ty = type_annotation.unwrap_or(Type::Any);
                 let mutability = if is_mutable {
                     Mutability::Mutable
                 } else {
@@ -1286,7 +1246,7 @@ impl<'g> GrammarInterpreter<'g> {
         // Determine the type based on the expression variant.
         // Assignment/context-driven inference can refine an integer literal later.
         let ty = match &expr {
-            TypedExpression::Literal(TypedLiteral::Integer(value)) => integer_literal_type(*value),
+            TypedExpression::Literal(TypedLiteral::Integer(_)) => INTEGER_LITERAL_TYPE,
             TypedExpression::Literal(TypedLiteral::Float(_)) => Type::Primitive(PrimitiveType::F64),
             TypedExpression::Literal(TypedLiteral::String(_)) => {
                 Type::Primitive(PrimitiveType::String)
@@ -4528,7 +4488,7 @@ impl<'g> GrammarInterpreter<'g> {
             }
             ParsedValue::Int(i) => Ok(typed_node(
                 TypedExpression::Literal(TypedLiteral::Integer(i as i128)),
-                integer_literal_type(i as i128),
+                INTEGER_LITERAL_TYPE,
                 span,
             )),
             ParsedValue::Float(f) => Ok(typed_node(

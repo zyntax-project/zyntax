@@ -1,11 +1,8 @@
 //! Reading a field of a value struct that is itself a field of another
 //! value struct.
 //!
-//! `l.from.x` used to return a neighbouring field in its high bits: an
-//! integer literal types as i32, and the struct-literal lowering
-//! inserted it into an i64 field without widening, so the high half of
-//! the slot kept whatever was there. The value path now coerces to the
-//! field's declared width, as the reference path already did.
+//! Each level is read at the offset and width its own declaration gives,
+//! so a neighbouring field never shows in the result.
 
 use zynml::ZynML;
 

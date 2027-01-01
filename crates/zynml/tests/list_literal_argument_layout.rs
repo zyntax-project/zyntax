@@ -1,17 +1,9 @@
 //! A list literal is laid out for the parameter it is passed into.
 //!
-//! An integer literal types itself `i32`, and a list takes its element
-//! type from its first element, so `[3, 2]` is a list of `i32` however
-//! it is used. A `List<i64>` parameter needs those eight bytes apart.
-//! Lowering already had the mechanism -- the declared element type wins
-//! over what the literal infers about itself -- but it was only ever set
-//! for a `let`. At a call it was not, so the data went in four bytes
-//! apart and came back out eight at a time, and `[3, 2]` arrived as one
-//! word of `0x2_00000003`.
-//!
-//! A one-element list hid it: the packed high half is zero, so `[6]`
-//! reads back as 6 and only two or more elements go wrong. That is why
-//! `reshape([6])` worked and `reshape([3, 2])` returned null.
+//! A list takes its element type from its first element unless what it is
+//! passed into declares one, and the declared width decides how far apart
+//! the elements are. A one-element list reads back the same at any
+//! stride, so the shapes here have more.
 //!
 //! Checked through the tensor surface, because that is where the shape
 //! is read back out again. A synthetic `def f(xs: List<i64>)` reaching
