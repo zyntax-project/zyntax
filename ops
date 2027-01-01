@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1790298644,"nonce":"5m38lHPDv0+kL4Qy9+NH3Jqkzj0=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820999,"nonce":"2bG+ISDSAqo34+qgjImf/3Atgsg=","message":"Fixed by 99c481a11f43777b744ca1328667414a48b0ca4c (\"Lua: ...math.abs of a numeral...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
