@@ -237,8 +237,8 @@
     __fstring_format__: "$IO$format_dynamic",  // Used by f-string desugaring (internal, no conflict)
 
     // === File Operations (zrtl_fs) ===
-    file_read: "$FS$read_string",
-    file_write: "$FS$write_string",
+    file_read: "$FS$read_file",
+    file_write: "$FS$write_file",
     file_exists: "$FS$exists",
 
     // === Collections (zrtl_collections) ===
@@ -2444,11 +2444,14 @@ for_stmt = { "for" ~ var:identifier ~ "in" ~ iter:expr ~ body:block }
       body: body,
   }
 
-// return expr
-return_stmt = { "return" ~ value:expr? }
+// return expr, with the value on the line of the `return`
+return_stmt = { "return" ~ value:return_value? }
   -> TypedStatement::Return {
       value: value,
   }
+
+return_value = { SAME_LINE ~ value:expr }
+  -> value
 
 // yield expr (for compute reductions)
 yield_stmt = { "yield" ~ value:expr }
@@ -2901,7 +2904,8 @@ additive_expr = { first:multiplicative_expr ~ rest:additive_rest* }
 additive_rest = { op:additive_op ~ operand:multiplicative_expr }
   -> make_pair(op, operand)
 
-additive_op = @{ "+" | "-" }
+// A `-` that starts a line starts a statement: it negates what follows.
+additive_op = @{ "+" | SAME_LINE ~ "-" }
 
 // Multiplication, division, modulo - binary left-associative using fold_left_ops
 // @ is matrix multiplication in ZynML (like Python/NumPy)
@@ -2921,7 +2925,8 @@ cast_target = { "as" ~ ty:type_expr }
   -> CastTarget { target_type: ty }
 
 // Note: "@" in quotes is a literal character, not the pest atomic rule marker
-multiplicative_op = @{ "@" | "*" | "/" | "%" }
+// One that starts a line belongs to a decorator.
+multiplicative_op = @{ SAME_LINE ~ "@" | "*" | "/" | "%" }
 
 // Unary operators and await expression
 // await expr - suspends async function until promise resolves
@@ -2970,13 +2975,15 @@ suffix_field = { "." ~ field:identifier }
   }
 
 // Function call suffix: (args) - for things like foo()(42) or (lambda)(args)
-suffix_call = { "(" ~ args:call_args_list? ~ ")" }
+// On the line of what it calls: a `(` that starts a line starts a statement.
+suffix_call = { SAME_LINE ~ "(" ~ args:call_args_list? ~ ")" }
   -> SuffixCall {
       args: args,
   }
 
 // Index suffix: [index]
-suffix_index = { "[" ~ index:expr ~ "]" }
+// On the line of what it indexes, as with a call.
+suffix_index = { SAME_LINE ~ "[" ~ index:expr ~ "]" }
   -> SuffixIndex {
       index: index,
   }
@@ -2999,7 +3006,10 @@ suffix_try = { "?" ~ !"?" ~ !(null_coalesce_expr ~ ":") }
 // Slice suffix: [start:end] or [start:end:step] or [:end] or [::step] etc.
 // Use explicit patterns without optional expressions before colons to avoid ambiguity
 // Note: fields are passed directly - interpreter handles None cases
-suffix_slice = {
+suffix_slice = { SAME_LINE ~ s:slice }
+  -> s
+
+slice = {
     slice_full |           // [start:end:step]
     slice_start_step |     // [start::step]
     slice_end_step |       // [:end:step]
@@ -3405,40 +3415,62 @@ duration_unit = { "ms" | "s" | "m" | "h" | "d" }
 //   Age: {age}
 //   """
 //
-// Format specifiers (after colon) are supported:
-// F-strings desugar to nested concat(a, b) calls where each interpolation is wrapped in to_string()
-// Example: f"Hello {name}!" -> concat(concat("Hello ", to_string(name)), "!")
+// A format after the colon says how the value is shown, as in Python:
+//   [[fill]align][sign][0][width][.precision][type]
+// `{{` and `}}` are plain braces, and text has the escapes of a string.
 //
 f_string_literal = { f_string_triple | f_string_regular }
 
 // f"""multiline {expr} string"""
-f_string_triple = ${ "f\"\"\"" ~ parts:f_string_part* ~ "\"\"\"" }
+f_string_triple = ${ "f\"\"\"" ~ parts:f_string_triple_part* ~ "\"\"\"" }
   -> fold_concat(parts)
 
 // f"single line {expr} string"
 f_string_regular = ${ "f\"" ~ parts:f_string_part* ~ "\"" }
   -> fold_concat(parts)
 
-// Parts of an f-string: either text or interpolated expression
-f_string_part = { f_string_interp | f_string_text }
+// Parts of an f-string: a brace, text or an interpolated expression
+f_string_part = { f_string_open | f_string_close | f_string_interp | f_string_text }
 
-// {expr} or {expr:format_spec} - wrap in __fstring_format__ call (internal, doesn't conflict with traits)
-f_string_interp = !{ "{" ~ e:expr ~ format_spec? ~ "}" }
+f_string_triple_part = { f_string_open | f_string_close | f_string_interp | f_string_triple_text }
+
+f_string_open = ${ "{" ~ brace:f_string_brace_open }
+  -> brace
+
+f_string_close = ${ "}" ~ brace:f_string_brace_close }
+  -> brace
+
+f_string_brace_open = @{ "{" }
+  -> TypedExpression::Literal { value: unescape(text()) }
+
+f_string_brace_close = @{ "}" }
+  -> TypedExpression::Literal { value: unescape(text()) }
+
+// {expr} or {expr:format} - a __fstring_format__ call (internal, doesn't conflict with traits)
+f_string_interp = { f_string_formatted | f_string_plain }
+
+f_string_formatted = !{ "{" ~ e:expr ~ ":" ~ format:format_spec ~ "}" }
+  -> TypedExpression::Call {
+      callee: TypedExpression::Variable { name: intern("__fstring_format_as__") },
+      args: [e, format],
+  }
+
+f_string_plain = !{ "{" ~ e:expr ~ "}" }
   -> TypedExpression::Call {
       callee: TypedExpression::Variable { name: intern("__fstring_format__") },
       args: [e],
   }
 
-// Optional format specifier: :format (TODO: pass to to_string or format function)
-format_spec = { ":" ~ spec:format_spec_inner }
-  -> spec
+// Everything up to the closing brace
+format_spec = @{ (!("}" | "{") ~ ANY)+ }
+  -> TypedExpression::Literal { value: unescape(text()) }
 
-// Format specifier content (anything except } and {)
-format_spec_inner = @{ (!("}" | "{") ~ ANY)+ }
+// Plain text in an f-string (between interpolations)
+f_string_text = @{ ("\\" ~ ANY | !("\"" | "{" | "}") ~ ANY)+ }
+  -> TypedExpression::Literal { value: unescape(text()) }
 
-// Plain text in f-string (between interpolations)
-f_string_text = @{ (!("\"" | "{" | "}") ~ ANY)+ }
-  -> TypedExpression::StringLiteral { value: text() }
+f_string_triple_text = @{ ("\\" ~ ANY | !("\"\"\"" | "{" | "}") ~ ANY)+ }
+  -> TypedExpression::Literal { value: unescape(text()) }
 
 // ============================================================================
 // Regular Strings
@@ -3446,12 +3478,12 @@ f_string_text = @{ (!("\"" | "{" | "}") ~ ANY)+ }
 
 // String: "hello world" or """multiline string"""
 string_literal = @{ triple_quoted_string | regular_string }
-  -> TypedExpression::StringLiteral { value: text() }
+  -> TypedExpression::Literal { value: string_value(text()) }
 
 // Triple-quoted string for multiline/docstrings
 triple_quoted_string = @{ "\"\"\"" ~ triple_string_inner* ~ "\"\"\"" }
 
-triple_string_inner = @{ !("\"\"\"") ~ ANY }
+triple_string_inner = @{ "\\" ~ ANY | !("\"\"\"") ~ ANY }
 
 // Regular double-quoted string
 regular_string = @{ "\"" ~ string_inner* ~ "\"" }
