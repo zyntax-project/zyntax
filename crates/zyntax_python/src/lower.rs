@@ -1719,7 +1719,9 @@ impl<'m> Lowerer<'m> {
                 let global = module.globals.contains_key(n)
                     && !locals.vars.contains_key(n)
                     && !captured.contains(n);
-                if own && !global && !module.funcs.contains_key(n) {
+                // The module's body binds its functions, which are no cells.
+                let function = name == crate::ENTRY && module.funcs.contains_key(n);
+                if own && !global && !function {
                     cells.insert(n.clone());
                 }
             }
