@@ -1,0 +1,3 @@
+C	C	C
+false	setlocale_category.lua:3: bad argument #2 to 'setlocale' (invalid option 'bogus')
+false	setlocale_category.lua:4: bad argument #2 to 'setlocale' (invalid option '')

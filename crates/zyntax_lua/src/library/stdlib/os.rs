@@ -359,20 +359,36 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
             )),
         ],
     ));
+    let wanted = kept("wanted", string());
+    let locale_category = kept("locale_category", string());
     d.push(define(
         "zl_os_setlocale",
         &[&x, &y],
         any(),
         vec![
-            key.decl(call(
-                "zl_setlocale",
-                vec![if_expr(
-                    is_nil(x.e()),
-                    null(string()),
-                    call("zl_arg_str", vec![x.e(), bad_arg(1, "setlocale")], string()),
-                )],
-                string(),
+            wanted.decl(if_expr(
+                is_nil(x.e()),
+                null(string()),
+                call("zl_arg_str", vec![x.e(), bad_arg(1, "setlocale")], string()),
             )),
+            locale_category.decl(if_expr(
+                is_nil(y.e()),
+                text("all"),
+                call("zl_arg_str", vec![y.e(), bad_arg(2, "setlocale")], string()),
+            )),
+            when(
+                not(["all", "collate", "ctype", "monetary", "numeric", "time"]
+                    .iter()
+                    .map(|name| str_eq(locale_category.e(), text(name)))
+                    .reduce(or)
+                    .expect("a category")),
+                vec![lua_error(concat(vec![
+                    text("bad argument #2 to 'setlocale' (invalid option '"),
+                    locale_category.e(),
+                    text("')"),
+                ]))],
+            ),
+            key.decl(call("zl_setlocale", vec![wanted.e()], string())),
             when(eq(key.e(), null(string())), vec![ret(nil())]),
             ret(box_str(key.e())),
         ],
