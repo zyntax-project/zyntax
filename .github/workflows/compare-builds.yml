@@ -3,17 +3,23 @@ name: Compare two builds of a language binary
 # Started by hand. Builds zylua or zypy twice, then runs the two builds
 # interleaved on several hosted machines. The builds differ by the commit
 # each is built from (base_ref and alt_ref, the dispatched commit when
-# empty), by the RUSTFLAGS of the second build, or both. The benchmark
-# programs and the runner always come from the dispatched commit, so both
-# builds run the same programs. The runner pool mixes CPU models (AMD EPYC
-# and Intel Xeon) and GitHub does not let a job pick one, so each job
-# records the CPU it was given and each result is one sample of the pool:
-# run the workflow a few times to see more models. Results are in each
-# job's summary and in the compare-<n> artifacts.
+# empty), by the RUSTFLAGS of the second build, by its Cargo profile, or any
+# of these. The benchmark programs and the runner always come from the
+# dispatched commit, so both builds run the same programs. The runner pool
+# mixes CPU models (AMD EPYC and Intel Xeon) and GitHub does not let a job
+# pick one, so each job records the CPU it was given and each result is one
+# sample of the pool: run the workflow a few times to see more models.
+# Results are in each job's summary and in the compare-<n> artifacts.
 #
 # The alt_env input gives one environment variable to the second build only,
 # so the two builds may be the same commit. A language then runs on its LLVM
 # backend alone.
+#
+# The alt_profile input builds the second binary as it ships: dist-thin and
+# dist-fat are the workspace's dist profile (one codegen unit) with thin and
+# full link-time optimisation, so alt_ref must be a commit that has the
+# profile. The time and peak memory of each build are in its .rev file; a
+# build that found cached crates took less of both.
 #
 # The zypy suite runs every speed-center kernel once per process
 # (`zypy run kernel -n 1`), so a row is the whole process, compile
@@ -36,6 +42,11 @@ on:
       rustflags:
         description: RUSTFLAGS of the second build (empty for none)
         default: ""
+      alt_profile:
+        description: Cargo profile of the second build
+        type: choice
+        options: [release, dist-thin, dist-fat]
+        default: release
       alt_env:
         description: One K=V given to the second build only, which then runs on LLVM alone (empty for none)
         default: ""
@@ -95,20 +106,58 @@ jobs:
           SUITE: ${{ inputs.suite }}
           VARIANT: ${{ matrix.variant }}
           ALT_FLAGS: ${{ inputs.rustflags }}
+          ALT_PROFILE: ${{ inputs.alt_profile }}
         run: |
-          if [ "$VARIANT" = alt ]; then export RUSTFLAGS="$ALT_FLAGS"; fi
+          profile=release
+          if [ "$VARIANT" = alt ]; then
+            export RUSTFLAGS="$ALT_FLAGS"
+            case "$ALT_PROFILE" in
+              dist-thin) profile=dist; export CARGO_PROFILE_DIST_LTO=thin ;;
+              dist-fat) profile=dist; export CARGO_PROFILE_DIST_LTO=fat ;;
+            esac
+          fi
           case "$SUITE" in
             zylua) package=zyntax_lua ;;
             zypy) package=zyntax_python ;;
           esac
-          cargo build --release -p "$package" --features llvm-backend --bin "$SUITE"
           mkdir -p out
-          cp "target/release/$SUITE" "out/$SUITE-$VARIANT"
+          python3 - "$package" "$SUITE" "$profile" <<'PY'
+          import resource, subprocess, sys, time
+          package, binary, profile = sys.argv[1:]
+          start = time.monotonic()
+          code = subprocess.call(
+              ["cargo", "build", "--profile", profile, "-p", package,
+               "--features", "llvm-backend", "--bin", binary])
+          took = time.monotonic() - start
+          # The largest process of the build, in KiB on Linux.
+          peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+          with open("out/build.txt", "w") as out:
+              out.write(f"build {took:.0f} s, largest process {peak / 1024:.0f} MiB\n")
+          sys.exit(code)
+          PY
+          cp "target/$profile/$SUITE" "out/$SUITE-$VARIANT"
           {
             echo "commit $(git rev-parse HEAD)"
             echo "subject $(git log -1 --format=%s)"
             echo "rustflags ${RUSTFLAGS:-}"
+            echo "profile $profile ${CARGO_PROFILE_DIST_LTO:-}"
+            cat out/build.txt
+            echo "bytes $(stat -c %s "out/$SUITE-$VARIANT")"
           } > "out/$SUITE-$VARIANT.rev"
+          rm out/build.txt
+
+      # Link-time optimisation must leave the launch layout as it was. A
+      # build without it is timed all the same.
+      - name: Check the launch layout
+        env:
+          SUITE: ${{ inputs.suite }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          check=.github/scripts/check_linux_link.sh
+          if [ -x "$check" ]; then
+            "$check" "out/$SUITE-$VARIANT" ||
+              echo "::warning::the $VARIANT build lost part of its launch layout"
+          fi
 
       - name: Upload binary
         uses: actions/upload-artifact@v4

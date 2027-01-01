@@ -71,3 +71,14 @@ all = "allow"
 # volume of each set is set here.
 [profile.dev]
 debug = "line-tables-only"
+
+# The shipping build: every Rust crate optimised as one unit, so calls
+# between the front end, the passes and the code generators inline across
+# crates. It links far slower than `release`, which developers and CI build.
+# Panics unwind as in `release`: tier promotion catches them.
+# `CARGO_PROFILE_DIST_LTO=thin` builds it with thin link-time optimisation.
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+panic = "unwind"

@@ -169,20 +169,53 @@ jobs:
       # The build falls back to shared libraries and unpacked relocations
       # when an archive or linker support is missing, so a fallback passes
       # every other check. The launch cost depends on neither being loaded.
-      - name: Check that zylua links its libraries in and packs relocations (llvm-backend lane only)
+      - name: Check how the language executables are linked (llvm-backend lane only)
         if: matrix.lane == 'llvm-backend'
         run: |
           cargo build -p zyntax_lua --features llvm-backend --bin zylua
-          dynamic=$(readelf -d target/debug/zylua)
-          echo "$dynamic" | grep -E 'NEEDED|RELR'
-          if echo "$dynamic" | grep -E 'NEEDED.*\[lib(ffi|z|zstd|stdc\+\+)\.so'; then
-            echo "::error::a library that the build links in is loaded at launch"
-            exit 1
-          fi
-          if ! echo "$dynamic" | grep -q '(RELR)'; then
-            echo "::error::relative relocations are not packed"
-            exit 1
-          fi
+          cargo build -p zynml --features llvm-backend --bin zynml
+          .github/scripts/check_linux_link.sh target/debug/zylua target/debug/zynml
+
+  dist-build:
+    name: dist build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM 21
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+
+      - name: Build zylua as it ships
+        run: |
+          cargo build --profile dist -p zyntax_lua --features llvm-backend --bin zylua
+          .github/scripts/check_linux_link.sh target/dist/zylua
+
+      # Link-time optimisation drops what only LLVM's own objects name, and
+      # a program stays on its baseline code when the tier then fails.
+      - name: Run a program on the LLVM tier of the dist build
+        env:
+          ZYLUA_LLVM: 1
+          ZYNTAX_OSR_TRACE: 1
+        run: |
+          cat > hot.lua <<'LUA'
+          local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end
+          print(f(41))
+          LUA
+          test "$(target/dist/zylua run hot.lua 2> trace.log)" = 165580141
+          grep 'llvm install .* ms' trace.log
 
   macos-launch:
     name: macOS launch of the language executables
