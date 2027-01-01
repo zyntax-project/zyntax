@@ -1747,7 +1747,7 @@ fn has_bit(bits: &[u64], i: usize) -> bool {
 
 /// The registers the collector reads during each call, keyed by block
 /// and instruction index: those live across the call or read by it,
-/// and `always`.
+/// and `always`. A loop header's are those live after its phis.
 ///
 /// A register still holding a value nothing reads again would keep its
 /// object alive for as long as the frame runs. Liveness is per register,
@@ -1843,19 +1843,6 @@ fn live_across_calls(
         }
     }
 
-    // A loop header a frame can run natively from keeps the registers
-    // live there, under the index no instruction has.
-    for header in headers.keys() {
-        if let Some(&b) = index.get(header) {
-            let read = live_in[row(b)]
-                .iter()
-                .zip(always)
-                .map(|(l, a)| l | a)
-                .collect();
-            sets.insert((*header, usize::MAX), read);
-        }
-    }
-
     // Walk each block backward from its live-out set to its calls.
     for (b, id) in ids.iter().enumerate() {
         let block = &func.blocks[id];
@@ -1878,6 +1865,12 @@ fn live_across_calls(
                 let read = live.iter().zip(always).map(|(l, a)| l | a).collect();
                 sets.insert((*id, i), read);
             }
+        }
+        // A loop header a frame can run natively from keeps the registers
+        // live once its phis are made, under the index no instruction has.
+        if headers.contains_key(id) {
+            let read = live.iter().zip(always).map(|(l, a)| l | a).collect();
+            sets.insert((*id, usize::MAX), read);
         }
     }
     sets
@@ -3381,9 +3374,6 @@ pub struct HirInterpreter {
     /// frame has taken below that.
     run_top: usize,
     frame_extent: usize,
-    /// Where each running interpreted frame's storage ends above: the
-    /// stack pointer of `run` as it calls `run_frame`, innermost last.
-    frame_tops: Vec<usize>,
     frames: FramePool,
     /// Thunks already made, by shape.
     thunks: HashMap<NativeSig, usize>,
@@ -3543,7 +3533,6 @@ impl HirInterpreter {
             waiting_marks: Vec::new(),
             run_top: 0,
             frame_extent: 0,
-            frame_tops: Vec::new(),
             frames: FramePool::default(),
             thunks: HashMap::default(),
             shapes: IdMap::default(),
@@ -3829,6 +3818,7 @@ impl HirInterpreter {
     /// the live-ins the registers stop being a root: a register that
     /// died before the loop would otherwise hold its value for the rest
     /// of the run.
+    #[allow(clippy::too_many_arguments)]
     fn transfer(
         &mut self,
         helper: *const u8,
@@ -3837,6 +3827,7 @@ impl HirInterpreter {
         roots: &mut FrameRoots,
         scratch: &mut Scratch,
         dest: *mut u8,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         let frame = self.frame_alloc(scratch, site.frame.size.max(8) as usize);
         if frame.is_null() {
@@ -3885,6 +3876,7 @@ impl HirInterpreter {
             &sig,
             &[ZyntaxValue::Pointer(frame)],
             core::ptr::null_mut(),
+            top,
         )
     }
 
@@ -3904,6 +3896,7 @@ impl HirInterpreter {
         slot: &mut LoopSlot,
         counted: &mut bool,
         scratch: &mut Scratch,
+        top: usize,
     ) -> Result<Option<Pc>, InterpError> {
         let resolved = match site.resolved.get() {
             Some(resolved) => resolved.clone(),
@@ -3974,12 +3967,13 @@ impl HirInterpreter {
         }
         info.exited
             .store(false, std::sync::atomic::Ordering::Release);
-        let away = self.away();
+        let away = Self::away(top);
         let returned = self.call_native(
             helper,
             &sig,
             &[ZyntaxValue::Pointer(frame)],
             core::ptr::null_mut(),
+            top,
         );
         drop(away);
         info.exited
@@ -4164,6 +4158,7 @@ impl HirInterpreter {
         entry: *const u8,
         args: &[ZyntaxValue],
         dest: *mut u8,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         let (sig, mut thunk) = self
             .shape_of(module, func)
@@ -4177,7 +4172,7 @@ impl HirInterpreter {
         if crate::collector::stack_clear_due() {
             clear_stack_below();
         }
-        self.call_native_through(entry, &sig, thunk, args, dest)
+        self.call_native_through(entry, &sig, thunk, args, dest, top)
     }
 
     /// Call native code at `entry` with the shape `sig`. Aggregates go as
@@ -4189,13 +4184,14 @@ impl HirInterpreter {
         sig: &NativeSig,
         args: &[ZyntaxValue],
         dest: *mut u8,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         let thunk = if self.thunk_source.is_some() {
             self.thunk_for(sig)? as usize
         } else {
             0
         };
-        self.call_native_through(entry, sig, thunk, args, dest)
+        self.call_native_through(entry, sig, thunk, args, dest, top)
     }
 
     /// [`Self::call_native`] with the shape's thunk already in hand; 0
@@ -4207,6 +4203,7 @@ impl HirInterpreter {
         thunk: usize,
         args: &[ZyntaxValue],
         dest: *mut u8,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         crate::collector::note_frame_depth();
         if thunk == 0 {
@@ -4226,7 +4223,7 @@ impl HirInterpreter {
                     _ => JitRet::Int,
                 },
             };
-            let away = self.away();
+            let away = Self::away(top);
             let raw = call_jit_dispatch(dispatch, args);
             drop(away);
             return Ok(match raw {
@@ -4267,7 +4264,7 @@ impl HirInterpreter {
         // SAFETY: the thunk was made for exactly this shape, `words`
         // holds one word per parameter, and `out_ptr` has room for the
         // result the shape describes.
-        let away = self.away();
+        let away = Self::away(top);
         unsafe {
             let f: extern "C" fn(*const u8, *const u64, *mut u8) =
                 core::mem::transmute(thunk as *const u8);
@@ -4342,7 +4339,7 @@ impl HirInterpreter {
             }
             _ => core::ptr::null_mut(),
         };
-        self.call_by_id(module, func_id, &mut args, dest)
+        self.call_by_id(module, func_id, &mut args, dest, 0)
     }
 
     /// Run `func_id` for a native caller: `words` holds one word per
@@ -4371,7 +4368,7 @@ impl HirInterpreter {
             .zip(words)
             .map(|(ty, w)| value_from_word(ty, *w))
             .collect();
-        let result = self.call_by_id(module, func_id, &mut args, core::ptr::null_mut())?;
+        let result = self.call_by_id(module, func_id, &mut args, core::ptr::null_mut(), 0)?;
         if !matches!(sig.ret, HirType::Void) {
             // SAFETY: the caller gives room for one word.
             unsafe { (out as *mut u64).write_unaligned(word_of(&result)) };
@@ -4388,6 +4385,7 @@ impl HirInterpreter {
         func_id: HirId,
         args: &mut Vec<ZyntaxValue>,
         dest: *mut u8,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         if let Some(func) = module.functions.get(&func_id) {
             if func.is_external {
@@ -4415,7 +4413,7 @@ impl HirInterpreter {
                 };
                 let result = if self.thunk_source.is_some() {
                     let sig = NativeSig::of_function(func, true);
-                    self.call_native(entry.ptr, &sig, args, dest)
+                    self.call_native(entry.ptr, &sig, args, dest, top)
                 } else {
                     match entry.sig {
                         Some(sig) => call_extern_symbol_typed(entry.ptr, args, &sig),
@@ -4471,7 +4469,7 @@ impl HirInterpreter {
             None => self.first_tick(func_id),
         };
         if let Some(entry) = native {
-            return self.call_function_natively(module, func_id, entry, args, dest);
+            return self.call_function_natively(module, func_id, entry, args, dest, top);
         }
 
         // Wasm-JIT hot detection. Once `call_count` crosses the
@@ -4517,7 +4515,7 @@ impl HirInterpreter {
         // cannot run, native code runs, when there is native code.
         if !self.cache.contains_key(&func_id) {
             if let Some(why) = self.uncompilable.get(&func_id).cloned() {
-                return self.run_natively_or(module, func_id, args, dest, why);
+                return self.run_natively_or(module, func_id, args, dest, why, top);
             }
             // The body the tiers above compile, when the runtime keeps
             // one apart from the module's; else the module's. A callee
@@ -4571,7 +4569,7 @@ impl HirInterpreter {
                         eprintln!("[interp] {name} runs natively: {why}");
                     }
                     self.uncompilable.insert(func_id, why.clone());
-                    return self.run_natively_or(module, func_id, args, dest, why);
+                    return self.run_natively_or(module, func_id, args, dest, why, top);
                 }
                 Err(e) => return Err(e),
             }
@@ -4603,9 +4601,10 @@ impl HirInterpreter {
         args: &mut Vec<ZyntaxValue>,
         dest: *mut u8,
         why: String,
+        top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
         match self.native_entry(func_id) {
-            Some(entry) => self.call_function_natively(module, func_id, entry, args, dest),
+            Some(entry) => self.call_function_natively(module, func_id, entry, args, dest, top),
             None => Err(InterpError::UnsupportedInstruction(why)),
         }
     }
@@ -4632,12 +4631,20 @@ impl HirInterpreter {
             crate::collector::clear_stack_below(self.frame_extent);
             self.run_top = crate::collector::stack_mark();
         }
-        self.frame_tops.push(stack_pointer());
+        let top = stack_pointer();
         let mut storage = self.frames.take();
-        let result = self.run_frame(module, cf, args, func_id, dest, &mut scratch, &mut storage);
+        let result = self.run_frame(
+            module,
+            cf,
+            args,
+            func_id,
+            dest,
+            top,
+            &mut scratch,
+            &mut storage,
+        );
         // run_frame has removed its precise roots before any storage is recycled.
         self.frames.recycle(storage);
-        self.frame_tops.pop();
         if let Err(e) = &result
             && trace_enabled()
         {
@@ -4722,15 +4729,21 @@ impl HirInterpreter {
     /// Only where stale words are visible to the program (weak entries,
     /// finalizers); call it right at the transfer, after any argument is
     /// made, so nothing new is only held there.
+    ///
+    /// `top` is where the frame's storage ends above: the stack pointer of
+    /// `run` as it called `run_frame`, or 0 for a call no interpreted frame
+    /// makes. It goes with the call because frames on different fibers'
+    /// stacks start and end in any order.
     #[inline(always)]
-    fn away(&self) -> Away {
+    fn away(top: usize) -> Away {
         if !crate::collector::clears_dead_frames() {
             return Away(None);
         }
         let sp = stack_pointer();
-        match self.frame_tops.last() {
-            Some(&top) if sp != 0 && sp < top => Away(Some(crate::collector::hide_stack(sp, top))),
-            _ => Away(None),
+        if sp != 0 && sp < top {
+            Away(Some(crate::collector::hide_stack(sp, top)))
+        } else {
+            Away(None)
         }
     }
 
@@ -4743,6 +4756,7 @@ impl HirInterpreter {
         p
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_frame(
         &mut self,
         module: &HirModule,
@@ -4750,6 +4764,7 @@ impl HirInterpreter {
         args: &mut Vec<ZyntaxValue>,
         func_id: HirId,
         dest: *mut u8,
+        top: usize,
         scratch: &mut Scratch,
         storage: &mut FrameStorage,
     ) -> Result<ZyntaxValue, InterpError> {
@@ -5783,6 +5798,7 @@ impl HirInterpreter {
                                 &mut loops[i],
                                 &mut counted_entry,
                                 scratch,
+                                top,
                             )? {
                                 pc = to as usize;
                                 continue;
@@ -5812,6 +5828,7 @@ impl HirInterpreter {
                             &mut roots,
                             scratch,
                             dest,
+                            top,
                         );
                     }
                 }
@@ -5853,8 +5870,8 @@ impl HirInterpreter {
                         }
                         _ => core::ptr::null_mut(),
                     };
-                    let away = self.away();
-                    let ret = self.call_by_id(module, *fn_id, call_args, callee_dest);
+                    let away = Self::away(top);
+                    let ret = self.call_by_id(module, *fn_id, call_args, callee_dest, top);
                     drop(away);
                     crate::collector::clear_dead_frames();
                     for b in boxes {
@@ -5945,6 +5962,7 @@ impl HirInterpreter {
                                 thunk,
                                 call_args,
                                 core::ptr::null_mut(),
+                                top,
                             );
                             for b in boxes {
                                 self.memory.free(b);
@@ -6059,8 +6077,9 @@ impl HirInterpreter {
                     // A host dispatcher (wasm) resolves the handle itself;
                     // otherwise the handle is native code.
                     let result = if let Some(target) = own {
-                        let away = self.away();
-                        let ret = self.call_by_id(module, target, call_args, core::ptr::null_mut());
+                        let away = Self::away(top);
+                        let ret =
+                            self.call_by_id(module, target, call_args, core::ptr::null_mut(), top);
                         drop(away);
                         ret?
                     } else if let Some(dispatcher) = self.indirect_call_dispatcher.as_mut() {
@@ -6083,6 +6102,7 @@ impl HirInterpreter {
                             thunk,
                             call_args,
                             core::ptr::null_mut(),
+                            top,
                         )?
                     };
                     call_args.clear();

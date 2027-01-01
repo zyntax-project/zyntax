@@ -108,6 +108,26 @@ fn a_loop_draining_a_generator_leaves_the_interpreter() {
     );
 }
 
+/// A collection that runs while the frame leaves keeps the boxed total
+/// the loop's header joins: the frame's registers still hold it.
+#[test]
+fn a_frame_leaving_during_a_collection_keeps_its_values() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/generator_break_under_pressure.py");
+    for floor in ["64", "256", "1024"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zypy"))
+            .arg("run")
+            .arg(&script)
+            .env("ZYNTAX_GC_FLOOR_KB", floor)
+            .output()
+            .expect("zypy starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "floor {floor} KB: {stderr}");
+        assert_eq!(stdout.trim(), "3486328", "floor {floor} KB: {stderr}");
+    }
+}
+
 /// The frame resumed into the outlined region moves on to the
 /// optimizing tier mid-loop: the region is compiled there too, and its
 /// resume points answer the probes of the region's baseline code.

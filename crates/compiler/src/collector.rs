@@ -764,6 +764,12 @@ pub fn show_stack(key: usize) {
     });
 }
 
+/// The stack `lo..hi` is going, and the frames on it will not end: forget
+/// the ranges they hid, as another stack may be made there.
+pub fn stack_gone(lo: usize, hi: usize) {
+    HIDDEN.with(|h| h.borrow_mut().retain(|&(_, a, b)| a < lo || b > hi));
+}
+
 /// `windows` less the hidden ranges.
 pub(crate) fn without_hidden(windows: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     let hidden: Vec<(usize, usize)> =
@@ -2418,4 +2424,24 @@ fn collect_from(sp: usize) {
     drop(reg);
     update(|l| l.collecting = false);
     run_after_collection();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stack_that_goes_takes_its_hidden_ranges() {
+        let gone = hide_stack(0x2100, 0x2200);
+        let stays = hide_stack(0x8100, 0x8200);
+        stack_gone(0x2000, 0x3000);
+        assert_eq!(
+            without_hidden(vec![(0x2000, 0x3000), (0x8000, 0x9000)]),
+            [(0x2000, 0x3000), (0x8000, 0x8100), (0x8200, 0x9000)]
+        );
+        // The frame that hid the range ends later, if at all.
+        show_stack(gone);
+        show_stack(stays);
+        assert_eq!(without_hidden(vec![(0x8000, 0x9000)]), [(0x8000, 0x9000)]);
+    }
 }

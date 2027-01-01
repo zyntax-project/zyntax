@@ -294,6 +294,8 @@ impl KrioFiberBackend {
         // Dropping the fiber returns its stack.
         // SAFETY: the task maps above ensure this handle is reclaimed once.
         unsafe {
+            let (low, len) = (*fiber_ptr(key)).stack_range();
+            collector::stack_gone(low as usize, low as usize + len);
             drop(Box::from_raw(fiber_ptr(key)));
             if in_heap {
                 zyntax_free(fiber as *mut u8);
