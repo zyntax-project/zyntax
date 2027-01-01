@@ -7,7 +7,8 @@
 //! placeholder of its own. A call nested in an expression is held in a
 //! variable first, in evaluation order, so it is asked about before
 //! anything uses it. The call a function returns needs no question: its
-//! caller asks.
+//! caller asks. Nor does one followed by a statement that asks: the body
+//! does something else about it than leave with a placeholder.
 
 use crate::build::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +117,12 @@ pub fn raises_within(e: &Expr, raising: &dyn Fn(&str) -> bool) -> bool {
     };
     match &e.node {
         TypedExpression::Cast(c) => raises_within(&c.expr, raising),
+        TypedExpression::Unary(u) => raises_within(&u.operand, raising),
+        TypedExpression::Binary(b) => {
+            raises_within(&b.left, raising)
+                || raises_within(&b.right, raising)
+                || may_raise(&b.left, raising) && !is_settled(&b.right)
+        }
         TypedExpression::Call(c) => any(&c.positional_args),
         TypedExpression::MethodCall(m) => {
             any(std::slice::from_ref(&*m.receiver)) || any(&m.positional_args)
@@ -156,7 +163,7 @@ struct Guard<'a> {
 
 impl Guard<'_> {
     /// The statements of a block, guarded. `last` is whether nothing of
-    /// the function runs after them.
+    /// the function runs after them, or what runs asks first.
     fn block(&mut self, stmts: Vec<Stmt>, last: bool) -> Vec<Stmt> {
         let mut out = Vec::with_capacity(stmts.len());
         // A return that reads nothing through a placeholder needs no
@@ -167,8 +174,10 @@ impl Guard<'_> {
             }
             _ => (last, stmts.len().saturating_sub(1)),
         };
-        for (i, stmt) in stmts.into_iter().enumerate() {
-            self.stmt(stmt, last && i >= quiet_from, &mut out);
+        let mut stmts = stmts.into_iter().enumerate().peekable();
+        while let Some((i, stmt)) = stmts.next() {
+            let asked = stmts.peek().is_some_and(|(_, next)| asks(next));
+            self.stmt(stmt, asked || last && i >= quiet_from, &mut out);
         }
         out
     }
@@ -514,10 +523,21 @@ fn is_plain(ty: &Type) -> bool {
     matches!(ty, Type::Primitive(p) if !matches!(p, PrimitiveType::String | PrimitiveType::Unit))
 }
 
-fn is_fatal(e: &Expr) -> bool {
-    matches!(&e.node, TypedExpression::Call(c)
-        if matches!(&c.callee.node, TypedExpression::Variable(n) if n.as_str() == Some("zb_fatal")))
+/// Whether `s` begins by asking for a pending error.
+fn asks(s: &Stmt) -> bool {
+    matches!(&s.node, TypedStatement::If(i) if calls(&i.condition, "zb_hook_pending"))
 }
+
+fn is_fatal(e: &Expr) -> bool {
+    calls(e, "zb_fatal")
+}
+
+/// Whether `e` is a call of the function `name`.
+fn calls(e: &Expr, name: &str) -> bool {
+    matches!(&e.node, TypedExpression::Call(c)
+        if matches!(&c.callee.node, TypedExpression::Variable(n) if n.as_str() == Some(name)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +594,26 @@ mod tests {
         );
         let body = vec![y.decl(raises(vec![])), ret(y.e())];
         assert_eq!(guarded(&[], i64(), body), ["let zb_raises", "return"]);
+    }
+
+    #[test]
+    fn a_body_that_asks_for_itself_is_not_asked_ahead_of_it() {
+        let y = local("y", i64());
+        let body = vec![
+            y.decl(raises(vec![])),
+            leave_if_pending_with(int(-1)),
+            expr(call("zb_quiet", vec![], unit())),
+            ret(y.e()),
+        ];
+        assert_eq!(
+            guarded(&[], i64(), body),
+            [
+                "let zb_raises",
+                "if zb_hook_pending",
+                "do zb_quiet",
+                "return"
+            ]
+        );
     }
 
     #[test]

@@ -474,9 +474,8 @@ pub fn fatal(kind: &str, message: Expr) -> Stmt {
     expr(call("zb_fatal", vec![text(kind), message], unit()))
 }
 
-/// Leave with a placeholder result when an error is pending. Follows a
-/// call back into the program, which may have raised: the library runs
-/// no more of the program's code while the error stands.
+/// Leave with a placeholder result when an error is pending: what
+/// [`crate::guard`] puts after each call that may have raised.
 pub fn leave_if_pending(ret_ty: &Type) -> Stmt {
     when(
         call("zb_hook_pending", vec![], boolean()),
@@ -484,6 +483,16 @@ pub fn leave_if_pending(ret_ty: &Type) -> Stmt {
             Some(value) => ret(value),
             None => ret_void(),
         }],
+    )
+}
+
+/// Leave with `result` when an error is pending, where a placeholder
+/// would say something. Written out after the call it follows, which is
+/// then not asked about again.
+pub fn leave_if_pending_with(result: Expr) -> Stmt {
+    when(
+        call("zb_hook_pending", vec![], boolean()),
+        vec![ret(result)],
     )
 }
 
