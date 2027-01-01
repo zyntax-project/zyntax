@@ -26,6 +26,11 @@ pub(crate) fn program(
             m.scopes.dynamic_globals = true;
         }
     }
+    // A file's chunk is called by `require`, which hands what it returns
+    // to the others.
+    for m in &mut loaded {
+        m.scopes.funcs[CHUNK.0 as usize].escapes = true;
+    }
     // A table one file hands another may get its metatable there, where
     // the first file's types do not see it.
     let sets_metatables = |s: &Scopes| {
