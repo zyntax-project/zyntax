@@ -1,0 +1,17 @@
+from fractions import Fraction
+import fractions
+a = Fraction(1, 3) + Fraction(1, 6)
+print(a, repr(a), a.numerator, a.denominator)
+print(Fraction("3/4"), Fraction("-1.25"), Fraction(0.5), Fraction(6, -4), Fraction(), Fraction("2e-2"), Fraction(" 7 "))
+print(a * 2, 2 * a, a - 1, 1 - a, a / 3, 3 / a, a ** 2, a ** -1, -a, abs(-a), +a)
+print(a + 0.5, 0.5 + a, a * 1.5, Fraction(7, 2) // 1, Fraction(7, 2) % 1, 7 // Fraction(3, 2))
+print(a == 0.5, a == Fraction(2, 4), a < 1, a > Fraction(1, 3), a >= 0.25, 1 > a, a != 2, Fraction(4, 2) == 2)
+print(float(a), int(Fraction(-7, 2)), bool(Fraction(0)), hash(Fraction(5)) == hash(5), hash(a) == hash(0.5))
+print(sum([Fraction(1, n) for n in range(1, 8)]), sum([Fraction(1, 2)] * 3, Fraction(0)))
+print(sorted([Fraction(1, 2), Fraction(1, 3), Fraction(3, 4)]), max(Fraction(1, 2), Fraction(2, 3)))
+print(Fraction(3.14159).limit_denominator(100), {Fraction(1, 2): "h"}[Fraction(2, 4)])
+try: Fraction(1, 0)
+except ZeroDivisionError as e: print(e)
+try: Fraction("x")
+except ValueError as e: print(e)
+print(f"{a}", fractions.Fraction(10, 4))

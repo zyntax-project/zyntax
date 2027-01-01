@@ -1,0 +1,10 @@
+import random
+random.seed(1)
+print(random.randint(1, 100), random.choice([1, 2, 3]), random.sample(range(10), 3)); x = [1, 2, 3, 4]; random.shuffle(x); print(x, random.random(), random.uniform(1, 2), random.gauss(0, 1))
+random.seed(42)
+print(random.sample(range(1000), 30), random.choices("abc", k=5), random.choices([1, 2, 3], weights=[5, 1, 1], k=6))
+print(random.gauss(10, 2), random.gauss(10, 2), random.gauss(10, 2), random.normalvariate(0, 1), random.expovariate(2), random.triangular(0, 10, 3))
+random.seed(42); print(random.gauss(0, 1)); random.seed(42); print(random.gauss(0, 1))
+deck = [r + s for r in "AK" for s in "hs"]; random.shuffle(deck); print(deck)
+try: random.sample([1], 2)
+except ValueError as e: print(e)

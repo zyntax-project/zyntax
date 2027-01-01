@@ -1,0 +1,12 @@
+a/b None 3 / d True
+True False []
+['f.txt', 'y'] 5 True
+ ['x'] []
+/x ['y'] ['f.txt']
+/x/y [] []
+True
+FileExistsError [Errno 17] File exists: 'B'
+FileNotFoundError [Errno 2] No such file or directory: 'B/none'
+False
+True /b ../b/c x
+True True True True

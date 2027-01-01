@@ -1,9 +1,19 @@
 # `json.loads` and `json.load`: JSON text read into dicts, lists, strings,
-# numbers, booleans and None. `json.dumps` is the host's.
+# numbers, booleans and None. `json.dumps` of a value alone is the host's;
+# with options it is the writer here.
+
+import json
 
 
 class JSONDecodeError(ValueError):
-    pass
+    def __init__(self, msg: str, doc: str, pos: int):
+        self.msg: str = msg
+        self.doc: str = doc
+        self.pos: int = pos
+        self.lineno: int = doc.count("\n", 0, pos) + 1
+        self.colno: int = pos - doc.rfind("\n", 0, pos)
+        ValueError.__init__(self, msg + ": line " + str(self.lineno) + " column " + str(self.colno)
+                            + " (char " + str(pos) + ")")
 
 
 class _Reader:
@@ -11,8 +21,8 @@ class _Reader:
         self.text = text
         self.at = 0
 
-    def fail(self, what):
-        raise JSONDecodeError(what + ": line 1 column " + str(self.at + 1) + " (char " + str(self.at) + ")")
+    def fail(self, what, at=-1):
+        raise JSONDecodeError(what, self.text, self.at if at < 0 else at)
 
     def skip(self):
         while self.at < len(self.text) and self.text[self.at] in " \t\n\r":
@@ -79,11 +89,12 @@ class _Reader:
         return int(piece)
 
     def string(self):
+        start = self.at
         self.at += 1
         out = []
         while True:
             if self.at >= len(self.text):
-                self.fail("Unterminated string starting at")
+                self.fail("Unterminated string starting at", start)
             c = self.text[self.at]
             if c == '"':
                 self.at += 1
@@ -91,7 +102,7 @@ class _Reader:
             if c == "\\":
                 self.at += 1
                 if self.at >= len(self.text):
-                    self.fail("Unterminated string starting at")
+                    self.fail("Unterminated string starting at", start)
                 e = self.text[self.at]
                 if e == "n":
                     out.append("\n")
@@ -176,3 +187,103 @@ def loads(text):
 
 def load(f):
     return loads(f.read())
+
+
+class _Writer:
+    def __init__(self, ensure_ascii: bool, indent: Any, separators: Any, default: Any, sort_keys: bool):
+        self.ensure_ascii: bool = ensure_ascii
+        # The text one level is indented by, and whether there are lines.
+        self.lines: bool = indent is not None
+        self.step: str = ""
+        if isinstance(indent, int):
+            self.step = " " * int(indent)
+        elif isinstance(indent, str):
+            self.step = str(indent)
+        self.comma: str = "," if self.lines else ", "
+        self.colon: str = ": "
+        if separators is not None:
+            self.comma = separators[0]
+            self.colon = separators[1]
+        self.default: Any = default
+        self.sort_keys: bool = sort_keys
+        self.out: list[str] = []
+
+    def string(self, s: str) -> str:
+        if self.ensure_ascii:
+            return json.dumps(s)
+        pieces = ['"']
+        for c in s:
+            if c == '"':
+                pieces.append('\\"')
+            elif c == "\\":
+                pieces.append("\\\\")
+            elif c < " ":
+                pieces.append(json.dumps(c)[1:-1])
+            else:
+                pieces.append(c)
+        pieces.append('"')
+        return "".join(pieces)
+
+    def key(self, k: Any) -> str:
+        if isinstance(k, str):
+            return k
+        if k is None or isinstance(k, (bool, int, float)):
+            return json.dumps(k)
+        raise TypeError("keys must be str, int, float, bool or None, not " + type(k).__name__)
+
+    def line(self, depth: int):
+        if self.lines:
+            self.out.append("\n" + self.step * depth)
+
+    def value(self, v: Any, depth: int):
+        if isinstance(v, str):
+            self.out.append(self.string(v))
+        elif v is None or isinstance(v, (bool, int, float)):
+            self.out.append(json.dumps(v))
+        elif isinstance(v, (list, tuple)):
+            if len(v) == 0:
+                self.out.append("[]")
+                return
+            self.out.append("[")
+            first = True
+            for item in v:
+                if not first:
+                    self.out.append(self.comma)
+                first = False
+                self.line(depth + 1)
+                self.value(item, depth + 1)
+            self.line(depth)
+            self.out.append("]")
+        elif isinstance(v, dict):
+            if len(v) == 0:
+                self.out.append("{}")
+                return
+            self.out.append("{")
+            keys: list[Any] = list(v)
+            if self.sort_keys:
+                keys.sort()
+            first = True
+            for k in keys:
+                if not first:
+                    self.out.append(self.comma)
+                first = False
+                self.line(depth + 1)
+                self.out.append(self.string(self.key(k)))
+                self.out.append(self.colon)
+                self.value(v[k], depth + 1)
+            self.line(depth)
+            self.out.append("}")
+        elif self.default is not None:
+            self.value(self.default(v), depth)
+        else:
+            raise TypeError("Object of type " + type(v).__name__ + " is not JSON serializable")
+
+
+def dumps(obj, *, ensure_ascii=True, indent=None, separators=None, default=None, sort_keys=False) -> str:
+    writer = _Writer(ensure_ascii, indent, separators, default, sort_keys)
+    writer.value(obj, 0)
+    return "".join(writer.out)
+
+
+def dump(obj, fp: Any, **options):
+    fp.write(dumps(obj, **options))

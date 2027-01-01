@@ -47,7 +47,21 @@ extern "C" fn unreached() -> i64 {
     std::process::abort()
 }
 static HOST_INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"test_host".as_ptr());
-static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 65] = [
+static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
+    zrtl::ZrtlSymbol::new(c"$Host$environ".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$getcwd".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$getpid".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$listdir".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$path_kind".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$path_size".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$path_change".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$local_offset".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$sleep".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$time_ns".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$perf_counter_ns".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$stdin_rest".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$libm".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$ldexp".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$argc".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$argv".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_set_len".as_ptr(), unreached as *const u8),

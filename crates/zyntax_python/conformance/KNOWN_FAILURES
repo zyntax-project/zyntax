@@ -8,3 +8,5 @@
 # holds only on that family; there it runs as any other case and must pass,
 # and elsewhere it is skipped and reported as skipped.
 
+modules/os_files.py 49a1570ce42e172eaa1224a7bfb0f48a6bd78a7cd92cd81e0ca29c023f30a05e unix
+modules/path_objects.py 49a1570ce42e172eaa1224a7bfb0f48a6bd78a7cd92cd81e0ca29c023f30a05e unix

@@ -42,6 +42,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let dict = local("dict", dict_ty.clone());
     let first = local("first", boolean());
     let key = local("key", any());
+    let bare = local("bare", boolean());
     let piece = |p: Expr| expr(mcall(pieces.e(), "push", vec![p], unit()));
     let category = |x: Expr| call("zb_any_category", vec![x], i64());
     let kind = |x: Expr| call("zb_any_kind", vec![x], i64());
@@ -169,13 +170,21 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                                     first.set(bool(false)),
                                     key.decl(call("zb_dict_key_at", vec![dict.e(), i.e()], any())),
                                     when(
-                                        ne(category(key.e()), int(5)),
+                                        gt(category(key.e()), int(5)),
                                         vec![fatal(
                                             "TypeError",
-                                            text("keys must be str, int, float, bool or None"),
+                                            add(
+                                                text("keys must be str, int, float, bool or None, not "),
+                                                call("zb_any_type", vec![key.e()], string()),
+                                            ),
                                         )],
                                     ),
+                                    // A key that is no text is its own text
+                                    // as one.
+                                    bare.decl(lt(category(key.e()), int(5))),
+                                    when(bare.e(), vec![piece(text("\""))]),
                                     into(key.e()),
+                                    when(bare.e(), vec![piece(text("\""))]),
                                     piece(text(": ")),
                                     into(call("zb_dict_value_at", vec![dict.e(), i.e()], any())),
                                 ],

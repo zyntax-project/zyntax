@@ -1,0 +1,10 @@
+/tmp/a.txt a.txt .txt False
+src/pkg/mod.tar.gz PosixPath('src/pkg/mod.tar.gz') mod.tar.gz mod.tar .gz ['.tar', '.gz'] src/pkg src ('src', 'pkg', 'mod.tar.gz') src/pkg/mod.tar.gz src/pkg
+src/pkg/mod.tar.py src/pkg/z src/pkg/s.gz False True x/y True . .
+b/c True True [PosixPath('a'), PosixPath('b')] x/y/z
+12 ['line1', 'line2'] True True
+line1
+12
+['one.txt', 'sub'] ['one.txt'] ['one.txt', 'two.txt']
+FNF
+False True 1 True

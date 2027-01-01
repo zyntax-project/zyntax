@@ -1,5 +1,8 @@
-# The functions of `os.path` that work on the text of a path. The ones
-# that look at the file system are the host's.
+# The functions of `os.path` that work on the text of a path. What they ask the file
+# system they ask the host.
+
+import os
+import __hostos
 
 
 def isabs(p):
@@ -75,3 +78,57 @@ def commonprefix(paths):
     while i < len(low) and i < len(high) and low[i] == high[i]:
         i += 1
     return low[:i]
+
+
+def isfile(path) -> bool:
+    return __hostos.kind(str(path)) == 1
+
+
+def isdir(path) -> bool:
+    return __hostos.kind(str(path)) == 2
+
+
+def getsize(path) -> int:
+    size: int = __hostos.size(str(path))
+    if size < 0:
+        raise FileNotFoundError("[Errno 2] No such file or directory: " + repr(str(path)))
+    return size
+
+
+def abspath(path) -> str:
+    p = str(path)
+    if not p.startswith("/"):
+        p = __hostos.getcwd() + "/" + p
+    return normpath(p)
+
+
+def relpath(path, start=".") -> str:
+    there = [part for part in abspath(path).split("/") if part != ""]
+    here = [part for part in abspath(start).split("/") if part != ""]
+    shared = 0
+    while shared < len(there) and shared < len(here) and there[shared] == here[shared]:
+        shared += 1
+    parts = [".."] * (len(here) - shared) + there[shared:]
+    return "/".join(parts) if len(parts) > 0 else "."
+
+
+def expanduser(path) -> str:
+    p = str(path)
+    if p != "~" and not p.startswith("~/"):
+        return p
+    for line in __hostos.environ().split("\0"):
+        if line.startswith("HOME="):
+            return line[5:].rstrip("/") + p[1:]
+    return p
+
+
+def exists(path) -> bool:
+    return __hostos.kind(str(path)) != 0
+
+
+def dirname(path) -> str:
+    return os.path.dirname(str(path))
+
+
+def basename(path) -> str:
+    return os.path.basename(str(path))

@@ -263,7 +263,7 @@ extern "C" fn host_bytes_copy_out(a: StringConstPtr, data: i64) -> i64 {
     a.len() as i64
 }
 
-fn path_of(p: StringConstPtr) -> Option<String> {
+pub(crate) fn path_of(p: StringConstPtr) -> Option<String> {
     // SAFETY: a string the program holds.
     unsafe { zrtl::string::string_as_str(p) }.map(str::to_string)
 }
@@ -582,7 +582,63 @@ extern "C" fn host_file_exists(path: StringConstPtr) -> i64 {
 }
 
 static INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"python_host".as_ptr());
-static SYMBOLS: [zrtl::ZrtlSymbol; 65] = [
+static SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
+    zrtl::ZrtlSymbol::new(
+        c"$Host$environ".as_ptr(),
+        crate::host_os::host_environ as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$getcwd".as_ptr(),
+        crate::host_os::host_getcwd as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$getpid".as_ptr(),
+        crate::host_os::host_getpid as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$listdir".as_ptr(),
+        crate::host_os::host_listdir as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$path_kind".as_ptr(),
+        crate::host_os::host_path_kind as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$path_size".as_ptr(),
+        crate::host_os::host_path_size as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$path_change".as_ptr(),
+        crate::host_os::host_path_change as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$local_offset".as_ptr(),
+        crate::host_os::host_local_offset as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$sleep".as_ptr(),
+        crate::host_os::host_sleep as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$time_ns".as_ptr(),
+        crate::host_os::host_time_ns as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$perf_counter_ns".as_ptr(),
+        crate::host_os::host_perf_counter_ns as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$stdin_rest".as_ptr(),
+        crate::host_os::host_stdin_rest as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$libm".as_ptr(),
+        crate::host_os::host_libm as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$ldexp".as_ptr(),
+        crate::host_os::host_ldexp as *const u8,
+    ),
     zrtl::ZrtlSymbol::new(c"$Host$temp_dir".as_ptr(), host_temp_dir as *const u8),
     zrtl::ZrtlSymbol::new(
         c"$Host$big_set_len".as_ptr(),

@@ -24,6 +24,17 @@ pub(crate) fn bundled(module: &str) -> Option<&'static str> {
         "collections" => Some(include_str!("../stdlib/collections.py")),
         "itertools" => Some(include_str!("../stdlib/itertools.py")),
         "re" => Some(include_str!("../stdlib/re.py")),
+        "heapq" => Some(include_str!("../stdlib/heapq.py")),
+        "csv" => Some(include_str!("../stdlib/csv.py")),
+        "string" => Some(include_str!("../stdlib/string.py")),
+        "textwrap" => Some(include_str!("../stdlib/textwrap.py")),
+        "statistics" => Some(include_str!("../stdlib/statistics.py")),
+        "fractions" => Some(include_str!("../stdlib/fractions.py")),
+        "datetime" => Some(include_str!("../stdlib/datetime.py")),
+        "pathlib" => Some(include_str!("../stdlib/pathlib.py")),
+        crate::redirect::MATH => Some(include_str!("../stdlib/mathmore.py")),
+        crate::redirect::RANDOM => Some(include_str!("../stdlib/randommore.py")),
+        crate::redirect::OS => Some(include_str!("../stdlib/os.py")),
         crate::redirect::FUNCTOOLS => Some(include_str!("../stdlib/functools.py")),
         crate::redirect::CONTEXTLIB => Some(include_str!("../stdlib/contextlib.py")),
         crate::redirect::OPERATOR => Some(include_str!("../stdlib/operator.py")),
@@ -109,6 +120,7 @@ pub(crate) struct Linked {
 /// Imported modules come first, each once, in the order first reached.
 pub(crate) fn link(
     main: Vec<py::Stmt>,
+    big_ints: bool,
     resolve: &Resolver<'_>,
     host: &crate::HostResolver<'_>,
 ) -> Result<Linked> {
@@ -121,6 +133,7 @@ pub(crate) fn link(
         hosts: Vec::new(),
         host,
         reads: names_read(&main),
+        big_ints,
     };
     let mut main = main;
     let mut imports = linker.link_imports(&mut main)?;
@@ -147,6 +160,7 @@ struct Linker<'r> {
     /// Every name the body being linked reads anywhere, so an import
     /// nothing reads is known to be one.
     reads: HashSet<String>,
+    big_ints: bool,
 }
 
 impl Linker<'_> {
@@ -338,7 +352,21 @@ impl Linker<'_> {
     /// import binds names that are not listed, and is never unread.
     fn unread_library<'a>(&self, module: &str, mut locals: impl Iterator<Item = &'a str>) -> bool {
         self.in_progress.is_empty()
-            && matches!(module, "collections" | "decimal" | "itertools" | "re")
+            && matches!(
+                module,
+                "collections"
+                    | "decimal"
+                    | "itertools"
+                    | "re"
+                    | "heapq"
+                    | "csv"
+                    | "string"
+                    | "textwrap"
+                    | "statistics"
+                    | "fractions"
+                    | "datetime"
+                    | "pathlib"
+            )
             && (self.resolve)(module).is_none()
             && locals.all(|local| local != "*" && !self.reads.contains(local))
     }
@@ -378,6 +406,9 @@ impl Linker<'_> {
         }
         self.in_progress.push(module.to_string());
         let mut body: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+        if (self.resolve)(module).is_some() {
+            crate::redirect::rewrite(&mut body, self.big_ints);
+        }
         // What goes wrong inside the module is reported against it.
         let outer_reads = std::mem::replace(&mut self.reads, names_read(&body));
         let imports = self.link_imports(&mut body);

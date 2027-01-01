@@ -1,0 +1,15 @@
+['a', 'b']
+['1', '2']
+['name', 'note', 'n']
+['Bob', 'said "hi", left', '3']
+[]
+['multi\nline', '', 'x']
+[['a', 'b', 'c;d'], ['1', '2', '3']]
+[['a', 'b', 'c']] [['1', 'x']]
+'a,1,2.5,,True\r\n"x,y","q""q","line\nbreak"\r\n""\r\n\r\n'
+'"1"\t"b"\n'
+[{'name': 'Ann', 'age': '3'}, {'name': 'Bob', 'age': '4', None: ['extra']}, {'name': 'Cy', 'age': None}] Ann
+['a', 'b'] [{'a': '1', 'b': '2'}]
+'a,b\r\n1,x y\r\n,2\r\n'
+dict contains fields not in fieldnames: 'z'
+7

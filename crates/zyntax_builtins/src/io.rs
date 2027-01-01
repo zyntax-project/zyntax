@@ -228,12 +228,97 @@ fn host(list_type: TypeId) -> Vec<Decl> {
             Some("$Host$perf_counter"),
         ),
     ];
+    // What a program asks the system about files, the environment and the
+    // time.
+    for (name, params, ret, symbol) in [
+        ("zb_os_environ", vec![], string(), "$Host$environ"),
+        ("zb_os_getcwd", vec![], string(), "$Host$getcwd"),
+        ("zb_os_getpid", vec![], i64(), "$Host$getpid"),
+        (
+            "zb_os_listdir",
+            vec![("path", string())],
+            string(),
+            "$Host$listdir",
+        ),
+        (
+            "zb_os_kind",
+            vec![("path", string())],
+            i64(),
+            "$Host$path_kind",
+        ),
+        (
+            "zb_os_size",
+            vec![("path", string())],
+            i64(),
+            "$Host$path_size",
+        ),
+        (
+            "zb_os_change",
+            vec![("op", i64()), ("path", string()), ("to", string())],
+            i64(),
+            "$Host$path_change",
+        ),
+        (
+            "zb_os_local_offset",
+            vec![("t", i64())],
+            i64(),
+            "$Host$local_offset",
+        ),
+        ("zb_sleep_raw", vec![("t", f64())], unit(), "$Host$sleep"),
+        ("zb_time_ns", vec![], i64(), "$Host$time_ns"),
+        (
+            "zb_time_perf_counter_ns",
+            vec![],
+            i64(),
+            "$Host$perf_counter_ns",
+        ),
+        ("zb_stdin_rest", vec![], string(), "$Host$stdin_rest"),
+        (
+            "zb_libm",
+            vec![("op", i64()), ("x", f64())],
+            f64(),
+            "$Host$libm",
+        ),
+        (
+            "zb_ldexp",
+            vec![("x", f64()), ("e", i64())],
+            f64(),
+            "$Host$ldexp",
+        ),
+    ] {
+        d.push(extern_fn(name, &params, ret, Some(symbol)));
+    }
+    let seconds = local("seconds", f64());
+    d.push(define(
+        "zb_sleep",
+        &[&seconds],
+        unit(),
+        vec![
+            when(
+                lt(seconds.e(), float(0.0)),
+                vec![fatal(
+                    "ValueError",
+                    text("sleep length must be non-negative"),
+                )],
+            ),
+            expr(call("zb_flush", vec![], unit())),
+            expr(call("zb_sleep_raw", vec![seconds.e()], unit())),
+            ret_void(),
+        ],
+    ));
     // The end of input is an error to a program that asked for a line.
     d.push(define(
         "zb_input",
         &[&prompt],
         string(),
         vec![
+            when(
+                ne(call("zb_stdin_file", vec![], any()), null(any())),
+                vec![
+                    expr(call("zb_print_text", vec![prompt.e()], unit())),
+                    ret(call("zb_stdin_line", vec![], string())),
+                ],
+            ),
             line.decl(call("zb_input_raw", vec![prompt.e()], string())),
             when(
                 eq(line.e(), null(string())),
@@ -247,6 +332,10 @@ fn host(list_type: TypeId) -> Vec<Decl> {
         &[],
         string(),
         vec![
+            when(
+                ne(call("zb_stdin_file", vec![], any()), null(any())),
+                vec![ret(call("zb_stdin_line", vec![], string()))],
+            ),
             line.decl(call("zb_read_line_raw", vec![], string())),
             when(
                 eq(line.e(), null(string())),

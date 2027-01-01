@@ -1918,6 +1918,58 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             ret(raw(err_target.e())),
         ],
     ));
+    // sys.stdin: a file holding all there is to read, read when the
+    // program first asks for it. `input()` takes its lines from it then.
+    let stdin_file = local("zb_stdin_own", any());
+    d.push(global_var(stdin_file.name, any()));
+    d.push(define_cold(
+        "zb_get_stdin",
+        &[],
+        anys.clone(),
+        vec![
+            when(
+                eq(stdin_file.e(), null(any())),
+                vec![stdin_file.set(call(
+                    "zb_file_box",
+                    vec![call(
+                        "zb_stringio_new",
+                        vec![call("zb_stdin_rest", vec![], string())],
+                        anys.clone(),
+                    )],
+                    any(),
+                ))],
+            ),
+            ret(raw(stdin_file.e())),
+        ],
+    ));
+    d.push(define(
+        "zb_stdin_file",
+        &[],
+        any(),
+        vec![ret(stdin_file.e())],
+    ));
+    let read = local("read", string());
+    d.push(define_cold(
+        "zb_stdin_line",
+        &[],
+        string(),
+        vec![
+            read.decl(call(
+                "zb_file_readline",
+                vec![raw(stdin_file.e())],
+                string(),
+            )),
+            when(
+                eq(read.e(), text("")),
+                vec![fatal("EOFError", text("EOF when reading a line"))],
+            ),
+            ret(call(
+                "zb_str_rstrip_chars",
+                vec![read.e(), text("\n")],
+                string(),
+            )),
+        ],
+    ));
     let line = borrowed("line", string());
     d.push(define(
         "zb_stdout_capture",

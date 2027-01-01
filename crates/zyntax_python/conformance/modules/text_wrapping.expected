@@ -1,0 +1,49 @@
+a
+b
+
+def f():
+    return 1
+
+x = 2
+
+'a\n  b\n\nc'
+> a
+
+> b
++ a
++ 
++ b
+|The quick
+|brown-fox
+|jumped
+|over the
+|lazy dog.
+|It was not
+|amused --
+|not at
+|all, a sup
+|ercalifrag
+|ilistic
+|day.
+
+|The quick brown-fox
+|jumped over the lazy
+|dog. It was not
+|amused -- not at
+|all, a
+|supercalifragilistic
+|day.
+
+|The quick brown-fox jumped over the lazy
+|dog. It was not amused -- not at all, a
+|supercalifragilistic day.
+
+* The quick brown-fox jumped
+  over the lazy dog. It was
+  not amused -- not at all, a
+  supercalifragilistic day.
+Hello world, [...] Hello world
+['averyveryverylongword', 'x']
+[] ['one two', '[...]']
+['one two', 'three four'] aa bb cc dd
+ee

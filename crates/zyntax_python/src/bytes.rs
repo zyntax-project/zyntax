@@ -103,7 +103,41 @@ impl Lowerer<'_> {
         let Some(path) = args.first() else {
             return unsupported("open() without a path", c);
         };
-        let path = self.expr_as(path, Ty::Str)?;
+        let path = match self.expr(path)? {
+            // A path object says its text.
+            Val {
+                node,
+                ty: Ty::Class(k),
+            } if self.class_defines(k as usize, "__fspath__") => {
+                let text = self
+                    .dunder(k as usize, "__fspath__", node, vec![], span)
+                    .expect("defined");
+                self.coerce(text, Ty::Str)
+            }
+            path if path.ty == Ty::Object && self.module.any_has("__fspath__") => {
+                let mut pre = Vec::new();
+                let held = self.hold(path, &mut pre, span);
+                self.hoisted.extend(pre);
+                let outer = std::mem::take(&mut self.hoisted);
+                // A path object's `str()` is its path.
+                let text = self.str_of(held.clone());
+                let named = std::mem::take(&mut self.hoisted);
+                let plain = self.coerce(held.clone(), Ty::Str);
+                let checked = std::mem::replace(&mut self.hoisted, outer);
+                let mut out = Vec::new();
+                let text = self.conditional_value(
+                    call("zb_any_is_instance", vec![held.node], Ty::Bool, span),
+                    (named, text),
+                    (checked, plain),
+                    Ty::Str,
+                    span,
+                    &mut out,
+                );
+                self.hoisted.extend(out);
+                text
+            }
+            path => self.coerce(path, Ty::Str),
+        };
         let mode_text = match args
             .get(1)
             .or_else(|| c.arguments.find_keyword("mode").map(|k| &k.value))

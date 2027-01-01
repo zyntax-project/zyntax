@@ -1,0 +1,37 @@
+{
+  "a": [
+    1,
+    {
+      "z": null
+    }
+  ],
+  "b": 1
+}
+JE Expecting property name enclosed in double quotes: line 1 column 2 (char 1) 1 1
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+JSONDecodeError Expecting ',' delimiter: line 2 column 3 (char 6)
+JSONDecodeError Unterminated string starting at: line 1 column 1 (char 0)
+JSONDecodeError Expecting ':' delimiter: line 1 column 6 (char 5)
+JSONDecodeError Extra data: line 1 column 5 (char 4)
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+{"s": "\u00e9\n\"q\"", "f": 1.5, "t": true, "n": null, "l": [], "d": {}, "3": [1, 2]} {"s": "é\n\"q\"", "f": 1.5, "t": true, "n": null, "l": [], "d": {}, "3": [1, 2]}
+{
+	"s": "\u00e9\n\"q\"",
+	"f": 1.5,
+	"t": true,
+	"n": null,
+	"l": [],
+	"d": {},
+	"3": [
+		1,
+		2
+	]
+}
+{"s":"\u00e9\n\"q\"","f":1.5,"t":true,"n":null,"l":[],"d":{},"3":[1,2]}
+[{"x": 1}]
+Object of type P is not JSON serializable
+[1, 2]
+[1, 2]{
+ "a": 1
+}
+{'k': [1, 2.5, 'x']}

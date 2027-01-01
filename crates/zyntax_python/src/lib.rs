@@ -45,6 +45,7 @@ mod host;
 mod host_bignum;
 mod host_bytes;
 mod host_numbers;
+mod host_os;
 mod infer_deps;
 mod kwargs;
 mod lazy;
@@ -617,7 +618,7 @@ fn parse_program_once(
     if big {
         main.insert(0, bigint::import());
     }
-    let linked = modules::link(main, modules, hosts)?;
+    let linked = modules::link(main, big, modules, hosts)?;
     let prelude_source = prelude::source(
         std::iter::once(source).chain(linked.modules.iter().map(|(_, text)| text.as_str())),
     );

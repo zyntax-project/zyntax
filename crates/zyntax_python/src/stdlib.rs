@@ -68,6 +68,7 @@ pub(crate) fn is_known(module: &str) -> bool {
             | "struct"
             | "tempfile"
             | "__bignative"
+            | "__hostos"
             | "__future__"
     )
 }
@@ -211,6 +212,11 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("array", "array") => Member::ArrayType,
         ("array", "typecodes") => Member::Str("bBuwhHiIlLqQfd"),
         ("time", "time") => func(&[], F, "zb_time_time"),
+        ("time", "time_ns") => func(&[], I, "zb_time_ns"),
+        ("time", "perf_counter_ns" | "monotonic_ns" | "process_time_ns") => {
+            func(&[], I, "zb_time_perf_counter_ns")
+        }
+        ("time", "sleep") => func(&[F], Ty::None, "zb_sleep"),
         ("os", "remove") | ("os", "unlink") => func(&[S], Ty::None, "zb_file_remove"),
         ("os", "path.join") => func(&[S, S], S, "zb_path_join"),
         ("os", "path.dirname") => func(&[S], S, "zb_path_dirname"),
@@ -228,6 +234,17 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("__bignative", "shr") => func(&[L, I, L], Ty::None, "zb_big_shr"),
         ("__bignative", "divmod") => func(&[L, L, L, L], Ty::None, "zb_big_divmod"),
         ("__bignative", "mul_small_add") => func(&[L, I, I], I, "zb_big_mul_small_add"),
+        // What the bundled modules ask of the system.
+        ("__hostos", "environ") => func(&[], S, "zb_os_environ"),
+        ("__hostos", "getcwd") => func(&[], S, "zb_os_getcwd"),
+        ("__hostos", "getpid") => func(&[], I, "zb_os_getpid"),
+        ("__hostos", "listdir") => func(&[S], S, "zb_os_listdir"),
+        ("__hostos", "kind") => func(&[S], I, "zb_os_kind"),
+        ("__hostos", "size") => func(&[S], I, "zb_os_size"),
+        ("__hostos", "change") => func(&[I, S, S], I, "zb_os_change"),
+        ("__hostos", "local_offset") => func(&[I], I, "zb_os_local_offset"),
+        ("__hostos", "libm") => func(&[I, F], F, "zb_libm"),
+        ("__hostos", "ldexp") => func(&[F, I], F, "zb_ldexp"),
         // The directory the host keeps temporary files in.
         ("tempfile", "gettempdir") => func(&[], S, "zb_temp_dir"),
         ("hashlib", "md5") => func(&[Ty::Bytes], Ty::Bytes, "zb_md5"),
@@ -249,6 +266,19 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
             ty: Ty::File(Mode::Text),
             zb: "zb_get_stderr",
         },
+        ("sys", "stdin") => Member::Value {
+            ty: Ty::File(Mode::Text),
+            zb: "zb_get_stdin",
+        },
+        ("sys", "platform") => Member::Str(if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(windows) {
+            "win32"
+        } else {
+            "linux"
+        }),
+        ("sys", "byteorder") => Member::Str("little"),
+        ("sys", "maxunicode") => Member::Int(0x10ffff),
         // The Mersenne Twister as CPython runs it; the lowering fills in
         // the forms with more arguments and the seed from the clock.
         ("random", "random") => func(&[], F, "zb_random_random"),

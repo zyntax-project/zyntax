@@ -1,0 +1,6 @@
+abcdefghijklmnopqrstuvwxyz 0123456789 !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
+ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789abcdefABCDEF 01234567
+' \t\n\r\x0b\x0c' 100 True
+Hello Big World A-B
+Hi you
+{'a': 0, 'b': 1, 'c': 2}
