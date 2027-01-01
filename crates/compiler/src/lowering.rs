@@ -2905,6 +2905,18 @@ impl LoweringContext {
                             mangled_name,
                             method.params.iter().map(|p| p.ty.clone()).collect(),
                         );
+                        // What it returns, where it says so, so a call
+                        // lowered before the method knows it as well.
+                        if method.body.is_some()
+                            && !crate::return_infer::is_unstated(&method.return_type)
+                        {
+                            let returned = self.method_return_type(
+                                &method.return_type,
+                                &self.registered_type(&impl_block.for_type),
+                            );
+                            Arc::make_mut(&mut self.symbols.function_return_types)
+                                .insert(mangled_name, returned);
+                        }
                     }
                 }
 
@@ -3543,6 +3555,33 @@ impl LoweringContext {
     fn drop_function(&mut self, name: InternedString, why: String) {
         if let Some(id) = Arc::make_mut(&mut self.symbols.functions).remove(&name) {
             self.dropped_for.insert(id, (name, why));
+        }
+    }
+
+    /// The type a name stands for, when the registry has one.
+    fn registered_type(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Unresolved(name) => self
+                .type_registry
+                .get_type_by_name(*name)
+                .map(|def| Type::Named {
+                    id: def.id,
+                    type_args: vec![],
+                    const_args: vec![],
+                    variance: vec![],
+                    nullability: zyntax_typed_ast::type_registry::NullabilityKind::NonNull,
+                })
+                .unwrap_or_else(|| ty.clone()),
+            _ => ty.clone(),
+        }
+    }
+
+    /// The type a method of `implementing` states it returns. `Self` is
+    /// read as `Any`.
+    fn method_return_type(&self, stated: &Type, implementing: &Type) -> Type {
+        match stated {
+            Type::Any => implementing.clone(),
+            _ => self.registered_type(stated),
         }
     }
 
@@ -6270,39 +6309,7 @@ impl LoweringContext {
 
         // Resolve the implementing type if it's still unresolved
         // The parser uses Unresolved types, we need to look them up in the registry
-        let implementing_type = match &impl_block.for_type {
-            Type::Unresolved(name) => {
-                // Look up the type by name in the registry
-                log::trace!("[LOWERING] Looking up unresolved type: {:?}", name);
-
-                // Find the type in the registry
-                if let Some(type_def) = self.type_registry.get_type_by_name(*name) {
-                    let type_id = type_def.id;
-                    log::trace!("[LOWERING] Found TypeId: {:?}", type_id);
-                    Type::Named {
-                        id: type_id,
-                        type_args: vec![],
-                        const_args: vec![],
-                        variance: vec![],
-                        nullability: zyntax_typed_ast::type_registry::NullabilityKind::NonNull,
-                    }
-                } else {
-                    let type_name_str = self
-                        .arena
-                        .lock()
-                        .unwrap()
-                        .resolve_string(*name)
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    log::trace!(
-                        "[LOWERING] WARNING: Type '{}' not found in registry",
-                        type_name_str
-                    );
-                    impl_block.for_type.clone()
-                }
-            }
-            _ => impl_block.for_type.clone(),
-        };
+        let implementing_type = self.registered_type(&impl_block.for_type);
         log::trace!(
             "[LOWERING] Impl block implementing_type after resolution: {:?}",
             implementing_type
@@ -6535,31 +6542,8 @@ impl LoweringContext {
             });
 
             // Resolve return type: convert Self -> implementing_type, Unresolved -> lookup
-            let resolved_return_type = match &method.return_type {
-                Type::Any => {
-                    // Self type in return position -> use implementing type
-                    log::trace!(
-                        "[LOWERING] Resolving return type Self -> {:?}",
-                        implementing_type
-                    );
-                    implementing_type.clone()
-                }
-                Type::Unresolved(name) => {
-                    // Try to resolve from registry
-                    if let Some(type_def) = self.type_registry.get_type_by_name(*name) {
-                        Type::Named {
-                            id: type_def.id,
-                            type_args: vec![],
-                            const_args: vec![],
-                            variance: vec![],
-                            nullability: zyntax_typed_ast::type_registry::NullabilityKind::NonNull,
-                        }
-                    } else {
-                        method.return_type.clone()
-                    }
-                }
-                _ => method.return_type.clone(),
-            };
+            let resolved_return_type =
+                self.method_return_type(&method.return_type, &implementing_type);
 
             // Mangle the method name to include trait and type info
             // For extern struct methods WITH bodies (wrappers): use _zyntax_ext_{Type}_{method} to avoid ZRTL collision
