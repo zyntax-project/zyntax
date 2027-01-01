@@ -13,17 +13,18 @@ pub(crate) fn program(
     let started = std::time::Instant::now();
     let mut scopes = crate::scope::resolve(ast);
     let (mut loaded, all_found) = load_required(&scopes.requires, file)?;
-    // Files share their globals through the table, as does code run
-    // at run time, which may write any global the program reads.
-    let shared = entry_kind == Entry::Host
-        || !loaded.is_empty()
+    // Code not seen here, loaded while the program runs or the host's,
+    // reaches every file's tables.
+    let unseen = entry_kind == Entry::Host
         || !all_found
         || scopes.dynamic_code
         || loaded.iter().any(|m| m.scopes.dynamic_code);
-    if shared {
-        scopes.dynamic_globals = true;
-        for m in &mut loaded {
-            m.scopes.dynamic_globals = true;
+    // Files share their globals through the table, as does code run
+    // at run time, which may write any global the program reads.
+    if unseen || !loaded.is_empty() {
+        for s in std::iter::once(&mut scopes).chain(loaded.iter_mut().map(|m| &mut m.scopes)) {
+            s.dynamic_globals = true;
+            s.dynamic_code |= unseen;
         }
     }
     // A file's chunk is called by `require`, which hands what it returns
@@ -69,11 +70,7 @@ pub(crate) fn program(
     }
     crate::trace_phase("scopes", started);
     let started = std::time::Instant::now();
-    let inferred = types::infer(&scopes, ast);
-    let module_inferred: Vec<Inferred> = loaded
-        .iter()
-        .map(|m| types::infer(&m.scopes, &m.ast))
-        .collect();
+    let (inferred, module_inferred) = infer_files(&scopes, ast, &loaded);
     crate::trace_phase("infer", started);
     let started = std::time::Instant::now();
     // Every file of a program that reaches the debug library keeps the

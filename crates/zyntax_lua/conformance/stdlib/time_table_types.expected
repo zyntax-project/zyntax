@@ -1,0 +1,5 @@
+date	true	0	7	2	2001	false	0	41	10	1
+date strings	true	true	2021	integer
+date floats	true	2020	2	12
+date meta	true	9	9	0
+date store	true	true	x	1

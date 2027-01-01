@@ -53,8 +53,8 @@ impl<'a> Typer<'a> {
         }
     }
 
-    /// The builtin a callee names: `print`, or `string.format` where
-    /// `string` is the library's table.
+    /// The builtin a callee names: `print`, `string.format` where
+    /// `string` is the library's table, or a local declared as either.
     pub fn builtin_callee(
         &self,
         prefix: &Prefix,
@@ -63,8 +63,20 @@ impl<'a> Typer<'a> {
         let Prefix::Name(token) = prefix else {
             return None;
         };
-        let Some(Binding::Global(name)) = self.scopes.binding(token) else {
-            return None;
+        let name = match self.scopes.binding(token)? {
+            Binding::Global(name) => name,
+            held => {
+                let (lib, name) = self.scopes.library_local(held)?;
+                return match suffixes {
+                    [Suffix::Call(ast::Call::AnonymousCall(_))] if lib.is_empty() => {
+                        builtin_named(self.scopes, name)
+                    }
+                    [Suffix::Call(ast::Call::AnonymousCall(_))] => {
+                        builtin_member(self.scopes, lib, name)
+                    }
+                    _ => None,
+                };
+            }
         };
         match suffixes {
             [Suffix::Call(ast::Call::AnonymousCall(_))] => builtin_named(self.scopes, name),

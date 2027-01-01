@@ -1,0 +1,2 @@
+main	false
+2.5	false	./lib/util_makes.lua:3: attempt to add a 'string' with a 'number'

@@ -79,7 +79,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     && info
                         .classes
                         .iter()
-                        .all(|c| self.m.inferred.shape(*c).field("__newindex").is_none());
+                        .all(|c| !self.m.inferred.class_may_hold(*c, "__newindex"));
                 let fast = if no_newindex {
                     not_null
                 } else {

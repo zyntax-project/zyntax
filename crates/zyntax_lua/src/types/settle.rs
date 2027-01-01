@@ -76,7 +76,7 @@ impl<'a> Round<'a> {
                         }
                         Ty::Func(f)
                             if (self.blind_reads.contains(name)
-                                || self.blind_getmetatable
+                                || self.out.blind_getmetatable
                                 || dynamic_code)
                                 && !self.out.escaping.contains(f) =>
                         {
@@ -114,7 +114,7 @@ impl<'a> Round<'a> {
                 if joined != Ty::Any && !matches!(joined, Ty::Unknown) {
                     changed |= self.escape_new(joined);
                 }
-                if self.blind_getmetatable || dynamic_code {
+                if self.out.blind_getmetatable || dynamic_code {
                     let classes: Vec<ShapeId> =
                         self.out.shapes[k].classes.iter().copied().collect();
                     for c in classes {

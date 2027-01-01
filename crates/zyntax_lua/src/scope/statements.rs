@@ -314,12 +314,14 @@ impl Walker {
                         .is_some_and(|e| self.requires_debug(e));
                 self.requiring_debug = alias;
                 let mut libraries = Vec::new();
+                let mut functions = Vec::new();
                 for e in l.expressions() {
                     let library = self.library_named(e);
                     if library.is_some() {
                         self.only_read(e);
                     }
                     libraries.push(library);
+                    functions.push(self.library_function_named(e));
                     self.expr(e);
                 }
                 self.requiring_debug = false;
@@ -349,6 +351,9 @@ impl Walker {
                     }
                     if let Some(library) = libraries.get_mut(i).and_then(Option::take) {
                         self.library_aliases.insert(var, library);
+                    }
+                    if let Some(function) = functions.get_mut(i).and_then(Option::take) {
+                        self.out.library_locals.insert(var, function);
                     }
                 }
             }

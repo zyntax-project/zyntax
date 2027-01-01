@@ -559,7 +559,7 @@ pub fn parse_program(source: &str, file: &str) -> Result<TypedProgram> {
 /// know it. Nothing is compiled or run.
 pub fn exports(source: &str) -> Result<Exports> {
     let (ast, _) = parse_chunk(source, LOAD_LEVEL)?;
-    let (scopes, inferred) = lower::loaded_types(&ast);
+    let (scopes, inferred) = lower::loaded_types(&ast, false);
     exports::of(&scopes, &inferred).map_err(|e| e.in_original(source))
 }
 

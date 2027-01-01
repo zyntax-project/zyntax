@@ -383,6 +383,9 @@ pub struct Inferred {
     /// Whether `setmetatable` is applied to a receiver the types do
     /// not know: any escaping shape may get any metatable.
     pub blind_setmetatable: bool,
+    /// Whether `getmetatable` is applied to a receiver the types do
+    /// not know: the classes of an escaping shape escape.
+    pub blind_getmetatable: bool,
     /// Whether a read of a field or element nothing typed has been
     /// stored in yields nil, as a table with nothing stored there
     /// does, rather than deciding nothing. Set once the rounds settle
@@ -392,6 +395,42 @@ pub struct Inferred {
     /// The locals that never hold nil: declared with a value that is
     /// never nil and never assigned again.
     pub non_nil_vars: HashSet<VarId>,
+}
+
+/// What the files of a program do to tables whose types they do not
+/// know, which may be another file's: each file is typed with what all of
+/// them do.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Blind {
+    stores: HashMap<String, Ty>,
+    dynamic_stores: bool,
+    element: Ty,
+    getmetatable: bool,
+}
+
+impl Blind {
+    /// Whether the file typed as `inferred` was typed with all of this.
+    pub fn known_to(&self, inferred: &Inferred) -> bool {
+        let mut own = Blind::default();
+        own.join(inferred);
+        own == *self
+    }
+
+    /// Join in what the file typed as `inferred` does.
+    pub fn join(&mut self, inferred: &Inferred) {
+        // A shape or a function is one file's own.
+        let shared = |ty: Ty| match ty {
+            Ty::Shape(_) | Ty::Func(_) | Ty::Table => Ty::Any,
+            ty => ty,
+        };
+        for (name, ty) in &inferred.blind_stores {
+            let slot = self.stores.entry(name.clone()).or_default();
+            *slot = slot.join(shared(*ty));
+        }
+        self.dynamic_stores |= inferred.blind_dynamic_stores;
+        self.element = self.element.join(shared(inferred.blind_element));
+        self.getmetatable |= inferred.blind_getmetatable;
+    }
 }
 
 /// What a builtin does with the tables among its arguments, beyond
@@ -443,9 +482,6 @@ struct Round<'a> {
     /// returns is called by the loop alone, with the table it was
     /// given.
     loop_iterator: Option<usize>,
-    /// Whether `getmetatable` is applied to a receiver the types do
-    /// not know, or whether its result is a class: classes escape.
-    blind_getmetatable: bool,
     /// How many loops enclose what is being walked in its function.
     loops: usize,
     /// Whether the main chunk's own code holds a `goto` or a label, so

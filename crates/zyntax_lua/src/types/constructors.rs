@@ -160,11 +160,7 @@ impl<'a> Round<'a> {
                 self.chain(v.prefix(), &suffixes);
             }
             Expression::Var(Var::Name(token)) => {
-                if let Some(Binding::Global(name)) = self.scopes.binding(token)
-                    && self.is_reader(name)
-                {
-                    self.loose_reader();
-                }
+                self.held_name(token);
             }
             _ => {}
         }

@@ -44,6 +44,18 @@ impl Inferred {
         self.shape(c).field(event).is_some() || self.may_hold_unnamed(c, event)
     }
 
+    /// Whether a metatable may send the keys a table lacks to another
+    /// table: one holds a `__newindex` that is no function, or may.
+    pub fn newindex_tables(&self) -> bool {
+        self.blind_dynamic_stores
+            || self.blind_stores.contains_key("__newindex")
+            || self.shapes.iter().any(|s| {
+                s.dynamic_keys
+                    || s.field("__newindex")
+                        .is_some_and(|(_, ty)| !matches!(ty, Ty::Func(_) | Ty::Nil | Ty::Unknown))
+            })
+    }
+
     /// Whether a table of shape `k` may be weak: a metatable it may get
     /// holds `__mode`, or is one the types do not follow. The collector
     /// reaches a weak table's entries only outside slots.

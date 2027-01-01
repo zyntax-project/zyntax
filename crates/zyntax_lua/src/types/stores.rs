@@ -109,6 +109,51 @@ impl<'a> Round<'a> {
             .insert(name.to_string(), joined);
     }
 
+    /// A store by assignment: into `receiver`, or into what a metatable
+    /// it may have sends the keys it lacks to. A `__newindex` table takes
+    /// the value as an assignment to it does, a function is handed it, and
+    /// one the types do not follow may be any table that escapes.
+    pub(super) fn store_indexed(
+        &mut self,
+        receiver: Ty,
+        key: Option<&str>,
+        key_ty: Ty,
+        ty: Ty,
+        non_nil: bool,
+    ) {
+        self.store_through(receiver, key, key_ty, ty, non_nil);
+        let Ty::Shape(k) = receiver else {
+            return;
+        };
+        let known = self.known;
+        let mut seen = BTreeSet::from([k]);
+        let mut todo = vec![k];
+        let mut blind = false;
+        while let Some(t) = todo.pop() {
+            let Some(info) = known.shapes.get(t.0 as usize) else {
+                continue;
+            };
+            blind |= info.unknown_meta && known.newindex_tables();
+            for c in &info.classes {
+                match known.shape(*c).field("__newindex") {
+                    Some((_, Ty::Shape(next))) => {
+                        if seen.insert(next) {
+                            self.store_through(Ty::Shape(next), key, key_ty, ty, non_nil);
+                            todo.push(next);
+                        }
+                    }
+                    Some((_, Ty::Func(_))) => self.escape(ty),
+                    Some((_, Ty::Nil | Ty::Unknown)) => {}
+                    Some(_) => blind = true,
+                    None => blind |= known.may_hold_unnamed(*c, "__newindex"),
+                }
+            }
+        }
+        if blind {
+            self.store_through(Ty::Any, key, key_ty, ty, non_nil);
+        }
+    }
+
     /// A store of `ty` under a key that is not a string into the
     /// tables of shape `k`. A nil stored is no element: the element
     /// type is what is present, and a read joins nil in.
@@ -118,7 +163,7 @@ impl<'a> Round<'a> {
         self.out.shapes[k.0 as usize].element = joined;
     }
 
-    /// A store through `receiver` under `key` of a value of type `ty`:
+    /// A raw store through `receiver` under `key` of a value of type `ty`:
     /// into the shape's field or element, or blind; `non_nil` when the
     /// value is never nil.
     pub(super) fn store_through(

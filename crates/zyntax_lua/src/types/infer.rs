@@ -3,8 +3,8 @@
 use super::*;
 
 /// Infer the chunk: rounds until the types settle, then everything
-/// unknown is nil.
-pub fn infer(scopes: &Scopes, ast: &ast::Ast) -> Inferred {
+/// unknown is nil. `blind` is what other files may do to its tables.
+pub fn infer(scopes: &Scopes, ast: &ast::Ast, blind: &Blind) -> Inferred {
     let mut known = Inferred::default();
     // Every constructor's shape exists before the first round, so a
     // constructor is a shape from the start rather than a table for
@@ -127,7 +127,6 @@ pub fn infer(scopes: &Scopes, ast: &ast::Ast) -> Inferred {
                 blind_reads: HashSet::default(),
                 blind_keyed_reads: Reads::default(),
                 loop_iterator: None,
-                blind_getmetatable: false,
                 loops: 0,
                 chunk_jumps: false,
             },
@@ -146,7 +145,7 @@ pub fn infer(scopes: &Scopes, ast: &ast::Ast) -> Inferred {
     // settled typing, never off a round that had a type wrong.
     let mut escaping: HashSet<FuncId> = HashSet::default();
     loop {
-        known = infer_given(scopes, ast, &known, &escaping);
+        known = infer_given(scopes, ast, &known, &escaping, blind);
         if known.escaping.is_subset(&escaping) {
             break;
         }
@@ -180,6 +179,7 @@ pub(super) fn infer_given(
     ast: &ast::Ast,
     seed: &Inferred,
     escaping: &HashSet<FuncId>,
+    blind: &Blind,
 ) -> Inferred {
     let mut known = Inferred {
         shapes: seed.shapes.clone(),
@@ -199,7 +199,6 @@ pub(super) fn infer_given(
             blind_reads: HashSet::default(),
             blind_keyed_reads: Reads::default(),
             loop_iterator: None,
-            blind_getmetatable: false,
             loops: 0,
             chunk_jumps: false,
         };
@@ -211,6 +210,10 @@ pub(super) fn infer_given(
         // their classes and what reaches them are found again.
         round.out.escaping = escaping.clone();
         round.out.settling = known.settling;
+        round.out.blind_stores = blind.stores.clone();
+        round.out.blind_dynamic_stores = blind.dynamic_stores;
+        round.out.blind_element = blind.element;
+        round.out.blind_getmetatable = blind.getmetatable;
         round.out.non_nil_vars = known.non_nil_vars.clone();
         // A variable the debug library may rebind holds anything; a
         // numeric loop keeps its own kind for its counter.

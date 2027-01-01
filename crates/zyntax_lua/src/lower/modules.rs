@@ -98,6 +98,45 @@ pub(super) fn len_meta_possible(
             .any(|m| m.scopes.dynamic_code || names_it(&m.source))
 }
 
+/// The types of the main file and of those it requires, each typed with
+/// what all of them do to tables they do not know.
+pub(super) fn infer_files(
+    scopes: &Scopes,
+    ast: &ast::Ast,
+    loaded: &[Loaded],
+) -> (Inferred, Vec<Inferred>) {
+    let mut blind = types::Blind::default();
+    let mut main = types::infer(scopes, ast, &blind);
+    let mut others: Vec<Inferred> = loaded
+        .iter()
+        .map(|m| types::infer(&m.scopes, &m.ast, &blind))
+        .collect();
+    while !loaded.is_empty() {
+        let mut all = blind.clone();
+        all.join(&main);
+        for inferred in &others {
+            all.join(inferred);
+        }
+        if all == blind {
+            break;
+        }
+        blind = all;
+        // A file no table of which leaves it is typed as it was.
+        let stale = |inferred: &Inferred| {
+            inferred.shapes.iter().any(|s| s.escapes) && !blind.known_to(inferred)
+        };
+        if stale(&main) {
+            main = types::infer(scopes, ast, &blind);
+        }
+        for (m, inferred) in loaded.iter().zip(&mut others) {
+            if stale(inferred) {
+                *inferred = types::infer(&m.scopes, &m.ast, &blind);
+            }
+        }
+    }
+    (main, others)
+}
+
 pub(super) fn line_starts_of(source: &str) -> Vec<usize> {
     std::iter::once(0)
         .chain(source.match_indices('\n').map(|(i, _)| i + 1))

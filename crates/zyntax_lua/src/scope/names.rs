@@ -76,7 +76,7 @@ pub(super) fn metatable_call(name: &str, suffixes: &[&Suffix]) -> bool {
 }
 
 /// The name `require` is called with, when it is a string literal.
-pub(super) fn required_name(args: &ast::FunctionArgs) -> Option<String> {
+pub fn required_name(args: &ast::FunctionArgs) -> Option<String> {
     match args {
         ast::FunctionArgs::String(s) => literal_string_token(s),
         ast::FunctionArgs::Parentheses { arguments, .. } => {

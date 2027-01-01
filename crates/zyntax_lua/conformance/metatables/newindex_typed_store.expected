@@ -1,0 +1,5 @@
+func handler keeps value	true	s	nil
+table handler	true	str	nil
+chain	true	table	nil	nil
+element	true	1.5	3.0	4.5	nil
+computed key	true	v!	w!	z!

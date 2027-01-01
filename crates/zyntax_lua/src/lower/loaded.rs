@@ -15,7 +15,7 @@ pub(crate) fn loaded_program(
     stripped: bool,
     library: &Library,
 ) -> Result<TypedProgram> {
-    let (scopes, inferred) = loaded_types(ast);
+    let (scopes, inferred) = loaded_types(ast, true);
     let references = NamedReferences::start();
     let lowered = loaded_declarations(
         &scopes, &inferred, ast, source, chunk_name, index, stripped, library,
@@ -46,8 +46,10 @@ pub(crate) fn loaded_program(
     })
 }
 
-/// The scopes and types of a chunk `load` compiles.
-pub(crate) fn loaded_types(ast: &ast::Ast) -> (Scopes, Inferred) {
+/// The scopes and types of a chunk `load` compiles. `unseen` when it is
+/// to run, where code it does not see shares its tables; without, they
+/// say what the chunk itself puts in them.
+pub(crate) fn loaded_types(ast: &ast::Ast, unseen: bool) -> (Scopes, Inferred) {
     let program = DebugMode::program();
     let mut scopes = crate::scope::resolve_loaded(ast, program.rebinds);
     scopes.dynamic_globals = true;
@@ -60,7 +62,8 @@ pub(crate) fn loaded_types(ast: &ast::Ast) -> (Scopes, Inferred) {
     }
     // The chunk is a function value, called by whoever `load` gave it to.
     scopes.funcs[CHUNK.0 as usize].escapes = true;
-    let inferred = types::infer(&scopes, ast);
+    scopes.dynamic_code |= unseen;
+    let inferred = types::infer(&scopes, ast, &types::Blind::default());
     (scopes, inferred)
 }
 

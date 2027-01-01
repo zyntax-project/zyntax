@@ -98,7 +98,7 @@ impl<'a> Round<'a> {
             // its field.
             Binding::Field(env, name, _) => {
                 let receiver = self.known.var(*env);
-                self.store_through(receiver, Some(name.as_str()), Ty::Str, ty, false);
+                self.store_indexed(receiver, Some(name.as_str()), Ty::Str, ty, false);
             }
         }
     }
@@ -258,7 +258,7 @@ impl<'a> Round<'a> {
                                     }
                                     _ => Ty::Str,
                                 };
-                                self.store_through(receiver, key.as_deref(), key_ty, ty, non_nil);
+                                self.store_indexed(receiver, key.as_deref(), key_ty, ty, non_nil);
                             }
                         }
                         _ => {}
@@ -295,7 +295,7 @@ impl<'a> Round<'a> {
                     for name in &names[1..path_len] {
                         receiver = self.typer().field_ty(receiver, &ident(name));
                     }
-                    self.store_through(receiver, Some(&last), Ty::Str, Ty::Func(id), true);
+                    self.store_indexed(receiver, Some(&last), Ty::Str, Ty::Func(id), true);
                 }
                 self.function(f.body());
             }
@@ -386,10 +386,17 @@ impl<'a> Round<'a> {
             }
             Stmt::LocalAssignment(l) => {
                 let exprs: Vec<&Expression> = l.expressions().iter().collect();
-                for e in &exprs {
-                    self.expr(e);
-                }
                 let names: Vec<VarId> = l.names().iter().map(|n| self.scopes.declared(n)).collect();
+                for (i, e) in exprs.iter().enumerate() {
+                    // A local that is a library function for good holds it
+                    // where the local itself is read as a value.
+                    let library = names
+                        .get(i)
+                        .is_some_and(|v| self.scopes.library_local(&Binding::Local(*v)).is_some());
+                    if !library {
+                        self.expr(e);
+                    }
+                }
                 let types = if exprs.is_empty() {
                     vec![Ty::Nil; names.len()]
                 } else {

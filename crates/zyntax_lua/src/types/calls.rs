@@ -51,7 +51,7 @@ impl<'a> Round<'a> {
                 let tys: Vec<Ty> = args.iter().map(|a| self.typer().ty_of(a)).collect();
                 match b.name {
                     "insert" if tys.len() >= 2 => {
-                        self.store_through(tys[0], None, Ty::Int, tys[tys.len() - 1], false);
+                        self.store_indexed(tys[0], None, Ty::Int, tys[tys.len() - 1], false);
                     }
                     // What it reads of a table with a metatable may come
                     // through `__index`.
@@ -70,7 +70,7 @@ impl<'a> Round<'a> {
                             }
                         };
                         let into = tys.get(4).copied().unwrap_or(tys[0]);
-                        self.store_through(into, None, Ty::Int, element, false);
+                        self.store_indexed(into, None, Ty::Int, element, false);
                     }
                     _ => {}
                 }
@@ -81,7 +81,8 @@ impl<'a> Round<'a> {
     }
 
     /// What a direct call of the library function `b` reads out of
-    /// its table argument and hands out untyped.
+    /// its table argument and hands out untyped, its metatable or what
+    /// is in it, and what `os.time` stores in it.
     pub(super) fn library_reads_of(
         &mut self,
         b: &Builtin,
@@ -89,21 +90,21 @@ impl<'a> Round<'a> {
         args: &ast::FunctionArgs,
     ) {
         if let Some(reads) = library_reads(b) {
-            let table = match args {
-                ast::FunctionArgs::Parentheses { arguments, .. } => match arguments.iter().next() {
-                    Some(first) => self.typer().ty_of(first),
-                    None => Ty::Nil,
-                },
-                ast::FunctionArgs::TableConstructor(t) => match constructor_shape(self.known, t) {
-                    Some(k) => Ty::Shape(k),
-                    None => Ty::Table,
-                },
-                _ => Ty::Str,
-            };
+            let table = self.first_arg_ty(args);
             // A typed walk binds each element or value as its type.
             let typed = borrows(b) == Borrows::Walk && self.typed_walk(b, prefix, table);
             if !typed {
                 self.untyped_read(table, reads);
+            }
+        }
+        if b.name == "getmetatable" {
+            let table = self.first_arg_ty(args);
+            self.metatable_read(table);
+        }
+        if (b.lib, b.name) == ("os", "time") {
+            let table = self.first_arg_ty(args);
+            if !matches!(table, Ty::Nil | Ty::Str) {
+                self.date_stores(table);
             }
         }
         // The iterator `pairs` or `ipairs` returns reads whatever
@@ -128,11 +129,141 @@ impl<'a> Round<'a> {
         });
     }
 
-    /// Whether the global `name` is a library function that reads a
-    /// table it is given, or the library table holding such functions.
-    pub(super) fn is_reader(&self, name: &str) -> bool {
-        !self.scopes.global_writes.contains_key(name)
-            && (name == "table" || builtin_global(name).is_some_and(|b| library_reads(b).is_some()))
+    /// The library function `b` is held as a value: whatever table of an
+    /// escaping shape it is called with, it may do to it what its calls
+    /// by name are followed doing.
+    fn loose_library(&mut self, b: &Builtin) {
+        if library_reads(b).is_some() {
+            self.loose_reader();
+        }
+        match (b.lib, b.name) {
+            ("", "rawget") => self.loose_reader(),
+            ("" | "debug", "getmetatable") => self.out.blind_getmetatable = true,
+            ("", "rawset") => self.store_through(Ty::Any, None, Ty::Any, Ty::Any, false),
+            ("table", "insert" | "move") => {
+                self.store_through(Ty::Any, None, Ty::Int, Ty::Any, false)
+            }
+            ("os", "time") => self.date_stores(Ty::Any),
+            _ => {}
+        }
+    }
+
+    /// The functions of `lib` held as values: the one under `name`, or
+    /// any of them.
+    fn held_library(&mut self, lib: &str, name: Option<&str>) {
+        if lib == "package" && name.is_none_or(|n| n == "loaded") {
+            return self.held_everything();
+        }
+        for b in BUILTINS.iter().filter(|b| b.lib == lib) {
+            if name.is_none_or(|n| b.name == n) {
+                self.loose_library(b);
+            }
+        }
+    }
+
+    /// Any library function may be held: a table leading to them all is
+    /// a value, or is read under a key the types do not know.
+    fn held_everything(&mut self) {
+        for b in BUILTINS {
+            self.loose_library(b);
+        }
+    }
+
+    /// The global `name` read, and with these suffixes: what it leads to
+    /// of the library is held as a value.
+    pub(super) fn held_global(&mut self, name: &str, suffixes: &[&Suffix]) {
+        let key = |i: usize| match suffixes.get(i) {
+            Some(Suffix::Index(index)) => constant_key(index),
+            _ => None,
+        };
+        let (name, at) = if Scopes::is_globals_name(name) {
+            match key(0) {
+                Some(name) => (name, 1),
+                None => return self.held_everything(),
+            }
+        } else {
+            (name.to_string(), 0)
+        };
+        match name.as_str() {
+            "package" if key(at).as_deref() == Some("loaded") => match key(at + 1) {
+                Some(lib) => self.held_library(&lib, key(at + 2).as_deref()),
+                None => self.held_everything(),
+            },
+            "require" => {
+                let required = match suffixes.get(at) {
+                    Some(Suffix::Call(ast::Call::AnonymousCall(args))) => {
+                        crate::scope::required_name(args)
+                    }
+                    _ => None,
+                };
+                match required {
+                    Some(lib) => self.held_library(&lib, key(at + 1).as_deref()),
+                    None => self.held_everything(),
+                }
+            }
+            lib if crate::library::stdlib::LIBS.contains(&lib) => {
+                self.held_library(lib, key(at).as_deref())
+            }
+            _ => {
+                if let Some(b) = builtin_global(&name) {
+                    self.loose_library(b);
+                }
+            }
+        }
+    }
+
+    /// A name read as a value: a library function there is held.
+    pub(super) fn held_name(&mut self, token: &full_moon::tokenizer::TokenReference) {
+        match self.scopes.binding(token) {
+            Some(Binding::Global(name)) => self.held_global(name, &[]),
+            Some(held) => {
+                if let Some((lib, name)) = self.scopes.library_local(held) {
+                    self.held_library(lib, Some(name));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// `os.time(receiver)` normalizes the fields of the table in place.
+    fn date_stores(&mut self, receiver: Ty) {
+        for name in ["year", "month", "day", "hour", "min", "sec", "wday", "yday"] {
+            self.store_indexed(receiver, Some(name), Ty::Str, Ty::Int, true);
+        }
+        self.store_indexed(receiver, Some("isdst"), Ty::Str, Ty::Bool, true);
+    }
+
+    /// The type of a call's first argument.
+    fn first_arg_ty(&self, args: &ast::FunctionArgs) -> Ty {
+        match args {
+            ast::FunctionArgs::Parentheses { arguments, .. } => match arguments.iter().next() {
+                Some(first) => self.typer().ty_of(first),
+                None => Ty::Nil,
+            },
+            ast::FunctionArgs::TableConstructor(t) => match constructor_shape(self.known, t) {
+                Some(k) => Ty::Shape(k),
+                None => Ty::Table,
+            },
+            _ => Ty::Str,
+        }
+    }
+
+    /// `getmetatable(receiver)` hands the metatable out untyped.
+    fn metatable_read(&mut self, receiver: Ty) {
+        match receiver {
+            Ty::Shape(k) => {
+                // Given later in the chunk, a class is known from the
+                // last round.
+                let known = self.known.shapes.get(k.0 as usize);
+                let mut classes = known.map(|s| s.classes.clone()).unwrap_or_default();
+                classes.extend(&self.out.shapes[k.0 as usize].classes);
+                for c in classes {
+                    self.escape(Ty::Shape(c));
+                }
+            }
+            Ty::Unknown => {}
+            _ => self.out.blind_getmetatable = true,
+        }
     }
 
     /// `setmetatable`, `getmetatable`, `rawset`, `rawget`: what they do
@@ -190,16 +321,7 @@ impl<'a> Round<'a> {
                 }
             }
             "getmetatable" => {
-                match receiver {
-                    Ty::Shape(k) => {
-                        let classes = self.out.shapes[k.0 as usize].classes.clone();
-                        for c in classes {
-                            self.escape(Ty::Shape(c));
-                        }
-                    }
-                    Ty::Unknown => {}
-                    _ => self.blind_getmetatable = true,
-                }
+                self.metatable_read(receiver);
                 for t in tys.iter().skip(1) {
                     self.escape(*t);
                 }
@@ -237,31 +359,20 @@ impl<'a> Round<'a> {
     /// field read or method call goes through is noted.
     pub(super) fn chain(&mut self, prefix: &Prefix, suffixes: &[&Suffix]) {
         self.prefix(prefix);
-        // A reader another file may have replaced, called as a value.
+        // A library function called by name is followed below; any other
+        // way to one holds it as a value.
         if let Prefix::Name(token) = prefix
-            && let Some(Binding::Global(g)) = self.scopes.binding(token)
-            && let Some(Suffix::Call(_)) = suffixes.first()
-            && self.is_reader(g)
-            && builtin_named(self.scopes, g).is_none()
-        {
-            self.loose_reader();
-        }
-        // A reader taken out of the `table` library as a value.
-        if let Prefix::Name(token) = prefix
-            && let Some(Binding::Global(g)) = self.scopes.binding(token)
-            && g == "table"
-            && self.is_reader(g)
-            && let Some(Suffix::Index(index)) = suffixes.first()
-            && !(suffixes.len() >= 2
-                && self
-                    .typer()
-                    .builtin_callee(prefix, &suffixes[..2])
-                    .is_some())
-            && constant_key(index).is_none_or(|m| {
-                library_member("table", &m).is_some_and(|b| library_reads(b).is_some())
+            && !suffixes.is_empty()
+            && (1..=suffixes.len().min(2)).all(|n| {
+                self.typer()
+                    .builtin_callee(prefix, &suffixes[..n])
+                    .is_none()
             })
         {
-            self.loose_reader();
+            match self.scopes.binding(token) {
+                Some(Binding::Global(name)) => self.held_global(name, suffixes),
+                _ => self.held_name(token),
+            }
         }
         for (i, s) in suffixes.iter().enumerate() {
             let receiver = self.typer().suffixed_ty(prefix, &suffixes[..i]);

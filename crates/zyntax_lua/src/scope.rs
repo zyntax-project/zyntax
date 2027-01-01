@@ -190,6 +190,9 @@ pub struct Scopes {
     /// The library functions the program may replace: this chunk's own
     /// doing, until the program's assembly joins its other files'.
     pub replaced: Replaced,
+    /// The locals declared as a library function, by its library (empty
+    /// for a global) and name.
+    library_locals: HashMap<VarId, (String, String)>,
     /// Whether `_G` or `_ENV` is used as a value anywhere: then the
     /// globals live in a real table and every global is dynamic.
     pub dynamic_globals: bool,
@@ -451,6 +454,18 @@ impl Scopes {
     pub fn is_globals_name(name: &str) -> bool {
         name == "_G" || name == "_ENV"
     }
+
+    /// The library function a local holds for good: declared as it and
+    /// never assigned.
+    pub fn library_local(&self, binding: &Binding) -> Option<(&str, &str)> {
+        match binding {
+            Binding::Local(v) | Binding::Upvalue(v) if !self.var(*v).assigned => self
+                .library_locals
+                .get(v)
+                .map(|(lib, name)| (lib.as_str(), name.as_str())),
+            _ => None,
+        }
+    }
 }
 
 /// One function being walked: its block scopes, innermost last.
@@ -654,6 +669,28 @@ mod tests {
         ] {
             assert!(scopes(source).replaced.string_methods, "{source}");
         }
+    }
+
+    #[test]
+    fn a_local_declared_as_a_library_function_is_one() {
+        let held = |source: &str| -> Option<(String, String)> {
+            let s = scopes(source);
+            let v = (0..s.vars.len() as u32)
+                .map(super::VarId)
+                .find(|v| s.var(*v).name == "f")?;
+            s.library_local(&super::Binding::Local(v))
+                .map(|(lib, name)| (lib.to_string(), name.to_string()))
+        };
+        let is = |lib: &str, name: &str| Some((lib.to_string(), name.to_string()));
+        assert_eq!(held("local f = table.insert"), is("table", "insert"));
+        assert_eq!(held("local a, f = 1, pairs"), is("", "pairs"));
+        assert_eq!(
+            held("local s = string; local f = s.byte"),
+            is("string", "byte")
+        );
+        assert_eq!(held("local f = table.insert; f = g"), None);
+        assert_eq!(held("local pairs = g; local f = pairs"), None);
+        assert_eq!(held("local f = table[k]"), None);
     }
 
     #[test]

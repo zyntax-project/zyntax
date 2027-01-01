@@ -1,0 +1,6 @@
+insert	true	x	0	0
+rawset	true	2	raw
+method	true	called	nil
+unknown metatable	true	str	nil
+class later	true	str	nil
+metatable field	true	false	nil

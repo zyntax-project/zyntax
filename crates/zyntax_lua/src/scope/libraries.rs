@@ -259,6 +259,30 @@ impl Walker {
         }
     }
 
+    /// The library function `e` names, by its library and name.
+    pub(super) fn library_function_named(&self, e: &Expression) -> Option<(String, String)> {
+        match e {
+            Expression::Parentheses { expression, .. } => self.library_function_named(expression),
+            Expression::Var(Var::Name(token)) => {
+                let name = name_of(token);
+                (!self.shadowed(&name)
+                    && !self.shadowed("_ENV")
+                    && crate::types::builtin_global(&name).is_some())
+                .then(|| (String::new(), name))
+            }
+            Expression::Var(Var::Expression(v)) => {
+                let suffixes: Vec<&Suffix> = v.suffixes().collect();
+                match self.reached(head_of(e)?, &suffixes)? {
+                    (Reached::Library(lib), at) if at + 1 == suffixes.len() => {
+                        Some((lib, key_of(suffixes.get(at))?))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `e` is only looked at where it stands: a library's table there
     /// goes nowhere.
     pub(super) fn only_read(&mut self, e: &Expression) {
