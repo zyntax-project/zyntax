@@ -19,10 +19,11 @@
 //! - `$WebSocket$send_async` - Send message asynchronously (returns ZrtlPromise)
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::net::TcpStream;
 use tungstenite::{WebSocket, Message, connect, stream::MaybeTlsStream};
+use zrtl::heap::{blocking, Hold};
 use zrtl::{
     zrtl_plugin, StringPtr, ArrayPtr, string_new, string_as_str, array_new, array_push, array_as_slice,
     ZrtlPromise, PollResult, StateMachineHeader,
@@ -34,13 +35,92 @@ use zrtl::{
 
 static NEXT_WS_ID: AtomicI64 = AtomicI64::new(1);
 
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
 struct WsConnection {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
-    connected: bool,
+    socket: Mutex<Socket>,
+    connected: AtomicBool,
+}
+
+impl WsConnection {
+    /// Run `f`, which waits for the network, on the socket. The lock is
+    /// taken and given up inside the region: its end can wait for a
+    /// collection, and nobody waits for the lock outside one.
+    fn with_socket<R>(&self, f: impl FnOnce(&mut Socket) -> R) -> Option<R> {
+        blocking(|| {
+            let mut socket = self.socket.lock().ok()?;
+            Some(f(&mut socket))
+        })
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn disconnect(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+    }
+
+    /// Send a message; an error ends the connection.
+    fn send(&self, message: Message) -> bool {
+        let sent = self.is_connected()
+            && matches!(self.with_socket(|socket| socket.send(message)), Some(Ok(_)));
+        if !sent {
+            self.disconnect();
+        }
+        sent
+    }
 }
 
 lazy_static::lazy_static! {
-    static ref CONNECTIONS: Mutex<HashMap<i64, WsConnection>> = Mutex::new(HashMap::new());
+    /// Locked to look a connection up, never through a wait.
+    static ref CONNECTIONS: Mutex<HashMap<i64, Arc<WsConnection>>> = Mutex::new(HashMap::new());
+}
+
+/// The open connection of `handle`.
+fn connection(handle: i64) -> Option<Arc<WsConnection>> {
+    let conn = CONNECTIONS.lock().ok()?.get(&handle).cloned()?;
+    conn.is_connected().then_some(conn)
+}
+
+/// Connect, which waits for the network, and keep the connection.
+fn open(url: &str) -> Option<i64> {
+    let (socket, _response) = blocking(|| connect(url)).ok()?;
+    let conn = WsConnection { socket: Mutex::new(socket), connected: AtomicBool::new(true) };
+    let id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
+    CONNECTIONS.lock().ok()?.insert(id, Arc::new(conn));
+    Some(id)
+}
+
+/// Wait for the next text or binary message; `None` once the connection is
+/// closed.
+fn receive(handle: i64) -> Option<Message> {
+    let conn = connection(handle)?;
+    let message = conn.with_socket(|socket| loop {
+        match socket.read() {
+            Ok(message @ (Message::Text(_) | Message::Binary(_))) => break Some(message),
+            Ok(Message::Ping(data)) => {
+                // Respond to ping with pong
+                let _ = socket.send(Message::Pong(data));
+            }
+            Ok(Message::Pong(_) | Message::Frame(_)) => {}
+            Ok(Message::Close(_)) | Err(_) => break None,
+        }
+    });
+    let message = message.flatten();
+    if message.is_none() {
+        conn.disconnect();
+    }
+    message
+}
+
+/// A message's text; the hex of bytes that are no text.
+fn text_of(message: Message) -> String {
+    match message {
+        Message::Text(text) => text,
+        other => String::from_utf8(other.into_data())
+            .unwrap_or_else(|e| e.into_bytes().iter().map(|b| format!("{:02x}", b)).collect()),
+    }
 }
 
 // ============================================================================
@@ -51,45 +131,27 @@ lazy_static::lazy_static! {
 /// Returns handle on success, 0 on error
 #[no_mangle]
 pub extern "C" fn ws_connect(url: StringPtr) -> i64 {
-    let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
-        None => return 0,
-    };
-
-    // tungstenite's connect accepts &str directly
-    let (socket, _response) = match connect(url_str) {
-        Ok(result) => result,
-        Err(_) => return 0,
-    };
-
-    let id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        conns.insert(id, WsConnection { socket, connected: true });
-        id
-    } else {
-        0
+    // A copy: the wait reads nothing of the program's heap.
+    match unsafe { string_as_str(url) }.map(str::to_string) {
+        Some(url) => open(&url).unwrap_or(0),
+        None => 0,
     }
 }
 
 /// Close WebSocket connection
 #[no_mangle]
 pub extern "C" fn ws_close(handle: i64) {
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(mut conn) = conns.remove(&handle) {
-            let _ = conn.socket.close(None);
-        }
+    let removed = CONNECTIONS.lock().ok().and_then(|mut conns| conns.remove(&handle));
+    if let Some(conn) = removed {
+        conn.disconnect();
+        let _ = conn.with_socket(|socket| socket.close(None));
     }
 }
 
 /// Check if connection is still open
 #[no_mangle]
 pub extern "C" fn ws_is_connected(handle: i64) -> i32 {
-    if let Ok(conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get(&handle) {
-            return conn.connected as i32;
-        }
-    }
-    0
+    connection(handle).is_some() as i32
 }
 
 // ============================================================================
@@ -100,25 +162,11 @@ pub extern "C" fn ws_is_connected(handle: i64) -> i32 {
 /// Returns 1 on success, 0 on error
 #[no_mangle]
 pub extern "C" fn ws_send(handle: i64, message: StringPtr) -> i32 {
-    let msg_str = match unsafe { string_as_str(message) } {
-        Some(s) => s,
+    let message = match unsafe { string_as_str(message) } {
+        Some(s) => Message::Text(s.to_string()),
         None => return 0,
     };
-
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                match conn.socket.send(Message::Text(msg_str.to_string())) {
-                    Ok(_) => return 1,
-                    Err(_) => {
-                        conn.connected = false;
-                        return 0;
-                    }
-                }
-            }
-        }
-    }
-    0
+    connection(handle).is_some_and(|conn| conn.send(message)) as i32
 }
 
 /// Send a binary message
@@ -131,40 +179,14 @@ pub extern "C" fn ws_send_binary(handle: i64, data: ArrayPtr) -> i32 {
         unsafe { array_as_slice::<u8>(data).to_vec() }
     };
 
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                match conn.socket.send(Message::Binary(bytes)) {
-                    Ok(_) => return 1,
-                    Err(_) => {
-                        conn.connected = false;
-                        return 0;
-                    }
-                }
-            }
-        }
-    }
-    0
+    connection(handle).is_some_and(|conn| conn.send(Message::Binary(bytes))) as i32
 }
 
 /// Send a ping
 /// Returns 1 on success, 0 on error
 #[no_mangle]
 pub extern "C" fn ws_ping(handle: i64) -> i32 {
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                match conn.socket.send(Message::Ping(vec![])) {
-                    Ok(_) => return 1,
-                    Err(_) => {
-                        conn.connected = false;
-                        return 0;
-                    }
-                }
-            }
-        }
-    }
-    0
+    connection(handle).is_some_and(|conn| conn.send(Message::Ping(vec![]))) as i32
 }
 
 // ============================================================================
@@ -175,101 +197,19 @@ pub extern "C" fn ws_ping(handle: i64) -> i32 {
 /// Returns the message, or empty string on error/close
 #[no_mangle]
 pub extern "C" fn ws_recv(handle: i64) -> StringPtr {
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                loop {
-                    match conn.socket.read() {
-                        Ok(Message::Text(text)) => {
-                            return string_new(&text);
-                        }
-                        Ok(Message::Binary(data)) => {
-                            // Try to interpret as UTF-8
-                            match String::from_utf8(data) {
-                                Ok(text) => return string_new(&text),
-                                Err(e) => {
-                                    // Return hex representation for binary
-                                    let hex: String = e.into_bytes().iter().map(|b| format!("{:02x}", b)).collect();
-                                    return string_new(&hex);
-                                }
-                            }
-                        }
-                        Ok(Message::Ping(data)) => {
-                            // Respond to ping with pong
-                            let _ = conn.socket.send(Message::Pong(data));
-                            continue;
-                        }
-                        Ok(Message::Pong(_)) => {
-                            // Ignore pongs
-                            continue;
-                        }
-                        Ok(Message::Close(_)) => {
-                            conn.connected = false;
-                            return string_new("");
-                        }
-                        Ok(Message::Frame(_)) => {
-                            continue;
-                        }
-                        Err(_) => {
-                            conn.connected = false;
-                            return string_new("");
-                        }
-                    }
-                }
-            }
-        }
-    }
-    string_new("")
+    string_new(&receive(handle).map(text_of).unwrap_or_default())
 }
 
 /// Receive a binary message (blocking)
 /// Returns the data, or empty array on error/close
 #[no_mangle]
 pub extern "C" fn ws_recv_binary(handle: i64) -> ArrayPtr {
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                loop {
-                    match conn.socket.read() {
-                        Ok(Message::Binary(data)) => {
-                            let mut arr = array_new::<u8>(data.len());
-                            for byte in data {
-                                arr = unsafe { array_push(arr, byte) };
-                            }
-                            return arr;
-                        }
-                        Ok(Message::Text(text)) => {
-                            let data = text.into_bytes();
-                            let mut arr = array_new::<u8>(data.len());
-                            for byte in data {
-                                arr = unsafe { array_push(arr, byte) };
-                            }
-                            return arr;
-                        }
-                        Ok(Message::Ping(data)) => {
-                            let _ = conn.socket.send(Message::Pong(data));
-                            continue;
-                        }
-                        Ok(Message::Pong(_)) => {
-                            continue;
-                        }
-                        Ok(Message::Close(_)) => {
-                            conn.connected = false;
-                            return array_new::<u8>(0);
-                        }
-                        Ok(Message::Frame(_)) => {
-                            continue;
-                        }
-                        Err(_) => {
-                            conn.connected = false;
-                            return array_new::<u8>(0);
-                        }
-                    }
-                }
-            }
-        }
+    let data = receive(handle).map(Message::into_data).unwrap_or_default();
+    let mut arr = array_new::<u8>(data.len());
+    for byte in data {
+        arr = unsafe { array_push(arr, byte) };
     }
-    array_new::<u8>(0)
+    arr
 }
 
 // ============================================================================
@@ -294,31 +234,26 @@ pub const MSG_TYPE_NONE: i32 = 0;
 /// Returns message type constant
 #[no_mangle]
 pub extern "C" fn ws_recv_type(handle: i64) -> i32 {
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&handle) {
-            if conn.connected {
-                match conn.socket.read() {
-                    Ok(Message::Text(_)) => return MSG_TYPE_TEXT,
-                    Ok(Message::Binary(_)) => return MSG_TYPE_BINARY,
-                    Ok(Message::Close(_)) => {
-                        conn.connected = false;
-                        return MSG_TYPE_CLOSE;
-                    }
-                    Ok(Message::Ping(data)) => {
-                        let _ = conn.socket.send(Message::Pong(data));
-                        return MSG_TYPE_PING;
-                    }
-                    Ok(Message::Pong(_)) => return MSG_TYPE_PONG,
-                    Ok(Message::Frame(_)) => return MSG_TYPE_NONE,
-                    Err(_) => {
-                        conn.connected = false;
-                        return MSG_TYPE_NONE;
-                    }
-                }
-            }
+    let Some(conn) = connection(handle) else {
+        return MSG_TYPE_NONE;
+    };
+    let kind = conn.with_socket(|socket| match socket.read() {
+        Ok(Message::Text(_)) => Some(MSG_TYPE_TEXT),
+        Ok(Message::Binary(_)) => Some(MSG_TYPE_BINARY),
+        Ok(Message::Close(_)) => Some(MSG_TYPE_CLOSE),
+        Ok(Message::Ping(data)) => {
+            let _ = socket.send(Message::Pong(data));
+            Some(MSG_TYPE_PING)
         }
+        Ok(Message::Pong(_)) => Some(MSG_TYPE_PONG),
+        Ok(Message::Frame(_)) => Some(MSG_TYPE_NONE),
+        Err(_) => None,
+    });
+    let kind = kind.flatten();
+    if matches!(kind, None | Some(MSG_TYPE_CLOSE)) {
+        conn.disconnect();
     }
-    MSG_TYPE_NONE
+    kind.unwrap_or(MSG_TYPE_NONE)
 }
 
 // ============================================================================
@@ -388,20 +323,13 @@ unsafe extern "C" fn connect_poll(state: *mut u8) -> i64 {
     }
 
     // Try to connect
-    match connect(&sm.url) {
-        Ok((socket, _response)) => {
-            let id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut conns) = CONNECTIONS.lock() {
-                conns.insert(id, WsConnection { socket, connected: true });
-                sm.result = id;
-                sm.header.set_completed();
-                PollResult::Ready(id).to_abi()
-            } else {
-                sm.header.set_failed();
-                PollResult::Failed(-2).to_abi()
-            }
+    match open(&sm.url) {
+        Some(id) => {
+            sm.result = id;
+            sm.header.set_completed();
+            PollResult::Ready(id).to_abi()
         }
-        Err(_) => {
+        None => {
             sm.header.set_failed();
             PollResult::Failed(-1).to_abi()
         }
@@ -450,6 +378,8 @@ struct RecvState {
     promise_type: WsPromiseType,
     handle: i64,
     result_ptr: StringPtr,
+    /// Keeps the result while it is here, where no collector reads.
+    held: Option<Hold>,
 }
 
 /// Poll function for async receive - non-blocking check
@@ -466,78 +396,54 @@ unsafe extern "C" fn recv_poll(state: *mut u8) -> i64 {
         };
     }
 
-    // Try non-blocking receive
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&sm.handle) {
-            if !conn.connected {
-                sm.header.set_failed();
-                return PollResult::Failed(-1).to_abi();
-            }
-
-            // Set socket to non-blocking mode for poll check
-            if let MaybeTlsStream::Plain(tcp) = conn.socket.get_mut() {
-                let _ = tcp.set_nonblocking(true);
-            }
-
-            match conn.socket.read() {
-                Ok(Message::Text(text)) => {
-                    sm.result_ptr = string_new(&text);
-                    sm.header.set_completed();
-
-                    // Restore blocking mode
-                    if let MaybeTlsStream::Plain(tcp) = conn.socket.get_mut() {
-                        let _ = tcp.set_nonblocking(false);
-                    }
-                    return PollResult::Ready(sm.handle).to_abi();
-                }
-                Ok(Message::Binary(data)) => {
-                    match String::from_utf8(data) {
-                        Ok(text) => {
-                            sm.result_ptr = string_new(&text);
-                        }
-                        Err(e) => {
-                            let hex: String = e.into_bytes().iter().map(|b| format!("{:02x}", b)).collect();
-                            sm.result_ptr = string_new(&hex);
-                        }
-                    }
-                    sm.header.set_completed();
-
-                    if let MaybeTlsStream::Plain(tcp) = conn.socket.get_mut() {
-                        let _ = tcp.set_nonblocking(false);
-                    }
-                    return PollResult::Ready(sm.handle).to_abi();
-                }
-                Ok(Message::Ping(data)) => {
-                    let _ = conn.socket.send(Message::Pong(data));
-                    // Keep pending, not the message we want
-                    return PollResult::Pending.to_abi();
-                }
-                Ok(Message::Pong(_)) => {
-                    return PollResult::Pending.to_abi();
-                }
-                Ok(Message::Close(_)) => {
-                    conn.connected = false;
-                    sm.header.set_failed();
-                    return PollResult::Failed(-2).to_abi();
-                }
-                Ok(Message::Frame(_)) => {
-                    return PollResult::Pending.to_abi();
-                }
-                Err(tungstenite::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Not ready yet
-                    return PollResult::Pending.to_abi();
-                }
-                Err(_) => {
-                    conn.connected = false;
-                    sm.header.set_failed();
-                    return PollResult::Failed(-1).to_abi();
-                }
-            }
+    let Some(conn) = connection(sm.handle) else {
+        sm.header.set_failed();
+        return PollResult::Failed(-1).to_abi();
+    };
+    let read = match conn.socket.try_lock() {
+        Ok(mut socket) => read_if_ready(&mut socket),
+        // Another thread reads or sends.
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Poisoned(_)) => Err(-3),
+    };
+    match read {
+        Ok(Some(message)) => {
+            sm.result_ptr = string_new(&text_of(message));
+            sm.held = Some(Hold::new(sm.result_ptr as i64));
+            sm.header.set_completed();
+            PollResult::Ready(sm.handle).to_abi()
+        }
+        Ok(None) => PollResult::Pending.to_abi(),
+        Err(code) => {
+            conn.disconnect();
+            sm.header.set_failed();
+            PollResult::Failed(code).to_abi()
         }
     }
+}
 
-    sm.header.set_failed();
-    PollResult::Failed(-3).to_abi()
+/// The text or binary message that has come, if one has, without a wait;
+/// the code of the failure once the connection has ended.
+fn read_if_ready(socket: &mut Socket) -> Result<Option<Message>, i32> {
+    let nonblocking = |socket: &mut Socket, on: bool| {
+        if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+            let _ = tcp.set_nonblocking(on);
+        }
+    };
+    nonblocking(socket, true);
+    let read = match socket.read() {
+        Ok(message @ (Message::Text(_) | Message::Binary(_))) => Ok(Some(message)),
+        Ok(Message::Ping(data)) => {
+            let _ = socket.send(Message::Pong(data));
+            Ok(None)
+        }
+        Ok(Message::Pong(_) | Message::Frame(_)) => Ok(None),
+        Ok(Message::Close(_)) => Err(-2),
+        Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(_) => Err(-1),
+    };
+    nonblocking(socket, false);
+    read
 }
 
 /// Receive from WebSocket asynchronously
@@ -549,6 +455,7 @@ pub extern "C" fn ws_recv_async(handle: i64) -> *const ZrtlPromise {
         promise_type: WsPromiseType::Recv,
         handle,
         result_ptr: std::ptr::null_mut(),
+        held: None,
     });
     let state_ptr = Box::into_raw(state) as *mut u8;
 
@@ -591,31 +498,13 @@ unsafe extern "C" fn send_poll(state: *mut u8) -> i64 {
         return PollResult::Ready(1).to_abi();
     }
 
-    if let Ok(mut conns) = CONNECTIONS.lock() {
-        if let Some(conn) = conns.get_mut(&sm.handle) {
-            if !conn.connected {
-                sm.header.set_failed();
-                return PollResult::Failed(-1).to_abi();
-            }
-
-            match conn.socket.send(Message::Text(sm.message.clone())) {
-                Ok(_) => {
-                    sm.header.set_completed();
-                    PollResult::Ready(1).to_abi()
-                }
-                Err(_) => {
-                    conn.connected = false;
-                    sm.header.set_failed();
-                    PollResult::Failed(-1).to_abi()
-                }
-            }
-        } else {
-            sm.header.set_failed();
-            PollResult::Failed(-2).to_abi()
-        }
+    let message = Message::Text(sm.message.clone());
+    if connection(sm.handle).is_some_and(|conn| conn.send(message)) {
+        sm.header.set_completed();
+        PollResult::Ready(1).to_abi()
     } else {
         sm.header.set_failed();
-        PollResult::Failed(-3).to_abi()
+        PollResult::Failed(-1).to_abi()
     }
 }
 
@@ -676,10 +565,102 @@ pub extern "C" fn ws_promise_free(promise: *mut ZrtlPromise) {
     }
 }
 
-// Note: WebSocket tests require a running server, so we keep them minimal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::c_void;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    // A host that counts the waits a plugin tells it of.
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn wait(call: unsafe extern "C" fn(*mut c_void), data: *mut c_void) {
+        WAITS.fetch_add(1, Ordering::SeqCst);
+        unsafe { call(data) };
+    }
+
+    unsafe extern "C" fn poll() {}
+
+    /// Run `f` on a thread, and go on once it waits.
+    fn waiting<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> JoinHandle<R> {
+        zrtl::heap::set_blocking(wait, poll);
+        let before = WAITS.load(Ordering::SeqCst);
+        let waiter = thread::spawn(f);
+        while WAITS.load(Ordering::SeqCst) == before {
+            thread::yield_now();
+        }
+        waiter
+    }
+
+    /// Run `f` beside a wait: it must not need a lock the wait holds.
+    fn beside<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (send, done) = std::sync::mpsc::channel();
+        thread::spawn(move || send.send(f()));
+        done.recv_timeout(Duration::from_secs(20))
+            .expect("the wait holds a lock")
+    }
+
+    /// A connection, and the server's end of it.
+    fn connected() -> (i64, WebSocket<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0));
+        let handle = ws_connect(string_new(&url));
+        assert_ne!(handle, 0);
+        (handle, server.join().unwrap().unwrap())
+    }
+
+    fn text(s: StringPtr) -> String {
+        unsafe { string_as_str(s) }.unwrap().to_string()
+    }
+
+    #[test]
+    fn a_wait_for_a_message_holds_up_no_other_connection() {
+        let (quiet, mut quiet_server) = connected();
+        let (busy, mut busy_server) = connected();
+        let read = waiting(move || text(ws_recv(quiet)));
+
+        assert_eq!(beside(move || ws_send(busy, string_new("hello"))), 1);
+        assert_eq!(busy_server.read().unwrap(), Message::Text("hello".into()));
+        assert_eq!(beside(move || ws_is_connected(quiet)), 1);
+        // A poll of the connection that is read is pending, not a wait.
+        let polled = beside(move || unsafe {
+            let promise = ws_recv_async(quiet) as *mut ZrtlPromise;
+            let pending = (*promise).poll().is_pending();
+            ws_promise_free(promise);
+            pending
+        });
+        assert!(polled);
+
+        quiet_server.send(Message::Text("late".into())).unwrap();
+        assert_eq!(read.join().unwrap(), "late");
+        // The server's end is gone, so the close does not wait for it.
+        drop((quiet_server, busy_server));
+        ws_close(quiet);
+        ws_close(busy);
+        assert_eq!(ws_is_connected(busy), 0);
+    }
+
+    #[test]
+    fn a_poll_takes_the_message_that_came() {
+        let (handle, mut server) = connected();
+        let promise = ws_recv_async(handle) as *mut ZrtlPromise;
+        assert!(unsafe { (*promise).poll() }.is_pending());
+        server.send(Message::Ping(vec![1])).unwrap();
+        server.send(Message::Binary(vec![0xff, 0x01])).unwrap();
+        while unsafe { (*promise).poll() }.is_pending() {
+            thread::yield_now();
+        }
+        assert_eq!(text(ws_async_recv_result(promise)), "ff01");
+        ws_promise_free(promise);
+        // The socket waits again, as a blocking receive needs.
+        let read = waiting(move || text(ws_recv(handle)));
+        server.send(Message::Text("next".into())).unwrap();
+        assert_eq!(read.join().unwrap(), "next");
+    }
 
     #[test]
     fn test_invalid_url() {
