@@ -3688,8 +3688,8 @@ impl<'m> Lowerer<'m> {
             // from an array reading as the same: converted directly,
             // each value checked on its way into a narrower typecode.
             (Ty::List(from), Ty::List(to))
-                if from.code().is_some_and(|c| Elem::of(c.item()) == to)
-                    || to.code().is_some_and(|c| Elem::of(c.item()) == from)
+                if from.code().is_some_and(|c| Elem::listed(c.item()) == to)
+                    || to.code().is_some_and(|c| Elem::listed(c.item()) == from)
                     || from
                         .code()
                         .zip(to.code())
@@ -3698,7 +3698,7 @@ impl<'m> Lowerer<'m> {
                 let mut node = v.node;
                 // Out of the array's storage first, when it is narrow.
                 if let Some(c) = from.code().filter(|c| c.narrows()) {
-                    let wide = Ty::List(Elem::of(c.item()));
+                    let wide = Ty::List(Elem::listed(c.item()));
                     node = call(&list_fn("to_wide", from), vec![node], wide, span);
                 }
                 match to.code().filter(|c| c.narrows()) {
@@ -10207,7 +10207,11 @@ impl<'m> Lowerer<'m> {
             py::Expr::NumberLiteral(n) => match &n.value {
                 py::Number::Int(i) => {
                     let Some(v) = i.as_i64() else {
-                        return unsupported("integer literal wider than 64 bits", n);
+                        return unsupported(
+                            "an int literal wider than 64 bits, without the comment \
+                             '# zypy: bigint' at the top of the program,",
+                            n,
+                        );
                     };
                     lit(
                         TypedExpression::Literal(TypedLiteral::Integer(v as i128)),
@@ -11909,7 +11913,7 @@ impl<'m> Lowerer<'m> {
                 if let Some(c) = seq_kind(side.ty).and_then(Elem::code) {
                     // As the list of the numbers it reads as: the same
                     // header where the storage is already that wide.
-                    let wide = Ty::List(Elem::of(c.item()));
+                    let wide = Ty::List(Elem::listed(c.item()));
                     if c.narrows() {
                         let e = Elem::Array(c);
                         side.node =
@@ -15860,7 +15864,7 @@ impl<'m> Lowerer<'m> {
                                 // An array's elements as the numbers they
                                 // read as; the copy below is then a list.
                                 Ty::List(Elem::Array(c)) => {
-                                    let wide = Ty::List(Elem::of(c.item()));
+                                    let wide = Ty::List(Elem::listed(c.item()));
                                     let node = self.coerce(v, wide);
                                     Val { node, ty: wide }
                                 }

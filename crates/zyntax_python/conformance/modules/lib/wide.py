@@ -1,4 +1,4 @@
-# Ints past 64 bits in a module that a program of narrow ints imports.
+# Ints past 64 bits in a module. The program that imports it asks for them.
 LIMIT = 2**80
 
 

@@ -36,8 +36,26 @@ fn an_uncaught_exception_is_shown_by_its_own_str() {
 
 #[test]
 fn an_int_past_64_bits_says_how_to_have_wider_ones() {
-    let path = std::env::temp_dir().join(format!("zypy-overflow-{}.py", std::process::id()));
-    std::fs::write(&path, "n = 1\nfor i in range(100):\n    n *= 2\nprint(n)\n").unwrap();
+    for (name, source, said) in [
+        (
+            "computed",
+            "n = 1\nfor i in range(100):\n    n *= 2\nprint(n)\n",
+            "OverflowError",
+        ),
+        ("constant", "print(2**100)\n", "OverflowError"),
+        (
+            "literal",
+            "print(18446744073709551616)\n",
+            "int literal wider than 64 bits",
+        ),
+    ] {
+        past_64_bits(name, source, said);
+    }
+}
+
+fn past_64_bits(name: &str, source: &str, said: &str) {
+    let path = std::env::temp_dir().join(format!("zypy-overflow-{name}-{}.py", std::process::id()));
+    std::fs::write(&path, source).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zypy"))
         .arg("run")
         .arg(&path)
@@ -47,6 +65,6 @@ fn an_int_past_64_bits_says_how_to_have_wider_ones() {
     assert!(!out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     let shown = String::from_utf8_lossy(&out.stderr);
-    assert!(shown.contains("OverflowError"), "{shown}");
+    assert!(shown.contains(said), "{shown}");
     assert!(shown.contains("# zypy: bigint"), "{shown}");
 }

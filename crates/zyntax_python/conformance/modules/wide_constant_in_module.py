@@ -1,3 +1,4 @@
+# zypy: bigint
 import lib.wide
 from lib.wide import LIMIT, over
 

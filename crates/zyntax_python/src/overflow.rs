@@ -1,8 +1,8 @@
 //! Ints past 64 bits. An int is a machine word, so an operator whose exact
 //! result does not fit raises OverflowError. The test is left out where the
 //! operands' ranges show that the result fits, and where what reads the
-//! result is exact on a wrapped word. A program that writes a constant no
-//! word holds is one with big ints; see [`crate::bigint`].
+//! result is exact on a wrapped word. A program that asks for ints of any
+//! size has them; see [`crate::bigint`].
 
 use crate::lower::{Lowerer, Node, Stmt, Val, binary, call, cast, int_lit, int_literal_node, node};
 use crate::types::{self, Ty};
@@ -116,36 +116,32 @@ fn written(text: &str, at: ruff_text_size::TextRange) -> py::Expr {
 }
 
 /// Write each constant computed through ints no word holds, which one
-/// holds in the end, as its value. Whether a constant is left that none
-/// holds.
-pub(crate) fn settle(body: &mut [py::Stmt]) -> bool {
-    struct Settle(std::cell::Cell<bool>);
+/// holds in the end, as its value.
+pub(crate) fn settle(body: &mut [py::Stmt]) {
+    struct Settle;
     impl Transformer for Settle {
         fn visit_expr(&self, e: &mut py::Expr) {
             let Some(c) = constant(e) else {
                 walk_expr(self, e);
                 return;
             };
-            match c.value {
-                _ if !c.wide && !matches!(c.value, Some(LEAST)) => {}
-                Some(v) if (LEAST..=MOST).contains(&v) => {
-                    // The least int has no literal of its own.
-                    let text = if v == LEAST {
-                        format!("-{MOST} - 1")
-                    } else {
-                        v.to_string()
-                    };
-                    *e = written(&text, e.range());
-                }
-                _ => self.0.set(true),
+            if let Some(v) = c.value
+                && (LEAST..=MOST).contains(&v)
+                && (c.wide || v == LEAST)
+            {
+                // The least int has no literal of its own.
+                let text = if v == LEAST {
+                    format!("-{MOST} - 1")
+                } else {
+                    v.to_string()
+                };
+                *e = written(&text, e.range());
             }
         }
     }
-    let settle = Settle(std::cell::Cell::new(false));
     for s in body {
-        settle.visit_stmt(s);
+        Settle.visit_stmt(s);
     }
-    settle.0.get()
 }
 
 /// The ints a value may be, both ends included.
@@ -251,6 +247,10 @@ impl Lowerer<'_> {
                 self.note_wraps(e);
                 self.note_modular(&b.left, masked);
             }
+            _ => {}
+        }
+    }
+
     /// Whether an int operator with the operand `e` is one on ints, as far
     /// as its result is read: `e` is an int, or under a `&` a value that
     /// can be no instance with operators of its own.
@@ -260,10 +260,6 @@ impl Lowerer<'_> {
             Ty::Num(_) => masked,
             Ty::Object => masked && !self.module.overloads_arithmetic(),
             _ => false,
-        }
-    }
-
-            _ => {}
         }
     }
 
@@ -576,21 +572,6 @@ impl Lowerer<'_> {
         node
     }
 
-    /// `n`, which has a magnitude: the least int has none.
-    pub(crate) fn magnitude_fits(&mut self, n: Node, span: Span) -> Node {
-        if self.range_of(&n).0 > LEAST {
-            return n;
-        }
-        let mut pre = Vec::new();
-        let n = self.operand(n, &mut pre);
-        let least = int_lit(i64::MIN, span);
-        let cond = binary(BinaryOp::Eq, n.clone(), least, Ty::Bool, span);
-        self.overflow_if(cond, span, &mut pre);
-        self.hoisted.extend(pre);
-        n
-    }
-
-    /// `-n` of an int.
     /// The first number of an `enumerate`, held: one so near the last int
     /// that the count could pass it is refused.
     pub(crate) fn enumerate_start(&mut self, start: Node, span: Span) -> Node {
@@ -612,6 +593,21 @@ impl Lowerer<'_> {
         start
     }
 
+    /// `n`, which has a magnitude: the least int has none.
+    pub(crate) fn magnitude_fits(&mut self, n: Node, span: Span) -> Node {
+        if self.range_of(&n).0 > LEAST {
+            return n;
+        }
+        let mut pre = Vec::new();
+        let n = self.operand(n, &mut pre);
+        let least = int_lit(i64::MIN, span);
+        let cond = binary(BinaryOp::Eq, n.clone(), least, Ty::Bool, span);
+        self.overflow_if(cond, span, &mut pre);
+        self.hoisted.extend(pre);
+        n
+    }
+
+    /// `-n` of an int.
     pub(crate) fn int_negated(&mut self, n: Node, span: Span) -> Node {
         let minus = |n: Node| {
             node(
@@ -688,44 +684,44 @@ impl Lowerer<'_> {
 mod tests {
     use super::*;
 
-    fn settled(source: &str) -> (bool, String) {
+    fn settled(source: &str) -> String {
         let mut body: Vec<py::Stmt> = ruff_python_parser::parse_module(source)
             .expect("the source parses")
             .into_syntax()
             .body
             .into_iter()
             .collect();
-        let wide = settle(&mut body);
+        settle(&mut body);
         let py::Stmt::Expr(e) = &body[0] else {
             panic!("an expression");
         };
-        let text = match &*e.value {
+        match &*e.value {
             py::Expr::NumberLiteral(n) => match &n.value {
                 py::Number::Int(i) => i.to_string(),
                 _ => "a float".into(),
             },
             py::Expr::BinOp(_) => "an operation".into(),
             _ => "another".into(),
-        };
-        (wide, text)
+        }
     }
 
     #[test]
     fn a_constant_is_the_int_it_comes_to() {
-        for (source, wide, text) in [
-            ("2 ** 63 - 1", false, "9223372036854775807"),
-            ("2 ** 64 % 1000007", false, "919788"),
-            ("1 << 70 >> 68", false, "4"),
-            ("-9223372036854775808", false, "an operation"),
-            ("-2 ** 63", false, "an operation"),
-            ("2 ** 62", false, "an operation"),
-            ("2 ** 63", true, "an operation"),
-            ("9223372036854775808", true, "9223372036854775808"),
-            ("10 ** 400", true, "an operation"),
-            ("x + 2 ** 64", true, "an operation"),
-            ("2 ** -1", false, "an operation"),
+        for (source, text) in [
+            ("2 ** 63 - 1", "9223372036854775807"),
+            ("2 ** 64 % 1000007", "919788"),
+            ("1 << 70 >> 68", "4"),
+            ("-9223372036854775808", "an operation"),
+            ("-2 ** 63", "an operation"),
+            ("2 ** 62", "an operation"),
+            ("2 ** 63", "an operation"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("10 ** 400", "an operation"),
+            ("x + 2 ** 64", "an operation"),
+            ("2 ** -1", "an operation"),
+            ("-(-(2 ** 126) * 2)", "another"),
         ] {
-            assert_eq!(settled(source), (wide, text.to_string()), "{source}");
+            assert_eq!(settled(source), text, "{source}");
         }
     }
 }

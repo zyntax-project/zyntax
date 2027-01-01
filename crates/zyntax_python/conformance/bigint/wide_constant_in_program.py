@@ -1,5 +1,5 @@
-# A constant wider than 64 bits makes the ints of the program unbounded,
-# without a comment that asks for it.
+# zypy: bigint
+# Constants wider than 64 bits, and what is computed from them.
 print(2**100)
 print(10**20 // 3, (2**64) % 1000007)
 a = 9223372036854775807

@@ -10,14 +10,13 @@ dynamic values. A result is never cut to 64 bits. Where a mask keeps only low
 bits, as in `(h * 33 + c) & 0xffffffff`, the masked result is exact and nothing
 is raised.
 
-Big integers give a program Python's unbounded ints. They are on in any of
-these cases:
+An int literal wider than 64 bits is refused when the program compiles, and
+`2**100` raises when it runs.
 
-- The program, or a module of yours that it imports, holds a constant wider
-  than 64 bits, such as `2**100`.
-- The comment `# zypy: bigint` stands before the first statement. CPython
-  ignores the comment, so the same file runs on both.
-- The environment variable `ZYPY_BIGINT=1` is set.
+If a program needs Python's unbounded ints, ask for big integers in one of two
+ways. Put the comment `# zypy: bigint` before the first statement. Or run the
+program with the environment variable `ZYPY_BIGINT=1` set. CPython ignores the
+comment, so the same file runs on both.
 
 With big integers on:
 

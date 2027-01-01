@@ -307,6 +307,15 @@ impl Elem {
         }
     }
 
+    /// The element kind of a list the library makes of values it stores as
+    /// `ty`: ints are ints, whatever the program's own lists hold them as.
+    pub(crate) fn listed(ty: Ty) -> Elem {
+        match ty {
+            Ty::Int => Elem::Int,
+            _ => Elem::of(ty),
+        }
+    }
+
     /// What an element reads as.
     pub(crate) fn ty(self) -> Ty {
         match self {
@@ -3239,15 +3248,6 @@ impl Module {
         }
     }
 
-    /// Whether instances of class `k` hash by a method, `Some(true)`, or
-    /// not at all, `Some(false)`; `None` for those that hash by identity.
-    /// The nearest class with a say decides: `__hash__` as a method or as
-    /// None, or an `__eq__` that leaves it out.
-    pub(crate) fn hashes(&self, k: usize) -> Option<bool> {
-        let mut at = Some(k);
-        while let Some(c) = at {
-            let defines = |name: &str| self.classes[c].methods.iter().any(|m| m == name);
-            if defines("__hash__") {
     /// Whether some class answers an arithmetic or a bitwise operator.
     pub(crate) fn overloads_arithmetic(&self) -> bool {
         const OPERATORS: [&str; 6] = ["add", "sub", "mul", "and", "or", "xor"];
@@ -3263,6 +3263,15 @@ impl Module {
         })
     }
 
+    /// Whether instances of class `k` hash by a method, `Some(true)`, or
+    /// not at all, `Some(false)`; `None` for those that hash by identity.
+    /// The nearest class with a say decides: `__hash__` as a method or as
+    /// None, or an `__eq__` that leaves it out.
+    pub(crate) fn hashes(&self, k: usize) -> Option<bool> {
+        let mut at = Some(k);
+        while let Some(c) = at {
+            let defines = |name: &str| self.classes[c].methods.iter().any(|m| m == name);
+            if defines("__hash__") {
                 return Some(true);
             }
             if defines("__eq__") || self.class_attrs.is_none(c, "__hash__") {

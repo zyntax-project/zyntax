@@ -863,7 +863,7 @@ impl Lowerer<'_> {
     /// anything else as dynamic values.
     pub(crate) fn table_items(&mut self, v: Val, span: Span) -> Val {
         let listed = match key_stored(v.ty) {
-            t @ (Ty::Int | Ty::Float | Ty::Str) => Ty::List(Elem::of(t)),
+            t @ (Ty::Int | Ty::Float | Ty::Str) => Ty::List(Elem::listed(t)),
             _ => Ty::List(Elem::Object),
         };
         let op = match v.ty {
@@ -879,7 +879,7 @@ impl Lowerer<'_> {
     /// The values of a dict as a list, as [`Self::table_items`] lists.
     pub(crate) fn dict_values(&mut self, v: Val, span: Span) -> Val {
         let listed = match dict_stored(v.ty).1 {
-            t @ (Ty::Int | Ty::Float | Ty::Str) => Ty::List(Elem::of(t)),
+            t @ (Ty::Int | Ty::Float | Ty::Str) => Ty::List(Elem::listed(t)),
             _ => Ty::List(Elem::Object),
         };
         Val {
@@ -1106,7 +1106,7 @@ impl Lowerer<'_> {
                 match stored {
                     Ty::Object => call("zb_set_from", vec![items.node], ty, span),
                     Ty::Int | Ty::Float | Ty::Str => {
-                        let typed = Ty::List(Elem::of(stored));
+                        let typed = Ty::List(Elem::listed(stored));
                         let items = self.coerce(items, typed);
                         call(&set_fn("from_list", ty), vec![items], ty, span)
                     }

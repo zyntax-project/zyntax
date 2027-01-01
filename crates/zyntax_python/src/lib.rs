@@ -523,7 +523,6 @@ fn parse_with_host(
             held: &held,
             widened: &widened,
             late,
-            big: false,
         };
         let result =
             parse_program_once(source, file, modules, hosts, readings, &mut kept, uncaught);
@@ -576,8 +575,6 @@ struct Readings<'a> {
     widened: &'a HashSet<widen::Place>,
     /// Whether a call binds its arguments when it runs.
     late: bool,
-    /// Whether the program has big ints whatever its main file says.
-    big: bool,
 }
 
 fn parse_program_once(
@@ -594,7 +591,6 @@ fn parse_program_once(
         held,
         widened,
         late,
-        big,
     } = readings;
     // `ZYNTAX_TRACE_LOWER_PHASES=1` times the frontend's steps on stderr,
     // the same switch the embedder's phase trace reads.
@@ -621,8 +617,8 @@ fn parse_program_once(
     protocol::reset();
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
-    // A constant no machine int holds asks for big ints too.
-    let big = overflow::settle(&mut main) || big || bigint::requested(source);
+    let big = bigint::requested(source);
+    overflow::settle(&mut main);
     typing::rewrite(&mut main, false);
     redirect::rewrite(&mut main, big);
     if big {
@@ -635,18 +631,10 @@ fn parse_program_once(
         .filter(|(name, text)| modules::bundled(name) == Some(text.as_str()))
         .map(|(name, _)| name.as_str())
         .collect();
-    let mut wide = false;
     for (s, origin) in &mut linked.statements {
         if origin.as_deref().is_some_and(|m| !bundled.contains(m)) {
-            wide |= overflow::settle(std::slice::from_mut(s));
+            overflow::settle(std::slice::from_mut(s));
         }
-    }
-    if wide && !big {
-        let readings = Readings {
-            big: true,
-            ..readings
-        };
-        return parse_program_once(source, file, modules, hosts, readings, kept, uncaught);
     }
     // A host may read any attribute of what the program hands it.
     let embedded = !matches!(uncaught, Uncaught::Report) || !linked.hosts.is_empty();
@@ -2255,7 +2243,6 @@ mod readings {
             held: &held,
             widened: &HashSet::default(),
             late: false,
-            big: false,
         };
         parse_program_once(
             source,
