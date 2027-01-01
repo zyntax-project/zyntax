@@ -5616,20 +5616,23 @@ impl TieredBackend {
                     return bead.compiled().unwrap_or(ptr::null_mut());
                 }
                 // The frames of a function entered at most once, having
-                // left into the regions above, leave its body no call to
-                // serve. Its resume points are made as after an install:
-                // the regions get those asked at so far, and a frame that
-                // asks from here on gets one wherever it is. The body is
-                // compiled once it is run: called often, or by a frame
-                // asking from one of its loops.
+                // left into the regions above or returned since they
+                // asked, leave its body no call to serve. Its resume
+                // points are made as after an install: the regions get
+                // those asked at so far, and a frame that asks from here
+                // on gets one wherever it is. The body is compiled once it
+                // is run: called often, or by a frame asking from one of
+                // its loops.
                 #[cfg(feature = "llvm-backend")]
                 if let Some(llvm) = &llvm
-                    && !regions.is_empty()
+                    && (!regions.is_empty()
+                        || (matches!(from, osr::Requester::Interpreted { .. })
+                            && !osr::frame_waiting(bead_id)))
                     && entered_at_most_once(bead, bead_id)
                 {
                     if osr::osr_trace_enabled() {
                         eprintln!(
-                            "[osr] {}: body not compiled, its frames are in regions",
+                            "[osr] {}: body not compiled, no frame is left to run it",
                             func_arc.name.resolve_global().unwrap_or_default()
                         );
                     }
