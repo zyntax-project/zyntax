@@ -5813,16 +5813,17 @@ impl SsaBuilder {
                 // phi entirely — the surrounding code is using the if for side
                 // effects, not its value.
                 //
-                // Branches that both make one enum type give that type,
-                // whatever the frontend knew of the expression.
-                let result_type = match (self.hir_type_of(then_val), self.hir_type_of(else_val)) {
-                    (made @ HirType::Union(_), other)
-                        if made == other && self.is_undetermined(&expr.ty) =>
-                    {
-                        made
-                    }
-                    _ => self.convert_type(&expr.ty),
+                // Where the frontend did not say, the type is the one the
+                // branches meet at.
+                let (then_val, else_val, met) = if self.is_undetermined(&expr.ty) {
+                    self.meet_branches(
+                        (then_branch, then_val, then_tail),
+                        (else_branch, else_val, else_tail),
+                    )
+                } else {
+                    (then_val, else_val, None)
                 };
+                let result_type = met.unwrap_or_else(|| self.convert_type(&expr.ty));
                 let result = if matches!(result_type, HirType::Void) {
                     self.create_value(HirType::Void, HirValueKind::Undef)
                 } else {
@@ -13598,6 +13599,14 @@ impl SsaBuilder {
                         }
                     }
                     _ => node.ty.clone(),
+                }
+            }
+            TypedExpression::If(branches) if matches!(node.ty, Type::Unknown) => {
+                let then_ty = self.resolve_expr_type(&branches.then_branch);
+                if then_ty == self.resolve_expr_type(&branches.else_branch) {
+                    then_ty
+                } else {
+                    node.ty.clone()
                 }
             }
             // Direct function call `f(args)` — the parser sets the

@@ -1167,7 +1167,30 @@ impl Instantiate {
                 self.expr(b, &mut i.condition, &boolean())?;
                 let then = self.expr(b, &mut i.then_branch, want)?;
                 let otherwise = self.expr(b, &mut i.else_branch, want)?;
-                Known::of(agreed(&[then, otherwise]).ty)
+                let branches = [then, otherwise];
+                let known = agreed(&branches);
+                if let [Type::Primitive(l), Type::Primitive(r)] = [&branches[0].ty, &branches[1].ty]
+                    && is_unknown(&known.ty)
+                    && !(l.is_numeric() && r.is_numeric())
+                    && ![l, r].contains(&&PrimitiveType::Unit)
+                {
+                    let message = format!(
+                        "one branch gives {} and the other {}",
+                        self.spell(&branches[0].ty),
+                        self.spell(&branches[1].ty)
+                    );
+                    return Err(self.refuse(b.own, span, message));
+                }
+                // The parser types it after its first branch. Left open, it
+                // is where the two meet when they are built.
+                if !branches.iter().any(|k| is_unknown(&k.ty)) {
+                    e.ty = if known.weak {
+                        Type::Unknown
+                    } else {
+                        known.ty.clone()
+                    };
+                }
+                Known::of(known.ty)
             }
             TypedExpression::Cast(c) => {
                 self.expr(b, &mut c.expr, &anything)?;
