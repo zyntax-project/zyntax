@@ -23,6 +23,7 @@ use zyntax_compiler::{
     CompilationConfig, CompilerError,
     hir::{HirId, HirModule},
     hir_interp::HirInterpreter,
+    host_heap,
     lowering::AstLowering,
     tiered_backend::{LoadedMark, OptimizationTier, TieredBackend, TieredConfig, TieredStatistics},
     zrtl::DynamicValue,
@@ -1038,9 +1039,7 @@ impl TieredRuntime {
                 .backend
                 .interpreter_module(*func_id)
                 .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
-            return self
-                .interpreter
-                .lock()
+            return host_heap::lock(&self.interpreter)
                 .unwrap()
                 .call(&module, name, args.to_vec())
                 .map_err(|e| RuntimeError::Execution(e.to_string()));
@@ -1220,8 +1219,7 @@ impl TieredRuntime {
         }
         // The interpreter's callbacks hold the backends; they go before
         // the backend and the LLVM context it owns.
-        self.interpreter
-            .lock()
+        host_heap::lock(&self.interpreter)
             .unwrap_or_else(|e| e.into_inner())
             .clear_native_bridge();
         self.backend.shutdown();
@@ -1455,18 +1453,18 @@ impl TieredRuntime {
     /// adds a module, or a rebuild or reload moves module globals.
     fn refresh_error_flags(&self) {
         self.refresh_type_descriptors();
-        let mut flags = self.error_flags.write().unwrap_or_else(|e| e.into_inner());
-        let mut mark = self
-            .error_flags_mark
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let flags = || self.error_flags.write().unwrap_or_else(|e| e.into_inner());
+        let mut mark = host_heap::lock(&self.error_flags_mark).unwrap_or_else(|e| e.into_inner());
         if self.error_flag_global.is_none() {
-            flags.clear();
+            flags().clear();
             *mark = None;
             return;
         }
+        // Asked for before the list is locked, which `take_pending_error`
+        // waits for: the backend can wait for a collection.
         let (slots, whole, now) = self.backend.error_flag_slots_since(*mark);
         let slots = slots.into_iter().map(|(ptr, size)| (ptr as usize, size));
+        let mut flags = flags();
         if whole {
             *flags = slots.collect();
         } else {
@@ -3249,10 +3247,8 @@ impl TieredRuntime {
             },
         )?;
         if zyntax_compiler::host_heap::is_installed() {
-            let mut known = self
-                .type_descriptors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut known =
+                host_heap::lock(&self.type_descriptors).unwrap_or_else(|e| e.into_inner());
             for d in lowered.type_descriptors {
                 known.types.insert(d.global.clone(), d);
             }
@@ -3267,10 +3263,9 @@ impl TieredRuntime {
         if !zyntax_compiler::host_heap::is_installed() {
             return;
         }
-        let mut known = self
-            .type_descriptors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Held while the heap answers for a type, which can wait for a
+        // collection.
+        let mut known = host_heap::lock(&self.type_descriptors).unwrap_or_else(|e| e.into_inner());
         let slots = self
             .backend
             .global_slots_named(zyntax_compiler::object_header::DESCRIPTOR_PREFIX);

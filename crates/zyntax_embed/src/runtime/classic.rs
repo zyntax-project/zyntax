@@ -239,7 +239,7 @@ impl ZyntaxRuntime {
         crate::effect_runtime::register_effect_runtime_symbols(&mut runtime);
         for (name, ptr, arity) in zyntax_compiler::zrtl::box_runtime_symbols() {
             runtime.backend.register_runtime_symbol(name, ptr);
-            if let Ok(mut interp) = runtime.interp.lock() {
+            if let Ok(mut interp) = runtime.interp() {
                 interp.register_symbol(name.to_string(), ptr, arity);
             }
         }
@@ -342,7 +342,7 @@ impl ZyntaxRuntime {
         // The interp owns execution dispatch — `call_function`
         // delegates here; beadie's `TieredAdapter` inside the interp
         // drives the single tier-up loop.
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.compile_module(owned);
         }
         for init in &box_inits {
@@ -626,8 +626,7 @@ impl ZyntaxRuntime {
         // module — e.g. registered as a foreign symbol).
         let interp_result = {
             let mut interp = self
-                .interp
-                .lock()
+                .interp()
                 .map_err(|e| RuntimeError::Execution(format!("interp lock poisoned: {e}")))?;
             interp.call_function(name, args.to_vec())
         };
@@ -674,8 +673,7 @@ impl ZyntaxRuntime {
         args: Vec<ZyntaxValue>,
     ) -> Result<ZyntaxValue, RuntimeError> {
         let mut interp = self
-            .interp
-            .lock()
+            .interp()
             .map_err(|e| RuntimeError::Execution(format!("interp lock poisoned: {e}")))?;
         interp
             .call_function(name, args)
@@ -687,7 +685,7 @@ impl ZyntaxRuntime {
     /// interp side; use this when you're driving execution through
     /// the interp rather than the legacy JIT path.
     pub fn register_interp_symbol(&self, name: impl Into<String>, ptr: *const u8, param_count: u8) {
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.register_symbol(name, ptr, param_count);
         }
     }
@@ -696,7 +694,7 @@ impl ZyntaxRuntime {
     /// `ZrtlPlugin::symbols_with_signatures()` returns) into the BC
     /// interpreter's FFI table.
     pub fn register_zrtl_symbols(&self, symbols: &[zyntax_compiler::zrtl::RuntimeSymbolInfo]) {
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.register_zrtl_symbols(symbols);
         }
     }
@@ -735,6 +733,15 @@ impl ZyntaxRuntime {
         Arc::new(snapshot)
     }
 
+    /// The bytecode interpreter, locked. A program runs under this lock,
+    /// so a thread waits for it in a region.
+    fn interp(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, crate::interp_runtime::InterpRuntime>>
+    {
+        zyntax_compiler::host_heap::lock(&self.interp)
+    }
+
     /// Install the BC interp → Cranelift opt [→ LLVM] tier ladder for
     /// hot-function promotion. Beadie's `TieredAdapter` (inside the
     /// interp) is the single tier-up orchestrator.
@@ -754,8 +761,7 @@ impl ZyntaxRuntime {
     pub fn install_interp_jit(&self) -> Result<(), CompilerError> {
         let names = self.entry_names();
         let mut interp = self
-            .interp
-            .lock()
+            .interp()
             .map_err(|e| CompilerError::Backend(format!("interp lock poisoned: {e}")))?;
         interp.set_entry_names(names);
         interp.install_jit()
@@ -770,8 +776,7 @@ impl ZyntaxRuntime {
     ) -> Result<(), CompilerError> {
         let names = self.entry_names();
         let mut interp = self
-            .interp
-            .lock()
+            .interp()
             .map_err(|e| CompilerError::Backend(format!("interp lock poisoned: {e}")))?;
         interp.set_entry_names(names);
         interp.install_jit_with(config)
@@ -779,8 +784,7 @@ impl ZyntaxRuntime {
 
     /// Diagnostic: profile counters for a function in the BC interp.
     pub fn interp_profile_for(&self, func_id: HirId) -> zyntax_compiler::hir_interp::ProfileSample {
-        self.interp
-            .lock()
+        self.interp()
             .map(|i| i.profile_for(func_id))
             .unwrap_or_default()
     }
@@ -788,8 +792,7 @@ impl ZyntaxRuntime {
     /// Diagnostic: every HirId that has a registered tier-up bound on
     /// the BC interp side. Used by tests to walk per-function state.
     pub fn interp_registered_function_ids(&self) -> Vec<HirId> {
-        self.interp
-            .lock()
+        self.interp()
             .map(|i| i.registered_function_ids().collect())
             .unwrap_or_default()
     }
@@ -797,8 +800,7 @@ impl ZyntaxRuntime {
     /// Diagnostic: snapshot of a function's beadie state — `Some` if
     /// the bead reports `compiled()`, else `None`.
     pub fn interp_function_compiled(&self, func_id: HirId) -> bool {
-        self.interp
-            .lock()
+        self.interp()
             .map(|i| i.bead_for(func_id).and_then(|b| b.compiled()).is_some())
             .unwrap_or(false)
     }
@@ -809,8 +811,7 @@ impl ZyntaxRuntime {
     /// (LLVM, when the `llvm-backend` feature is on). Tests use this
     /// to assert tier-up actually crossed each rung.
     pub fn interp_function_generation(&self, func_id: HirId) -> u64 {
-        self.interp
-            .lock()
+        self.interp()
             .map(|i| i.bead_for(func_id).map(|b| b.generation()).unwrap_or(0))
             .unwrap_or(0)
     }
@@ -924,7 +925,7 @@ impl ZyntaxRuntime {
         );
         // Also register with the backend so Cranelift can resolve the symbol during JIT linking
         self.backend.register_runtime_symbol(name, ptr);
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.register_symbol(
                 name.to_string(),
                 ptr,
@@ -977,7 +978,7 @@ impl ZyntaxRuntime {
         // The interpreter's own JIT resolves only what it was handed:
         // on Linux and Windows the executable's symbols are not there
         // to find, so a symbol left out of its table fails to link.
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.register_symbol(name.to_string(), ptr, sig.param_count);
         }
 
@@ -1180,7 +1181,7 @@ impl ZyntaxRuntime {
 
         // Forward to the BC interpreter's FFI table so interp-mode
         // dispatch can reach these symbols as well.
-        if let Ok(mut interp) = self.interp.lock() {
+        if let Ok(mut interp) = self.interp() {
             interp.register_zrtl_symbols(&runtime_symbols);
         }
 
@@ -1721,7 +1722,7 @@ impl ZyntaxRuntime {
         }
 
         if let Some(sig) = self.function_signatures.get(name) {
-            if let Ok(mut interp) = self.interp.lock() {
+            if let Ok(mut interp) = self.interp() {
                 interp.register_symbol(name, ptr, sig.params.len() as u8);
             }
         }

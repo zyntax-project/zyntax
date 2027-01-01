@@ -23,7 +23,7 @@ pub mod load;
 pub mod state;
 pub mod values;
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use state::{Global, State};
 use values::Any;
@@ -66,6 +66,13 @@ pub(crate) fn bridge() -> &'static bridge::Bridge {
 /// keeps its globals where C code reaches them, and make the main
 /// State and the registry. Done once; the answer stands.
 pub(crate) fn ready() -> Result<(), String> {
+    /// Held while one thread prepares, which compiles and uses the heap,
+    /// so that the others wait for it in a region.
+    static PREPARING: Mutex<()> = Mutex::new(());
+    if let Some(answer) = READY.get() {
+        return answer.clone();
+    }
+    let _preparing = zrtl::heap::lock(&PREPARING).unwrap_or_else(|e| e.into_inner());
     READY.get_or_init(prepare).clone()
 }
 

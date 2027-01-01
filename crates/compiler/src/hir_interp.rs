@@ -1131,16 +1131,25 @@ impl Scratch {
     }
 
     fn push(&mut self, block: *mut u8) {
-        self.blocks.push(block);
         if !crate::collector::roots_wanted() {
+            self.blocks.push(block);
             return;
         }
+        // A root call can wait for a collection, which reads the storage
+        // registered until then: the old storage goes after its root.
+        let outgrown = (self.blocks.len() == self.blocks.capacity()).then(|| {
+            let mut grown = Vec::with_capacity((self.blocks.len() * 2).max(4));
+            grown.extend_from_slice(&self.blocks);
+            std::mem::replace(&mut self.blocks, grown)
+        });
+        self.blocks.push(block);
         let now = self.blocks.as_ptr() as *const u8;
+        crate::collector::add_root_range(now, std::mem::size_of_val(self.blocks.as_slice()));
         if now != self.registered && !self.registered.is_null() {
             crate::collector::remove_root_range(self.registered);
         }
-        crate::collector::add_root_range(now, std::mem::size_of_val(self.blocks.as_slice()));
         self.registered = now;
+        drop(outgrown);
     }
 }
 

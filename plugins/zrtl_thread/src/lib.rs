@@ -75,18 +75,9 @@ fn next_handle() -> u64 {
     HANDLE_COUNTER.fetch_add(1, Ordering::SeqCst)
 }
 
-/// Lock `m`. A wait for it counts as blocking, so a collection on
-/// another thread does not wait for this one. The end of that region can
-/// wait for a collection, so the lock is given up inside it and taken
-/// again outside.
+/// Lock `m`, waiting for it in a blocking region.
 fn lock_wait<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    loop {
-        match m.try_lock() {
-            Ok(guard) => return guard,
-            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
-            Err(TryLockError::WouldBlock) => blocking(|| drop(m.lock())),
-        }
-    }
+    zrtl::heap::lock(m).unwrap()
 }
 
 /// A word the program may have made from a heap pointer.

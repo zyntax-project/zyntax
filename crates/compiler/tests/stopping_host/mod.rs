@@ -73,6 +73,8 @@ struct World {
     threads: HashMap<ThreadId, Thread>,
     /// Threads held in `thread_enter`.
     entering: usize,
+    /// Threads the host does not count that wait for the heap's lock.
+    outside: usize,
     /// A collection wants the threads to stop, or runs.
     stopping: bool,
     blocks: BTreeMap<usize, Block>,
@@ -133,9 +135,11 @@ fn poll(mut w: MutexGuard<'static, World>) -> MutexGuard<'static, World> {
 /// collection holds.
 fn heap_lock() -> MutexGuard<'static, World> {
     let mut w = poll(world());
+    w.outside += 1;
     while w.stopping {
         w = wait(w);
     }
+    w.outside -= 1;
     w
 }
 
@@ -418,9 +422,24 @@ pub fn blocked(name: &str) -> bool {
     threads.any(|t| t.name == name && t.state == State::Blocked)
 }
 
+/// Whether a collection waits for the threads to stop, or runs.
+pub fn stopping() -> bool {
+    world().stopping
+}
+
+/// How many roots are registered.
+pub fn rooted() -> usize {
+    world().roots.len()
+}
+
 /// Threads held in `thread_enter`.
 pub fn entering() -> usize {
     world().entering
+}
+
+/// Uncounted threads that wait for the heap's lock.
+pub fn outside() -> usize {
+    world().outside
 }
 
 /// Whether a block of the heap is at `ptr`.

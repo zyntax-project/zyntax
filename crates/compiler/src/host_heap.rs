@@ -285,9 +285,24 @@ pub unsafe fn install(table: *const HostHeap) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// The installed table. Every slot call starts here, so a debug build
+/// refuses one made under a lock that a reader of spans takes.
 #[inline]
 pub(crate) fn installed() -> Option<&'static HostHeap> {
+    #[cfg(debug_assertions)]
+    READERS_LOCK.with(|held| {
+        assert!(
+            !held.get(),
+            "a slot of the host heap is called under a lock that a span reader takes"
+        )
+    });
     HOST.get().map(|h| &h.0)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The calling thread holds [`HOLDS`].
+    static READERS_LOCK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether a host heap is installed.
@@ -453,10 +468,41 @@ static HOLDS: Mutex<Holds> = Mutex::new(Holds {
 /// grows, so the root is a fixed address read through [`hold_spans`].
 static HOLDS_ROOT: u8 = 0;
 
+/// [`HOLDS`], locked. [`hold_spans`] takes the lock while the collector
+/// holds the world, so a thread that holds it calls no slot of the table.
+struct HeldHolds(MutexGuard<'static, Holds>);
+
+fn lock_holds() -> HeldHolds {
+    let guard = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(debug_assertions)]
+    READERS_LOCK.with(|held| held.set(true));
+    HeldHolds(guard)
+}
+
+#[cfg(debug_assertions)]
+impl Drop for HeldHolds {
+    fn drop(&mut self) {
+        READERS_LOCK.with(|held| held.set(false));
+    }
+}
+
+impl std::ops::Deref for HeldHolds {
+    type Target = Holds;
+    fn deref(&self) -> &Holds {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HeldHolds {
+    fn deref_mut(&mut self) -> &mut Holds {
+        &mut self.0
+    }
+}
+
 fn hold_spans(_start: *const u8, _len: usize, visit: &mut dyn FnMut(usize, usize)) {
     // No thread allocates while it holds the lock, so none is stopped
     // holding it.
-    let holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let holds = lock_holds();
     let lo = holds.addresses.as_ptr() as usize;
     visit(
         lo,
@@ -475,19 +521,19 @@ pub fn hold(address: *const u8) {
     // The set's storage grows outside its lock: a collection reads it
     // with every mutator stopped at an allocation, so none may stop there
     // holding the lock.
-    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut holds = lock_holds();
     while holds.addresses.len() == holds.addresses.capacity() {
         let want = (holds.addresses.capacity() * 2).max(64);
         drop(holds);
         let mut grown: Vec<usize> = Vec::with_capacity(want);
-        holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds = lock_holds();
         if grown.capacity() > holds.addresses.capacity() {
             grown.extend_from_slice(&holds.addresses);
             std::mem::swap(&mut holds.addresses, &mut grown);
         }
         drop(holds);
         drop(grown);
-        holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds = lock_holds();
     }
     holds.addresses.push(address as usize);
     if !holds.registered && crate::collector::roots_wanted() {
@@ -500,7 +546,7 @@ pub fn hold(address: *const u8) {
 /// Register the holds as a root again once a collector forgot its roots
 /// on being turned on.
 pub(crate) fn root_holds_again() {
-    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut holds = lock_holds();
     holds.registered = !holds.addresses.is_empty();
     if holds.registered {
         drop(holds);
@@ -513,7 +559,7 @@ pub fn unhold(address: *const u8) {
     if address.is_null() {
         return;
     }
-    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut holds = lock_holds();
     if let Some(i) = holds.addresses.iter().rposition(|a| *a == address as usize) {
         holds.addresses.swap_remove(i);
     }
@@ -700,11 +746,7 @@ pub fn attach() {
 
 /// How many holds are outstanding (diagnostics and tests).
 pub fn hold_count() -> usize {
-    HOLDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .addresses
-        .len()
+    lock_holds().addresses.len()
 }
 
 /// One [`hold`] of an address, given up when the guard drops: for an
@@ -895,5 +937,21 @@ pub fn install_from_env() {
             None => eprintln!("ZYNTAX_HOST_HEAP=immix: the heap could not be reserved"),
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn no_slot_call_under_the_lock_of_the_holds() {
+        let call = || std::panic::catch_unwind(|| installed().is_some());
+        let holds = lock_holds();
+        let refused = call();
+        drop(holds);
+        assert!(refused.is_err(), "a slot call under the lock");
+        assert!(call().is_ok(), "a slot call after it");
     }
 }

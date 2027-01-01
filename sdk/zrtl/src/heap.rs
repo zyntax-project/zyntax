@@ -23,6 +23,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LockResult, Mutex, MutexGuard, TryLockError};
 
 /// Allocate `size` bytes, sixteen-aligned, never null for a size the
 /// system could serve.
@@ -130,6 +131,25 @@ pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
         Some(Ok(r)) => r,
         Some(Err(panic)) => std::panic::resume_unwind(panic),
         None => unreachable!("the host's blocking region did not call back"),
+    }
+}
+
+/// Lock `m`, waiting for it in a [`blocking`] region: for a lock held
+/// where the program's heap is used or where a region ends. The end of
+/// that region can wait for a collection, so the lock is given up inside
+/// it and taken again outside.
+pub fn lock<T>(m: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
+    loop {
+        match m.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => {
+                if BLOCKING.load(Ordering::Relaxed) == 0 {
+                    return m.lock();
+                }
+                blocking(|| drop(m.lock()));
+            }
+        }
     }
 }
 
