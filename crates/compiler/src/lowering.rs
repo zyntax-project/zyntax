@@ -5347,6 +5347,10 @@ impl LoweringContext {
                         return HirType::Ptr(std::sync::Arc::new(HirType::U8));
                     }
 
+                    if let Some(header) = crate::ssa::undeclared_list_layout(type_def) {
+                        return header;
+                    }
+
                     match &type_def.kind {
                         zyntax_typed_ast::TypeKind::Struct { fields, .. } => {
                             // A node type holds two of its own kind. Expanding

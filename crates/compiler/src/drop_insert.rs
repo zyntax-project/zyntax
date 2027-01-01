@@ -3132,9 +3132,14 @@ fn classify_inst_use(inst: &HirInstruction, target: HirId, facts: &ModuleFacts) 
                 UseKind::None
             }
         }
-        HirInstruction::Load { ptr, .. } => {
+        HirInstruction::Load { ptr, ty, .. } => {
             if *ptr == target {
-                UseKind::Use
+                // A header read whole is a second owner of the elements.
+                if matches!(ty, HirType::Struct(_)) && crate::ssa::is_list_header(ty) {
+                    UseKind::Escape
+                } else {
+                    UseKind::Use
+                }
             } else {
                 UseKind::None
             }

@@ -150,6 +150,13 @@ pub(crate) fn list_header_type() -> HirType {
     })
 }
 
+/// The layout of `List` in a program that names it without declaring it.
+pub(crate) fn undeclared_list_layout(
+    type_def: &zyntax_typed_ast::type_registry::TypeDefinition,
+) -> Option<HirType> {
+    (type_def.fields.is_empty() && type_def.name.as_str() == Some("List")).then(list_header_type)
+}
+
 /// Whether a value of this type is a list header, on the heap: the
 /// header itself or a pointer to it, since a call hands one back as
 /// the struct and a local names it through the pointer.
@@ -1831,11 +1838,10 @@ impl SsaBuilder {
                 if let Some(expr) = expr_opt {
                     let declared = self.declared_result_function();
                     self.expect_function(expr, declared.as_ref());
-                    self.expected_ty = self
-                        .original_return_type
-                        .as_ref()
-                        .and_then(Self::enum_context);
-                    let value_id = self.translate_expression(block_id, expr)?;
+                    let returned = self.original_return_type.clone();
+                    let value_id = self.under_declared(returned.as_ref(), |this| {
+                        this.translate_expression(block_id, expr)
+                    })?;
                     if let Some(declared) = &declared {
                         self.check_function(value_id, declared)?;
                     }
@@ -2369,21 +2375,12 @@ impl SsaBuilder {
         expr: Option<&zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>>,
     ) -> CompilerResult<HirId> {
         let values = if let Some(expr) = expr {
-            // A literal returned as a list outlives this frame.
-            let saved_growable = self.expected_growable;
-            self.expected_growable = self
-                .original_return_type
-                .as_ref()
-                .is_some_and(|t| self.declares_list(t));
             let declared = self.declared_result_function();
             self.expect_function(expr, declared.as_ref());
-            self.expected_ty = self
-                .original_return_type
-                .as_ref()
-                .and_then(Self::enum_context);
-            let value = self.translate_expression(block_id, expr);
-            self.expected_growable = saved_growable;
-            let value = value?;
+            let returned = self.original_return_type.clone();
+            let value = self.under_declared(returned.as_ref(), |this| {
+                this.translate_expression(block_id, expr)
+            })?;
             if let Some(declared) = &declared {
                 self.check_function(value, declared)?;
             }
@@ -5931,12 +5928,10 @@ impl SsaBuilder {
                         let field_typed_types = self.get_field_typed_types(&expr.ty);
                         for (i, field) in struct_lit.fields.iter().enumerate() {
                             let field_ty = hir_struct.fields[i + first_field].clone();
-                            self.expected_ty = field_typed_types
-                                .as_ref()
-                                .and_then(|types| types.get(i))
-                                .and_then(Self::enum_context);
-                            let mut field_val =
-                                self.translate_expecting(block_id, &field.value, &field_ty)?;
+                            let declared = field_typed_types.as_ref().and_then(|t| t.get(i));
+                            let mut field_val = self.under_declared(declared, |this| {
+                                this.translate_expecting(block_id, &field.value, &field_ty)
+                            })?;
                             if let Some(types) = field_typed_types.as_ref() {
                                 if matches!(types.get(i), Some(Type::Any)) {
                                     field_val = self.maybe_box_for_any_field(block_id, field_val);
@@ -6019,11 +6014,10 @@ impl SsaBuilder {
                 // field reading a struct this one replaces sees it whole.
                 let mut field_vals = Vec::with_capacity(struct_lit.fields.len());
                 for (i, field) in struct_lit.fields.iter().enumerate() {
-                    self.expected_ty = field_typed_types
-                        .as_ref()
-                        .and_then(|types| types.get(i))
-                        .and_then(Self::enum_context);
-                    let mut field_val = self.translate_expression(block_id, &field.value)?;
+                    let declared = field_typed_types.as_ref().and_then(|t| t.get(i));
+                    let mut field_val = self.under_declared(declared, |this| {
+                        this.translate_expression(block_id, &field.value)
+                    })?;
                     if let Some(types) = field_typed_types.as_ref() {
                         if matches!(types.get(i), Some(Type::Any)) {
                             field_val = self.maybe_box_for_any_field(block_id, field_val);
@@ -6040,6 +6034,7 @@ impl SsaBuilder {
                         if let Some(field_ty) = hir_struct.fields.get(i).cloned() {
                             self.refuse_unfit_literal(&field.value, &field_ty)?;
                             field_val = self.hold_at(block_id, field_val, &field_ty);
+                            field_val = self.read_aggregate(block_id, field_val, &field_ty);
                         }
                     }
                     field_vals.push(field_val);
@@ -12795,6 +12790,10 @@ impl SsaBuilder {
                     // for the design note.
                     if type_def.name.as_str() == Some("Resume") {
                         return HirType::Ptr(std::sync::Arc::new(HirType::U8));
+                    }
+
+                    if let Some(header) = undeclared_list_layout(type_def) {
+                        return header;
                     }
 
                     // Universal top type — frontends commonly register

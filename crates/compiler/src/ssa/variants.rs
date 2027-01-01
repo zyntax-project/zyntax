@@ -46,18 +46,12 @@ impl SsaBuilder {
         expr: &Expr,
         declared: &Type,
     ) -> CompilerResult<HirId> {
-        let elem = self.declared_element_type(declared);
-        let growable = self.declares_list(declared);
-        let saved_elem = std::mem::replace(&mut self.expected_elem_ty, elem);
-        let saved_growable = std::mem::replace(&mut self.expected_growable, growable);
-        self.expected_ty = Self::enum_context(declared);
-        let value = self.translate_operand(block, expr);
-        self.expected_elem_ty = saved_elem;
-        self.expected_growable = saved_growable;
+        let value = self.under_declared(Some(declared), |this| this.translate_operand(block, expr));
         let value = self.coerce_for_transfer(*block, value?, expr, declared);
         let lowered = self.convert_type(declared);
         self.refuse_unfit_literal(expr, &lowered)?;
         let value = self.hold_at(*block, value, &lowered);
+        let value = self.read_aggregate(*block, value, &lowered);
         let actual = self.hir_type_of(value);
         if !Self::held_alike(&actual, &lowered) {
             let found = self.type_from_value(&Type::Any, &actual);
@@ -71,6 +65,51 @@ impl SsaBuilder {
             ));
         }
         Ok(value)
+    }
+
+    /// Translate with what a literal takes from `declared`: the variant
+    /// types, and the element type and storage of a list.
+    pub(super) fn under_declared<R>(
+        &mut self,
+        declared: Option<&Type>,
+        translate: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.expected_ty = declared.and_then(Self::enum_context);
+        let Some(declared) = declared else {
+            return translate(self);
+        };
+        let elem = self.declared_element_type(declared);
+        let growable = self.declares_list(declared);
+        let saved_elem = std::mem::replace(&mut self.expected_elem_ty, elem);
+        let saved_growable = std::mem::replace(&mut self.expected_growable, growable);
+        let translated = translate(self);
+        self.expected_elem_ty = saved_elem;
+        self.expected_growable = saved_growable;
+        translated
+    }
+
+    /// The aggregate itself where `value` is its address: a literal
+    /// stands for the place it was built in.
+    pub(super) fn read_aggregate(&mut self, block: HirId, value: HirId, wanted: &HirType) -> HirId {
+        let is_address = matches!(
+            (self.hir_type_of(value), wanted),
+            (HirType::Ptr(held), HirType::Struct(_)) if *held == *wanted
+        );
+        if !is_address {
+            return value;
+        }
+        let read = self.create_value(wanted.clone(), HirValueKind::Instruction);
+        self.add_instruction(
+            block,
+            HirInstruction::Load {
+                result: read,
+                ty: wanted.clone(),
+                ptr: value,
+                align: 8,
+                volatile: false,
+            },
+        );
+        read
     }
 
     /// The payload of `union`, which holds its variant at `index`.
