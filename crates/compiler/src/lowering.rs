@@ -6664,8 +6664,27 @@ impl LoweringContext {
                     }
                 };
 
+                // The value has its fields in the order of the declaration,
+                // which a literal need not follow.
+                let declared = self
+                    .type_registry
+                    .get_type_by_name(struct_lit.name)
+                    .map(|def| &def.fields)
+                    .filter(|fields| fields.len() == field_types.len());
                 let mut const_fields = Vec::new();
-                for (field_init, field_ty) in struct_lit.fields.iter().zip(field_types.iter()) {
+                for (i, field_ty) in field_types.iter().enumerate() {
+                    let field_init = match declared {
+                        Some(fields) => struct_lit
+                            .fields
+                            .iter()
+                            .find(|init| init.name == fields[i].name),
+                        None => struct_lit.fields.get(i),
+                    };
+                    let field_init = field_init.ok_or_else(|| {
+                        crate::CompilerError::Analysis(
+                            "Struct initializer does not name every field".into(),
+                        )
+                    })?;
                     const_fields
                         .push(self.eval_const_expression(&field_init.value.node, field_ty)?);
                 }

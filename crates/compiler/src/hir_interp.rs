@@ -276,6 +276,33 @@ fn constant_int(c: &HirConstant) -> Option<i64> {
     }
 }
 
+/// The bytes a global of type `ty` starts with when `c` initializes it.
+/// `None` when it holds the address of something, which its bytes do not
+/// say, or a number with no form here.
+pub(crate) fn constant_bytes(c: &HirConstant, ty: &HirType) -> Option<Vec<u8>> {
+    fn has_form(c: &HirConstant, ty: &HirType) -> bool {
+        match (c, ty) {
+            (HirConstant::Struct(fields), HirType::Struct(s)) => {
+                fields.iter().zip(&s.fields).all(|(f, ty)| has_form(f, ty))
+            }
+            (HirConstant::Array(items), HirType::Array(elem, _)) => {
+                items.iter().all(|item| has_form(item, elem))
+            }
+            (HirConstant::I128(0) | HirConstant::U128(0) | HirConstant::Null(_), _) => true,
+            // A number can only stand for an aggregate of zeros.
+            (c, ty) if crate::abi::pass_of(ty) == crate::abi::Pass::Pointer => {
+                constant_int(c) == Some(0)
+            }
+            (c, _) => !matches!(const_to_zyntax(c), ZyntaxValue::Undef),
+        }
+    }
+    has_form(c, ty).then(|| {
+        let mut bytes = vec![0u8; size_of_hir_ty(ty)];
+        write_constant(c, ty, &mut bytes);
+        bytes
+    })
+}
+
 /// Write constant `c` of type `ty` into `out` at the native layout.
 fn write_constant(c: &HirConstant, ty: &HirType, out: &mut [u8]) {
     match (c, ty) {
@@ -1496,7 +1523,7 @@ pub fn compile_function_with(
             // ZRTL string pointer and reads it the same way as a
             // runtime-allocated one.
             if let Some(global) = module.globals.get(global_id) {
-                let ptr = memory.global_address(global);
+                let ptr = memory.global_address(global)?;
                 let idx = cf.const_pool.len() as u32;
                 cf.const_pool.push(ZyntaxValue::Pointer(ptr));
                 cf.code.push(Op::LoadConst { dst: r, c: idx });
@@ -3287,25 +3314,34 @@ impl Memory {
     /// The storage of `global`, made on first use. Another tier's storage
     /// comes first, a string constant's included: that tier reads the
     /// global from there.
-    pub fn global_address(&mut self, global: &HirGlobal) -> *mut u8 {
+    pub fn global_address(&mut self, global: &HirGlobal) -> Result<*mut u8, InterpError> {
         if let Some(ptr) = self.bound_global(global.id) {
-            return ptr;
+            return Ok(ptr);
         }
-        let Some(initializer) = &global.initializer else {
-            return self.global_slot(global.id, size_of_hir_ty(&global.ty));
-        };
-        let ptr = if let HirConstant::String(text) = initializer {
-            self.string_constant(text.resolve_global().unwrap_or_default().as_bytes())
-        } else {
-            let mut bytes = vec![0u8; size_of_hir_ty(&global.ty).max(8)];
-            write_constant(initializer, &global.ty, &mut bytes);
-            let ptr = self.alloc_zeroed(bytes.len());
-            // SAFETY: the slot was made with this size.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-            ptr
+        let ptr = match &global.initializer {
+            // No tier is here to hold the code a dispatch table names. Its
+            // entries are null, which a call through one reports.
+            None | Some(HirConstant::VTable(_)) => {
+                return Ok(self.global_slot(global.id, size_of_hir_ty(&global.ty)));
+            }
+            Some(HirConstant::String(text)) => {
+                self.string_constant(text.resolve_global().unwrap_or_default().as_bytes())
+            }
+            Some(initializer) => {
+                let bytes = constant_bytes(initializer, &global.ty).ok_or_else(|| {
+                    InterpError::UnsupportedInstruction(format!(
+                        "the initializer of the global {}",
+                        global.name.resolve_global().unwrap_or_default()
+                    ))
+                })?;
+                let ptr = self.alloc_zeroed(bytes.len().max(8));
+                // SAFETY: the slot has room for them.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+                ptr
+            }
         };
         self.globals.insert(global.id, ptr);
-        ptr
+        Ok(ptr)
     }
 
     /// Bind a module global to storage owned by another execution tier.

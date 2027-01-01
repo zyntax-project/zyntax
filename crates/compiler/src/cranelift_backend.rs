@@ -9049,11 +9049,22 @@ impl CraneliftBackend {
             let image = ::zrtl::string::encode_constant(string_val.as_bytes());
             self.data_desc.set_align(16);
             self.data_desc.define(image.into_boxed_slice());
-        } else if global.initializer.is_some() {
-            // Other constants - emit as zeroinit placeholder for now
-            // TODO: Implement other constant types
+        } else if let Some(initializer) = &global.initializer {
+            let mut bytes =
+                crate::hir_interp::constant_bytes(initializer, &global.ty).ok_or_else(|| {
+                    CompilerError::CodeGen(format!(
+                        "the initializer of the global {} has no native form yet",
+                        global.name.resolve_global().unwrap_or_default()
+                    ))
+                })?;
             let size = self.type_size(&global.ty).unwrap_or(8) as usize;
-            self.data_desc.define_zeroinit(size);
+            bytes.resize(bytes.len().max(size), 0);
+            if bytes.iter().all(|b| *b == 0) {
+                self.data_desc.define_zeroinit(bytes.len());
+            } else {
+                self.data_desc.set_align(16);
+                self.data_desc.define(bytes.into_boxed_slice());
+            }
         } else {
             // No initializer, define as zeroinit based on type
             let size = self.type_size(&global.ty).unwrap_or(8) as usize;

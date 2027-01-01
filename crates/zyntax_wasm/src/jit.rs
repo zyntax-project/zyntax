@@ -303,13 +303,12 @@ struct Constants<'a> {
 impl WasmHost for Constants<'_> {
     fn global(&mut self, id: HirId) -> Option<u32> {
         let global = self.module.globals.get(&id)?;
-        // The interpreter places these without the addresses they hold.
-        if let Some(HirConstant::VTable(_) | HirConstant::Struct(_) | HirConstant::Array(_)) =
-            &global.initializer
-        {
+        // The interpreter places a dispatch table without its entries.
+        if let Some(HirConstant::VTable(_)) = &global.initializer {
             return None;
         }
-        Some(self.memory.global_address(global) as usize as u32)
+        let address = self.memory.global_address(global).ok()?;
+        Some(address as usize as u32)
     }
 
     fn string(&mut self, bytes: &[u8]) -> Option<u32> {

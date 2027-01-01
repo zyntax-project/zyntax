@@ -1767,6 +1767,34 @@ impl<'ctx> LLVMBackend<'ctx> {
         // Translate the global's type to LLVM type
         let llvm_ty = self.translate_type(&global.ty)?;
 
+        // A constant whose own LLVM type is not the declared one starts as
+        // its bytes.
+        if let Some(initializer) = &global.initializer
+            && !matches!(initializer, HirConstant::VTable(_))
+            && !self
+                .compile_constant(initializer)
+                .is_ok_and(|value| value.get_type() == llvm_ty)
+        {
+            let bytes =
+                crate::hir_interp::constant_bytes(initializer, &global.ty).ok_or_else(|| {
+                    CompilerError::CodeGen(format!(
+                        "the initializer of the global {global_name} has no native form yet"
+                    ))
+                })?;
+            let image = self.context.const_string(&bytes, false);
+            let global_value = self.module.add_global(
+                image.get_type(),
+                Some(AddressSpace::default()),
+                &global_name,
+            );
+            global_value.set_linkage(inkwell::module::Linkage::External);
+            global_value.set_alignment(16);
+            global_value.set_initializer(&image);
+            self.globals_map
+                .insert(id, global_value.as_pointer_value().into());
+            return Ok(());
+        }
+
         // Add global variable to module
         let global_value =
             self.module
@@ -1809,31 +1837,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                 global_value.set_initializer(&llvm_ty.const_zero());
             }
         } else if let Some(initializer) = &global.initializer {
-            // Other constants - compile them using compile_constant
-            match self.compile_constant(initializer) {
-                Ok(const_value) => {
-                    // Defensive: if the compiled constant's LLVM type
-                    // diverged from the declared global type
-                    // (translate_type may re-uniquify named structs,
-                    // or the initializer may be a placeholder zero of
-                    // the wrong type), fall back to a zero of the
-                    // declared type so the verifier accepts the
-                    // module.
-                    if const_value.get_type() == llvm_ty {
-                        global_value.set_initializer(&const_value);
-                    } else {
-                        global_value.set_initializer(&llvm_ty.const_zero());
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "WARNING: Failed to compile global initializer for {:?}: {}",
-                        id, e
-                    );
-                    // Fall back to zero initializer
-                    global_value.set_initializer(&llvm_ty.const_zero());
-                }
-            }
+            global_value.set_initializer(&self.compile_constant(initializer)?);
         } else {
             // Regular global without explicit initializer - use zero
             global_value.set_initializer(&llvm_ty.const_zero());

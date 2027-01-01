@@ -315,3 +315,96 @@ fn a_constant_of_a_single_field_struct_is_its_field() {
     b.ret(sum);
     interpreted(&module(vec![b.finish()]), 42);
 }
+
+fn global(ty: HirType, initializer: HirConstant) -> HirGlobal {
+    HirGlobal {
+        id: HirId::new(),
+        name: zyntax_typed_ast::InternedString::new_global("cell"),
+        ty,
+        initializer: Some(initializer),
+        is_const: false,
+        is_thread_local: false,
+        linkage: Linkage::Private,
+        visibility: Visibility::Default,
+        error_flag: false,
+    }
+}
+
+/// A global starts with the bytes of its initializer.
+#[test]
+fn a_global_starts_with_its_initializer() {
+    use HirConstant as C;
+    let inner = HirType::Array(std::sync::Arc::new(HirType::I16), 3);
+    let record = structure(&[HirType::I8, inner, HirType::F64]);
+    let initial = C::Struct(vec![
+        C::I8(3),
+        C::Array(vec![C::I16(1), C::I16(-500), C::I16(2)]),
+        C::F64(0.5),
+    ]);
+    let (number, record_cell) = (
+        global(HirType::I64, C::I64(40_000)),
+        global(record.clone(), initial),
+    );
+    let mut b = main_function();
+    let at = |b: &mut Fun, global: &HirGlobal| {
+        let ty = ptr(global.ty.clone());
+        b.f.create_value(ty, HirValueKind::Global(global.id))
+    };
+    let number_at = at(&mut b, &number);
+    let held = b.load(HirType::I64, number_at);
+    let record_at = at(&mut b, &record_cell);
+    let indices = vec![b.i32(1), b.i32(1)];
+    let second = b.inst(ptr(HirType::I16), |result| HirInstruction::GetElementPtr {
+        result,
+        ty: record.clone(),
+        ptr: record_at,
+        indices,
+    });
+    let second = b.load(HirType::I16, second);
+    let second = b.cast(CastOp::SExt, HirType::I64, second);
+    let indices = vec![b.i32(2)];
+    let half = b.inst(ptr(HirType::F64), |result| HirInstruction::GetElementPtr {
+        result,
+        ty: record,
+        ptr: record_at,
+        indices,
+    });
+    let half = b.load(HirType::F64, half);
+    let eight = b.constant(HirType::F64, C::F64(8.0));
+    let four = b.bin(BinaryOp::FMul, HirType::F64, half, eight);
+    let four = b.cast(CastOp::FpToSi, HirType::I64, four);
+    let sum = b.bin(BinaryOp::Add, HirType::I64, held, second);
+    let sum = b.bin(BinaryOp::Add, HirType::I64, sum, four);
+    b.ret(sum);
+    let entry = b.id();
+    let mut module = module(vec![b.finish()]);
+    module.globals.insert(number.id, number);
+    module.globals.insert(record_cell.id, record_cell);
+    check_module(module, entry, 39_504);
+}
+
+/// An initializer that holds an address is refused where nothing places it.
+#[test]
+fn an_initializer_holding_an_address_is_no_zero() {
+    let name = zyntax_typed_ast::InternedString::new_global("text");
+    let cell = global(
+        structure(&[ptr(HirType::I8), HirType::I64]),
+        HirConstant::Struct(vec![HirConstant::String(name), HirConstant::I64(1)]),
+    );
+    let mut b = main_function();
+    let at =
+        b.f.create_value(ptr(ptr(HirType::I8)), HirValueKind::Global(cell.id));
+    let text = b.load(HirType::I64, at);
+    b.ret(text);
+    let mut module = module(vec![b.finish()]);
+    module.globals.insert(cell.id, cell.clone());
+    let result = HirInterpreter::new().call(&module, "main", vec![]);
+    assert!(result.is_err(), "interpreter: {result:?}");
+    #[cfg(feature = "cranelift-backend")]
+    {
+        use zyntax_compiler::cranelift_backend::CraneliftBackend;
+        let mut backend = CraneliftBackend::new().expect("a backend");
+        let result = backend.compile_global(cell.id, &cell);
+        assert!(result.is_err(), "Cranelift");
+    }
+}
