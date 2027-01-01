@@ -337,21 +337,31 @@ impl LanguageGrammar {
     /// Return the direct parser backed by this grammar's existing shared IR.
     pub fn direct_parser(&self) -> Option<crate::grammar2::Grammar2> {
         self.grammar2.as_ref().map(|grammar| {
-            let program = self
-                .program
-                .get_or_init(|| {
-                    zyn_peg::runtime2::GrammarInterpreter::new(grammar)
-                        .shared_program()
-                        .unwrap_or_default()
-                })
-                .clone();
             let mut parser = crate::grammar2::Grammar2::from_shared_ir_with_program(
                 Arc::clone(grammar),
-                program,
+                self.machine_program(grammar),
             );
             parser.set_language(self.language.clone());
             parser
         })
+    }
+
+    /// The parsing machine of `grammar`, this grammar's rules, compiled
+    /// on first use and shared by every parse after it.
+    fn machine_program(&self, grammar: &GrammarIR) -> Arc<zyn_peg::runtime2::machine::Program> {
+        Arc::clone(self.program.get_or_init(|| {
+            zyn_peg::runtime2::GrammarInterpreter::new(grammar)
+                .shared_program()
+                .unwrap_or_default()
+        }))
+    }
+
+    /// The language a program parsed with this grammar is written in, as
+    /// the host registered it: an unqualified import resolves there.
+    fn program_language(&self) -> Option<zyntax_typed_ast::InternedString> {
+        self.language
+            .as_deref()
+            .map(zyntax_typed_ast::InternedString::new_global)
     }
 
     pub(crate) fn parsed_imports(&self) -> &crate::import_chain::ParsedImports {
@@ -532,16 +542,18 @@ impl LanguageGrammar {
             // for source files with deep expression nesting or many f-strings (due to
             // mutual recursion between `expr` and `f_string_interp` rules). Spawn a
             // dedicated thread with 64 MB stack to avoid SIGABRT from stack overflow.
+            let machine = self.machine_program(grammar2);
             let grammar2 = Arc::clone(grammar2);
             let source_owned = source.to_string();
             let filename_owned = filename.to_string();
 
             let module = module_name_of(filename);
+            let language = self.program_language();
 
             let parse_result: GrammarResult<TypedProgram> = std::thread::Builder::new()
                 .stack_size(64 * 1024 * 1024) // 64 MB
                 .spawn(move || {
-                    let interpreter = GrammarInterpreter::new(&grammar2);
+                    let interpreter = GrammarInterpreter::with_program(&grammar2, machine);
                     let mut builder = TypedASTBuilder::new();
                     let mut registry = TypeRegistry::new();
                     registry.set_current_module(Some(module));
@@ -549,6 +561,7 @@ impl LanguageGrammar {
 
                     match interpreter.parse(&mut state) {
                         ParseResult::Success(ParsedValue::Program(mut program), _) => {
+                            program.language = language;
                             program.source_files =
                                 vec![SourceFile::new(filename_owned, source_owned)];
                             Ok(*program)
@@ -604,6 +617,7 @@ impl LanguageGrammar {
         // We don't need the program_handle - just call build_program() which
         // returns the TypedProgram with the TypeRegistry intact
         let mut program = interpreter.host_mut().build_program();
+        program.language = self.program_language();
         program
             .type_registry
             .set_current_module(Some(module_name_of(filename)));
@@ -1041,5 +1055,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    const GRAMMAR: &str = include_str!("../../zyn_peg/grammars/zig.zyn");
+    const SOURCE: &str = "fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n";
+
+    #[test]
+    fn a_parsed_program_carries_the_registered_language() {
+        let mut grammar = LanguageGrammar::compile_zyn(GRAMMAR).expect("the grammar");
+        let parse = |grammar: &LanguageGrammar| {
+            grammar
+                .parse_with_signatures(SOURCE, "add", &HashMap::new())
+                .expect("the program")
+                .language
+                .and_then(|language| language.resolve_global())
+        };
+        assert_eq!(parse(&grammar), None);
+        grammar.set_language("demo");
+        assert_eq!(parse(&grammar).as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn parsing_keeps_the_compiled_grammar() {
+        let grammar = LanguageGrammar::compile_zyn(GRAMMAR).expect("the grammar");
+        assert!(grammar.program.get().is_none());
+        grammar
+            .parse_with_signatures(SOURCE, "add", &HashMap::new())
+            .expect("the program");
+        assert!(
+            grammar.program.get().is_some(),
+            "a parse compiles the grammar into the shared program"
+        );
     }
 }
