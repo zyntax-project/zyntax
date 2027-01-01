@@ -269,6 +269,33 @@ pub fn first_hot_ask(func: &HirFunction) -> Option<HirId> {
     Some(loops[at].header)
 }
 
+/// The blocks of `func` whose branch goes on in the innermost loop around
+/// them when its condition holds, and leaves that loop when it does not.
+pub fn stays_when_true(func: &HirFunction) -> Vec<HirId> {
+    let dt = DominatorTree::of(func);
+    let forest = LoopForest::detect(func, &dt);
+    if forest.loops().is_empty() {
+        return Vec::new();
+    }
+    func.blocks
+        .iter()
+        .filter(|(id, block)| {
+            let HirTerminator::CondBranch {
+                true_target,
+                false_target,
+                ..
+            } = &block.terminator
+            else {
+                return false;
+            };
+            forest
+                .containing_loop(**id)
+                .is_some_and(|lp| lp.body.contains(true_target) && !lp.body.contains(false_target))
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// The headers of the loops of `func` that stand alone, with no loop
 /// around them and none inside, in the order a frame reaches them.
 pub fn flat_loops(func: &HirFunction) -> Vec<HirId> {
@@ -677,5 +704,30 @@ mod tests {
             }
         }
         assert_eq!(static_trip_count(&f, header), None);
+    }
+
+    #[test]
+    fn a_header_that_goes_on_when_true_is_found() {
+        let (mut f, header) = range_loop(|f| i64_const(f, 10));
+        assert_eq!(stays_when_true(&f), vec![header]);
+        if let HirTerminator::CondBranch {
+            true_target,
+            false_target,
+            ..
+        } = &mut f.blocks.get_mut(&header).unwrap().terminator
+        {
+            std::mem::swap(true_target, false_target);
+        }
+        assert!(stays_when_true(&f).is_empty());
+    }
+
+    #[test]
+    fn a_branch_to_an_inner_loop_stays_in_the_outer_one() {
+        let (f, outer, inner) = nested(4, 5);
+        let mut found = stays_when_true(&f);
+        found.sort_unstable();
+        let mut both = vec![outer, inner];
+        both.sort_unstable();
+        assert_eq!(found, both);
     }
 }

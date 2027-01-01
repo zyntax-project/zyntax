@@ -4206,6 +4206,10 @@ impl CraneliftBackend {
                 seal_tracker.insert(*hir_block_id, pred_count);
             }
 
+            let stays_when_true: HashSet<HirId> = crate::loop_facts::stays_when_true(function)
+                .into_iter()
+                .collect();
+
             // Phase 4: Process each block in order
             for hir_block_id in &block_order {
                 log::debug!("[Cranelift] Processing block {:?}", hir_block_id);
@@ -8306,13 +8310,28 @@ impl CraneliftBackend {
                             vec![]
                         };
 
-                        builder.ins().brif(
-                            cond,
-                            true_block,
-                            &ba(&true_args),
-                            false_block,
-                            &ba(&false_args),
-                        );
+                        // The second target of a branch is the block that
+                        // follows it, and Cranelift moves code out of a
+                        // loop only while it has not yet visited a block
+                        // outside that loop. The way on goes second.
+                        if stays_when_true.contains(hir_block_id) {
+                            let leaves = Self::negated(&mut builder, cond);
+                            builder.ins().brif(
+                                leaves,
+                                false_block,
+                                &ba(&false_args),
+                                true_block,
+                                &ba(&true_args),
+                            );
+                        } else {
+                            builder.ins().brif(
+                                cond,
+                                true_block,
+                                &ba(&true_args),
+                                false_block,
+                                &ba(&false_args),
+                            );
+                        }
 
                         for target in [true_target, false_target] {
                             let target_block = self.block_map[target];
@@ -12060,6 +12079,25 @@ impl CraneliftBackend {
         // Reverse to get reverse post-order
         post_order.reverse();
         post_order
+    }
+
+    /// A branch condition that holds exactly when `cond` does not.
+    fn negated(builder: &mut FunctionBuilder, cond: Value) -> Value {
+        let compare = builder.func.dfg.value_def(cond).inst();
+        if let Some(inst) = compare
+            && let cranelift_codegen::ir::InstructionData::IntCompare {
+                args: [a, b],
+                cond: code,
+                ..
+            } = builder.func.dfg.insts[inst]
+        {
+            return builder.ins().icmp(
+                cranelift_codegen::ir::condcodes::CondCode::complement(code),
+                a,
+                b,
+            );
+        }
+        builder.ins().icmp_imm(IntCC::Equal, cond, 0)
     }
 
     /// Build predecessor map for all blocks
