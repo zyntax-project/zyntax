@@ -4,6 +4,7 @@
 //! Uses the efficient algorithm from "Simple and Efficient Construction of SSA Form"
 //! by Braun et al.
 
+mod characters;
 mod closures;
 mod equality;
 mod fibers;
@@ -11,6 +12,7 @@ mod formats;
 mod outcomes;
 mod patterns;
 mod variants;
+pub(crate) use characters::UNCHANGING;
 pub(crate) mod widths;
 
 pub(crate) use patterns::pattern_names;
@@ -3757,7 +3759,9 @@ impl SsaBuilder {
                 {
                     let mut cur = block_id;
                     let left_val = self.translate_operand(&mut cur, left)?;
+                    let left_val = self.text_of_character(cur, left, left_val);
                     let right_val = self.translate_operand(&mut cur, right)?;
+                    let right_val = self.text_of_character(cur, right, right_val);
                     let result = self.create_value(
                         HirType::Ptr(std::sync::Arc::new(HirType::I8)),
                         HirValueKind::Instruction,
@@ -5459,6 +5463,12 @@ impl SsaBuilder {
                     return Ok(result);
                 }
 
+                if characters::is_text(&self.resolve_expr_type(object)) {
+                    let result = self.emit_string_char(block_id, object_val, index_val)?;
+                    self.settle(started, block_id);
+                    return Ok(result);
+                }
+
                 // A tuple is an aggregate value. Its fields must be extracted
                 // from that value, rather than addressed as array elements.
                 if let Type::Tuple(fields) = self.resolve_expr_type(object) {
@@ -5962,7 +5972,11 @@ impl SsaBuilder {
                             })?;
                             if let Some(types) = field_typed_types.as_ref() {
                                 if matches!(types.get(i), Some(Type::Any)) {
-                                    field_val = self.maybe_box_for_any_field(block_id, field_val);
+                                    field_val = self.maybe_box_for_any_field(
+                                        block_id,
+                                        field_val,
+                                        &field.value,
+                                    );
                                 }
                             }
                             let offset = offsets[i + first_field] as i64;
@@ -6049,7 +6063,8 @@ impl SsaBuilder {
                     })?;
                     if let Some(types) = field_typed_types.as_ref() {
                         if matches!(types.get(i), Some(Type::Any)) {
-                            field_val = self.maybe_box_for_any_field(block_id, field_val);
+                            field_val =
+                                self.maybe_box_for_any_field(block_id, field_val, &field.value);
                         }
                     }
 
@@ -6579,6 +6594,12 @@ impl SsaBuilder {
                 // the input unchanged and we fall through to the
                 // standard `HirInstruction::Cast` path below.
                 let typed_source = self.resolve_expr_type(&cast.expr);
+                if let Some(result) =
+                    self.character_cast(block_id, operand_val, &typed_source, &cast.target_type)?
+                {
+                    self.settle(started, block_id);
+                    return Ok(result);
+                }
                 let coerced =
                     self.emit_coercion(block_id, operand_val, &typed_source, &cast.target_type);
                 if coerced != operand_val {
@@ -9560,6 +9581,9 @@ impl SsaBuilder {
             None => (value, value_ty),
         };
         let box_symbol = match value_ty {
+            HirType::U32 if matches!(source_ty, Type::Primitive(PrimitiveType::Char)) => {
+                "zyntax_box_char"
+            }
             HirType::I8 | HirType::U8 | HirType::Bool => "zyntax_box_bool",
             HirType::I16 | HirType::U16 | HirType::I32 | HirType::U32 => "zyntax_box_i32",
             HirType::I64 | HirType::U64 => "zyntax_box_i64",
@@ -10115,7 +10139,12 @@ impl SsaBuilder {
     /// don't surface a typed-AST source so we infer one from the
     /// already-emitted HIR. Future call sites should prefer
     /// `emit_coercion` directly with the typed source.
-    fn maybe_box_for_any_field(&mut self, block_id: HirId, value: HirId) -> HirId {
+    fn maybe_box_for_any_field(
+        &mut self,
+        block_id: HirId,
+        value: HirId,
+        given: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
+    ) -> HirId {
         // Synthesize a concrete typed source from the HIR shape so
         // the classifier picks UpcastBox. The exact concrete spelling
         // doesn't matter — only that it's NOT Any.
@@ -10126,7 +10155,11 @@ impl SsaBuilder {
             Some(HirType::I16) => Type::Primitive(PrimitiveType::I16),
             Some(HirType::U16) => Type::Primitive(PrimitiveType::U16),
             Some(HirType::I32) => Type::Primitive(PrimitiveType::I32),
-            Some(HirType::U32) => Type::Primitive(PrimitiveType::U32),
+            // A character has a number for its HIR type.
+            Some(HirType::U32) => match self.resolve_expr_type(given) {
+                character @ Type::Primitive(PrimitiveType::Char) => character,
+                _ => Type::Primitive(PrimitiveType::U32),
+            },
             Some(HirType::I64) | Some(HirType::U64) => Type::Primitive(PrimitiveType::I64),
             Some(HirType::F32) => Type::Primitive(PrimitiveType::F32),
             Some(HirType::F64) => Type::Primitive(PrimitiveType::F64),
@@ -10178,6 +10211,7 @@ impl SsaBuilder {
             | Type::Primitive(PrimitiveType::U16) => ("zyntax_box_get_i32", HirType::I32),
             Type::Primitive(PrimitiveType::I64)
             | Type::Primitive(PrimitiveType::U32)
+            | Type::Primitive(PrimitiveType::Char)
             | Type::Primitive(PrimitiveType::U64) => ("zyntax_box_get_i64", HirType::I64),
             Type::Primitive(PrimitiveType::F32) => ("zyntax_box_get_f32", HirType::F32),
             Type::Primitive(PrimitiveType::F64) => ("zyntax_box_get_f64", HirType::F64),
@@ -12555,7 +12589,7 @@ impl SsaBuilder {
                 PrimitiveType::String => HirType::Ptr(std::sync::Arc::new(HirType::I8)), // String is Ptr<i8>
                 PrimitiveType::USize => HirType::USize,
                 PrimitiveType::ISize => HirType::ISize,
-                _ => HirType::I64, // Default
+                PrimitiveType::Char => HirType::U32, // Unicode scalar
             },
             Type::Tuple(types) if types.is_empty() => HirType::Void,
             Type::Tuple(types) => HirType::Struct(crate::hir::HirStructType {
@@ -13457,6 +13491,9 @@ impl SsaBuilder {
                 // analysis-error swallow in `lower_declaration`.
                 let object_ty = self.resolve_expr_type(&index_expr.object);
                 match &object_ty {
+                    Type::Primitive(zyntax_typed_ast::PrimitiveType::String) => {
+                        Type::Primitive(zyntax_typed_ast::PrimitiveType::Char)
+                    }
                     Type::Array { element_type, .. }
                         if !matches!(**element_type, Type::Any | Type::Unknown) =>
                     {
@@ -13789,7 +13826,10 @@ impl SsaBuilder {
                 _ => HirConstant::F64(*f),
             },
             TypedLiteral::String(s) => HirConstant::String(*s),
-            TypedLiteral::Char(c) => HirConstant::I32(*c as i32),
+            TypedLiteral::Char(c) => match target_ty {
+                ty if Self::int_type_width_and_sign(ty).is_some() => int_const_for(ty, *c as i128),
+                _ => HirConstant::U32(*c as u32),
+            },
             TypedLiteral::Unit => HirConstant::Struct(vec![]),
             // Null is represented as a None variant in Optional type (discriminant 1)
             // A null of a pointer type is a null pointer.
@@ -14173,6 +14213,11 @@ impl SsaBuilder {
             TypedExpression::Index(index_expr) => {
                 // Array assignment: arr[index] = value
                 // Strategy: Bounds check, load array, compute GEP, store value
+                if characters::is_text(&self.resolve_expr_type(&index_expr.object)) {
+                    return Err(crate::CompilerError::Lowering(
+                        characters::UNCHANGING.to_string(),
+                    ));
+                }
 
                 let started = block_id;
                 let mut block_id = block_id;

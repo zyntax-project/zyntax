@@ -187,9 +187,12 @@ fn pieces<'s, 'a: 's>(
         Some(c) if character => format!("{c:?}"),
         _ => n.to_string(),
     };
+    // No character has a number from d800 to dfff.
+    let none = |first: i128, last: i128| character && first >= 0xd800 && last <= 0xdfff;
     starts
         .iter()
         .zip(ends)
+        .filter(|(first, last)| !none(**first, *last))
         .map(|(&first, last)| Form {
             of: Of::Span(first, last),
             name: if first == last {

@@ -2610,7 +2610,7 @@ pattern_range = { start:pattern_range_bound ~ ".." ~ end:pattern_range_bound }
       inclusive: false,
   }
 
-pattern_range_bound = { bound:float_literal | bound:radix_literal | bound:int_literal }
+pattern_range_bound = { bound:float_literal | bound:radix_literal | bound:int_literal | bound:char_literal }
   -> bound
 
 // Rest/spread pattern: `..` (ignore remaining)
@@ -2690,7 +2690,7 @@ pattern_constructor_unit = { name:identifier ~ "(" ~ ")" }
   }
 
 // Literal patterns
-pattern_literal = { pat:string_literal | pat:float_literal | pat:radix_literal | pat:int_literal | pat:bool_literal }
+pattern_literal = { pat:string_literal | pat:char_literal | pat:float_literal | pat:radix_literal | pat:int_literal | pat:bool_literal }
   -> pat
 
 // Wildcard pattern: _
@@ -3117,6 +3117,7 @@ primary_expr = {
     int_literal |
     f_string_literal |
     string_literal |
+    char_literal |
     bool_literal |
     typed_null_expr |     // Null<T> — before var_expr, which would take `Null` as a name
     null_literal |
@@ -3489,6 +3490,12 @@ triple_string_inner = @{ "\\" ~ ANY | !("\"\"\"") ~ ANY }
 regular_string = @{ "\"" ~ string_inner* ~ "\"" }
 
 string_inner = @{ !("\"" | "\\") ~ ANY | "\\" ~ ANY }
+
+// Character: 'a', '\n', '\u{e9}'. One Unicode scalar value.
+char_literal = @{ "'" ~ char_inner* ~ "'" }
+  -> TypedExpression::Literal { value: char_value(text()) }
+
+char_inner = @{ "\\" ~ ANY | !("'" | "\\" | "\n" | "\r") ~ ANY }
 
 // Boolean: true, false
 bool_literal = @{ "true" | "false" }

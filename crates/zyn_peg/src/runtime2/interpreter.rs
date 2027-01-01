@@ -1271,6 +1271,7 @@ impl<'g> GrammarInterpreter<'g> {
                 Type::Primitive(PrimitiveType::String)
             }
             TypedExpression::Literal(TypedLiteral::Bool(_)) => Type::Primitive(PrimitiveType::Bool),
+            TypedExpression::Literal(TypedLiteral::Char(_)) => Type::Primitive(PrimitiveType::Char),
             // Call and Variable expressions need type inference from callee/declaration
             // Use Type::Any to signal that lowering should infer the type
             TypedExpression::Call(_) => Type::Any,
@@ -2920,6 +2921,15 @@ impl<'g> GrammarInterpreter<'g> {
                 Ok(ParsedValue::Literal(TypedLiteral::String(
                     state.intern(&value),
                 )))
+            }
+            // The character a character literal stands for.
+            "char_value" => {
+                let [literal] = args else {
+                    return Err("char_value() requires exactly 1 argument".to_string());
+                };
+                let literal = self.eval_expr_as_string(literal, state)?;
+                let value = super::text::char_value(&literal)?;
+                Ok(ParsedValue::Literal(TypedLiteral::Char(value)))
             }
             "parse_bool" => {
                 if args.len() != 1 {
@@ -4702,6 +4712,7 @@ impl<'g> GrammarInterpreter<'g> {
                     TypedLiteral::Float(_) => Type::Primitive(PrimitiveType::F64),
                     TypedLiteral::Bool(_) => Type::Primitive(PrimitiveType::Bool),
                     TypedLiteral::String(_) => Type::Primitive(PrimitiveType::String),
+                    TypedLiteral::Char(_) => Type::Primitive(PrimitiveType::Char),
                     _ => Type::Any,
                 };
                 Ok(typed_node(TypedExpression::Literal(lit), ty, span))

@@ -36,13 +36,162 @@ const LIBRARY_SEARCH_PATHS: &[&str] = &["C:\\Windows\\System32", "C:\\Program Fi
 ))]
 const LIBRARY_SEARCH_PATHS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 
-/// The runtime's string comparisons, which lowering calls by name. An
-/// executable links no runtime, so it carries them. A string's byte length
-/// is at its start and its bytes follow a header of
-/// `zrtl::string::STRING_HEADER_SIZE`; a null one sorts first.
+/// The runtime's string comparisons and characters, which lowering calls by
+/// name. An executable links no runtime, so it carries them. A string's
+/// byte length is at its start, its count of characters after that and its
+/// flags at 12. Its bytes follow a header of
+/// `zrtl::string::STRING_HEADER_SIZE`, and the index of its characters
+/// follows those in one that has it. A null one sorts first and has no
+/// characters. What cannot be answered ends the program with a message.
 #[cfg(feature = "llvm-backend")]
-const STRING_COMPARISONS_IR: &str = r#"
+const STRING_INTRINSICS_IR: &str = r#"
+@zrtl.index_signed = private unnamed_addr constant [75 x i8] c"runtime error: string index %lld is out of range: the string has %u %s\0A\00\00\00\00"
+@zrtl.index_unsigned = private unnamed_addr constant [75 x i8] c"runtime error: string index %llu is out of range: the string has %u %s\0A\00\00\00\00"
+@zrtl.one_character = private unnamed_addr constant [10 x i8] c"character\00"
+@zrtl.characters = private unnamed_addr constant [11 x i8] c"characters\00"
+@zrtl.number_signed = private unnamed_addr constant [56 x i8] c"runtime error: %lld is not the number of a character\0A\00\00\00"
+@zrtl.number_unsigned = private unnamed_addr constant [56 x i8] c"runtime error: %llu is not the number of a character\0A\00\00\00"
+
 declare i32 @memcmp(ptr, ptr, i64)
+declare i32 @fflush(ptr)
+declare i32 @dprintf(i32, ptr, ...)
+declare void @exit(i32) noreturn
+
+define linkonce_odr i64 @zrtl_string_char_count(ptr %s) nounwind {
+entry:
+  %none = icmp eq ptr %s, null
+  br i1 %none, label %empty, label %counted
+empty:
+  ret i64 0
+counted:
+  %count_at = getelementptr i8, ptr %s, i64 4
+  %count = load i32, ptr %count_at, align 4
+  %wide = zext i32 %count to i64
+  ret i64 %wide
+}
+
+define linkonce_odr i32 @zrtl_string_char(ptr %s, i64 %index, i32 %signed) nounwind {
+entry:
+  %count = call i64 @zrtl_string_char_count(ptr %s)
+  %inside = icmp ult i64 %index, %count
+  br i1 %inside, label %found, label %outside
+outside:
+  %is_signed = icmp ne i32 %signed, 0
+  %format = select i1 %is_signed, ptr @zrtl.index_signed, ptr @zrtl.index_unsigned
+  %single = icmp eq i64 %count, 1
+  %noun = select i1 %single, ptr @zrtl.one_character, ptr @zrtl.characters
+  %shown = trunc i64 %count to i32
+  %flushed = call i32 @fflush(ptr null)
+  %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, i64 %index, i32 %shown, ptr %noun)
+  call void @exit(i32 1)
+  unreachable
+found:
+  %len32 = load i32, ptr %s, align 4
+  %len = zext i32 %len32 to i64
+  %bytes = getelementptr i8, ptr %s, i64 16
+  %single_bytes = icmp eq i64 %len, %count
+  br i1 %single_bytes, label %direct, label %wide
+direct:
+  %one_at = getelementptr i8, ptr %bytes, i64 %index
+  %one8 = load i8, ptr %one_at, align 1
+  %one = zext i8 %one8 to i32
+  %ascii = icmp ult i32 %one, 128
+  %direct_char = select i1 %ascii, i32 %one, i32 65533
+  ret i32 %direct_char
+wide:
+  %flags_at = getelementptr i8, ptr %s, i64 12
+  %flags = load i32, ptr %flags_at, align 4
+  %index_flag = and i32 %flags, 8
+  %indexed = icmp ne i32 %index_flag, 0
+  br i1 %indexed, label %record, label %walk
+record:
+  %padded = add i64 %len, 3
+  %records_at = and i64 %padded, -4
+  %records = getelementptr i8, ptr %bytes, i64 %records_at
+  %block = lshr i64 %index, 6
+  %block_at = mul i64 %block, 12
+  %rec = getelementptr i8, ptr %records, i64 %block_at
+  %start32 = load i32, ptr %rec, align 1
+  %start = zext i32 %start32 to i64
+  %eighth = lshr i64 %index, 3
+  %sub = and i64 %eighth, 7
+  %rest = and i64 %index, 7
+  %first_sub = icmp eq i64 %sub, 0
+  br i1 %first_sub, label %walk, label %within
+within:
+  %sub_at = add i64 %sub, 3
+  %sub_ptr = getelementptr i8, ptr %rec, i64 %sub_at
+  %sub8 = load i8, ptr %sub_ptr, align 1
+  %sub_off = zext i8 %sub8 to i64
+  %within_off = add i64 %start, %sub_off
+  br label %walk
+walk:
+  %off = phi i64 [ 0, %wide ], [ %start, %record ], [ %within_off, %within ], [ %next_off, %step ]
+  %left = phi i64 [ %index, %wide ], [ %rest, %record ], [ %rest, %within ], [ %next_left, %step ]
+  %lead_at = getelementptr i8, ptr %bytes, i64 %off
+  %lead8 = load i8, ptr %lead_at, align 1
+  %lead = zext i8 %lead8 to i32
+  %two = icmp uge i32 %lead, 192
+  %three = icmp uge i32 %lead, 224
+  %four = icmp uge i32 %lead, 240
+  %two32 = zext i1 %two to i32
+  %three32 = zext i1 %three to i32
+  %four32 = zext i1 %four to i32
+  %more_a = add i32 %two32, %three32
+  %more = add i32 %more_a, %four32
+  %here = icmp eq i64 %left, 0
+  br i1 %here, label %decode, label %step
+step:
+  %more64 = zext i32 %more to i64
+  %past = add i64 %off, %more64
+  %next_off = add i64 %past, 1
+  %next_left = sub i64 %left, 1
+  br label %walk
+decode:
+  %alone = icmp eq i32 %more, 0
+  br i1 %alone, label %narrow, label %joined
+narrow:
+  ret i32 %lead
+joined:
+  %low_mask = lshr i32 63, %more
+  %low = and i32 %lead, %low_mask
+  br label %join
+join:
+  %value = phi i32 [ %low, %joined ], [ %next_value, %join ]
+  %at = phi i64 [ %off, %joined ], [ %next_at, %join ]
+  %remain = phi i32 [ %more, %joined ], [ %next_remain, %join ]
+  %next_at = add i64 %at, 1
+  %part_at = getelementptr i8, ptr %bytes, i64 %next_at
+  %part8 = load i8, ptr %part_at, align 1
+  %part = zext i8 %part8 to i32
+  %six = and i32 %part, 63
+  %shifted = shl i32 %value, 6
+  %next_value = or i32 %shifted, %six
+  %next_remain = sub i32 %remain, 1
+  %joined_all = icmp eq i32 %next_remain, 0
+  br i1 %joined_all, label %done, label %join
+done:
+  ret i32 %next_value
+}
+
+define linkonce_odr i32 @zrtl_char_from_int(i64 %number, i32 %signed) nounwind {
+entry:
+  %small = icmp ult i64 %number, 1114112
+  %group = lshr i64 %number, 11
+  %whole = icmp ne i64 %group, 27
+  %valid = and i1 %small, %whole
+  br i1 %valid, label %given, label %refused
+given:
+  %char = trunc i64 %number to i32
+  ret i32 %char
+refused:
+  %is_signed = icmp ne i32 %signed, 0
+  %format = select i1 %is_signed, ptr @zrtl.number_signed, ptr @zrtl.number_unsigned
+  %flushed = call i32 @fflush(ptr null)
+  %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, i64 %number)
+  call void @exit(i32 1)
+  unreachable
+}
 
 define linkonce_odr i32 @zrtl_string_compare(ptr %a, ptr %b) nounwind {
 entry:
@@ -88,27 +237,33 @@ define linkonce_odr i32 @zrtl_string_equals(ptr %a, ptr %b) nounwind {
 }
 "#;
 
-/// Define the string comparisons in `module` where it calls them.
+/// Define the string intrinsics in `module` where it calls them.
 #[cfg(feature = "llvm-backend")]
-fn define_string_comparisons(module: &inkwell::module::Module) -> Result<(), String> {
-    use zyntax_compiler::string_intrinsics::{STRING_COMPARE, STRING_EQUALS};
-    let called = [STRING_COMPARE, STRING_EQUALS]
-        .iter()
-        .any(|name| module.get_function(name).is_some());
+fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), String> {
+    use zyntax_compiler::string_intrinsics::{
+        CHAR_FROM_INT, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS,
+    };
+    let called = [
+        STRING_COMPARE,
+        STRING_EQUALS,
+        STRING_CHAR,
+        STRING_CHAR_COUNT,
+        CHAR_FROM_INT,
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
     if !called {
         return Ok(());
     }
     let text = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
-        STRING_COMPARISONS_IR.as_bytes(),
-        "string_comparisons",
+        STRING_INTRINSICS_IR.as_bytes(),
+        "string_intrinsics",
     );
-    let comparisons = module
+    let intrinsics = module
         .get_context()
         .create_module_from_ir(text)
         .map_err(|e| e.to_string())?;
-    module
-        .link_in_module(comparisons)
-        .map_err(|e| e.to_string())
+    module.link_in_module(intrinsics).map_err(|e| e.to_string())
 }
 
 /// Resolve a library path, searching standard locations if needed
@@ -211,8 +366,8 @@ pub fn compile_llvm(
         .compile_module(&module)
         .map_err(|e| format!("Compilation failed: {}", e))?;
 
-    define_string_comparisons(backend.module())
-        .map_err(|e| format!("Failed to add the string comparisons: {}", e))?;
+    define_string_intrinsics(backend.module())
+        .map_err(|e| format!("Failed to add the string intrinsics: {}", e))?;
 
     if verbose {
         info!("Generated {} bytes of LLVM IR", llvm_ir.len());
@@ -253,7 +408,9 @@ pub fn compile_llvm(
             "generic",
             "",
             llvm_opt,
-            RelocMode::Default,
+            // `cc` links a position-independent executable where that is its
+            // default, and such a link takes no absolute addresses.
+            RelocMode::PIC,
             CodeModel::Default,
         )
         .ok_or("Failed to create target machine")?;

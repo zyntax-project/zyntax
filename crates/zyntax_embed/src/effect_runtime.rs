@@ -1495,6 +1495,16 @@ pub fn box_runtime_symbol_infos() -> Vec<zyntax_compiler::zrtl::RuntimeSymbolInf
             },
         ),
         (
+            "zyntax_box_char",
+            zyntax_compiler::zrtl::zyntax_box_char as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params1(i32_tag()),
+            },
+        ),
+        (
             "zyntax_box_i64",
             zyntax_compiler::zrtl::zyntax_box_i64 as *const u8,
             ZrtlSymbolSig {

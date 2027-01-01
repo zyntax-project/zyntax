@@ -213,6 +213,8 @@ impl TypeTag {
         PrimitiveSize::Bits32 as u16,
         TypeFlags::NONE,
     );
+    /// The number of a character, shown as the character.
+    pub const CHAR: Self = Self(::zrtl::TypeTag::CHAR.0);
     pub const F64: Self = Self::new(
         TypeCategory::Float,
         PrimitiveSize::Bits64 as u16,
@@ -1717,6 +1719,18 @@ pub unsafe extern "C" fn zyntax_box_i32(value: i32) -> *mut DynamicBoxRepr {
     })
 }
 
+/// Create a DynamicBox for a character, given its number
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zyntax_box_char(value: i32) -> *mut DynamicBoxRepr {
+    box_on_heap(DynamicBoxRepr {
+        tag: TypeTag::CHAR.0,
+        size: 4,
+        data: scalar_on_heap(value),
+        dropper: Some(drop_box_scalar),
+        display_fn: None,
+    })
+}
+
 /// Create a DynamicBox for an i64 value
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zyntax_box_i64(value: i64) -> *mut DynamicBoxRepr {
@@ -2120,6 +2134,7 @@ pub fn type_tag_for_hir_type(ty: &crate::hir::HirType) -> TypeTag {
 pub fn box_runtime_symbols() -> Vec<(&'static str, *const u8, u8)> {
     vec![
         ("zyntax_box_i32", zyntax_box_i32 as *const u8, 1),
+        ("zyntax_box_char", zyntax_box_char as *const u8, 1),
         ("zyntax_box_i64", zyntax_box_i64 as *const u8, 1),
         ("zyntax_box_f32", zyntax_box_f32 as *const u8, 1),
         ("zyntax_box_f64", zyntax_box_f64 as *const u8, 1),

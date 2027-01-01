@@ -43,7 +43,9 @@ use crate::hir::{
     HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule, HirType, HirVTable,
     IdHashMap, IdHashSet,
 };
-use crate::string_intrinsics::STRING_EQUALS;
+use crate::string_intrinsics::{
+    CHAR_FROM_INT, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS,
+};
 use crate::value_layout::{size_of_hir_ty, struct_layout};
 use indexmap::IndexSet;
 use std::collections::HashMap;
@@ -232,6 +234,9 @@ enum Callee {
     Realloc,
     StringEquals,
     StringCompare,
+    StringChar,
+    StringCharCount,
+    CharFromInt,
     /// Runs the module's initializers.
     Start,
 }
@@ -435,13 +440,19 @@ impl<'m> Linker<'m> {
         }
     }
 
-    /// A standalone module's own form of the string comparison `name`.
-    pub(super) fn string_comparison(&mut self, name: &str) -> u32 {
-        self.slot(if name == STRING_EQUALS {
-            Callee::StringEquals
-        } else {
-            Callee::StringCompare
-        })
+    /// A standalone module's own form of the string intrinsic `name`, and
+    /// what it gives. `None` for one that makes a string, which a module
+    /// imports.
+    pub(super) fn string_intrinsic(&mut self, name: &str) -> Option<(u32, Repr)> {
+        let (callee, result) = match name {
+            STRING_EQUALS => (Callee::StringEquals, repr::I32),
+            STRING_COMPARE => (Callee::StringCompare, repr::I32),
+            STRING_CHAR => (Callee::StringChar, repr::I32),
+            STRING_CHAR_COUNT => (Callee::StringCharCount, repr::I64),
+            CHAR_FROM_INT => (Callee::CharFromInt, repr::I32),
+            _ => return None,
+        };
+        Some((self.slot(callee), result))
     }
 
     /// Call through the function address on top of `params` 64-bit
@@ -1025,6 +1036,21 @@ impl<'m> Linker<'m> {
         }
         if called.contains(&equals) || called.contains(&compare) {
             runtime.push((compare, "string compare", strings::compare()));
+        }
+        let characters: [(Callee, &str, fn() -> Routine); 3] = [
+            (Callee::StringChar, "string char", strings::char_at),
+            (
+                Callee::StringCharCount,
+                "string char count",
+                strings::char_count,
+            ),
+            (Callee::CharFromInt, "char from int", strings::char_from_int),
+        ];
+        for (callee, name, routine) in characters {
+            let slot = self.slot(callee);
+            if called.contains(&slot) {
+                runtime.push((slot, name, routine()));
+            }
         }
         for (slot, name, routine) in runtime {
             let Routine {

@@ -18,7 +18,7 @@ use crate::hir::{
     HirTerminator, HirType, HirValueKind, IdHashMap, IdHashSet, Intrinsic, UnaryOp,
     VectorMinMaxKind, VectorUnaryKind,
 };
-use crate::string_intrinsics::is_string_comparison;
+use crate::string_intrinsics::{STRING_CHAR, STRING_CHAR_COUNT, can_fail, is_string_intrinsic};
 use crate::value_layout::{align_of_hir_ty, size_of_hir_ty, struct_layout, union_layout};
 use wasm_encoder::{Instruction as WasmInst, ValType};
 
@@ -1605,11 +1605,11 @@ impl<'l, 'm> Body<'l, 'm> {
             return self.intrinsic(out, result, intrinsic, args, &[]);
         }
         // A host has its own; a module on its own brings them.
-        if !self.linker.hosted() && is_string_comparison(name) && args.len() == 2 {
-            self.push_address(out, args[0])?;
-            self.push_address(out, args[1])?;
-            out.push(WasmInst::Call(self.linker.string_comparison(name)));
-            return self.finish_call(out, result, Some(I32));
+        if !self.linker.hosted()
+            && is_string_intrinsic(name)
+            && let Some((slot, gives)) = self.linker.string_intrinsic(name)
+        {
+            return self.call_string_intrinsic(out, result, name, args, slot, gives);
         }
         // A loop spread over threads runs its band over the whole range.
         if name == "zyntax_parallel_for" && args.len() == 5 {
@@ -1635,7 +1635,74 @@ impl<'l, 'm> Body<'l, 'm> {
             self.push_as(out, *arg, param)?;
         }
         out.push(WasmInst::Call(slot));
+        // The host holds the message of the one that failed.
+        if can_fail(name) && returned.is_some() {
+            self.unless_answered(out, Code::new());
+        }
         self.finish_call(out, result, returned)
+    }
+
+    /// Trap after `report` when the character just left is none, which a
+    /// negative number says. The character stays on the stack.
+    fn unless_answered(&mut self, out: &mut Code, report: Code) {
+        let answer = self.new_local(ValType::I32);
+        out.extend([
+            WasmInst::LocalTee(answer),
+            WasmInst::I32Const(0),
+            WasmInst::I32LtS,
+            WasmInst::If(wasm_encoder::BlockType::Empty),
+        ]);
+        out.extend(report);
+        out.extend([
+            WasmInst::Unreachable,
+            WasmInst::End,
+            WasmInst::LocalGet(answer),
+        ]);
+    }
+
+    /// Call the module's own form of the string intrinsic `name`, which is
+    /// in `slot`. Why one that fails has no answer is told to the imports
+    /// `zrtl_string_index_error(index, length)` and
+    /// `zrtl_char_number_error(number)` before the trap.
+    fn call_string_intrinsic(
+        &mut self,
+        out: &mut Code,
+        result: Option<HirId>,
+        name: &str,
+        args: &[HirId],
+        slot: u32,
+        gives: Repr,
+    ) -> Result<()> {
+        if !can_fail(name) {
+            for arg in args {
+                self.push_address(out, *arg)?;
+            }
+            out.push(WasmInst::Call(slot));
+            return self.finish_call(out, result, Some(gives));
+        }
+        let mut report = Code::new();
+        if name == STRING_CHAR {
+            self.push_address(out, args[0])?;
+            self.push_as(out, args[1], I64)?;
+            self.push_as(&mut report, args[1], I64)?;
+            self.push_address(&mut report, args[0])?;
+            let count = self.linker.string_intrinsic(STRING_CHAR_COUNT);
+            report.extend(count.map(|(count, _)| WasmInst::Call(count)));
+            let tell = self
+                .linker
+                .symbol("zrtl_string_index_error", vec![I64; 2], None)?;
+            report.push(WasmInst::Call(tell));
+        } else {
+            self.push_as(out, args[0], I64)?;
+            self.push_as(&mut report, args[0], I64)?;
+            let tell = self
+                .linker
+                .symbol("zrtl_char_number_error", vec![I64], None)?;
+            report.push(WasmInst::Call(tell));
+        }
+        out.push(WasmInst::Call(slot));
+        self.unless_answered(out, report);
+        self.finish_call(out, result, Some(gives))
     }
 
     /// The function whose address `id` is.

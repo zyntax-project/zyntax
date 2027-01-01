@@ -15,6 +15,24 @@ pub(super) fn string_value(literal: &str) -> Result<String, String> {
     Err(format!("{literal} is not a string"))
 }
 
+/// The character a character literal stands for: what is between its
+/// quotes, or the escape there.
+pub(super) fn char_value(literal: &str) -> Result<char, String> {
+    let inner = literal
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .ok_or_else(|| format!("{literal} is not a character"))?;
+    let text = unescape(inner)?;
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c),
+        (None, _) => Err(format!("{literal} holds no character")),
+        _ => Err(format!(
+            "{literal} holds more than one character; text goes in double quotes"
+        )),
+    }
+}
+
 /// `text` with its escapes read: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`,
 /// `\xNN` up to `7f` and `\u{...}`. A backslash at the end of a line joins
 /// it to the next.
@@ -82,6 +100,28 @@ mod tests {
             "x \"q\"\ny"
         );
         assert_eq!(string_value(r#""""""""#).unwrap(), "");
+    }
+
+    #[test]
+    fn a_character_loses_its_quotes() {
+        for (literal, c) in [
+            ("'a'", 'a'),
+            ("' '", ' '),
+            ("'\"'", '"'),
+            ("'\u{e9}'", '\u{e9}'),
+            ("'\u{1f600}'", '\u{1f600}'),
+            (r"'\n'", '\n'),
+            (r"'\''", '\''),
+            (r"'\\'", '\\'),
+            (r"'\x41'", 'A'),
+            (r"'\u{20ac}'", '\u{20ac}'),
+        ] {
+            assert_eq!(char_value(literal), Ok(c), "{literal}");
+        }
+        // The second is a letter and an accent on it.
+        for literal in ["''", "'e\u{301}'", "'ab'", r"'\q'", r"'\u{d800}'", "a"] {
+            assert!(char_value(literal).is_err(), "{literal}");
+        }
     }
 
     #[test]

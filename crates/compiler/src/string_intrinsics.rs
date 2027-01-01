@@ -5,6 +5,14 @@
 //! nothing about them, so lowering turns a comparison of two strings into
 //! a call to one of these. Every tier then runs the same comparison.
 //!
+//! The characters of a string are reached the same way. A character is one
+//! Unicode scalar value, held as its number in 32 bits, and a position
+//! counts characters.
+//!
+//! A call that cannot give an answer ends the program with a message. An
+//! interpreter takes the message as its error instead, through
+//! [`interpreted_string_symbols`] and [`take_failure`].
+//!
 //! Each backend that runs code registers them itself, through
 //! [`string_runtime_symbols`].
 
@@ -12,6 +20,19 @@
 pub const STRING_EQUALS: &str = "zrtl_string_equals";
 /// Orders two strings.
 pub const STRING_COMPARE: &str = "zrtl_string_compare";
+
+/// The character of a string at a position.
+pub const STRING_CHAR: &str = "zrtl_string_char";
+/// How many characters a string has.
+pub const STRING_CHAR_COUNT: &str = "zrtl_string_char_count";
+/// The string of one character.
+pub const CHAR_TEXT: &str = "zrtl_char_text";
+/// The character with a number.
+pub const CHAR_FROM_INT: &str = "zrtl_char_from_int";
+
+/// What a call gives in place of a character when there is none. The
+/// caller stops there.
+const NO_CHAR: i32 = -1;
 
 /// Compare two ZRTL strings for equality. Returns `1` for equal, `0`
 /// otherwise.
@@ -38,33 +59,340 @@ pub unsafe extern "C" fn zrtl_string_compare(a: *const i32, b: *const i32) -> i3
     bytes(a).cmp(&bytes(b)) as i32
 }
 
-/// `(name, function pointer)` of each intrinsic.
+/// The character of `s` at `index`, or why there is none. The cost does
+/// not grow with the string: one that is all ASCII is read at the
+/// position, a long one has an index of its characters, and any other is
+/// short enough to count through.
+///
+/// # Safety
+///
+/// `s` must be null or point at a valid ZRTL string.
+unsafe fn char_at(s: *const i32, index: i64, signed: bool) -> Result<char, String> {
+    use ::zrtl::string::{string_as_bytes, string_char_count, string_char_range};
+    let count = unsafe { string_char_count(s) };
+    let at = if signed {
+        usize::try_from(index).ok()
+    } else {
+        usize::try_from(index as u64).ok()
+    };
+    let Some(at) = at.filter(|at| *at < count) else {
+        let index = spelled(index, signed);
+        let s = if count == 1 { "" } else { "s" };
+        return Err(format!(
+            "string index {index} is out of range: the string has {count} character{s}"
+        ));
+    };
+    let bytes = unsafe { string_as_bytes(s) };
+    let first = if bytes.len() == count {
+        &bytes[at..at + 1]
+    } else {
+        unsafe { string_char_range(s, at) }
+            .and_then(|range| bytes.get(range))
+            .unwrap_or_default()
+    };
+    // A byte of a string that is not text stands for no character.
+    Ok(std::str::from_utf8(first)
+        .ok()
+        .and_then(|text| text.chars().next())
+        .unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+fn char_from_int(value: i64, signed: bool) -> Result<char, String> {
+    let number = if signed {
+        u32::try_from(value).ok()
+    } else {
+        u32::try_from(value as u64).ok()
+    };
+    number.and_then(char::from_u32).ok_or_else(|| {
+        format!(
+            "{} is not the number of a character",
+            spelled(value, signed)
+        )
+    })
+}
+
+fn spelled(value: i64, signed: bool) -> String {
+    if signed {
+        value.to_string()
+    } else {
+        (value as u64).to_string()
+    }
+}
+
+/// End the program: compiled code has no way to hand an error up.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn string_runtime_symbols() -> [(&'static str, *const u8); 2] {
+fn stop(message: &str) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    eprintln!("runtime error: {message}");
+    // Threads that are still compiling keep what an orderly exit destroys.
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(1)
+}
+
+/// The character of a string at a position, counted from zero. `signed` is
+/// zero when `index` is the bits of an unsigned number.
+///
+/// # Safety
+///
+/// `s` must be null or point at a valid ZRTL string.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zrtl_string_char(s: *const i32, index: i64, signed: i32) -> i32 {
+    match unsafe { char_at(s, index, signed != 0) } {
+        Ok(c) => c as i32,
+        Err(message) => stop(&message),
+    }
+}
+
+/// The character with the number `value`, as [`zrtl_string_char`] reads it.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn zrtl_char_from_int(value: i64, signed: i32) -> i32 {
+    match char_from_int(value, signed != 0) {
+        Ok(c) => c as i32,
+        Err(message) => stop(&message),
+    }
+}
+
+/// How many characters a string has; none when it is null.
+///
+/// # Safety
+///
+/// `s` must be null or point at a valid ZRTL string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zrtl_string_char_count(s: *const i32) -> i64 {
+    unsafe { ::zrtl::string::string_char_count(s) as i64 }
+}
+
+/// The string of the character `c`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zrtl_char_text(c: i32) -> *mut i32 {
+    match u8::try_from(c) {
+        Ok(c) => ::zrtl::string::char_text(c),
+        Err(_) => {
+            let c = char::from_u32(c as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+            ::zrtl::string::string_new(c.encode_utf8(&mut [0; 4]))
+        }
+    }
+}
+
+thread_local! {
+    static FAILURE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// Why the last call made for an interpreter on this thread gave nothing.
+pub fn take_failure() -> Option<String> {
+    FAILURE.with(|f| f.take())
+}
+
+/// The character as an interpreter is given it, with a failure set aside
+/// for [`take_failure`].
+fn held(found: Result<char, String>) -> i32 {
+    match found {
+        Ok(c) => c as i32,
+        Err(message) => {
+            FAILURE.with(|f| f.set(Some(message)));
+            NO_CHAR
+        }
+    }
+}
+
+/// `(name, function pointer)` of each intrinsic, for compiled code.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn string_runtime_symbols() -> [(&'static str, *const u8); 6] {
     [
         (STRING_EQUALS, zrtl_string_equals as *const u8),
         (STRING_COMPARE, zrtl_string_compare as *const u8),
+        (STRING_CHAR, zrtl_string_char as *const u8),
+        (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8),
+        (CHAR_TEXT, zrtl_char_text as *const u8),
+        (CHAR_FROM_INT, zrtl_char_from_int as *const u8),
     ]
 }
 
-/// `(name, function pointer)` of each intrinsic. An indirect call checks
-/// its callee's type here, and the callers of these pass and take `i64`.
-#[cfg(target_arch = "wasm32")]
-pub fn string_runtime_symbols() -> [(&'static str, *const u8); 2] {
-    extern "C" fn equals(a: i64, b: i64) -> i64 {
-        unsafe { zrtl_string_equals(a as usize as *const i32, b as usize as *const i32) as i64 }
+/// `(name, function pointer, parameters)` of each intrinsic, for an
+/// interpreter.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
+    unsafe extern "C" fn char(s: *const i32, index: i64, signed: i32) -> i32 {
+        held(unsafe { char_at(s, index, signed != 0) })
     }
-    extern "C" fn compare(a: i64, b: i64) -> i64 {
-        unsafe { zrtl_string_compare(a as usize as *const i32, b as usize as *const i32) as i64 }
+    extern "C" fn from_int(value: i64, signed: i32) -> i32 {
+        held(char_from_int(value, signed != 0))
     }
     [
-        (STRING_EQUALS, equals as *const u8),
-        (STRING_COMPARE, compare as *const u8),
+        (STRING_EQUALS, zrtl_string_equals as *const u8, 2),
+        (STRING_COMPARE, zrtl_string_compare as *const u8, 2),
+        (STRING_CHAR, char as *const u8, 3),
+        (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8, 1),
+        (CHAR_TEXT, zrtl_char_text as *const u8, 1),
+        (CHAR_FROM_INT, from_int as *const u8, 2),
     ]
 }
 
-/// Whether `symbol` is one of these: it reads its arguments, keeps
-/// neither and writes nothing.
+/// `(name, function pointer, parameters)` of each intrinsic. An indirect
+/// call checks its callee's type here, and the callers of these pass and
+/// take `i64`.
+#[cfg(target_arch = "wasm32")]
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
+    fn at(s: i64) -> *const i32 {
+        s as usize as *const i32
+    }
+    extern "C" fn equals(a: i64, b: i64) -> i64 {
+        unsafe { zrtl_string_equals(at(a), at(b)) as i64 }
+    }
+    extern "C" fn compare(a: i64, b: i64) -> i64 {
+        unsafe { zrtl_string_compare(at(a), at(b)) as i64 }
+    }
+    extern "C" fn char(s: i64, index: i64, signed: i64) -> i64 {
+        held(unsafe { char_at(at(s), index, signed != 0) }) as i64
+    }
+    extern "C" fn count(s: i64) -> i64 {
+        unsafe { zrtl_string_char_count(at(s)) }
+    }
+    extern "C" fn text(c: i64) -> i64 {
+        zrtl_char_text(c as i32) as usize as i64
+    }
+    extern "C" fn from_int(value: i64, signed: i64) -> i64 {
+        held(char_from_int(value, signed != 0)) as i64
+    }
+    [
+        (STRING_EQUALS, equals as *const u8, 2),
+        (STRING_COMPARE, compare as *const u8, 2),
+        (STRING_CHAR, char as *const u8, 3),
+        (STRING_CHAR_COUNT, count as *const u8, 1),
+        (CHAR_TEXT, text as *const u8, 1),
+        (CHAR_FROM_INT, from_int as *const u8, 2),
+    ]
+}
+
+/// Whether `symbol` compares two strings.
 pub fn is_string_comparison(symbol: &str) -> bool {
     matches!(symbol, STRING_EQUALS | STRING_COMPARE)
+}
+
+/// Whether `symbol` can end without an answer. An interpreter asks
+/// [`take_failure`] after a call of one.
+pub fn can_fail(symbol: &str) -> bool {
+    matches!(symbol, STRING_CHAR | CHAR_FROM_INT)
+}
+
+/// Whether `symbol` is one of these: it reads its arguments, keeps none and
+/// writes nothing its caller can read.
+pub fn is_string_intrinsic(symbol: &str) -> bool {
+    is_string_comparison(symbol)
+        || can_fail(symbol)
+        || matches!(symbol, STRING_CHAR_COUNT | CHAR_TEXT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::zrtl::string::{encode_constant, string_free, string_new};
+
+    fn chars_of(text: &str) {
+        let s = string_new(text);
+        let chars: Vec<char> = text.chars().collect();
+        unsafe {
+            assert_eq!(zrtl_string_char_count(s), chars.len() as i64);
+            for (at, c) in chars.iter().enumerate() {
+                assert_eq!(char_at(s, at as i64, true), Ok(*c), "{at} of {text}");
+            }
+            for past in [chars.len() as i64, -1, i64::MIN, i64::MAX] {
+                assert!(char_at(s, past, true).is_err(), "{past} of {text}");
+            }
+            string_free(s);
+        }
+    }
+
+    #[test]
+    fn a_position_counts_characters() {
+        for text in [
+            "",
+            "a",
+            "hello",
+            "h\u{e9}llo",
+            "\u{20ac}",
+            "\u{1f600}a\u{df}",
+        ] {
+            chars_of(text);
+            // Long enough for the index of characters.
+            chars_of(&text.repeat(80));
+        }
+    }
+
+    #[test]
+    fn a_failure_names_the_index_and_the_length() {
+        let s = string_new("h\u{e9}");
+        let why = |index, signed| unsafe { char_at(s, index, signed) }.unwrap_err();
+        assert_eq!(
+            why(2, true),
+            "string index 2 is out of range: the string has 2 characters"
+        );
+        assert!(why(-1, true).contains("index -1 "));
+        assert!(why(-1, false).contains("index 18446744073709551615 "));
+        let one = string_new("x");
+        let why = unsafe { char_at(one, 1, true) }.unwrap_err();
+        assert!(why.ends_with("has 1 character"), "{why}");
+        let none = unsafe { char_at(std::ptr::null(), 0, true) }.unwrap_err();
+        assert!(none.ends_with("has 0 characters"), "{none}");
+        unsafe {
+            string_free(s);
+            string_free(one);
+        }
+    }
+
+    #[test]
+    fn a_byte_that_is_not_text_is_no_character() {
+        let image = encode_constant(b"a\xff");
+        // The image is moved to where a header may lie.
+        let words: Vec<u128> = image
+            .chunks_exact(16)
+            .map(|c| u128::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let s = words.as_ptr() as *const i32;
+        unsafe {
+            assert_eq!(char_at(s, 0, true), Ok('a'));
+            assert_eq!(char_at(s, 1, true), Ok(char::REPLACEMENT_CHARACTER));
+            assert!(char_at(s, 2, true).is_err());
+        }
+    }
+
+    #[test]
+    fn a_number_is_a_character_or_not() {
+        assert_eq!(char_from_int(0x1f600, true), Ok('\u{1f600}'));
+        assert_eq!(char_from_int(0, false), Ok('\0'));
+        for value in [-1, 0xd800, 0xdfff, 0x11_0000, i64::MAX] {
+            assert!(char_from_int(value, true).is_err(), "{value}");
+        }
+        assert!(char_from_int(i64::MIN, false).is_err());
+    }
+
+    #[test]
+    fn the_text_of_a_character() {
+        for c in ['a', '\0', '\u{e9}', '\u{20ac}', '\u{1f600}'] {
+            let s = zrtl_char_text(c as i32);
+            unsafe {
+                assert_eq!(
+                    ::zrtl::string::string_as_str(s),
+                    Some(c.to_string().as_str())
+                );
+                string_free(s);
+            }
+        }
+    }
+
+    #[test]
+    fn an_interpreter_takes_the_failure() {
+        assert_eq!(held(Err("why".to_string())), NO_CHAR);
+        assert_eq!(take_failure().as_deref(), Some("why"));
+        assert_eq!(take_failure(), None);
+        assert_eq!(held(Ok('a')), 'a' as i32);
+        assert_eq!(take_failure(), None);
+    }
 }

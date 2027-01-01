@@ -831,6 +831,8 @@ pub enum Op {
         args: u32,
         sig: u32,
     },
+    /// End with the failure the call before this one set aside, if any.
+    CheckAnswer,
     /// `Intrinsic::Malloc` lowered to a runtime-sized allocation via
     /// the interpreter's `Memory` arena. `size_reg` carries the
     /// byte count at runtime; result is a `ZyntaxValue::Pointer`.
@@ -2546,6 +2548,9 @@ fn lower_inst(
                         args: args_idx,
                         sig,
                     });
+                    if crate::string_intrinsics::can_fail(name) {
+                        cf.code.push(Op::CheckAnswer);
+                    }
                 }
                 HirCallable::Indirect(target) => {
                     // A call through a pointer: its shape is the operand
@@ -3426,9 +3431,14 @@ pub enum InterpError {
     UndefinedSsaValue(HirId),
     UnknownFunction(String),
     UnsupportedInstruction(String),
-    TypeMismatch { expected: String, got: String },
+    TypeMismatch {
+        expected: String,
+        got: String,
+    },
     DivisionByZero,
     OutOfMemory,
+    /// The program did what has no answer, said in its own terms.
+    Stopped(String),
     Host(String),
 }
 
@@ -3445,6 +3455,7 @@ impl core::fmt::Display for InterpError {
             }
             InterpError::DivisionByZero => f.write_str("integer division by zero"),
             InterpError::OutOfMemory => f.write_str("out of memory"),
+            InterpError::Stopped(message) => f.write_str(message),
             InterpError::Host(msg) => write!(f, "host error: {}", msg),
         }
     }
@@ -3650,12 +3661,12 @@ impl HirInterpreter {
     pub fn new() -> Self {
         Self {
             // What lowering itself calls resolves in any interpreter.
-            symbols: crate::string_intrinsics::string_runtime_symbols()
+            symbols: crate::string_intrinsics::interpreted_string_symbols()
                 .into_iter()
-                .map(|(name, ptr)| {
+                .map(|(name, ptr, param_count)| {
                     let entry = SymbolEntry {
                         ptr,
-                        param_count: 2,
+                        param_count,
                         sig: None,
                     };
                     (name.to_string(), entry)
@@ -6040,6 +6051,12 @@ impl HirInterpreter {
                 }
                 Op::RetVoid => {
                     return Ok(ZyntaxValue::Void);
+                }
+                Op::CheckAnswer => {
+                    if let Some(message) = crate::string_intrinsics::take_failure() {
+                        return Err(InterpError::Stopped(message));
+                    }
+                    pc += 1;
                 }
                 Op::Unreachable => {
                     return Err(InterpError::Host(

@@ -328,6 +328,8 @@ impl TypeTag {
         PrimitiveSize::Bits64 as u16,
         TypeFlags::NONE,
     );
+    /// A Unicode scalar value, held as its number in 32 bits.
+    pub const CHAR: Self = Self::new(TypeCategory::UInt, 0x10, TypeFlags::NONE);
     pub const STRING: Self = Self::new(TypeCategory::String, 0, TypeFlags::NONE);
 }
 

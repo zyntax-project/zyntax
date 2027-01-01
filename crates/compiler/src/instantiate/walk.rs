@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use zyntax_typed_ast::source::Span;
 use zyntax_typed_ast::type_registry::{AsyncKind, CallingConvention};
 use zyntax_typed_ast::typed_ast::{
-    BinaryOp, TypedBlock, TypedCall, TypedDeclaration, TypedExpression, TypedFieldInit,
+    BinaryOp, TypedBlock, TypedCall, TypedCast, TypedDeclaration, TypedExpression, TypedFieldInit,
     TypedLambda, TypedLambdaBody, TypedLiteral, TypedLoop, TypedMatchArm, TypedMethodCall,
     TypedMethodParam, TypedNamedArg, TypedNode, TypedPattern, TypedSelectOperation, TypedStatement,
     UnaryOp,
@@ -20,12 +20,12 @@ use zyntax_typed_ast::{
 
 /// What is known of a value.
 #[derive(Clone, Debug)]
-struct Known {
-    ty: Type,
+pub(super) struct Known {
+    pub(super) ty: Type,
     /// Whether it is a literal, which takes the type it is asked to have.
     weak: bool,
     /// The integer it spells, when it is one written out.
-    spells: Option<i128>,
+    pub(super) spells: Option<i128>,
 }
 
 impl Known {
@@ -404,6 +404,23 @@ fn fit(e: &mut Expr, ty: &Type) {
 
 /// What prints a value of any type.
 const PRINTS: [&str; 5] = ["println", "print", "eprintln", "eprint", "print_dynamic"];
+
+pub(super) fn is_character(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(PrimitiveType::Char))
+}
+
+/// Turn the character `e` into the text of it alone.
+fn as_text(e: &mut Expr) {
+    let text = Type::Primitive(PrimitiveType::String);
+    let span = e.span;
+    let held = TypedNode::new(TypedExpression::Literal(TypedLiteral::Unit), text, span);
+    let mut character = std::mem::replace(e, held);
+    character.ty = Type::Primitive(PrimitiveType::Char);
+    e.node = TypedExpression::Cast(TypedCast {
+        expr: Box::new(character),
+        target_type: e.ty.clone(),
+    });
+}
 
 /// Whether `name` makes text of values of any type.
 fn makes_text(name: &str) -> bool {
@@ -1290,17 +1307,21 @@ impl Instantiate {
             TypedExpression::Binary(binary) => {
                 let known = self.binary(b, binary, want, span)?;
                 // What an operator of the program's own makes is not
-                // readable from its operands, and a comparison is typed
-                // after one of them.
-                let compared = known.ty == boolean();
-                if compared || matches!(known.ty, Type::Named { .. }) && is_unknown(&stated(&e.ty))
-                {
+                // readable from its operands, and a comparison or text is
+                // typed after one of them.
+                let apart =
+                    known.ty == boolean() || known.ty == Type::Primitive(PrimitiveType::String);
+                if apart || matches!(known.ty, Type::Named { .. }) && is_unknown(&stated(&e.ty)) {
                     e.ty = known.ty.clone();
                 }
                 known
             }
             TypedExpression::Unary(u) => {
                 let known = self.expr(b, &mut u.operand, want)?;
+                if is_character(&known.ty) && u.op != UnaryOp::Not {
+                    let why = "a character has no sign and no bits; convert it to a number first";
+                    return Err(self.refuse(b.own, span, why.to_string()));
+                }
                 match u.op {
                     UnaryOp::Not => Known::of(boolean()),
                     UnaryOp::Minus | UnaryOp::Plus => known,
@@ -1338,11 +1359,14 @@ impl Instantiate {
             }
             TypedExpression::Index(i) => {
                 let object = self.expr(b, &mut i.object, &anything)?;
-                self.expr(b, &mut i.index, &anything)?;
+                let index = self.expr(b, &mut i.index, &anything)?;
                 match &object.ty {
                     Type::Primitive(PrimitiveType::String) => {
-                        let what = "text is not indexed: a character can take more than one byte";
-                        return Err(self.refuse(b.own, e.span, what.to_string()));
+                        self.positions(&index.ty)
+                            .map_err(|why| self.refuse(b.own, i.index.span, why))?;
+                        i.object.ty = Type::Primitive(PrimitiveType::String);
+                        e.ty = Type::Primitive(PrimitiveType::Char);
+                        Known::of(e.ty.clone())
                     }
                     Type::Fiber(_) => Known::unknown(),
                     ty => Known::of(self.item_of(ty).unwrap_or(Type::Unknown)),
@@ -1458,10 +1482,15 @@ impl Instantiate {
                 Known::of(known.ty)
             }
             TypedExpression::Cast(c) => {
-                self.expr(b, &mut c.expr, &anything)?;
+                let from = self.expr(b, &mut c.expr, &anything)?;
                 let same = e.ty == c.target_type;
                 self.make_concrete(&mut c.target_type, &b.subst)
                     .map_err(|e| self.refuse(b.own, span, e))?;
+                self.turns_into(&from, &c.target_type)
+                    .map_err(|why| self.refuse(b.own, span, why))?;
+                if is_character(&from.ty) {
+                    c.expr.ty = from.ty;
+                }
                 if same {
                     e.ty = c.target_type.clone();
                 }
@@ -1580,14 +1609,20 @@ impl Instantiate {
             TypedExpression::Variable(name) => Some(*name),
             _ => None,
         };
-        let left = self.expr(b, &mut binary.left, &hint)?;
+        let mut left = self.expr(b, &mut binary.left, &hint)?;
         let hint = match op {
             BinaryOp::Orelse | BinaryOp::Catch => self.kept_by(&left.ty).unwrap_or(Type::Unknown),
             _ if left.weak => hint,
             _ => left.ty.clone(),
         };
-        let right = self.expr(b, &mut binary.right, &hint)?;
+        let mut right = self.expr(b, &mut binary.right, &hint)?;
         if op == BinaryOp::Assign {
+            if let TypedExpression::Index(i) = &binary.left.node
+                && i.object.ty == Type::Primitive(PrimitiveType::String)
+            {
+                let why = crate::ssa::UNCHANGING.to_string();
+                return Err(self.refuse(b.own, span, why));
+            }
             if b.own {
                 if let Some(name) = target
                     && b.find(name).is_some_and(|local| local.fixed)
@@ -1609,6 +1644,16 @@ impl Instantiate {
                 }
             }
             return Ok(Known::of(boolean()));
+        }
+        if op == BinaryOp::Add {
+            let string = Type::Primitive(PrimitiveType::String);
+            if left.ty == string && is_character(&right.ty) {
+                as_text(&mut binary.right);
+                right = Known::of(string);
+            } else if right.ty == string && is_character(&left.ty) {
+                as_text(&mut binary.left);
+                left = Known::of(string);
+            }
         }
         if b.own {
             let negative = [&binary.left, &binary.right].map(|e| is_negative(e));
@@ -1929,6 +1974,10 @@ impl Instantiate {
     /// `to_string` returns, where the program gives it one.
     fn shown(&mut self, b: &mut Body, e: &mut Expr) -> CompilerResult<()> {
         let known = self.expr(b, e, &Type::Unknown)?;
+        if is_character(&known.ty) {
+            as_text(e);
+            return Ok(());
+        }
         let method = InternedString::new_global("to_string");
         if matches!(known.ty, Type::Named { .. }) {
             let text = self.method_result(b, &known.ty, method, e.span)?;
@@ -2588,11 +2637,14 @@ impl Instantiate {
         {
             params = vec![(m.method, element)];
         }
+        let counts_text = receiver == Type::Primitive(PrimitiveType::String)
+            && matches!(method, "len" | "length");
         let args = given_to(&mut m.positional_args, &mut m.named_args);
         self.arguments(b, None, &params, args)?;
         let result = match (result, sig) {
             (Some(ty), _) => ty,
             (None, Some((_, ty))) => self.result_on(&ty, &receiver),
+            (None, None) if counts_text => integer(),
             (None, None) => Type::Unknown,
         };
         Ok((Known::of(result), None))

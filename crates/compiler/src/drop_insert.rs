@@ -2139,10 +2139,9 @@ impl SymbolRole {
 /// about it and must assume the worst.
 pub(crate) fn symbol_role(name: &str) -> Option<SymbolRole> {
     match name {
-        "zyntax_box_bool" | "zyntax_box_f32" | "zyntax_box_f64" | "zyntax_box_i32"
-        | "zyntax_box_i64" | "zyntax_box_str" | "zyntax_box_ptr" | "zyntax_box_opaque" => {
-            Some(SymbolRole::KEEPS_INTO_BOX)
-        }
+        "zyntax_box_bool" | "zyntax_box_char" | "zyntax_box_f32" | "zyntax_box_f64"
+        | "zyntax_box_i32" | "zyntax_box_i64" | "zyntax_box_str" | "zyntax_box_ptr"
+        | "zyntax_box_opaque" => Some(SymbolRole::KEEPS_INTO_BOX),
         "zyntax_box_get_bool"
         | "zyntax_box_get_f32"
         | "zyntax_box_get_f64"
@@ -2184,7 +2183,7 @@ pub(crate) fn symbol_role(name: &str) -> Option<SymbolRole> {
         // The IO, string and math plugins read their arguments and hand
         // back fresh storage; none keeps a pointer it was given.
         _ if name.starts_with("$IO$")
-            || crate::string_intrinsics::is_string_comparison(name)
+            || crate::string_intrinsics::is_string_intrinsic(name)
             || name.starts_with("$String$")
             || name.starts_with("$Math$") =>
         {

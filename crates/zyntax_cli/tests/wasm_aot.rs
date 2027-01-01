@@ -32,11 +32,21 @@ impl Drop for Scratch {
 const RUNNER: &str = r#"
 const fs = require('fs');
 let text = '';
-const env = { putchar: (c) => { text += String.fromCharCode(c); return c; } };
+const env = {
+    putchar: (c) => { text += String.fromCharCode(c); return c; },
+    zrtl_string_index_error: (index, length) => { text += `index ${index} of ${length}\n`; },
+    zrtl_char_number_error: (number) => { text += `number ${number}\n`; },
+};
 const compiled = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const { main } = new WebAssembly.Instance(compiled, { env }).exports;
-const result = main();
-fs.writeSync(1, text + 'main: ' + result + '\n');
+let result;
+try {
+    result = 'main: ' + main();
+} catch (e) {
+    if (!(e instanceof WebAssembly.RuntimeError) || text === '') throw e;
+    result = 'stopped';
+}
+fs.writeSync(1, text + result + '\n');
 "#;
 
 fn build(scratch: &Scratch, source: &str, more: &[&str]) -> (PathBuf, Output) {
@@ -149,6 +159,72 @@ def main(): i64 {
 ";
     if let Some(text) = build_and_run("strings", source) {
         assert_eq!(text, "main: 4114501450\n");
+    }
+}
+
+/// Positions in text count characters, in a string with the index of them
+/// and in one without.
+#[test]
+fn strings_give_their_characters() {
+    let source = r#"
+def has(text: String, c: char): bool {
+    let mut i = 0
+    while i < text.len() {
+        if text[i] == c { return true }
+        i = i + 1
+    }
+    return false
+}
+
+def hash(text: String): i64 {
+    let mut i = 0
+    let mut h: i64 = 7
+    while i < text.len() {
+        h = (h * 31 + (text[i] as i64)) % 1000003
+        i = i + 1
+    }
+    return h
+}
+
+def main(): i64 {
+    let mut bits: i64 = 0
+    if has("héllo", 'é') { bits = bits + 10 }
+    if has("hello", 'é') { bits = bits + 1 }
+    if 233 as char == 'é' { bits = bits + 20 }
+    return (hash("aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀") * 1000003 + hash("plain text")) * 100 + bits
+}
+"#;
+    if let Some(text) = build_and_run("characters", source) {
+        assert_eq!(text, "main: 34745725805430\n");
+    }
+}
+
+/// The reason goes to the import for it, and then the module stops.
+#[test]
+fn a_position_past_the_end_is_reported() {
+    let source = r#"
+def at(text: String, i: i64): char {
+    return text[i]
+}
+
+def main(): i64 {
+    return at("héllo", 5) as i64
+}
+"#;
+    if let Some(text) = build_and_run("past_the_end", source) {
+        assert_eq!(text, "index 5 of 5\nstopped\n");
+    }
+    let source = r#"
+def turn(n: i64): char {
+    return n as char
+}
+
+def main(): i64 {
+    return turn(0 - 7) as i64
+}
+"#;
+    if let Some(text) = build_and_run("no_character", source) {
+        assert_eq!(text, "number -7\nstopped\n");
     }
 }
 

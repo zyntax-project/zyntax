@@ -152,6 +152,7 @@ impl TargetData {
             PrimitiveType::I128 | PrimitiveType::U128 => 16,
             PrimitiveType::F32 => 4,
             PrimitiveType::F64 => 8,
+            PrimitiveType::Char => 4,
             PrimitiveType::String => self.pointer_size, // String is a pointer
             _ => self.pointer_size,
         }
@@ -176,6 +177,7 @@ impl TargetData {
             }
             PrimitiveType::F32 => 4,
             PrimitiveType::F64 => 8,
+            PrimitiveType::Char => 4,
             PrimitiveType::String => self.pointer_alignment,
             _ => self.pointer_alignment,
         }
@@ -6803,9 +6805,7 @@ impl LoweringContext {
                     }
                 }
                 TypedLiteral::String(s) => Ok(HirConstant::String(*s)),
-                TypedLiteral::Char(_) => Err(crate::CompilerError::Analysis(
-                    "Char literals not yet supported in global initializers".into(),
-                )),
+                TypedLiteral::Char(c) => Ok(HirConstant::U32(*c as u32)),
                 TypedLiteral::Unit => {
                     // Unit type maps to null pointer type
                     Ok(HirConstant::Null(expected_ty.clone()))

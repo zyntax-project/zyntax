@@ -96,6 +96,16 @@ async function main() {
                 "def main(): i64 {\n    return (compare(\"ab\", \"b\") * 100 + compare(\"b\", \"ab\")) * 100 + compare(\"ab\", \"ab\")\n}\n",
             "145041",
         ],
+        [
+            "the characters of a string",
+            "\ndef has(text: String, c: char): bool {\n    let mut i = 0\n    while i < text.len() {\n        if text[i] == c { return true }\n        i = i + 1\n    }\n    return false\n}\n\ndef hash(text: String): i64 {\n    let mut i = 0\n    let mut h: i64 = 7\n    while i < text.len() {\n        h = (h * 31 + (text[i] as i64)) % 1000003\n        i = i + 1\n    }\n    return h\n}\n\ndef main(): i64 {\n    let mut bits: i64 = 0\n    if has(\"héllo\", 'é') { bits = bits + 10 }\n    if has(\"hello\", 'é') { bits = bits + 1 }\n    if 233 as char == 'é' { bits = bits + 20 }\n    return (hash(\"aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀\") * 1000003 + hash(\"plain text\")) * 100 + bits\n}\n",
+            "34745725805430",
+        ],
+        [
+            "the text of a character",
+            "def main(): i64 {\n    let a = \"hé\"[1] as String\n    let b = 'x' as String\n    return a.len() + b.len() + ((a == \"é\") as i64)\n}\n",
+            "3",
+        ],
     ];
     for (const [label, source, expected] of programs) {
         const r = await run(source);
@@ -110,6 +120,20 @@ async function main() {
         check("a division by zero is not ok", r.ok === false, `output=${r.output}`);
         check("it is a RuntimeError", r.errorKind === ErrorKind.RuntimeError, `(got ${r.errorKind})`);
         check("its message says why", /by zero/.test(r.output), `got '${r.output}'`);
+    }
+
+    {
+        const r = await run(
+            "def at(s: String, i: i64): char { return s[i] }\n" +
+                "def main(): i64 { return at(\"héllo\", 5) as i64 }\n",
+        );
+        check("a position past the end is not ok", r.ok === false, `output=${r.output}`);
+        check("it is a RuntimeError", r.errorKind === ErrorKind.RuntimeError, `(got ${r.errorKind})`);
+        check(
+            "its message names the index and the length",
+            /string index 5 is out of range: the string has 5 characters/.test(r.output),
+            `got '${r.output}'`,
+        );
     }
 
     // A task that fails after it was parked reports its error.

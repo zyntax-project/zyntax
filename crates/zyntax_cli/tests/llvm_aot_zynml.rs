@@ -57,6 +57,13 @@ fn grammar() -> PathBuf {
 
 /// Build `source` ahead of time and run it: its stdout and exit status.
 fn build_and_run(name: &str, source: &str) -> (String, i32) {
+    let (stdout, _, status) = build_and_run_all(name, source);
+    (stdout, status)
+}
+
+/// Build `source` ahead of time and run it: its stdout, stderr and exit
+/// status.
+fn build_and_run_all(name: &str, source: &str) -> (String, String, i32) {
     let scratch = Scratch::new(name);
     let src = scratch.0.join(format!("{name}.zynml"));
     let exe = scratch.0.join(name);
@@ -82,7 +89,8 @@ fn build_and_run(name: &str, source: &str) -> (String, i32) {
 
     let run = Command::new(&exe).output().expect("run the executable");
     let status = run.status.code().expect("the executable exited normally");
-    (String::from_utf8_lossy(&run.stdout).into_owned(), status)
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (text(&run.stdout), text(&run.stderr), status)
 }
 
 /// Integer arithmetic, recursion, `if`, `while` and a counted `for`,
@@ -255,4 +263,89 @@ def main(): i64 {
     let (stdout, status) = build_and_run("prelude", source);
     assert_eq!(stdout, "42\nhello\n");
     assert_eq!(status, 0);
+}
+
+/// Positions in text count characters, in a string with the index of them
+/// and in one without.
+#[test]
+fn strings_give_their_characters() {
+    let text = r#"
+def has(text: String, c: char): bool {
+    let mut i = 0
+    while i < text.len() {
+        if text[i] == c { return true }
+        i = i + 1
+    }
+    return false
+}
+
+def hash(text: String): i64 {
+    let mut i = 0
+    let mut h: i64 = 7
+    while i < text.len() {
+        h = (h * 31 + (text[i] as i64)) % 1000003
+        i = i + 1
+    }
+    return h
+}
+
+def main(): i64 {
+    let mut bits: i64 = 0
+    if has("héllo", 'é') { bits = bits + 10 }
+    if has("hello", 'é') { bits = bits + 1 }
+    if 233 as char == 'é' { bits = bits + 20 }
+    return (hash("aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀aé€😀") * 1000003 + hash("plain text")) * 100 + bits
+}
+"#
+        .replace("return (hash", "print_i64((hash")
+        .replace("+ bits\n", "+ bits)\n    return 0\n");
+    let (printed, status) = build_and_run("characters", &format!("{PRINT_I64}{text}"));
+    assert_eq!((printed.as_str(), status), ("34745725805430\n", 0));
+}
+
+#[test]
+fn a_position_past_the_end_ends_the_program() {
+    let program = |main: &str| {
+        format!(
+            "{PRINT_I64}
+def at(text: String, i: i64): char {{
+    return text[i]
+}}
+
+def turn(n: i64): char {{
+    return n as char
+}}
+
+def main(): i64 {{
+    print_i64(1)
+    print_i64({main} as i64)
+    return 0
+}}
+"
+        )
+    };
+    for (name, main, why) in [
+        (
+            "past_the_end",
+            "at(\"héllo\", 5)",
+            "runtime error: string index 5 is out of range: the string has 5 characters\n",
+        ),
+        (
+            "below_zero",
+            "at(\"h\", 0 - 1)",
+            "runtime error: string index -1 is out of range: the string has 1 character\n",
+        ),
+        (
+            "no_character",
+            "turn(55296)",
+            "runtime error: 55296 is not the number of a character\n",
+        ),
+    ] {
+        let (printed, error, status) = build_and_run_all(name, &program(main));
+        assert_eq!(
+            (printed.as_str(), error.as_str(), status),
+            ("1\n", why, 1),
+            "{name}"
+        );
+    }
 }

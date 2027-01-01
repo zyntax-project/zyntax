@@ -1513,6 +1513,12 @@ impl SsaBuilder {
                 ),
             )
         };
+        // A character is no number to match with, though it is held as one.
+        if let Type::Primitive(held) = ty
+            && (*held == PrimitiveType::Char) != matches!(literal, TypedLiteralPattern::Char(_))
+        {
+            return Err(mismatch());
+        }
         let integer = match literal {
             TypedLiteralPattern::Integer(i) => *i,
             TypedLiteralPattern::Char(c) => *c as i128,

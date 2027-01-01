@@ -283,6 +283,9 @@ impl WasmTier for Jit {
         if let Some(error) = FAILURE.with(|f| f.take()) {
             return Err(error);
         }
+        if let Some(message) = zyntax_compiler::string_intrinsics::take_failure() {
+            return Err(InterpError::Stopped(message));
+        }
         let message = message_of(&trap);
         // Each engine words it differently.
         Err(if message.contains("by zero") {

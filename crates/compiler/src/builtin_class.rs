@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 use crate::CompilerResult;
 use crate::hir::HirId;
-use zyntax_typed_ast::TypedNode;
 use zyntax_typed_ast::type_registry::Type;
 use zyntax_typed_ast::typed_ast::TypedExpression;
+use zyntax_typed_ast::{PrimitiveType, TypedNode};
 
 /// Contract every built-in wrapper class implements. The class owns
 /// two pieces of behaviour: a type predicate that says "I handle
@@ -133,6 +133,7 @@ impl BuiltinRegistry {
         reg.register(Arc::new(VectorClass));
         reg.register(Arc::new(NumberClass));
         reg.register(Arc::new(ListClass));
+        reg.register(Arc::new(StringClass));
         reg
     }
 
@@ -412,6 +413,35 @@ fn ssa_unary(
     kind: crate::hir::VectorUnaryKind,
 ) -> CompilerResult<HirId> {
     ssa.emit_vector_unary(block_id, receiver, kind)
+}
+
+/// Text. Its length counts characters, as its index does.
+pub struct StringClass;
+
+impl BuiltinClass for StringClass {
+    fn name(&self) -> &str {
+        "String"
+    }
+
+    fn matches(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Primitive(PrimitiveType::String))
+    }
+
+    fn dispatch(
+        &self,
+        ssa: &mut crate::ssa::SsaBuilder,
+        block_id: HirId,
+        method: &str,
+        receiver: &TypedNode<TypedExpression>,
+        _receiver_ty: &Type,
+        args: &[TypedNode<TypedExpression>],
+        _result_ty: &Type,
+    ) -> CompilerResult<Option<HirId>> {
+        if matches!(method, "len" | "length") && args.is_empty() {
+            return ssa.emit_string_char_count(block_id, receiver).map(Some);
+        }
+        Ok(None)
+    }
 }
 
 /// The growable list, `List<T>` or an array of no fixed size. Owns the

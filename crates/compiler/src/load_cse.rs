@@ -420,7 +420,7 @@ fn run_with(func: &mut HirFunction, exact: &crate::licm::AliasNames, across: boo
                     HirInstruction::Call {
                         callee: crate::hir::HirCallable::Symbol(name),
                         ..
-                    } if crate::string_intrinsics::is_string_comparison(name) => {}
+                    } if crate::string_intrinsics::is_string_intrinsic(name) => {}
                     // Memory-killing ops invalidate everything we
                     // believe about memory contents. Conservative
                     // clearing matches what most early alias-aware CSE

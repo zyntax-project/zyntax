@@ -936,7 +936,7 @@ fn jit_builder(
     for (name, ptr) in crate::pool_alloc::alloc_runtime_symbols() {
         builder.symbol(name, ptr);
     }
-    // Lowering calls these for a comparison of strings.
+    // Lowering calls these to compare strings and read their characters.
     for (name, ptr) in crate::string_intrinsics::string_runtime_symbols() {
         builder.symbol(name, ptr);
     }

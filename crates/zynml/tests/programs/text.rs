@@ -1,6 +1,6 @@
 //! String literals, and values shown in them by a format.
 
-use crate::{prints, refuses};
+use crate::prints;
 
 #[test]
 fn escapes() {
@@ -106,18 +106,5 @@ def main() {
             "[-1234.5][-00001234.50][-1.234500e+03][25.6%][   -1234.5][###-42][-   42][11001000][C8][-2a][-42.0]",
             "[héy  ][  héy][hé][ true ][+200]",
         ],
-    );
-}
-
-#[test]
-fn text_is_not_indexed() {
-    refuses(
-        r#"
-def main() {
-    let s = "héllo"
-    println(s[0])
-}
-"#,
-        &["text is not indexed"],
     );
 }

@@ -5,7 +5,7 @@
 //! anywhere a number does, and a type the compiler or a library lays out is
 //! left to the code that handles it.
 
-use super::walk::operator_method;
+use super::walk::{Known, is_character, operator_method};
 use super::{Expr, Instantiate, is_unknown};
 use crate::CompilerResult;
 use zyntax_typed_ast::source::Span;
@@ -17,6 +17,7 @@ use zyntax_typed_ast::{InternedString, PrimitiveType, Type, TypeId, TypeKind};
 /// How far apart two types can be told to be.
 enum Sort {
     Number,
+    Character,
     Text,
     Nothing,
     /// A struct the program declares, by its name.
@@ -27,6 +28,7 @@ impl Instantiate {
     fn sort(&self, ty: &Type) -> Option<Sort> {
         Some(match ty {
             Type::Primitive(PrimitiveType::String) => Sort::Text,
+            Type::Primitive(PrimitiveType::Char) => Sort::Character,
             Type::Primitive(PrimitiveType::Unit) => Sort::Nothing,
             Type::Primitive(_) => Sort::Number,
             Type::Named { id, .. } => {
@@ -61,6 +63,7 @@ impl Instantiate {
             // A place for no value takes any and leaves it.
             (Some(_), Some(Sort::Nothing))
             | (Some(Sort::Number), Some(Sort::Number))
+            | (Some(Sort::Character), Some(Sort::Character))
             | (Some(Sort::Text), Some(Sort::Text)) => false,
             (Some(Sort::Struct(a)), Some(Sort::Struct(b))) => {
                 let name = |id| self.registry.get_type_by_id(id).map(|def| def.name);
@@ -204,6 +207,13 @@ impl Instantiate {
                 undefined()
             };
         }
+        if either(PrimitiveType::Char) {
+            return if l == r && compares {
+                Ok(())
+            } else {
+                undefined()
+            };
+        }
         if either(PrimitiveType::Bool) {
             let bitwise = matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor);
             return if l == r && (equality || bitwise) {
@@ -230,6 +240,48 @@ impl Instantiate {
                 self.spell(left),
                 self.spell(right)
             ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a position in text that is no integer a word holds.
+    pub(super) fn positions(&self, ty: &Type) -> Result<(), String> {
+        if is_word(ty) || self.sort(ty).is_none() {
+            return Ok(());
+        }
+        Err(format!(
+            "a position in a string has to be an integer of at most 64 bits, but is a value of \
+             type {}",
+            self.spell(ty)
+        ))
+    }
+
+    /// Refuse a conversion of a character, or into one, that has no meaning.
+    /// A character turns into text and into an integer, and comes from an
+    /// integer that is the number of one.
+    pub(super) fn turns_into(&self, from: &Known, to: &Type) -> Result<(), String> {
+        let integral = |ty: &Type| matches!(ty, Type::Primitive(p) if p.is_integral());
+        let text = matches!(to, Type::Primitive(PrimitiveType::String));
+        let fits = match (is_character(&from.ty), is_character(to)) {
+            (true, true) | (false, false) => true,
+            (true, false) => text || integral(to) || self.sort(to).is_none(),
+            (false, true) => is_word(&from.ty) || self.sort(&from.ty).is_none(),
+        };
+        if !fits {
+            let why = format!(
+                "{} cannot be converted to {}",
+                self.spell(&from.ty),
+                self.spell(to)
+            );
+            return Err(why);
+        }
+        if let (false, true, Some(number)) = (is_character(&from.ty), is_character(to), from.spells)
+            && u32::try_from(number)
+                .ok()
+                .and_then(char::from_u32)
+                .is_none()
+        {
+            return Err(format!("{number} is not the number of a character"));
         }
         Ok(())
     }
@@ -296,6 +348,12 @@ impl Instantiate {
             ),
         ))
     }
+}
+
+/// Whether `ty` is an integer of at most 64 bits.
+fn is_word(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(p) if p.is_integral()
+        && !matches!(p, PrimitiveType::I128 | PrimitiveType::U128))
 }
 
 /// Whether what follows a block can be reached through its end.

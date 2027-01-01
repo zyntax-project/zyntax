@@ -437,6 +437,11 @@ unsafe fn format_dynamic_box(value: &zrtl::DynamicBox, output: &mut String) {
             }
         },
 
+        TypeCategory::UInt if value.tag.0 == zrtl::TypeTag::CHAR.0 => {
+            let number = value.as_ref::<u32>().copied().unwrap_or_default();
+            output.push(char::from_u32(number).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+
         TypeCategory::UInt => match value.size {
             1 => {
                 if let Some(v) = value.as_ref::<u8>() {

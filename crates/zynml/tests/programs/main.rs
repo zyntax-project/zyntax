@@ -3,6 +3,7 @@
 
 mod async_aggregates;
 mod async_functions;
+mod characters;
 mod coverage;
 mod effects;
 mod elements;
@@ -67,6 +68,27 @@ fn refuses(source: &str, parts: &[&str]) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{profile}\n{stderr}");
         assert_eq!(stdout, "", "{profile}");
+        for part in parts {
+            assert!(stderr.contains(part), "{profile}: {part:?} in {stderr}");
+        }
+    }
+}
+
+/// The program prints `lines` and then ends with an error that has `parts`.
+fn stops(source: &str, lines: &[&str], parts: &[&str]) {
+    for (profile, output) in run(source) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{profile}\n{stdout}\n{stderr}"
+        );
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            lines,
+            "{profile}\n{stderr}"
+        );
         for part in parts {
             assert!(stderr.contains(part), "{profile}: {part:?} in {stderr}");
         }

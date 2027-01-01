@@ -112,6 +112,10 @@ fn make_of(symbol: &str) -> Option<Make> {
             tag: TypeTag::I32.0,
             payload: HirType::I32,
         },
+        "zyntax_box_char" => Make::Scalar {
+            tag: TypeTag::CHAR.0,
+            payload: HirType::I32,
+        },
         "zyntax_box_f32" => Make::Scalar {
             tag: TypeTag::F32.0,
             payload: HirType::F32,
