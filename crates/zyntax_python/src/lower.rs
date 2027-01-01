@@ -5963,10 +5963,7 @@ impl<'m> Lowerer<'m> {
                     self.object_pair_arith(op, held, value, "zb_any_arith_inplace", span)
                 }
                 // `d |= other`: a dict of the library's takes the items.
-                (py::Operator::BitOr, Ty::Object) => {
-                    self.object_pair_arith(op, held, value, "zb_any_arith_inplace", span)
-                }
-                (py::Operator::BitOr, Ty::Dict(_) | Ty::List(_)) => {
+                (py::Operator::BitOr, Ty::Object | Ty::Dict(_) | Ty::List(_)) => {
                     let other = self.coerce(value, Ty::Object);
                     call(
                         "zb_any_arith_inplace",
