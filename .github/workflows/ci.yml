@@ -289,8 +289,8 @@ jobs:
         run: >-
           cargo test -p zyntax_compiler --features wasm-jit
           --test wasm_control_flow --test wasm_program --test aggregate_storage
-          --test wasm_simd_verify
-          --test block_value_control_flow
+          --test wasm_simd_verify --test wasm_random_programs
+          --test tier_agreement --test block_value_control_flow
           --test interpreter_pointers --test interpreter_wasm_tier
 
       - name: Compile programs to .wasm files and run them
