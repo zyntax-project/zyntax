@@ -288,6 +288,41 @@ zyntax compile --backend llvm \
 cc myapp.o -L/usr/local/lib -lruntime -o myapp
 ```
 
+### Building a Script into One Executable
+
+The `zylua`, `zypy` and `zynml` commands write a program and everything it
+needs to run into one file:
+
+```bash
+zylua build app.lua -o app
+zypy build app.py -o app
+zynml build app.zynml -o app
+./app one two
+```
+
+Without `-o` the executable takes the source's name without its extension,
+in the current directory. The files the program requires or imports are
+compiled into it, so neither they nor the command are needed where it runs.
+
+The executable is a copy of the command with the program after it: its
+optimised HIR and the machine code compiled from that. It loads the code at
+start, and its hot functions still move to higher tiers. Its exit status,
+standard streams and uncaught-error text are those of the `run` command, and
+every argument goes to the program. In Lua `arg[0]`, and in Python
+`sys.argv[0]`, is the executable's path.
+
+- It runs on the operating system and architecture of the command that built
+  it. To build for another, run that platform's command.
+- `build` is refused while a `ZYNTAX_` variable that changes how code compiles
+  is set.
+- Do not run `strip` on the executable: that can drop the program from its
+  end. Strip the command before building with it.
+- On macOS, `codesign` does not accept a file with data after its last
+  segment, so the executable keeps the command's signature and cannot be given
+  one of its own.
+- `zynml build` needs a command with its plugins linked in, and a program with
+  a `main`.
+
 ### Library Search Paths
 
 When you specify `--lib runtime`, Zyntax searches for the library in standard locations:
