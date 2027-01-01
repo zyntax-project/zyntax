@@ -961,7 +961,7 @@ impl<'a> Ranges<'a> {
             HirInstruction::Cast { op, operand, .. } => {
                 let from = self.func.values.get(operand).map(|v| &v.ty)?;
                 Some(match (op, from) {
-                    (CastOp::ZExt | CastOp::SExt, HirType::Bool) => Range::new(0, 1),
+                    (CastOp::ZExt, HirType::Bool) => Range::new(0, 1),
                     (CastOp::ZExt, HirType::I8 | HirType::U8) => Range::new(0, 255),
                     (CastOp::ZExt, HirType::I16 | HirType::U16) => Range::new(0, 65535),
                     (CastOp::ZExt, HirType::I32 | HirType::U32) => Range::new(0, (1 << 32) - 1),

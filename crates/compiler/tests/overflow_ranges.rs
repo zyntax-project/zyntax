@@ -929,3 +929,36 @@ fn a_step_of_unknown_sign_gets_a_copy_that_counts_up() {
     assert_eq!(copies, 1);
     assert_eq!(tests, 2, "only the loop that is not the copy tests");
 }
+
+/// The test ahead of a loop asks of every int the copy rests on, also where
+/// that int only bounds another one.
+#[test]
+fn a_bound_nothing_asked_of_decides_no_test() {
+    use Atom::{Int, Var};
+    use zyntax_compiler::hir_interp::{HirInterpreter, value_to_i64};
+    use zyntax_compiler::value::ZyntaxValue;
+    // `x` past 2^31 - 2 is the first that passes 64 bits in the sum, and
+    // `x < y` says it is less where `y` is below 2^31.
+    let mut then = vec![Stmt::Set(2, BinaryOp::Mul, Var(2), Var(2))];
+    then.extend(count_to(
+        Int(5),
+        Int(1),
+        vec![
+            Stmt::Set(4, BinaryOp::Sub, Var(0), Var(3)),
+            Stmt::Set(4, BinaryOp::Add, Var(4), Int(i64::MAX - (1 << 31) + 2)),
+            Stmt::Set(5, BinaryOp::Add, Var(5), Var(1)),
+        ],
+    ));
+    let program = vec![Stmt::If(BinaryOp::Lt, Var(0), Var(1), then, vec![])];
+    let top = 1 << 31;
+    let args = [[5, 9, 0], [top - 2, top - 1, 0], [top - 1, top, 0]];
+    let (mut module, _) = build(&program);
+    zyntax_compiler::run_interp_safe_opts(&mut module);
+    let mut interp = HirInterpreter::new();
+    check(&program, &args, |a| {
+        let v = interp
+            .call(&module, "f", a.map(ZyntaxValue::Int).to_vec())
+            .expect("run");
+        value_to_i64(&v).expect("an integer")
+    });
+}

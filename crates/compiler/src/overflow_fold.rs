@@ -283,6 +283,9 @@ fn decided_from(
         let small = Range::new(least, (1 << magnitude) - 1);
         r.meet(small).unwrap_or(small)
     };
+    let holds = |ranges: &Ranges<'_>, (block, i): &(HirId, &HirInstruction)| {
+        overflow_test(i).is_some_and(|(_, op, l, r)| ranges.fits(op, l, r, *block))
+    };
     let mut best: Option<(u32, Vec<(HirId, &HirInstruction)>)> = None;
     for magnitude in MAGNITUDES {
         for (v, r) in &outer {
@@ -291,9 +294,7 @@ fn decided_from(
         ranges.settle(&slice, &inside);
         let held: Vec<_> = tests
             .iter()
-            .filter(|(block, i)| {
-                overflow_test(i).is_some_and(|(_, op, l, r)| ranges.fits(op, l, r, *block))
-            })
+            .filter(|t| holds(&ranges, t))
             .copied()
             .collect();
         if best.as_ref().map_or(0, |b| b.1.len()) < held.len() {
@@ -303,9 +304,32 @@ fn decided_from(
             break;
         }
     }
-    let (magnitude, held) = best?;
+    let (magnitude, mut held) = best?;
     let rests_on = ranges.slice(held.iter().flat_map(|t| operands(t.1)).flatten(), &inside);
     let small = Range::new(-(1 << magnitude), (1 << magnitude) - 1);
+    // An int not asked to be small may have bounded one that is, through a
+    // branch ahead of the loop. What holds without that stays.
+    if outer
+        .iter()
+        .any(|(v, r)| !rests_on.contains(v) && !r.within(small))
+    {
+        for (v, r) in &outer {
+            let asked = if rests_on.contains(v) {
+                held_to(*v, *r, magnitude)
+            } else if positive.contains(v) {
+                let past_zero = Range::new(1, Range::ANY.hi);
+                r.meet(past_zero).unwrap_or(past_zero)
+            } else {
+                *r
+            };
+            ranges.assume(*v, asked);
+        }
+        ranges.settle(&slice, &inside);
+        held.retain(|t| holds(&ranges, t));
+        if held.is_empty() {
+            return None;
+        }
+    }
     let mut guarded: Vec<HirId> = rests_on
         .iter()
         .filter(|v| outer.get(v).is_some_and(|r| !r.within(small)))
