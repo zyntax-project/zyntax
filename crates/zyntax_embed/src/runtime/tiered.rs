@@ -28,6 +28,9 @@ use zyntax_compiler::{
     zrtl::DynamicValue,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+mod image;
+
 /// Return pages held by glibc after lowering and code generation. Large
 /// programs leave most of their temporary SSA and optimiser allocations free,
 /// but glibc otherwise keeps those arenas mapped for the rest of the process.
@@ -3187,26 +3190,28 @@ impl TieredRuntime {
     /// Load a module from a file, auto-detecting the language from extension
     pub fn load_module_file<P: AsRef<Path>>(&mut self, path: P) -> RuntimeResult<Vec<String>> {
         let path = path.as_ref();
+        let (language, source) = self.read_module_file(path)?;
 
+        self.load_module_named(&language, &source, &path.to_string_lossy())
+    }
+
+    /// The language a file's extension names, and its text.
+    fn read_module_file(&self, path: &Path) -> RuntimeResult<(String, String)> {
         let extension = path.extension().and_then(|e| e.to_str()).ok_or_else(|| {
             RuntimeError::Execution(format!("File '{}' has no extension", path.display()))
         })?;
-
         let language = self
             .language_for_extension(extension)
             .ok_or_else(|| {
                 RuntimeError::Execution(format!(
-                    "No grammar registered for extension '.{}'",
-                    extension
+                    "No grammar registered for extension '.{extension}'"
                 ))
             })?
             .to_string();
-
         let source = std::fs::read_to_string(path).map_err(|e| {
-            RuntimeError::Execution(format!("Failed to read '{}': {}", path.display(), e))
+            RuntimeError::Execution(format!("Failed to read '{}': {e}", path.display()))
         })?;
-
-        self.load_module_named(&language, &source, &path.to_string_lossy())
+        Ok((language, source))
     }
 
     /// Lower a TypedProgram to HirModule.

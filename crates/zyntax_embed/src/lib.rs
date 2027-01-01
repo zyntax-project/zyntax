@@ -64,6 +64,8 @@ mod compiled_artifact;
 mod convert;
 mod effect_runtime;
 mod error;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod executable;
 #[cfg(feature = "native")]
 mod fiber;
 pub mod foreign;
@@ -94,6 +96,8 @@ pub mod iterator;
 /// directly after `compile_to_hir`).
 pub mod krio_lowering;
 mod lower;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod program_image;
 pub use lower::{EXACT_STRUCT_KEY, OBJECT_STRUCT_KEY};
 mod snapshot;
 // `runtime` carries the full ZyntaxRuntime (Cranelift JIT, plugin
@@ -149,6 +153,11 @@ pub use snapshot::{
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use snapshot::SnapshotPreparation;
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use executable::{ExecutableError, attached_program, default_output, write_executable};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use program_image::{ImageCode, ProgramImage, ProgramImageError};
 
 pub use zyntax_compiler::track_snapshot_build_inputs;
 // Re-export the BC interpreter so embedders that want a bare

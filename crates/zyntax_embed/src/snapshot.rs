@@ -549,6 +549,14 @@ impl Snapshot {
             .collect()
     }
 
+    /// Whether a module whose lowered form has been decoded has function
+    /// `id`.
+    pub fn has_function(&self, id: zyntax_compiler::hir::HirId) -> bool {
+        self.decoded_hir
+            .iter()
+            .any(|decoded| matches!(decoded.get(), Some(Ok(Some(hir))) if hir.has_function(id)))
+    }
+
     /// Have module `name` decode with its ids shifted by `base`, where a
     /// program lowered in another process left them. The caller has
     /// claimed those ids. Refused once the module is decoded elsewhere.
