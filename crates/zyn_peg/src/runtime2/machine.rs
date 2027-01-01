@@ -23,7 +23,7 @@
 
 use super::interpreter::GrammarInterpreter;
 use super::memo::MemoEntry;
-use super::state::{ParseResult, ParsedValue, ParserState};
+use super::state::{ParseResult, ParsedValue, ParserState, ends_in_word};
 use crate::grammar::{CharClass, GrammarIR, PatternIR, RuleIR, RuleModifier};
 use std::collections::HashMap;
 use zyntax_typed_ast::Span;
@@ -33,7 +33,12 @@ use zyntax_typed_ast::Span;
 pub enum Instr {
     /// Match a literal, or fail. `desc` is what a failure reports,
     /// built once here rather than formatted on every mismatch.
-    Literal { text: String, desc: String },
+    /// A `whole_word` one is not the front of a longer word.
+    Literal {
+        text: String,
+        whole_word: bool,
+        desc: String,
+    },
     /// Match one character of a class, or fail.
     Class(CharClass),
     /// Match any one character, or fail at end of input.
@@ -42,6 +47,9 @@ pub enum Instr {
     Soi,
     /// Match the end of input.
     Eoi,
+    /// Match, consuming nothing, where the next token is on the line of
+    /// the token before it.
+    SameLine,
     /// Skip whitespace and comments.
     SkipWs,
     /// Set the value register to nothing.
@@ -462,9 +470,10 @@ fn pattern_first(
         PatternIR::Any => ByteSet::anything(),
         // These match without consuming, so the byte ahead says
         // nothing about them.
-        PatternIR::StartOfInput | PatternIR::EndOfInput | PatternIR::Whitespace => {
-            ByteSet::anything()
-        }
+        PatternIR::StartOfInput
+        | PatternIR::EndOfInput
+        | PatternIR::SameLine
+        | PatternIR::Whitespace => ByteSet::anything(),
         PatternIR::RuleRef { rule_name, .. } => match rule_name.as_str() {
             "ASCII_DIGIT" | "ASCII_ALPHA" | "ASCII_ALPHANUMERIC" | "ASCII_HEX_DIGIT" => {
                 class_first(&CharClass::Builtin(rule_name.clone()))
@@ -589,6 +598,7 @@ fn emit(
         PatternIR::Literal(s) => {
             out.push(Instr::Literal {
                 text: s.clone(),
+                whole_word: !atomic && ends_in_word(s),
                 desc: format!("'{}'", s),
             });
             Ok(())
@@ -609,6 +619,10 @@ fn emit(
             out.push(Instr::Eoi);
             Ok(())
         }
+        PatternIR::SameLine => {
+            out.push(Instr::SameLine);
+            Ok(())
+        }
         PatternIR::Whitespace => {
             out.push(Instr::SkipWs);
             out.push(Instr::SetNone);
@@ -620,6 +634,7 @@ fn emit(
             match rule_name.as_str() {
                 "SOI" => out.push(Instr::Soi),
                 "EOI" => out.push(Instr::Eoi),
+                "SAME_LINE" => out.push(Instr::SameLine),
                 "ANY" => out.push(Instr::AnyChar),
                 "ASCII_DIGIT" | "ASCII_ALPHA" | "ASCII_ALPHANUMERIC" | "ASCII_HEX_DIGIT" => {
                     out.push(Instr::Class(CharClass::Builtin(rule_name.clone())))
@@ -1055,8 +1070,12 @@ fn run_counted(
         }
 
         match &program.code[pc] {
-            Instr::Literal { text, desc } => {
-                if state.check(text) {
+            Instr::Literal {
+                text,
+                whole_word,
+                desc,
+            } => {
+                if state.check(text) && !(*whole_word && state.word_goes_on(text.len())) {
                     for _ in text.chars() {
                         state.advance();
                     }
@@ -1120,6 +1139,14 @@ fn run_counted(
                     failed = true;
                 }
             }
+
+            Instr::SameLine => match state.same_line() {
+                ParseResult::Success(..) => {
+                    v = ParsedValue::None;
+                    pc += 1;
+                }
+                ParseResult::Failure(_) => failed = true,
+            },
 
             Instr::SkipWs => {
                 state.skip_ws();
@@ -1757,6 +1784,36 @@ mod tests {
         )]);
         assert!(parse(&g, "r", "a b").is_none(), "one item is not two");
         assert_eq!(parse(&g, "r", "a a").map(|(_, pos)| pos), Some(3));
+    }
+
+    #[test]
+    fn a_word_is_matched_whole() {
+        let g = grammar_with(vec![("r", lit("as")), ("x", lit("x")), ("op", lit("+="))]);
+        let end = |rule, input| parse(&g, rule, input).map(|(_, pos)| pos);
+        assert_eq!(end("r", "as b"), Some(2));
+        assert_eq!(end("r", "as(b)"), Some(2));
+        assert_eq!(end("r", "async"), None);
+        assert_eq!(end("r", "as_b"), None);
+        assert_eq!(end("x", "x600"), Some(1), "one character is no word");
+        assert_eq!(end("op", "+=b"), Some(2));
+    }
+
+    #[test]
+    fn a_line_ends_what_has_to_go_on_in_it() {
+        let g = grammar_with(vec![(
+            "r",
+            PatternIR::Sequence(vec![
+                lit("("),
+                lit("a"),
+                lit(")"),
+                PatternIR::SameLine,
+                lit("-"),
+            ]),
+        )]);
+        let end = |input| parse(&g, "r", input).map(|(_, pos)| pos);
+        assert_eq!(end("(a) -"), Some(5));
+        assert_eq!(end("(a\n) -"), Some(6));
+        assert_eq!(end("(a)\n-"), None);
     }
 
     #[test]

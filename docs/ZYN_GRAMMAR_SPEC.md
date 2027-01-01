@@ -169,6 +169,19 @@ ASCII_HEX_DIGIT
 NEWLINE
 WHITESPACE       // Auto-skipped between sequence elements
 COMMENT          // Auto-skipped between sequence elements
+SAME_LINE        // No statement ends between the previous token and the next
+```
+
+A literal that ends in two or more letters, digits or `_` matches only a whole
+word, except inside an atomic rule: `"as"` does not match the start of `async`.
+A single character matches anywhere, as `"x"` does in `800x600`.
+
+`SAME_LINE` consumes nothing. It fails where a newline lies between the previous
+token and the next one, unless the newline is inside `(` or `[`, where lines join.
+A grammar puts it before a token that could also begin a statement:
+
+```zyn
+additive_op = @{ "+" | SAME_LINE ~ "-" }
 ```
 
 ### Named Bindings

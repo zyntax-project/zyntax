@@ -229,7 +229,7 @@ named_rule_ref = { identifier ~ ":" ~ identifier ~ repeat_modifier? }
 rule_ref = { identifier }
 
 builtin_rule = {
-    "SOI" | "EOI" | "ANY"
+    "SOI" | "EOI" | "ANY" | "SAME_LINE"
   | "ASCII_DIGIT" | "ASCII_ALPHA" | "ASCII_ALPHANUMERIC"
   | "ASCII_HEX_DIGIT" | "ASCII_NONZERO_DIGIT"
   | "NEWLINE" | "WHITESPACE" | "COMMENT"

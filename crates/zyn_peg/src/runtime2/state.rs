@@ -110,6 +110,20 @@ pub struct ParserState<'a> {
     furthest_pos: usize,
     /// Expected items at furthest position
     furthest_expected: Vec<String>,
+    /// Where a newline ends a statement, found on first use.
+    statement_breaks: Option<Vec<(usize, usize)>>,
+}
+
+/// Whether `literal` ends in a word, so that a word character after it would
+/// make another word. A single character is no word: a grammar writes one
+/// between numbers, as in `800x600`.
+pub(super) fn ends_in_word(literal: &str) -> bool {
+    let mut last = literal.chars().rev();
+    last.next().is_some_and(is_word) && last.next().is_some_and(is_word)
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// A parsed value that can be bound to a name
@@ -235,6 +249,7 @@ impl<'a> ParserState<'a> {
             binding_undo: Vec::new(),
             furthest_pos: 0,
             furthest_expected: Vec::new(),
+            statement_breaks: None,
         }
     }
 
@@ -348,6 +363,27 @@ impl<'a> ParserState<'a> {
     /// Check if input starts with string at current position
     pub fn check(&self, s: &str) -> bool {
         self.input[self.pos..].starts_with(s)
+    }
+
+    /// Whether the character `len` bytes on belongs to a word.
+    pub(super) fn word_goes_on(&self, len: usize) -> bool {
+        self.input[self.pos + len..].starts_with(is_word)
+    }
+
+    /// Match, consuming nothing, where no newline that ends a statement
+    /// lies between the token before this position and the one after it.
+    pub fn same_line(&mut self) -> ParseResult<()> {
+        let input = self.input;
+        let at = self.pos;
+        let breaks = self
+            .statement_breaks
+            .get_or_insert_with(|| super::lines::statement_breaks(input));
+        // The last break that starts at or before this position.
+        let next = breaks.partition_point(|&(start, _)| start <= at);
+        if next > 0 && at <= breaks[next - 1].1 {
+            return self.fail("the rest of the line");
+        }
+        ParseResult::Success((), at)
     }
 
     /// Match a literal string

@@ -8,9 +8,11 @@
 
 pub mod combinator;
 pub mod interpreter;
+mod lines;
 pub mod machine;
 pub mod memo;
 pub mod state;
+mod text;
 
 pub use combinator::*;
 pub use interpreter::*;

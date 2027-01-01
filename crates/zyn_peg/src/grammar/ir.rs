@@ -146,6 +146,10 @@ pub enum PatternIR {
     /// End of input: `EOI`
     EndOfInput,
 
+    /// The next token is on the line of the token before it: `SAME_LINE`.
+    /// Consumes nothing. A line that ends inside `(` or `[` goes on.
+    SameLine,
+
     /// Whitespace handling: `WHITESPACE` or `_`
     Whitespace,
 }
@@ -419,6 +423,7 @@ impl GrammarIR {
             | PatternIR::Any
             | PatternIR::StartOfInput
             | PatternIR::EndOfInput
+            | PatternIR::SameLine
             | PatternIR::Whitespace => {}
         }
     }

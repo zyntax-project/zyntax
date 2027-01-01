@@ -52,6 +52,7 @@ enum RuleTarget {
     Any,
     Soi,
     Eoi,
+    SameLine,
     /// A grammar rule, with the memo id it is stored under.
     Rule(usize),
 }
@@ -213,6 +214,7 @@ impl<'g> GrammarInterpreter<'g> {
                 ("ANY", RuleTarget::Any),
                 ("SOI", RuleTarget::Soi),
                 ("EOI", RuleTarget::Eoi),
+                ("SAME_LINE", RuleTarget::SameLine),
             ] {
                 targets.insert(name.to_string(), target);
             }
@@ -2903,6 +2905,22 @@ impl<'g> GrammarInterpreter<'g> {
                     .map_err(|_| format!("cannot parse '{}' as float", text))?;
                 Ok(ParsedValue::Float(value))
             }
+            // The text a string literal, or a piece of one without its
+            // quotes, stands for.
+            "string_value" | "unescape" => {
+                let [literal] = args else {
+                    return Err(format!("{function}() requires exactly 1 argument"));
+                };
+                let literal = self.eval_expr_as_string(literal, state)?;
+                let value = if function == "unescape" {
+                    super::text::unescape(&literal)?
+                } else {
+                    super::text::string_value(&literal)?
+                };
+                Ok(ParsedValue::Literal(TypedLiteral::String(
+                    state.intern(&value),
+                )))
+            }
             "parse_bool" => {
                 if args.len() != 1 {
                     return Err("parse_bool() requires exactly 1 argument".to_string());
@@ -3239,6 +3257,7 @@ impl<'g> GrammarInterpreter<'g> {
                 //
                 // The __fstring_format__ wrappers on interpolated expressions are
                 // stripped since print_dynamic already handles Display trait dispatch.
+                // One with a second argument, the format, stays.
                 if args.len() != 1 {
                     return Err(
                         "fold_concat() requires exactly 1 argument (parts list)".to_string()
@@ -5429,6 +5448,14 @@ impl<'g> GrammarInterpreter<'g> {
         atomic: bool,
     ) -> ParseResult<ParsedValue> {
         match pattern {
+            PatternIR::Literal(s)
+                if !atomic
+                    && super::state::ends_in_word(s)
+                    && state.check(s)
+                    && state.word_goes_on(s.len()) =>
+            {
+                state.fail(&format!("'{}'", s))
+            }
             PatternIR::Literal(s) => match state.match_literal(s) {
                 ParseResult::Success(_, pos) => ParseResult::Success(ParsedValue::None, pos),
                 ParseResult::Failure(e) => ParseResult::Failure(e),
@@ -5466,6 +5493,7 @@ impl<'g> GrammarInterpreter<'g> {
                             state.fail("start of input")
                         }
                     }
+                    Some(RuleTarget::SameLine) => state.same_line().map(|()| ParsedValue::None),
                     Some(RuleTarget::Eoi) => {
                         if state.is_eof() {
                             ParseResult::Success(ParsedValue::None, state.pos())
@@ -5728,6 +5756,8 @@ impl<'g> GrammarInterpreter<'g> {
                     state.fail("start of input")
                 }
             }
+
+            PatternIR::SameLine => state.same_line().map(|()| ParsedValue::None),
 
             PatternIR::EndOfInput => {
                 if state.is_eof() {

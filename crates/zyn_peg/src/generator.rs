@@ -1419,6 +1419,7 @@ fn extract_child_rules(pattern: &str) -> Vec<String> {
     let keywords = [
         "SOI",
         "EOI",
+        "SAME_LINE",
         "ANY",
         "ASCII",
         "ASCII_DIGIT",

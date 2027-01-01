@@ -252,6 +252,7 @@ impl ParserGenerator {
                     "ANY" => "any_char(&mut self.state)".to_string(),
                     "SOI" => "soi(&mut self.state)".to_string(),
                     "EOI" => "eoi(&mut self.state)".to_string(),
+                    "SAME_LINE" => "self.state.same_line()".to_string(),
                     _ => format!("self.parse_{}()", rule_name),
                 };
 
@@ -477,6 +478,10 @@ impl ParserGenerator {
 
             PatternIR::EndOfInput => {
                 self.line("eoi(&mut self.state).map(|_| ParsedValue::None)");
+            }
+
+            PatternIR::SameLine => {
+                self.line("self.state.same_line().map(|_| ParsedValue::None)");
             }
 
             PatternIR::Whitespace => {

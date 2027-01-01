@@ -495,6 +495,7 @@ impl<'a> GrammarParser<'a> {
             "ANY" => PatternIR::Any,
             "SOI" => PatternIR::StartOfInput,
             "EOI" => PatternIR::EndOfInput,
+            "SAME_LINE" => PatternIR::SameLine,
             "WHITESPACE" => PatternIR::Whitespace,
             "ASCII_DIGIT" => PatternIR::CharClass(CharClass::Builtin("ASCII_DIGIT".to_string())),
             "ASCII_ALPHA" => PatternIR::CharClass(CharClass::Builtin("ASCII_ALPHA".to_string())),
