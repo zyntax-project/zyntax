@@ -46,12 +46,10 @@ impl SsaBuilder {
         expr: &Expr,
         declared: &Type,
     ) -> CompilerResult<HirId> {
-        let saved_elem = std::mem::replace(
-            &mut self.expected_elem_ty,
-            self.declared_element_type(declared),
-        );
-        let saved_growable =
-            std::mem::replace(&mut self.expected_growable, self.declares_list(declared));
+        let elem = self.declared_element_type(declared);
+        let growable = self.declares_list(declared);
+        let saved_elem = std::mem::replace(&mut self.expected_elem_ty, elem);
+        let saved_growable = std::mem::replace(&mut self.expected_growable, growable);
         self.expected_ty = Self::enum_context(declared);
         let value = self.translate_operand(block, expr);
         self.expected_elem_ty = saved_elem;

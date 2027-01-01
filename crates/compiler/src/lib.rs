@@ -1621,6 +1621,7 @@ pub fn compile_to_hir(
         // (the default) pass an empty map.
         builtins: config.builtins.clone(),
         use_krio_async: config.use_krio_async,
+        function_environments: true,
         entry_names: Vec::new(),
         closed: false,
         prelowered: Vec::new(),
