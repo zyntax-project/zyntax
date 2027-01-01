@@ -5824,7 +5824,9 @@ impl TieredBackend {
     pub fn shutdown(&mut self) {
         // The callbacks own backend and LLVM handles. Release them before
         // the LLVM context; the adapter then joins promotion workers.
-        std::mem::take(&mut self.callbacks).close();
+        let callbacks = std::mem::take(&mut self.callbacks);
+        drop_idle_interpreters(&Arc::downgrade(&callbacks));
+        callbacks.close();
         #[cfg(feature = "llvm-backend")]
         if let Some(llvm) = &self.llvm {
             llvm.close();
@@ -7185,6 +7187,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Drop the interpreters this thread keeps for the backend of `runtime`.
+/// Each holds the handle that joins its workers, which has to go while
+/// they can still run: a process that exits may have ended them.
+fn drop_idle_interpreters(runtime: &Weak<RuntimeCallbacks>) {
+    let own = NATIVE_CALL_INTERPRETERS.try_with(|pool| {
+        pool.borrow_mut()
+            .extract_if(.., |idle| idle.runtime.ptr_eq(runtime))
+            .collect::<Vec<_>>()
+    });
+    // With the pool let go.
+    drop(own);
+}
+
 pub fn compile_at_tier(
     tier_idx: usize,
     bead: &Arc<Bead>,
@@ -7528,6 +7543,39 @@ mod tests {
         assert!(baseline_leaves_a_core(1, 3));
         assert!(!baseline_leaves_a_core(3, 4));
         assert!(baseline_leaves_a_core(2, 4));
+    }
+
+    #[test]
+    fn a_stopped_backend_leaves_no_idle_interpreter() {
+        use super::{IdleInterpreter, NATIVE_CALL_INTERPRETERS, TieredBackend, TieredConfig};
+        use std::sync::Arc;
+
+        // As a native call leaves one behind.
+        let used = || {
+            let backend = TieredBackend::new(TieredConfig::default()).expect("a backend");
+            let binding = backend.interpreter_binding(Arc::default());
+            let mut interp = crate::hir_interp::HirInterpreter::new();
+            binding.bind(&mut interp);
+            NATIVE_CALL_INTERPRETERS.with(|pool| {
+                pool.borrow_mut().push(IdleInterpreter {
+                    runtime: binding.parts.callbacks.clone(),
+                    generation: 0,
+                    interp,
+                })
+            });
+            backend
+        };
+        let (stopped, running) = (used(), used());
+        let (gone, kept) = (
+            Arc::downgrade(&stopped.adapter),
+            Arc::downgrade(&running.adapter),
+        );
+        drop(stopped);
+        assert!(gone.upgrade().is_none(), "the workers are joined");
+        NATIVE_CALL_INTERPRETERS.with(|pool| assert_eq!(pool.borrow().len(), 1));
+        drop(running);
+        assert!(kept.upgrade().is_none());
+        NATIVE_CALL_INTERPRETERS.with(|pool| assert!(pool.borrow().is_empty()));
     }
 
     #[cfg(feature = "llvm-backend")]
