@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1790254842,"nonce":"PEBKvcFFdiYHTSq9Wg6KkDZJiaE=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820999,"nonce":"/Hl+gpMWChOHGmboI0KmoVNyr50=","message":"Fixed by 36179a94d5308af3438ed1144e63710e0d857414 (\"Lua: ...os.time's table...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
