@@ -1,0 +1,30 @@
+gt	a,b
+ge	a,b
+lt	a,b
+cat	a,b
+dyn gt	a,a,b
+store	10	5
+storeobj	10	5
+idx	8
+callee	old1
+recv	o1
+neg	0
+paren	6
+cat	pz
+eq	true
+upv	2	11
+glob	2
+local	1	2	2
+assign	1	2	2
+ctor	1	2	2	2	3	3
+va	1	2	2
+ret	1	2	2
+max	1	9 10 10
+1 2 3 for
+nest	11
+lt	false
+gt	true
+and	9
+ne	false
+band	1
+pow	67.0

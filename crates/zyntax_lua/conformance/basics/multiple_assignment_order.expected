@@ -1,0 +1,12 @@
+1
+c=nil b=2 a=1
+1
+1
+10	v	2
+w	20	2
+10	20	w	2
+v	1
+10	v	true
+k v 5
+t k v 5
+t k t v v 5

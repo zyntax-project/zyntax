@@ -48,7 +48,22 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         }
         let f = self.boxed(callee);
         let method = receiver.is_some();
-        let (pre, vals, tail) = self.call_values(receiver, args, span)?;
+        // The callee is read before the arguments run.
+        let mut pre = Vec::new();
+        let f = if self.args_may_run(args) {
+            self.capture(
+                Val {
+                    node: f,
+                    ty: Ty::Any,
+                },
+                &mut pre,
+            )
+            .node
+        } else {
+            f
+        };
+        let (mut arg_pre, vals, tail) = self.call_values(receiver, args, span)?;
+        pre.append(&mut arg_pre);
         Ok(self.value_call_vals(f, pre, vals, tail, desc, method, span))
     }
 
@@ -184,7 +199,11 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     ) -> Result<Multi> {
         let name = ident(mc.name());
         let mut pre = Vec::new();
-        let obj = self.hold(obj, &mut pre);
+        let obj = if self.args_may_run(mc.args()) {
+            self.capture(obj, &mut pre)
+        } else {
+            self.hold(obj, &mut pre)
+        };
         // A string's methods are the string library's.
         if obj.ty == Ty::Str
             && let Some(b) = types::builtin_member(self.scopes(), "string", &name)

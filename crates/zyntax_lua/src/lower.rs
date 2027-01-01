@@ -71,6 +71,7 @@ mod method_lookup;
 mod modules;
 mod numeric;
 mod numeric_for;
+mod order;
 mod pairs;
 mod program;
 mod program_debug;
@@ -90,6 +91,7 @@ use builders::*;
 use context::*;
 pub(crate) use loaded::{error_text_program, loaded_program, loaded_types};
 use modules::*;
+use order::*;
 pub(crate) use program::program;
 use program_debug::*;
 use shape_hooks::*;
@@ -224,6 +226,9 @@ struct Module<'a> {
     /// Module-level variables: globals, and chunk locals every function
     /// reaches. Name and type.
     module_vars: RefCell<Vec<(InternedString, Ty)>>,
+    /// The module variables of this chunk that are assigned after their
+    /// declaration, which any code that runs may do.
+    assigned_vars: RefCell<HashSet<InternedString>>,
     /// What each function's lowering found about its raising.
     facts: RefCell<HashMap<FuncId, RaiseFact>>,
     /// Constructor facts proved with the field presence at their declaration.

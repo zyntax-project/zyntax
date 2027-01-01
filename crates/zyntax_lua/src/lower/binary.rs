@@ -50,9 +50,15 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             Some(b) => b,
             None => self.expr(rhs)?,
         };
+        let mut pre = Vec::new();
+        let (a, b) = self.ordered_operands(op, (lhs, a), (rhs, b), &mut pre);
         let descs = Described::operands(self.describe(lhs), self.describe(rhs));
         let v = self.binary_vals(op, a, b, &descs, span)?;
-        Ok(self.guarded_described(v, &descs))
+        let v = self.guarded_described(v, &descs);
+        Ok(Val {
+            node: block_value(pre, v.node, span),
+            ty: v.ty,
+        })
     }
 
     /// The integer whose digits the right side of `..` stands for, and

@@ -40,29 +40,25 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         args: &ast::FunctionArgs,
         span: Span,
     ) -> Result<(Vec<St>, Vec<Val>, Option<Node>)> {
+        // The receiver is read before the arguments run.
+        let mut first = Vec::new();
         let mut vals = Vec::new();
         if let Some(r) = receiver {
-            vals.push(r);
+            vals.push(if self.args_may_run(args) {
+                self.capture(r, &mut first)
+            } else {
+                r
+            });
         }
         if let Some(v) = self.literal_arg(args, span)? {
             vals.push(v);
-            return Ok((Vec::new(), vals, None));
+            return Ok((first, vals, None));
         }
         let exprs = self.args_exprs(args);
         let (mut pre, more, tail) = self.expr_list(&exprs)?;
-        if !pre.is_empty() {
-            // The receiver runs before the arguments.
-            let held = std::mem::take(&mut vals);
-            let mut first = Vec::new();
-            for v in held {
-                let h = self.hold(v, &mut first);
-                vals.push(h);
-            }
-            first.append(&mut pre);
-            pre = first;
-        }
+        first.append(&mut pre);
         vals.extend(more);
-        Ok((pre, vals, tail))
+        Ok((first, vals, tail))
     }
 
     /// A call to a known function: its typed entry, the arguments
@@ -80,7 +76,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     ) -> Result<Multi> {
         // The function's value is read before its arguments run.
         let mut pre = Vec::new();
-        let record = record.map(|r| self.hold(r, &mut pre));
+        let record = record.map(|r| self.capture(r, &mut pre));
         let (mut arg_pre, vals, tail) = self.call_values(receiver, args, span)?;
         pre.append(&mut arg_pre);
         Ok(self.direct_call_vals(f, record, pre, vals, tail, &desc, span))
@@ -105,7 +101,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let n = info.params.len();
         let is_vararg = info.is_vararg;
         let has_env = self.m.takes_env(f);
-        // A tail of several values is read through a list.
+        // A tail of several values is read through a list, once the
+        // values before it are made.
+        let vals: Vec<Val> = if tail.is_some() {
+            vals.into_iter().map(|v| self.hold(v, &mut pre)).collect()
+        } else {
+            vals
+        };
         let tail_name = match tail {
             Some(tail) => {
                 let name = self.temp();

@@ -131,7 +131,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             span,
         );
         let v = self.expr(value)?;
-        let original = self.assign_target(target, v, span)?;
+        let original = self.assign_target(target, v, false, span)?;
         Ok(Some(if_(
             unary(UnaryOp::Not, done, bool_t, span),
             vec![original],

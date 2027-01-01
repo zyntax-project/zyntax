@@ -23,7 +23,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let mut multi = None;
             let head = self.read_global(&name, span)?;
             let desc = self.describe_chain(prefix, &suffixes[..1]);
-            return self.suffixes_from(head, desc, suffixes, 1, &mut multi, None, span);
+            return self.suffixes_from(head, desc, suffixes, 1, &mut multi, None, false, span);
         }
         // A direct call to a known function or a builtin, possibly
         // followed by more suffixes on its result: only the last call
@@ -43,7 +43,10 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             },
         };
         let exact = (first == 0).then(|| self.exact_prefix(prefix)).flatten();
-        self.suffixes_from(current, desc, suffixes, first, &mut multi, exact, span)
+        let late = first == 0 && self.table_read_late(prefix, true);
+        self.suffixes_from(
+            current, desc, suffixes, first, &mut multi, exact, late, span,
+        )
     }
 
     /// The first suffix of a chain applied as a direct call to a known
@@ -142,7 +145,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     }
 
     /// The suffixes from `first` on, applied to `current`, which `desc`
-    /// names.
+    /// names; `late` says an index of it reads it once its key has run.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn suffixes_from(
         &mut self,
@@ -152,6 +155,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         first: usize,
         multi: &mut Option<Multi>,
         mut exact: Option<ShapeId>,
+        late: bool,
         span: Span,
     ) -> Result<Multi> {
         let mut called = false;
@@ -195,11 +199,20 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     desc = Self::describe_suffix(s);
                 }
                 Suffix::Index(ast::Index::Brackets { expression, .. }) => {
-                    let key = self.expr(expression)?;
+                    let mut key = self.expr(expression)?;
+                    let mut pre = Vec::new();
+                    if self.may_run_code(expression) {
+                        if late && i == first {
+                            key = self.hold(key, &mut pre);
+                        } else {
+                            current = self.capture(current, &mut pre);
+                        }
+                    }
                     current = match crate::scope::literal_string(expression) {
                         Some(name) => self.field_read(current, key, &name, desc, span),
                         None => self.index_read(current, key, desc, span),
                     };
+                    current.node = block_value(pre, current.node, span);
                     desc = Self::describe_suffix(s);
                 }
                 Suffix::Call(ast::Call::AnonymousCall(args)) => {

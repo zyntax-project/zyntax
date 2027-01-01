@@ -106,6 +106,9 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let s = if info.is_module_var() {
             let symbol = self.m.module_local_symbol(v);
             self.m.declare_module_var(symbol, ty);
+            if info.assigned {
+                self.m.assigned_vars.borrow_mut().insert(symbol);
+            }
             Storage::Module(symbol, ty)
         } else if info.needs_cell() {
             let symbol = intern_fmt(format_args!("{}$cell{}", info.name, v.0));
@@ -253,6 +256,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let ty = self.typer().global_ty(name);
         let symbol = Module::global_symbol(name);
         self.m.declare_module_var(symbol, ty);
+        self.m.assigned_vars.borrow_mut().insert(symbol);
         Ok(Val {
             node: var(symbol, self.ir(ty), span),
             ty,

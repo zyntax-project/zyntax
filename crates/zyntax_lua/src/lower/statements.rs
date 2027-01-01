@@ -89,17 +89,24 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     }
                     // The common case: no temporaries.
                     let v = self.expr(exprs[0])?;
-                    let st = self.assign_target(targets[0], v, span)?;
+                    let runs = self.may_run_code(exprs[0]);
+                    let st = self.assign_target(targets[0], v, runs, span)?;
                     out.push(st);
                     self.note_stores(&targets, &exprs);
                     return Ok(());
                 }
                 // Every target's table and key, then every right side,
-                // run before any target is stored.
+                // run before any target is stored, from the last back to
+                // the first.
                 let mut pre = Vec::new();
                 let mut prepared = Vec::with_capacity(targets.len());
-                for target in &targets {
-                    prepared.push(self.prepare_target(target, &mut pre, span)?);
+                for (i, target) in targets.iter().enumerate() {
+                    prepared.push(self.prepare_target(
+                        target,
+                        &targets[i + 1..],
+                        &mut pre,
+                        span,
+                    )?);
                 }
                 let (mut values_pre, vals) = self.adjusted(&exprs, targets.len(), span)?;
                 // A value that is a variable is read now: a store may
@@ -110,7 +117,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     .collect();
                 out.extend(pre);
                 out.extend(values_pre);
-                for (target, v) in prepared.into_iter().zip(vals) {
+                for (target, v) in prepared.into_iter().zip(vals).rev() {
                     let st = self.store_prepared(target, v, span)?;
                     out.push(st);
                 }
@@ -277,12 +284,14 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         Ok(())
     }
 
-    /// Store into an assignment target.
     /// A target of a multiple assignment with its table and key
-    /// evaluated ahead of the values, as the reference does.
+    /// evaluated ahead of the values, as the reference does: a local
+    /// that other code may assign is read by the store, unless one of
+    /// the `later` targets is that local.
     pub(super) fn prepare_target<'e>(
         &mut self,
         target: &'e Var,
+        later: &[&Var],
         pre: &mut Vec<St>,
         span: Span,
     ) -> Result<Prepared<'e>> {
@@ -298,17 +307,41 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         };
         let obj_multi = self.suffixed(ve.prefix(), init, span)?;
         let obj = self.first_of(obj_multi, span);
-        let obj = self.snapshot(obj, pre);
+        let constant = match last {
+            Suffix::Index(ast::Index::Brackets { expression, .. }) => {
+                matches!(expression, Expression::String(_))
+            }
+            _ => true,
+        };
+        let after_key = init.is_empty() && self.table_read_after_key(ve.prefix(), constant);
+        let late = init.is_empty()
+            && self.table_read_late(ve.prefix(), constant)
+            && !self.assigned_among(prefix_name(ve.prefix()), later);
+        let mut obj = if late || after_key {
+            obj
+        } else {
+            self.snapshot(obj, pre)
+        };
         let desc = self.describe_chain(ve.prefix(), init);
         let key = match last {
             Suffix::Index(ast::Index::Dot { name, .. }) => Val {
                 node: str_lit(&ident(name), span),
                 ty: Ty::Str,
             },
-            Suffix::Index(ast::Index::Brackets { expression, .. }) => self.expr(expression)?,
+            Suffix::Index(ast::Index::Brackets { expression, .. }) => {
+                let key = self.expr(expression)?;
+                if self.read_late(expression) && !self.assigned_among(plain_name(expression), later)
+                {
+                    key
+                } else {
+                    self.snapshot(key, pre)
+                }
+            }
             _ => return unsupported("this assignment target", span),
         };
-        let key = self.snapshot(key, pre);
+        if after_key {
+            obj = self.snapshot(obj, pre);
+        }
         Ok(Prepared::Index(Box::new((obj, key, desc))))
     }
 
@@ -319,7 +352,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         span: Span,
     ) -> Result<St> {
         match target {
-            Prepared::Whole(target) => self.assign_target(target, v, span),
+            Prepared::Whole(target) => self.assign_target(target, v, false, span),
             Prepared::Index(place) => {
                 let (obj, key, desc) = *place;
                 Ok(self.index_write(obj, key, v, desc, span))
@@ -327,7 +360,15 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         }
     }
 
-    pub(super) fn assign_target(&mut self, target: &Var, v: Val, span: Span) -> Result<St> {
+    /// Store into an assignment target; `runs` says that evaluating `v`
+    /// may run code, which the target's table and key are read around.
+    pub(super) fn assign_target(
+        &mut self,
+        target: &Var,
+        v: Val,
+        runs: bool,
+        span: Span,
+    ) -> Result<St> {
         match target {
             Var::Name(token) => {
                 let binding = self
@@ -375,7 +416,37 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     }
                     _ => return unsupported("this assignment target", span),
                 };
-                Ok(self.index_write(obj, key, v, desc, span))
+                let (key_runs, key_late, constant) = match last {
+                    Suffix::Index(ast::Index::Brackets { expression, .. }) => (
+                        self.may_run_code(expression),
+                        self.read_late(expression),
+                        matches!(expression, Expression::String(_)),
+                    ),
+                    _ => (false, false, true),
+                };
+                let obj_late = init.is_empty() && self.table_read_late(ve.prefix(), constant);
+                let after_key =
+                    init.is_empty() && self.table_read_after_key(ve.prefix(), constant);
+                let mut pre = Vec::new();
+                let (obj, key, v) = self.ordered_store(
+                    (obj, obj_late),
+                    (key, key_late, key_runs),
+                    (v, runs),
+                    after_key,
+                    &mut pre,
+                );
+                let store = self.index_write(obj, key, v, desc, span);
+                if pre.is_empty() {
+                    return Ok(store);
+                }
+                pre.push(store);
+                Ok(stmt(
+                    TypedStatement::Block(TypedBlock {
+                        statements: pre,
+                        span,
+                    }),
+                    span,
+                ))
             }
             _ => unsupported("this assignment target", span),
         }

@@ -65,7 +65,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let i64_t = prim(PrimitiveType::I64);
         let bool_t = prim(PrimitiveType::Bool);
         let mut head = Vec::new();
-        let obj = self.hold(obj, &mut head);
+        let obj = self.capture(obj, &mut head);
         // Exact receivers originate in successful fresh constructor calls.
         if exact.is_none() {
             // Indexing a nil receiver raises before anything is looked up.

@@ -148,6 +148,7 @@ pub(super) fn chunk_module(
         bounded: None,
         functions: RefCell::new(Vec::new()),
         module_vars: RefCell::new(Vec::new()),
+        assigned_vars: RefCell::new(HashSet::default()),
         facts: RefCell::new(HashMap::default()),
         fresh_classes: RefCell::new(HashMap::default()),
         fresh_fields: RefCell::new(HashMap::default()),

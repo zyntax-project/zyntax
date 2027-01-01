@@ -186,9 +186,12 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let mut pre = Vec::new();
         let mut vals: Vec<Val> = Vec::new();
         let mut tail = None;
+        let runs: Vec<bool> = exprs.iter().map(|e| self.may_run_code(e)).collect();
         for (i, e) in exprs.iter().enumerate() {
             if i + 1 == exprs.len() {
-                match self.expr_multi(e)? {
+                let last = self.expr_multi(e)?;
+                self.capture_list(&mut vals, &runs, &mut pre);
+                match last {
                     Multi::Fixed(more) => vals.extend(more),
                     Multi::Dynamic(node) => tail = Some(node),
                     Multi::None(node) => {
@@ -215,7 +218,18 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         exprs: &[&Expression],
         span: Span,
     ) -> Result<(Node, Option<Ty>)> {
-        let (mut pre, vals, tail) = self.expr_list(exprs)?;
+        let (pre, vals, tail) = self.expr_list(exprs)?;
+        Ok(self.pack(pre, vals, tail, span))
+    }
+
+    /// [`Self::packed_list`] of values already made.
+    pub(super) fn pack(
+        &mut self,
+        mut pre: Vec<St>,
+        vals: Vec<Val>,
+        tail: Option<Node>,
+        span: Span,
+    ) -> (Node, Option<Ty>) {
         for (kind, list_ty) in [
             (Ty::Int, self.m.types.ints()),
             (Ty::Float, self.m.types.floats()),
@@ -223,7 +237,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             if tail.is_none() && !vals.is_empty() && vals.iter().all(|v| v.ty == kind) {
                 let items = vals.into_iter().map(|v| v.node).collect();
                 let list = self.array_of_typed(items, list_ty, &mut pre, span);
-                return Ok((block_value(pre, list, span), Some(kind)));
+                return (block_value(pre, list, span), Some(kind));
             }
         }
         let mut items = Vec::with_capacity(vals.len());
@@ -231,7 +245,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             items.push(self.boxed(v));
         }
         let list = self.array_of(items, &mut pre, span);
-        Ok(match tail {
+        match tail {
             None => (block_value(pre, list, span), None),
             Some(tail) => {
                 let name = self.temp();
@@ -244,7 +258,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 )));
                 (block_value(pre, var(name, self.m.anys(), span), span), None)
             }
-        })
+        }
     }
 
     /// `n` values from an expression list, Lua's way: the last

@@ -273,6 +273,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let table_t = self.ir(Ty::Table);
             let mut pre = Vec::new();
             let t = self.hold(obj, &mut pre);
+            let k = match key.ty {
+                Ty::Int | Ty::Str => self.hold(key.clone(), &mut pre),
+                _ => {
+                    let node = self.boxed(key.clone());
+                    self.hold(Val { node, ty: Ty::Any }, &mut pre)
+                }
+            };
             let held_v = self
                 .hold(
                     Val {
@@ -283,66 +290,48 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 )
                 .node;
             let (on_table, on_nil) = match key.ty {
-                Ty::Int => {
-                    let k = self.hold(key, &mut pre);
-                    (
-                        call(
-                            "zl_table_seti",
-                            vec![t.node.clone(), k.node.clone(), held_v.clone()],
-                            unit.clone(),
-                            span,
-                        ),
-                        call(
-                            "zl_seti",
-                            vec![nil(span), k.node, held_v],
-                            unit.clone(),
-                            span,
-                        ),
-                    )
-                }
-                Ty::Str => {
-                    let k = self.hold(key, &mut pre);
-                    (
-                        call(
-                            "zl_table_setindex_str",
-                            vec![t.node.clone(), k.node.clone(), held_v.clone()],
-                            unit.clone(),
-                            span,
-                        ),
-                        call(
-                            "zl_setindex_str",
-                            vec![nil(span), k.node, held_v],
-                            unit.clone(),
-                            span,
-                        ),
-                    )
-                }
-                _ => {
-                    let k = self.boxed(key);
-                    let k = self
-                        .hold(
-                            Val {
-                                node: k,
-                                ty: Ty::Any,
-                            },
-                            &mut pre,
-                        )
-                        .node;
-                    (
-                        call(
-                            "zl_table_setindex",
-                            vec![t.node.clone(), k.clone(), held_v.clone()],
-                            unit.clone(),
-                            span,
-                        ),
-                        call(
-                            "zl_setindex",
-                            vec![nil(span), k, held_v],
-                            unit.clone(),
-                            span,
-                        ),
-                    )
-                }
+                Ty::Int => (
+                    call(
+                        "zl_table_seti",
+                        vec![t.node.clone(), k.node.clone(), held_v.clone()],
+                        unit.clone(),
+                        span,
+                    ),
+                    call(
+                        "zl_seti",
+                        vec![nil(span), k.node, held_v],
+                        unit.clone(),
+                        span,
+                    ),
+                ),
+                Ty::Str => (
+                    call(
+                        "zl_table_setindex_str",
+                        vec![t.node.clone(), k.node.clone(), held_v.clone()],
+                        unit.clone(),
+                        span,
+                    ),
+                    call(
+                        "zl_setindex_str",
+                        vec![nil(span), k.node, held_v],
+                        unit.clone(),
+                        span,
+                    ),
+                ),
+                _ => (
+                    call(
+                        "zl_table_setindex",
+                        vec![t.node.clone(), k.node.clone(), held_v.clone()],
+                        unit.clone(),
+                        span,
+                    ),
+                    call(
+                        "zl_setindex",
+                        vec![nil(span), k.node, held_v],
+                        unit.clone(),
+                        span,
+                    ),
+                ),
             };
             let is_null = binary(
                 BinaryOp::Eq,

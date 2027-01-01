@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// How many positional values a constructor gathers before it stores
+/// them.
+const FIELDS_PER_STORE: usize = 50;
+
+/// The values of a constructor's fields, made ahead of the table.
+struct FieldValues {
+    /// The values without a key.
+    items: Vec<Val>,
+    /// The values the last field supplies beyond those, when how many is
+    /// not known.
+    tail: Option<Node>,
+    keyed: Vec<Entry>,
+}
+
+/// A field with a key.
+struct Entry {
+    /// The key, when it is a constant string.
+    literal: Option<String>,
+    key: Val,
+    value: Val,
+    /// How many positional values are in the table ahead of the field's.
+    stored: i64,
+}
+
 impl<'m, 'a> Lowerer<'m, 'a> {
     pub(super) fn table_constructor(
         &mut self,
@@ -21,6 +45,14 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         span: Span,
     ) -> Result<Val> {
         let fields: Vec<&ast::Field> = t.fields().iter().collect();
+        // A constructor of a slotted shape lays its table out itself.
+        if let Some(k) = types::constructor_shape(self.m.inferred, t)
+            && self.m.layout(k).is_some()
+        {
+            return self.shaped_constructor(k, &fields, meta, span);
+        }
+        debug_assert!(meta.is_none(), "a metatable at birth needs a slotted shape");
+        let table_t = self.ir(Ty::Table);
         let positional: Vec<&Expression> = fields
             .iter()
             .filter_map(|f| match f {
@@ -28,66 +60,240 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 _ => None,
             })
             .collect();
-        // No positional values: the shared empty array part, made by
-        // no one.
-        let arr = if positional.is_empty() {
-            None
-        } else {
-            Some(self.packed_list(&positional, span)?)
-        };
-        let table_t = self.ir(Ty::Table);
-        // A constructor of a slotted shape lays its table out itself.
-        if let Some(k) = types::constructor_shape(self.m.inferred, t)
-            && self.m.layout(k).is_some()
-        {
-            return self.shaped_constructor(k, &fields, arr, positional.len(), meta, span);
-        }
-        debug_assert!(meta.is_none(), "a metatable at birth needs a slotted shape");
-        let table = match arr {
-            Some((arr, Some(Ty::Int))) => {
-                call("zl_table_with_flat", vec![arr], table_t.clone(), span)
-            }
-            Some((arr, Some(_))) => {
-                call("zl_table_with_flat_float", vec![arr], table_t.clone(), span)
-            }
-            Some((arr, None)) => call("zl_table_with_arr", vec![arr], table_t.clone(), span),
-            None => call("zl_table_new", vec![], table_t.clone(), span),
-        };
-        let keyed: Vec<&ast::Field> = fields
-            .iter()
-            .copied()
-            .filter(|f| !matches!(f, ast::Field::NoKey(_)))
-            .collect();
-        if keyed.is_empty() {
+        if positional.len() == fields.len() {
+            let arr = if positional.is_empty() {
+                None
+            } else {
+                Some(self.packed_list(&positional, span)?)
+            };
             return Ok(Val {
-                node: table,
+                node: self.table_over(arr, span),
                 ty: Ty::Table,
             });
         }
         let name = self.temp();
-        let mut pre = vec![let_(name, table_t.clone(), table, span)];
-        for f in keyed {
-            let tb = var(name, table_t.clone(), span);
-            match f {
-                ast::Field::NameKey { key, value, .. } => {
-                    let v = self.expr(value)?;
-                    let k = Val {
-                        node: str_lit(&ident(key), span),
-                        ty: Ty::Str,
-                    };
-                    pre.push(self.raw_store(tb, k, v, span));
+        let table = var(name, table_t.clone(), span);
+        // Without positional values each field is stored as it is made;
+        // with some, every value is made in source order first.
+        let mut pre = Vec::new();
+        if positional.is_empty() {
+            pre.push(let_(
+                name,
+                table_t.clone(),
+                self.table_over(None, span),
+                span,
+            ));
+            for f in fields {
+                if let Some((k, v)) = self.keyed_field(f, &mut pre, span)? {
+                    pre.push(self.raw_store(table.clone(), k, v, span));
                 }
-                ast::Field::ExpressionKey { key, value, .. } => {
-                    let k = self.expr(key)?;
-                    let v = self.expr(value)?;
-                    pre.push(self.raw_store(tb, k, v, span));
-                }
-                _ => {}
+            }
+        } else {
+            let made = self.constructor_values(&fields, &mut pre, span)?;
+            let (arr, count) = self.array_part(made.items, made.tail, &mut pre, span);
+            pre.push(let_(
+                name,
+                table_t.clone(),
+                self.table_over(arr, span),
+                span,
+            ));
+            for entry in made.keyed {
+                let store = self.entry_store(table.clone(), entry, &count, span);
+                pre.extend(store);
             }
         }
         Ok(Val {
-            node: block_value(pre, var(name, table_t, span), span),
+            node: block_value(pre, table, span),
             ty: Ty::Table,
+        })
+    }
+
+    /// A plain table over the values of its array part, as
+    /// [`Self::packed_list`] gives them; without any, over the shared
+    /// empty one.
+    fn table_over(&mut self, arr: Option<(Node, Option<Ty>)>, span: Span) -> Node {
+        let table_t = self.ir(Ty::Table);
+        let (make, args) = match arr {
+            Some((arr, Some(Ty::Int))) => ("zl_table_with_flat", vec![arr]),
+            Some((arr, Some(_))) => ("zl_table_with_flat_float", vec![arr]),
+            Some((arr, None)) => ("zl_table_with_arr", vec![arr]),
+            None => ("zl_table_new", vec![]),
+        };
+        call(make, args, table_t, span)
+    }
+
+    /// The key and value of a field that has a key, read as the store
+    /// of it reads them: a local key once the value is made.
+    fn keyed_field(
+        &mut self,
+        f: &ast::Field,
+        pre: &mut Vec<St>,
+        span: Span,
+    ) -> Result<Option<(Val, Val)>> {
+        Ok(match f {
+            ast::Field::NameKey { key, value, .. } => {
+                let v = self.expr(value)?;
+                let k = Val {
+                    node: str_lit(&ident(key), span),
+                    ty: Ty::Str,
+                };
+                Some((k, v))
+            }
+            ast::Field::ExpressionKey { key, value, .. } => {
+                let k = self.expr(key)?;
+                let v = self.expr(value)?;
+                if !self.may_run_code(value) {
+                    return Ok(Some((k, v)));
+                }
+                if self.read_late(key) {
+                    let v = self.hold(v, pre);
+                    return Ok(Some((k, v)));
+                }
+                Some((self.capture(k, pre), v))
+            }
+            _ => None,
+        })
+    }
+
+    /// Every value of a constructor made in source order, into `pre`.
+    /// Only a last field without a key supplies all its values.
+    fn constructor_values(
+        &mut self,
+        fields: &[&ast::Field],
+        pre: &mut Vec<St>,
+        span: Span,
+    ) -> Result<FieldValues> {
+        let mut made = FieldValues {
+            items: Vec::new(),
+            tail: None,
+            keyed: Vec::new(),
+        };
+        for (i, f) in fields.iter().enumerate() {
+            if let Some((k, v)) = self.keyed_field(f, pre, span)? {
+                let value = self.capture(v, pre);
+                let key = self.capture(k, pre);
+                let literal = match f {
+                    ast::Field::NameKey { key, .. } => Some(ident(key).into_owned()),
+                    ast::Field::ExpressionKey { key, .. } => crate::scope::literal_string(key),
+                    _ => None,
+                };
+                made.keyed.push(Entry {
+                    literal,
+                    key,
+                    value,
+                    stored: (made.items.len() / FIELDS_PER_STORE * FIELDS_PER_STORE) as i64,
+                });
+                continue;
+            }
+            let ast::Field::NoKey(e) = f else {
+                return unsupported("this table field", span);
+            };
+            let multi = if i + 1 == fields.len() {
+                self.expr_multi(e)?
+            } else {
+                Multi::Fixed(vec![self.expr(e)?])
+            };
+            match multi {
+                Multi::Fixed(vals) => {
+                    for v in vals {
+                        let v = self.capture(v, pre);
+                        made.items.push(v);
+                    }
+                }
+                Multi::Dynamic(node) => {
+                    let held = self.hold(Val { node, ty: Ty::Any }, pre);
+                    made.tail = Some(held.node);
+                }
+                Multi::None(node) => pre.push(expr_stmt(node)),
+            }
+        }
+        Ok(made)
+    }
+
+    /// The positional values as an array part, none without any, and
+    /// how many there are.
+    fn array_part(
+        &mut self,
+        items: Vec<Val>,
+        tail: Option<Node>,
+        pre: &mut Vec<St>,
+        span: Span,
+    ) -> (Option<(Node, Option<Ty>)>, Node) {
+        let open = tail.is_some();
+        let fixed = int_lit(items.len() as i64, span);
+        if items.is_empty() && !open {
+            return (None, fixed);
+        }
+        let (arr, kind) = self.pack(Vec::new(), items, tail, span);
+        if !open {
+            return (Some((arr, kind)), fixed);
+        }
+        let name = self.temp();
+        pre.push(let_(name, self.m.anys(), arr, span));
+        let arr = var(name, self.m.anys(), span);
+        let count = self.hold(
+            Val {
+                node: list_len(arr.clone(), span),
+                ty: Ty::Int,
+            },
+            pre,
+        );
+        (Some((arr, kind)), count.node)
+    }
+
+    /// The store of a field with a key, made once the `count` positional
+    /// values are in place: nothing for a key one of them takes that the
+    /// constructor stores after the field.
+    fn entry_store(&mut self, table: Node, entry: Entry, count: &Node, span: Span) -> Option<St> {
+        let Entry {
+            key, value, stored, ..
+        } = entry;
+        let constant = |n: &Node| match &n.node {
+            TypedExpression::Literal(TypedLiteral::Integer(n)) => Some(*n as i64),
+            _ => None,
+        };
+        let bool_t = prim(PrimitiveType::Bool);
+        let taken = match key.ty {
+            _ if constant(count).is_some_and(|n| n <= stored) => None,
+            Ty::Int => match (constant(&key.node), constant(count)) {
+                (Some(k), _) if k <= stored => None,
+                (Some(k), Some(n)) if k <= n => return None,
+                (Some(_), Some(_)) => None,
+                _ => Some(binary(
+                    BinaryOp::And,
+                    binary(
+                        BinaryOp::Gt,
+                        key.node.clone(),
+                        int_lit(stored, span),
+                        bool_t.clone(),
+                        span,
+                    ),
+                    binary(
+                        BinaryOp::Le,
+                        key.node.clone(),
+                        count.clone(),
+                        bool_t.clone(),
+                        span,
+                    ),
+                    bool_t,
+                    span,
+                )),
+            },
+            Ty::Nil | Ty::Bool | Ty::Str | Ty::Table | Ty::Shape(_) | Ty::Func(_) => None,
+            _ => {
+                let boxed = self.boxed(key.clone());
+                Some(call(
+                    "zl_key_between",
+                    vec![boxed, int_lit(stored, span), count.clone()],
+                    bool_t,
+                    span,
+                ))
+            }
+        };
+        let store = self.raw_store(table, key, value, span);
+        Some(match taken {
+            Some(taken) => if_(taken, Vec::new(), Some(vec![store]), span),
+            None => store,
         })
     }
 
@@ -100,8 +306,6 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         &mut self,
         k: ShapeId,
         fields: &[&ast::Field],
-        arr: Option<(Node, Option<Ty>)>,
-        positional: usize,
         meta: Option<&Expression>,
         span: Span,
     ) -> Result<Val> {
@@ -114,38 +318,16 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         // The values, in source order, kept apart from the slots they
         // go in.
         let mut pre = Vec::new();
+        let made = self.constructor_values(fields, &mut pre, span)?;
         let mut slot_values: Vec<(Slot, Val)> = Vec::new();
-        let mut other: Vec<(Val, Val)> = Vec::new();
-        for f in fields {
-            match f {
-                ast::Field::NameKey { key, value, .. } => {
-                    let v = self.expr(value)?;
-                    let v = self.hold(v, &mut pre);
-                    let name = ident(key);
-                    match slot_of(&name) {
-                        Some(slot) => slot_values.push((slot, v)),
-                        None => other.push((
-                            Val {
-                                node: str_lit(&name, span),
-                                ty: Ty::Str,
-                            },
-                            v,
-                        )),
-                    }
-                }
-                ast::Field::ExpressionKey { key, value, .. } => {
-                    let kv = self.expr(key)?;
-                    let kv = self.hold(kv, &mut pre);
-                    let v = self.expr(value)?;
-                    let v = self.hold(v, &mut pre);
-                    match crate::scope::literal_string(key).and_then(|n| slot_of(&n)) {
-                        Some(slot) => slot_values.push((slot, v)),
-                        None => other.push((kv, v)),
-                    }
-                }
-                _ => {}
+        let mut other: Vec<Entry> = Vec::new();
+        for entry in made.keyed {
+            match entry.literal.as_deref().and_then(slot_of) {
+                Some(slot) => slot_values.push((slot, entry.value)),
+                None => other.push(entry),
             }
         }
+        let (arr, count) = self.array_part(made.items, made.tail, &mut pre, span);
         // A table the lowering has just made has no metatable to
         // protect: `setmetatable` of it with a class that holds neither
         // `__gc` nor `__mode` is the header's store; anything else goes
@@ -264,7 +446,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             ("arr", arr),
             ("hash", nil(span)),
             ("meta", meta),
-            ("high", int_lit(positional as i64, span)),
+            ("high", count.clone()),
             ("shape", int_lit(gid, span)),
             ("present", present),
         ];
@@ -295,9 +477,10 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         }
         let name = self.temp();
         pre.push(let_(name, table_t.clone(), table, span));
-        for (key, value) in other {
+        for entry in other {
             let tb = var(name, table_t.clone(), span);
-            pre.push(self.raw_store(tb, key, value, span));
+            let store = self.entry_store(tb, entry, &count, span);
+            pre.extend(store);
         }
         if let Some(m) = meta_checked {
             let set = call(

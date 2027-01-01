@@ -26,7 +26,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let bool_t = prim(PrimitiveType::Bool);
         // The callee is read before the arguments run.
         let mut head = Vec::new();
-        let callee = self.hold(callee, &mut head);
+        let callee = self.capture(callee, &mut head);
         let code = match guard {
             Guard::ByCode => Some(self.hold(
                 Val {

@@ -665,6 +665,29 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
         ],
     ));
 
+    // Whether the key is an integer above `i` and up to `n`.
+    d.push(define(
+        "zl_key_between",
+        &[k, i, n],
+        boolean(),
+        vec![
+            cat.decl(category(k.e())),
+            when(
+                is_int_cat(cat),
+                vec![ret(and(
+                    gt(get_i64(k.e()), i.e()),
+                    le(get_i64(k.e()), n.e()),
+                ))],
+            ),
+            when(not(is_cat(cat, FLOAT)), vec![ret(bool(false))]),
+            f.decl(get_f64(k.e())),
+            ret(and(
+                call("zl_float_is_int", vec![f.e()], boolean()),
+                and(gt(cast(f.e(), i64()), i.e()), le(cast(f.e(), i64()), n.e())),
+            )),
+        ],
+    ));
+
     // `t[k] = (t[k] or 0) + c` when `k` is a string key in the hash
     // part holding an integer: one lookup, the value replaced in place.
     // A present key is stored raw whatever the metatable says, and no
