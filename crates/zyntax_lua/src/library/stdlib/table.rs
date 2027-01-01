@@ -419,12 +419,11 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
         ],
     ));
     // `table.sort(t, comp)`: a quicksort over the array part, ordering
-    // by `comp` or `<`.
+    // by `comp` or `<`. The elements are compared in the order the
+    // reference compares them, which a comparator sees and which decides
+    // where equal elements end.
     let comp = kept("comp", any());
-    let lo_i = local("lo", i64());
-    let hi_i = local("hi", i64());
     let pivot = kept("pivot", any());
-    let tmp = kept("tmp", any());
     let less = |a: Expr, b: Expr| {
         if_expr(
             is_nil(comp.e()),
@@ -443,134 +442,57 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
     // `line` is the sort's own, for the error it raises after the
     // comparator has moved the line elsewhere.
     let line = local("line", i64());
-    d.push(define(
-        "zl_sort_range",
-        &[&arr, &lo_i, &hi_i, &comp, &line],
-        unit(),
+    let unordered = || {
         vec![
-            when(ge(lo_i.e(), hi_i.e()), vec![ret_void()]),
-            pivot.decl(at(arr.e(), div(add(lo_i.e(), hi_i.e()), int(2)))),
-            i.decl(lo_i.e()),
-            j.decl(hi_i.e()),
-            while_(
-                le(i.e(), j.e()),
-                vec![
-                    // An order that never settles walks off the range:
-                    // the comparator is not one.
-                    while_(
-                        and(le(i.e(), hi_i.e()), less(at(arr.e(), i.e()), pivot.e())),
-                        vec![i.add_assign(int(1))],
-                    ),
-                    while_(
-                        and(ge(j.e(), lo_i.e()), less(pivot.e(), at(arr.e(), j.e()))),
-                        vec![j.set(sub(j.e(), int(1)))],
-                    ),
-                    when(
-                        or(gt(i.e(), hi_i.e()), lt(j.e(), lo_i.e())),
-                        vec![
-                            set_global(LINE, line.e()),
-                            lua_error(text("invalid order function for sorting")),
-                        ],
-                    ),
-                    when(
-                        le(i.e(), j.e()),
-                        vec![
-                            tmp.decl(at(arr.e(), i.e())),
-                            set_idx(arr.e(), i.e(), at(arr.e(), j.e())),
-                            set_idx(arr.e(), j.e(), tmp.e()),
-                            i.add_assign(int(1)),
-                            j.set(sub(j.e(), int(1))),
-                        ],
-                    ),
-                ],
-            ),
-            when(not(is_nil(pending())), vec![ret_void()]),
-            expr(call(
-                "zl_sort_range",
-                vec![arr.e(), lo_i.e(), j.e(), comp.e(), line.e()],
-                unit(),
-            )),
-            expr(call(
-                "zl_sort_range",
-                vec![arr.e(), i.e(), hi_i.e(), comp.e(), line.e()],
-                unit(),
-            )),
-            ret_void(),
+            set_global(LINE, line.e()),
+            lua_error(text("invalid order function for sorting")),
+        ]
+    };
+    d.push(quicksort(Quicksort {
+        name: "zl_sort_range",
+        arr: &arr,
+        elem: any(),
+        pivot: &pivot,
+        held: [
+            "swap_ends",
+            "swap_first",
+            "swap_last",
+            "swap_pivot",
+            "swap_pair",
         ],
-    ));
+        less: &less,
+        given: &[&comp, &line],
+        raises: true,
+        unordered: &unordered,
+    }));
     // The same quicksort over a flat array, ordered by `<`.
     let mut flat_sorts = Vec::new();
     for f in Flat::ALL {
-        let (name, array, pivot_name, swap_name) = match f {
+        let (name, array, pivot_name, held) = match f {
             Flat::Int => (
                 "zl_sort_range_i",
                 "flat_arr_i",
                 "flat_pivot_i",
-                "flat_tmp_i",
+                ["ends_i", "first_i", "last_i", "pivot_i", "pair_i"],
             ),
             Flat::Float => (
                 "zl_sort_range_f",
                 "flat_arr_f",
                 "flat_pivot_f",
-                "flat_tmp_f",
+                ["ends_f", "first_f", "last_f", "pivot_f", "pair_f"],
             ),
         };
-        let farr = borrowed(array, f.list_ty(t));
-        let piv = local(pivot_name, f.elem());
-        let swap = local(swap_name, f.elem());
-        let at_f = |x: Expr| idx(farr.e(), x, f.elem());
-        d.push(define(
+        d.push(quicksort(Quicksort {
             name,
-            &[&farr, &lo_i, &hi_i, &line],
-            unit(),
-            vec![
-                when(ge(lo_i.e(), hi_i.e()), vec![ret_void()]),
-                piv.decl(at_f(div(add(lo_i.e(), hi_i.e()), int(2)))),
-                i.decl(lo_i.e()),
-                j.decl(hi_i.e()),
-                while_(
-                    le(i.e(), j.e()),
-                    vec![
-                        while_(
-                            and(le(i.e(), hi_i.e()), lt(at_f(i.e()), piv.e())),
-                            vec![i.add_assign(int(1))],
-                        ),
-                        while_(
-                            and(ge(j.e(), lo_i.e()), lt(piv.e(), at_f(j.e()))),
-                            vec![j.set(sub(j.e(), int(1)))],
-                        ),
-                        when(
-                            or(gt(i.e(), hi_i.e()), lt(j.e(), lo_i.e())),
-                            vec![
-                                set_global(LINE, line.e()),
-                                lua_error(text("invalid order function for sorting")),
-                            ],
-                        ),
-                        when(
-                            le(i.e(), j.e()),
-                            vec![
-                                swap.decl(at_f(i.e())),
-                                set_idx(farr.e(), i.e(), at_f(j.e())),
-                                set_idx(farr.e(), j.e(), swap.e()),
-                                i.add_assign(int(1)),
-                                j.set(sub(j.e(), int(1))),
-                            ],
-                        ),
-                    ],
-                ),
-                expr(call(
-                    name,
-                    vec![farr.e(), lo_i.e(), j.e(), line.e()],
-                    unit(),
-                )),
-                expr(call(
-                    name,
-                    vec![farr.e(), i.e(), hi_i.e(), line.e()],
-                    unit(),
-                )),
-                ret_void(),
-            ],
-        ));
+            arr: &borrowed(array, f.list_ty(t)),
+            elem: f.elem(),
+            pivot: &local(pivot_name, f.elem()),
+            held,
+            less: &lt,
+            given: &[&line],
+            raises: false,
+            unordered: &unordered,
+        }));
         let sorted = local(
             match f {
                 Flat::Int => "sorted_i",
@@ -670,4 +592,139 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
             ret(repeated.e()),
         ],
     ));
+}
+
+/// What tells one sort of a range from another.
+struct Quicksort<'a> {
+    name: &'static str,
+    arr: &'a Local,
+    /// The elements' type.
+    elem: Type,
+    pivot: &'a Local,
+    /// A variable for each exchange.
+    held: [&'static str; 5],
+    less: &'a dyn Fn(Expr, Expr) -> Expr,
+    /// The parameters after the range, handed on as they are.
+    given: &'a [&'a Local],
+    /// Whether a comparison may raise, which ends the sort.
+    raises: bool,
+    /// What an order function that is not one raises.
+    unordered: &'a dyn Fn() -> Vec<Stmt>,
+}
+
+/// A sort of `arr[lo..=hi]` by the reference's quicksort, comparison by
+/// comparison.
+fn quicksort(sort: Quicksort<'_>) -> Decl {
+    let Quicksort {
+        name,
+        arr,
+        elem,
+        pivot,
+        held,
+        less,
+        given,
+        raises,
+        unordered,
+    } = sort;
+    let [lo, hi, first, last, mid, i, j] =
+        ["lo", "hi", "first", "last", "mid", "i", "j"].map(|name| local(name, i64()));
+    let split = local("split", boolean());
+    let at = |x: Expr| idx(arr.e(), x, elem.clone());
+    let swap = |k: usize, a: Expr, b: Expr| {
+        let held = kept(held[k], elem.clone());
+        vec![
+            held.decl(at(a.clone())),
+            set_idx(arr.e(), a, at(b.clone())),
+            set_idx(arr.e(), b, held.e()),
+        ]
+    };
+    let failed = || when(not(is_nil(pending())), vec![ret_void()]);
+    let checked = |mut stmts: Vec<Stmt>| {
+        if raises {
+            stmts.push(failed());
+        }
+        stmts
+    };
+    let sort_side = |from: Expr, to: Expr| {
+        let mut args = vec![arr.e(), from, to];
+        args.extend(given.iter().map(|g| g.e()));
+        expr(call(name, args, unit()))
+    };
+    let before_last = || sub(last.e(), int(1));
+
+    // The ends and the middle in order, the middle the pivot.
+    let mut round = checked(vec![when(
+        less(at(last.e()), at(first.e())),
+        swap(0, first.e(), last.e()),
+    )]);
+    round.push(when(eq(sub(last.e(), first.e()), int(1)), vec![ret_void()]));
+    round.push(mid.decl(div(add(first.e(), last.e()), int(2))));
+    let mut mid_or_last = checked(Vec::new());
+    mid_or_last.push(when(
+        less(at(last.e()), at(mid.e())),
+        swap(2, mid.e(), last.e()),
+    ));
+    round.extend(checked(vec![if_(
+        less(at(mid.e()), at(first.e())),
+        swap(1, mid.e(), first.e()),
+        mid_or_last,
+    )]));
+    round.push(when(eq(sub(last.e(), first.e()), int(2)), vec![ret_void()]));
+    // The pivot waits before the last element, which is no less than it.
+    round.push(pivot.decl(at(mid.e())));
+    round.push(set_idx(arr.e(), mid.e(), at(before_last())));
+    round.push(set_idx(arr.e(), before_last(), pivot.e()));
+    round.push(i.decl(first.e()));
+    round.push(j.decl(before_last()));
+    round.push(split.decl(bool(false)));
+    // An order that never settles walks off the range: the comparator is
+    // not one.
+    let mut partition = vec![i.add_assign(int(1))];
+    partition.extend(checked(vec![while_(
+        less(at(i.e()), pivot.e()),
+        vec![
+            when(eq(i.e(), before_last()), unordered()),
+            i.add_assign(int(1)),
+        ],
+    )]));
+    partition.push(j.set(sub(j.e(), int(1))));
+    partition.extend(checked(vec![while_(
+        less(pivot.e(), at(j.e())),
+        vec![
+            when(lt(j.e(), i.e()), unordered()),
+            j.set(sub(j.e(), int(1))),
+        ],
+    )]));
+    let mut settled = swap(3, before_last(), i.e());
+    settled.push(split.set(bool(true)));
+    partition.push(if_(lt(j.e(), i.e()), settled, swap(4, i.e(), j.e())));
+    round.push(while_(not(split.e()), partition));
+    // The smaller side apart, the larger one next.
+    round.push(if_(
+        lt(sub(i.e(), first.e()), sub(last.e(), i.e())),
+        vec![
+            sort_side(first.e(), sub(i.e(), int(1))),
+            first.set(add(i.e(), int(1))),
+        ],
+        vec![
+            sort_side(add(i.e(), int(1)), last.e()),
+            last.set(sub(i.e(), int(1))),
+        ],
+    ));
+    // Either side may have raised that its order is none.
+    round.push(failed());
+
+    let mut params = vec![arr, &lo, &hi];
+    params.extend(given);
+    define(
+        name,
+        &params,
+        unit(),
+        vec![
+            first.decl(lo.e()),
+            last.decl(hi.e()),
+            while_(lt(first.e(), last.e()), round),
+            ret_void(),
+        ],
+    )
 }

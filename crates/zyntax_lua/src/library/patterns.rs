@@ -318,8 +318,13 @@ pub fn declarations(t: &Types) -> Vec<Decl> {
                     src.add_assign(int(1)),
                 ],
             ),
+            // With none left the iterator returns no value.
             set_idx(env.e(), int(4), box_i64(add(n.e(), int(1)))),
-            ret(nil()),
+            ret(call(
+                "zb_box_tuple",
+                vec![list(Vec::new(), anys.clone())],
+                any(),
+            )),
         ],
     ));
     // The next match a generic `for` walking `gmatch` in place takes,

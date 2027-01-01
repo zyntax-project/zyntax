@@ -1,0 +1,19 @@
+false	attempt to compare string with number
+false	attempt to compare number with string
+false	attempt to compare table with number
+0	
+0	1
+1	2 1
+2	2 1 3
+7	4 2 3 1
+10	4 2 1 3 5
+12	6 2 4 3 5 1
+31	6 3 9 5 8 2 7 1 4 10
+168	30 15 20 5 10 25 35 14 29 24 19 9 4 34 3 18 28 33 13 8 23 32 27 37 17 22 12 2 7 21 6 11 31 36 16 26 1
+559	77 84 42 14 28 35 49 21 70 63 56 7 32 25 60 74 53 39 81 46 67 18 11 88 4 43 22 85 8 71 36 50 64 57 15 1 29 78 47 5 26 61 89 19 82 33 54 40 12 68 75 58 37 23 2 65 79 72 86 16 30 9 44 51 69 76 83 90 62 20 34 13 6 41 27 48 55 10 59 3 87 38 17 24 73 52 31 80 66 45
+and brown dog fox jumps lazy off over quick runs the the
+and the off fox the dog runs over lazy brown jumps quick
+false	stop
+3
+false	invalid order function for sorting
+4 2 1 3 5 
