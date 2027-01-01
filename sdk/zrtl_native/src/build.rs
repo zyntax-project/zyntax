@@ -1,6 +1,6 @@
 //! For build scripts: native executable exports, startup text placement,
 //! the C++ runtime and system libraries linked in, packed relocations and
-//! deferred static initialisers.
+//! deferred static initialisers and relocations.
 //!
 //! An executable exports nothing a library opened later can bind to
 //! unless it is told to. These write the list in the form each linker
@@ -9,6 +9,12 @@
 
 use std::io;
 use std::path::Path;
+
+// The link wrapper `emit_deferred_initializers` builds, for its tests.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "defer_relocations_ld.rs"]
+mod defer_relocations_ld;
 
 /// The system libraries LLVM's archives name, each with one function its
 /// archive defines. Linked in, the loader neither maps nor binds them.
@@ -145,6 +151,15 @@ pub fn packs_relative_relocations(cc: &std::ffi::OsStr, dir: &Path) -> io::Resul
     if !linked.is_ok_and(|output| output.status.success()) {
         return Ok(false);
     }
+    // A linker without support for the target takes the option and leaves
+    // the relocations as they were: the section is then missing.
+    let name = b".relr.dyn";
+    if !std::fs::read(&binary)?
+        .windows(name.len())
+        .any(|bytes| bytes == name)
+    {
+        return Ok(false);
+    }
     Ok(std::process::Command::new(&binary)
         .status()
         .is_ok_and(|status| status.success()))
@@ -155,11 +170,13 @@ pub fn packs_relative_relocations(cc: &std::ffi::OsStr, dir: &Path) -> io::Resul
 /// LLVM (`zyntax_compiler`'s LLVM tier), and a process that never gets
 /// there skips them. On Linux a linker script moves the initialiser
 /// pointers of LLVM's archives out of `.init_array` into a section of
-/// their own. On macOS, where every static initialiser of such an
-/// executable must be LLVM's, the link goes through a small linker built
-/// here with the build's `rustc`, which runs `ld` and retypes the
-/// output's initialiser offsets as regular data. Setting
-/// `ZYNTAX_KEEP_LINKER_LAYOUT` links as usual.
+/// their own, and where the linker packs relative relocations, those of
+/// LLVM's read-only data are left to the runtime too
+/// ([`deferred_relocation_link_args`]). On macOS, where every static
+/// initialiser of such an executable must be LLVM's, the link goes
+/// through a small linker built here with the build's `rustc`, which runs
+/// `ld` and retypes the output's initialiser offsets as regular data.
+/// Setting `ZYNTAX_KEEP_LINKER_LAYOUT` links as usual.
 pub fn emit_deferred_initializers(dir: &Path) -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=ZYNTAX_KEEP_LINKER_LAYOUT");
     let os = std::env::var("CARGO_CFG_TARGET_OS")
@@ -176,26 +193,96 @@ pub fn emit_deferred_initializers(dir: &Path) -> io::Result<()> {
             for arg in deferred_initializer_link_args(&os, dir)? {
                 println!("cargo:rustc-link-arg-bins={arg}");
             }
+            println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
+            println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+            let var = |name| std::env::var(name).unwrap_or_default();
+            // The wrapper runs on the host, and its arguments are only
+            // known to suit the compiler driver asked here.
+            let native = cfg!(target_os = "linux") && var("TARGET") == var("HOST");
+            let named_by_flags = var("CARGO_ENCODED_RUSTFLAGS").contains("linker=");
+            if native && var("CARGO_CFG_TARGET_ENV") == "gnu" && !named_by_flags {
+                let cc = std::env::var_os("RUSTC_LINKER").unwrap_or_else(|| "cc".into());
+                for arg in deferred_relocation_link_args(&cc, dir)? {
+                    println!("cargo:rustc-link-arg-bins={arg}");
+                }
+            }
         }
         return Ok(());
     }
     if os != "macos" || !cfg!(target_os = "macos") {
         return Ok(());
     }
-    let source = dir.join("zyntax_ld.rs");
-    std::fs::write(&source, include_str!("defer_initializers_ld.rs"))?;
-    let linker = dir.join("zyntax-ld");
+    let linker = build_link_tool(dir, "zyntax-ld", include_str!("defer_initializers_ld.rs"))?;
+    println!("cargo:rustc-link-arg-bins=--ld-path={}", linker.display());
+    Ok(())
+}
+
+/// Build the one-file program `text` as `name` under `dir` with the
+/// build's own `rustc`, and return its path.
+fn build_link_tool(dir: &Path, name: &str, text: &str) -> io::Result<std::path::PathBuf> {
+    let crate_name = name.replace('-', "_");
+    let source = dir.join(format!("{crate_name}.rs"));
+    std::fs::write(&source, text)?;
+    let tool = dir.join(name);
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let built = std::process::Command::new(rustc)
-        .args(["--edition", "2024", "-O", "--crate-name", "zyntax_ld", "-o"])
-        .arg(&linker)
+        .args(["--edition", "2024", "-O", "--crate-name", &crate_name, "-o"])
+        .arg(&tool)
         .arg(&source)
         .status()?;
     if !built.success() {
-        return Err(io::Error::other("building the deferring linker failed"));
+        return Err(io::Error::other(format!("building {name} failed")));
     }
-    println!("cargo:rustc-link-arg-bins=--ld-path={}", linker.display());
-    Ok(())
+    Ok(tool)
+}
+
+/// The linker arguments that leave the relative relocations of LLVM's
+/// read-only data to the runtime, which applies them before its first use
+/// of LLVM (`zyntax_compiler`'s `llvm_targets`), so that a process which
+/// never gets there neither relocates nor touches those pages. A linker
+/// script puts the data of LLVM's objects together at the head of
+/// `.data.rel.ro`, and the driver `cc` runs the link through a wrapper
+/// built here, which takes their entries out of the table the loader
+/// reads. Empty where the relocations are not packed, or `cc` cannot run
+/// its link through a wrapper.
+pub fn deferred_relocation_link_args(cc: &std::ffi::OsStr, dir: &Path) -> io::Result<Vec<String>> {
+    // `-wrapper` splits its value at commas.
+    if dir.to_string_lossy().contains(',') || !packs_relative_relocations(cc, dir)? {
+        return Ok(Vec::new());
+    }
+    let wrapper = build_link_tool(dir, "zyntax-link", include_str!("defer_relocations_ld.rs"))?;
+    let script = dir.join("deferred_relocations.ld");
+    std::fs::write(&script, deferred_relocation_script())?;
+    let args = vec![
+        "-Xlinker".to_string(),
+        format!("--script={}", script.display()),
+        "-wrapper".to_string(),
+        wrapper.display().to_string(),
+    ];
+    let binary = dir.join("probe_wrapper");
+    let linked = std::process::Command::new(cc)
+        .args(["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs"])
+        .args(&args)
+        .arg(dir.join("probe_relr.c"))
+        .arg("-o")
+        .arg(&binary)
+        .output();
+    let works = linked.is_ok_and(|output| output.status.success())
+        && std::process::Command::new(&binary)
+            .status()
+            .is_ok_and(|status| status.success());
+    Ok(if works { args } else { Vec::new() })
+}
+
+/// The linker script that gathers the read-only data of LLVM's objects
+/// between the two symbols the wrapper reads, behind the two words it
+/// writes for the runtime. The packed table describes 63 words at a time;
+/// the gaps are wide enough that no such run reaches across either symbol.
+fn deferred_relocation_script() -> String {
+    let sections = ".data.rel.ro .data.rel.ro.* .gnu.linkonce.d.rel.ro.*";
+    format!(
+        "SECTIONS {{\n  .data.rel.ro : {{\n    . += 1024;\n    . = ALIGN(8);\n    QUAD(0) QUAD(0)\n    __zyntax_llvm_relro_start = .;\n    *libllvm_sys-*.rlib:*({sections})\n    *libLLVM*.a:*({sections})\n    __zyntax_llvm_relro_end = .;\n    . += 1024;\n    *({sections})\n  }}\n}}\nINSERT BEFORE .dynamic;\n"
+    )
 }
 
 /// The section a Linux link moves LLVM's initialiser pointers to. The
@@ -412,6 +499,55 @@ mod tests {
                     }\n";
         assert_eq!(run_beside_llvm(&dir, &args, llvm, main), "0 1");
         assert_eq!(run_beside_llvm(&dir, &[], llvm, main), "1 1");
+    }
+
+    /// An archive named as LLVM's stands for it: its data must reach the
+    /// program with no relocation applied, the program's own with, and
+    /// the words ahead of the data must name as many as were left.
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_endian = "little",
+        target_pointer_width = "64"
+    ))]
+    #[test]
+    fn linux_leaves_llvm_relocations_to_the_runtime() {
+        let dir = scratch("deferred_relocations");
+        let mut args = deferred_relocation_link_args("cc".as_ref(), &dir).unwrap();
+        if args.is_empty() {
+            eprintln!("skipped: this compiler driver or loader lacks the support");
+            return;
+        }
+        args.push("-Wl,-z,pack-relative-relocs".into());
+        let table = |name: &str| {
+            format!(
+                "int {name}_value;\nint *const {name}[200] = {{ [0 ... 199] = &{name}_value }};\n"
+            )
+        };
+        let main = table("ours")
+            + "#include <stdio.h>\n\
+               #define HIDDEN extern __attribute__((visibility(\"hidden\")))\n\
+               HIDDEN const unsigned long __zyntax_llvm_relro_start[];\n\
+               HIDDEN const char __ehdr_start[];\n\
+               extern int theirs_value;\n\
+               extern int *const volatile theirs[200];\n\
+               int main(void) {\n\
+                 int applied = 0, left = 0, named = 0;\n\
+                 for (int i = 0; i < 200; i++) {\n\
+                   applied += ((int *const volatile *)ours)[i] == &ours_value;\n\
+                   left += theirs[i] != &theirs_value;\n\
+                 }\n\
+                 const unsigned long *volatile data = __zyntax_llvm_relro_start;\n\
+                 const unsigned long *words = (const void *)(__ehdr_start + data[-2]);\n\
+                 for (unsigned long i = 0; i < data[-1] / 8; i++)\n\
+                   named += words[i] & 1 ? __builtin_popcountl(words[i] >> 1) : 1;\n\
+                 printf(\"%d %d %d\", applied, left, named);\n\
+                 return 0;\n\
+               }\n";
+        assert_eq!(
+            run_beside_llvm(&dir, &args, &table("theirs"), &main),
+            "200 200 200"
+        );
     }
 
     #[test]
