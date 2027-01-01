@@ -21,8 +21,11 @@
 //! [`crate::monomorphize`].
 
 mod check;
+mod declared;
 mod types;
 mod walk;
+
+pub use declared::check_declarations;
 
 use crate::{CompilerError, CompilerResult};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -56,6 +59,10 @@ struct Function {
     type_params: Vec<Param>,
     /// Whether the types above are free of generic types.
     settled: bool,
+    /// Whether only parameters declared without a type make it generic.
+    /// It is built as written too when it is used other than by a call,
+    /// as a host does by its name.
+    untyped: bool,
 }
 
 /// A generic type.
@@ -121,6 +128,7 @@ struct Instantiate {
     made_methods: FxHashSet<(TypeId, usize, InternedString)>,
     read_methods: FxHashSet<(usize, usize)>,
     traits: FxHashSet<InternedString>,
+    aliases: FxHashMap<InternedString, Type>,
     /// Names of declarations that are neither functions nor globals.
     others: FxHashSet<InternedString>,
     globals: FxHashMap<InternedString, Type>,
@@ -158,6 +166,17 @@ fn this(id: TypeId) -> (InternedString, Arg) {
     (InternedString::new_global("Self"), Arg::Type(named(id)))
 }
 
+/// An error, with where it is when that is known.
+fn at(file: Option<&SourceFile>, span: Span, message: String) -> CompilerError {
+    CompilerError::Analysis(match file {
+        Some(file) if span.end > 0 => {
+            let at = file.get_location(span.start);
+            format!("{}:{}:{}: {message}", file.name, at.line, at.column)
+        }
+        _ => message,
+    })
+}
+
 impl Instantiate {
     fn new(program: &mut TypedProgram) -> Self {
         let decls = std::mem::take(&mut program.declarations);
@@ -176,6 +195,7 @@ impl Instantiate {
             made_methods: FxHashSet::default(),
             read_methods: FxHashSet::default(),
             traits: FxHashSet::default(),
+            aliases: FxHashMap::default(),
             others: FxHashSet::default(),
             globals: FxHashMap::default(),
             queue: VecDeque::new(),
@@ -203,6 +223,9 @@ impl Instantiate {
                 }
                 TypedDeclaration::TypeAlias(a) => {
                     others.insert(a.name);
+                    if a.type_params.is_empty() && is_parsed(decl) {
+                        self.aliases.insert(a.name, a.target.clone());
+                    }
                 }
                 TypedDeclaration::Module(m) => {
                     others.insert(m.name);
@@ -248,12 +271,18 @@ impl Instantiate {
                         continue;
                     }
                     let mut type_params = Vec::new();
+                    let mut untyped = false;
                     let mut params: Vec<_> =
                         f.params.iter().map(|p| (p.name, p.ty.clone())).collect();
                     if parsed && has_body {
                         type_params = params_of(&f.type_params);
-                        for (at, (_, ty)) in params.iter_mut().enumerate() {
-                            if let Some(name) = self.trait_named(ty) {
+                        let open = f.module.is_none() && !f.is_fiber && f.annotations.is_empty();
+                        untyped = open && type_params.is_empty();
+                        for (at, (name, ty)) in params.iter_mut().enumerate() {
+                            let named = self.trait_named(ty);
+                            untyped &= named.is_none();
+                            let named = named.or((open && *ty == Type::Any).then_some(*name));
+                            if let Some(name) = named {
                                 let own = InternedString::new_global(&format!(
                                     "{}#{at}",
                                     name.as_str().unwrap_or_default()
@@ -268,6 +297,7 @@ impl Instantiate {
                     }
                     // A return type the body does not settle is one a use
                     // cannot read here either.
+                    params.iter_mut().for_each(|(_, ty)| self.unaliased(ty));
                     let result = match crate::return_infer::effective_return_type(f) {
                         Type::Dynamic if crate::return_infer::is_unstated(&f.return_type) => {
                             Type::Unknown
@@ -280,6 +310,7 @@ impl Instantiate {
                         result,
                         type_params,
                         settled: !parsed,
+                        untyped,
                     };
                     self.functions.insert(f.name, known);
                 }
@@ -367,16 +398,7 @@ impl Instantiate {
     /// The error of a use the program itself wrote, with where it is. A
     /// module's spans are offsets into a source that is not here.
     fn refuse(&self, own: bool, span: Span, message: String) -> CompilerError {
-        match &self.file {
-            Some(file) if own && span.end > 0 => {
-                let at = file.get_location(span.start);
-                CompilerError::Analysis(format!(
-                    "{}:{}:{}: {message}",
-                    file.name, at.line, at.column
-                ))
-            }
-            _ => CompilerError::Analysis(message),
-        }
+        at(self.file.as_ref().filter(|_| own), span, message)
     }
 
     fn run(&mut self) -> CompilerResult<()> {
@@ -441,8 +463,39 @@ impl Instantiate {
         while let Some(work) = self.queue.pop_front() {
             self.read(work)?;
         }
+        for index in 0..written {
+            let TypedDeclaration::Function(f) = &self.decls[index].node else {
+                continue;
+            };
+            let name = f.name;
+            let uncalled = self.functions.get(&name).is_some_and(|known| {
+                known.untyped
+                    && known.decl == index
+                    && !self.copies.keys().any(|(of, _)| *of == name)
+            });
+            if uncalled {
+                self.build_as_written(name)?;
+            }
+        }
+        while let Some(work) = self.queue.pop_front() {
+            self.read(work)?;
+        }
         self.remove_templates();
         Ok(())
+    }
+
+    /// Build a function with untyped parameters without working out what
+    /// they are.
+    fn build_as_written(&mut self, name: InternedString) -> CompilerResult<()> {
+        if let Some(known) = self.functions.get_mut(&name)
+            && known.untyped
+            && let TypedDeclaration::Function(f) = &self.decls[known.decl].node
+        {
+            known.params = f.params.iter().map(|p| (p.name, p.ty.clone())).collect();
+            known.type_params.clear();
+            known.untyped = false;
+        }
+        self.reach(name)
     }
 
     /// Queue a method of a type that is not generic, once.
@@ -686,6 +739,7 @@ impl Instantiate {
                 result,
                 type_params: Vec::new(),
                 settled: true,
+                untyped: false,
             },
         );
         self.queue.push_back(Work::Function {

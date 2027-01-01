@@ -4932,7 +4932,13 @@ impl SsaBuilder {
                         .is_some_and(|name| {
                             matches!(
                                 name,
-                                "println" | "print" | "eprintln" | "eprint" | "print_dynamic"
+                                "println"
+                                    | "print"
+                                    | "eprintln"
+                                    | "eprint"
+                                    | "print_dynamic"
+                                    | "__fstring_format__"
+                                    | "format_dynamic"
                             )
                         });
                     let declared_params = callee_func_key

@@ -1320,6 +1320,13 @@ impl<'g> GrammarInterpreter<'g> {
             // `select_cast_op` (both sides need to be concrete prim
             // types for it to pick the right CastOp).
             TypedExpression::Cast(cast) => cast.target_type.clone(),
+            // These have a value whose type only their parts tell.
+            TypedExpression::Lambda(_)
+            | TypedExpression::Match(_)
+            | TypedExpression::Await(_)
+            | TypedExpression::Try(_)
+            | TypedExpression::Field(_)
+            | TypedExpression::MethodCall(_) => Type::Any,
             _ => Type::Primitive(PrimitiveType::Unit),
         };
 
@@ -1602,13 +1609,31 @@ impl<'g> GrammarInterpreter<'g> {
             "Interface" => {
                 // Interface is used for trait definitions
                 let name = self.get_field_as_interned("name", fields, state)?;
-                // TODO: support type_params, methods, associated_types
+                // A method is known by its name; its signature stays unstated.
+                let methods = self
+                    .get_field_optional_decl_list("items", fields, state)?
+                    .into_iter()
+                    .filter_map(|item| match item.node {
+                        TypedDeclaration::Function(f) => {
+                            Some(zyntax_typed_ast::typed_ast::TypedMethodSignature {
+                                name: f.name,
+                                type_params: vec![],
+                                params: vec![],
+                                return_type: Type::Unknown,
+                                is_static: false,
+                                is_async: f.is_async,
+                                span: item.span,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
 
                 TypedDeclaration::Interface(zyntax_typed_ast::TypedInterface {
                     name,
                     type_params: vec![],
                     extends: vec![],
-                    methods: vec![],
+                    methods,
                     associated_types: vec![],
                     visibility: Visibility::Public,
                     span,

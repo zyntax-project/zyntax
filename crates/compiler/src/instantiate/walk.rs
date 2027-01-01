@@ -14,8 +14,8 @@ use zyntax_typed_ast::typed_ast::{
     UnaryOp,
 };
 use zyntax_typed_ast::{
-    ConstValue, InternedString, NullabilityKind, ParamInfo, PrimitiveType, Type, TypeId, TypeKind,
-    TypeRegistry, VariantFields,
+    ConstValue, InternedString, Mutability, NullabilityKind, ParamInfo, PrimitiveType, Type,
+    TypeId, TypeKind, TypeRegistry, VariantFields,
 };
 
 /// What is known of a value.
@@ -40,9 +40,31 @@ impl Known {
     }
 }
 
+/// A name a body has bound.
+struct Local {
+    known: Known,
+    /// What it is renamed to, when the name already stands for something
+    /// else around the scope it is in. What is built from a body has one
+    /// scope for all of it.
+    renamed: Option<InternedString>,
+    /// Whether it is declared as never assigned again.
+    fixed: bool,
+}
+
+impl From<Known> for Local {
+    fn from(known: Known) -> Self {
+        Self {
+            known,
+            renamed: None,
+            fixed: false,
+        }
+    }
+}
+
 /// The body being read.
 struct Body {
-    scopes: Vec<FxHashMap<InternedString, Known>>,
+    scopes: Vec<FxHashMap<InternedString, Local>>,
+    renames: usize,
     subst: Subst,
     /// What the function says it returns; unknown when it does not say.
     returns: Type,
@@ -58,6 +80,7 @@ impl Body {
     fn new(subst: Subst, returns: Type, own: bool) -> Self {
         Self {
             scopes: vec![FxHashMap::default()],
+            renames: 0,
             subst,
             returns,
             returned: Vec::new(),
@@ -66,13 +89,47 @@ impl Body {
         }
     }
 
-    fn local(&self, name: InternedString) -> Option<&Known> {
+    fn find(&self, name: InternedString) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|scope| scope.get(&name))
     }
 
+    fn local(&self, name: InternedString) -> Option<&Known> {
+        self.find(name).map(|local| &local.known)
+    }
+
+    /// Bind a parameter.
     fn bind(&mut self, name: InternedString, known: Known) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, known);
+            scope.insert(name, known.into());
+        }
+    }
+
+    /// Bind a name a statement or a pattern declares, and rename it there
+    /// when it hides one of a scope around this.
+    fn declare(&mut self, name: &mut InternedString, known: Known) {
+        let declared = *name;
+        let Some((inner, outer)) = self.scopes.split_last_mut() else {
+            return;
+        };
+        let renamed = match inner.get(&declared) {
+            Some(again) => again.renamed,
+            None if outer.iter().any(|scope| scope.contains_key(&declared)) => {
+                self.renames += 1;
+                Some(InternedString::new_global(&format!(
+                    "{}'{}",
+                    declared.as_str().unwrap_or("?"),
+                    self.renames
+                )))
+            }
+            None => None,
+        };
+        let local = Local {
+            renamed,
+            ..known.into()
+        };
+        inner.insert(declared, local);
+        if let Some(renamed) = renamed {
+            *name = renamed;
         }
     }
 
@@ -187,7 +244,7 @@ fn function(params: Vec<Type>, result: Type) -> Type {
 
 /// How an operator is written, and the trait method it calls on a type of
 /// the program's own.
-fn operator_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
+pub(super) fn operator_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
     Some(match op {
         BinaryOp::Add => ("+", "add"),
         BinaryOp::Sub => ("-", "sub"),
@@ -198,6 +255,12 @@ fn operator_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
         BinaryOp::BitAnd => ("&", "bitand"),
         BinaryOp::BitOr => ("|", "bitor"),
         BinaryOp::BitXor => ("^", "bitxor"),
+        BinaryOp::Eq => ("==", "eq"),
+        BinaryOp::Ne => ("!=", "ne"),
+        BinaryOp::Lt => ("<", "lt"),
+        BinaryOp::Le => ("<=", "le"),
+        BinaryOp::Gt => (">", "gt"),
+        BinaryOp::Ge => (">=", "ge"),
         _ => return None,
     })
 }
@@ -211,6 +274,38 @@ fn is_literal(e: &Expr) -> bool {
             matches!(u.op, UnaryOp::Minus | UnaryOp::Plus) && is_literal(&u.operand)
         }
         _ => false,
+    }
+}
+
+fn is_negative(e: &Expr) -> bool {
+    match &e.node {
+        TypedExpression::Literal(TypedLiteral::Integer(value)) => *value < 0,
+        TypedExpression::Unary(u) => {
+            u.op == UnaryOp::Minus && is_literal(&u.operand) && !is_negative(&u.operand)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an integer `ty`, if it is one, has `value` among its own.
+fn holds(ty: &Type, value: i128) -> bool {
+    use PrimitiveType as P;
+    let (bits, signed) = match ty {
+        Type::Primitive(P::I8) => (8, true),
+        Type::Primitive(P::I16) => (16, true),
+        Type::Primitive(P::I32) => (32, true),
+        Type::Primitive(P::I64) => (64, true),
+        Type::Primitive(P::U8) => (8, false),
+        Type::Primitive(P::U16) => (16, false),
+        Type::Primitive(P::U32) => (32, false),
+        Type::Primitive(P::U64) => (64, false),
+        _ => return true,
+    };
+    if signed {
+        let limit = 1i128 << (bits - 1);
+        (-limit..limit).contains(&value)
+    } else {
+        (0..1i128 << bits).contains(&value)
     }
 }
 
@@ -252,6 +347,17 @@ fn fit(e: &mut Expr, ty: &Type) {
     e.ty = ty.clone();
 }
 
+/// What prints a value of any type.
+const PRINTS: [&str; 5] = ["println", "print", "eprintln", "eprint", "print_dynamic"];
+
+/// Whether `name` makes text of values of any type.
+fn makes_text(name: &str) -> bool {
+    matches!(
+        name,
+        "__fstring__" | "__fstring_format__" | "format_dynamic" | "to_string"
+    )
+}
+
 impl Instantiate {
     /// Whether `ty` is or holds a copied type.
     fn holds_copy(&self, ty: &Type) -> bool {
@@ -279,7 +385,8 @@ impl Instantiate {
     /// `ty` as the type of a value, or unknown when a name in it stands
     /// for no type.
     fn sure(&self, ty: &Type) -> Type {
-        let ty = stated(ty);
+        let mut ty = stated(ty);
+        self.unaliased(&mut ty);
         let named_only = match &ty {
             Type::Named { id, .. } => self
                 .registry
@@ -338,8 +445,8 @@ impl Instantiate {
                     for param in &op_impl.params {
                         b.bind(param.name, Known::of(param.ty.clone()));
                     }
-                    for known in b.scopes[0].values_mut() {
-                        known.ty = self.sure(&known.ty);
+                    for local in b.scopes[0].values_mut() {
+                        local.known.ty = self.sure(&local.known.ty);
                     }
                     let done = self.function_body(&mut b, &mut body);
                     if let TypedDeclaration::EffectHandler(h) = &mut self.decls[decl].node {
@@ -400,13 +507,14 @@ impl Instantiate {
     }
 
     fn read_function(&mut self, decl: usize, subst: Subst) -> CompilerResult<()> {
+        let span = self.decls[decl].span;
         let TypedDeclaration::Function(f) = &mut self.decls[decl].node else {
             return Ok(());
         };
         let Some(mut body) = f.body.take() else {
             return Ok(());
         };
-        let name = f.name;
+        let (name, is_fiber) = (f.name, f.is_fiber);
         let unstated = crate::return_infer::is_unstated(&f.return_type);
         let returns = f.return_type.clone();
         let params: Vec<_> = f.params.iter().map(|p| (p.name, p.ty.clone())).collect();
@@ -417,7 +525,10 @@ impl Instantiate {
             let ty = self.sure(&ty);
             b.bind(name, Known::of(ty));
         }
-        let done = self.function_body(&mut b, &mut body);
+        let mut done = self.function_body(&mut b, &mut body);
+        if done.is_ok() && b.own && !is_fiber {
+            done = self.ends_in_value(&b.returns, name, &body, span);
+        }
         let agreed = b.agreed();
         if let TypedDeclaration::Function(f) = &mut self.decls[decl].node {
             f.body = Some(body);
@@ -449,6 +560,7 @@ impl Instantiate {
         };
         let own = i.module.is_none();
         let m = &mut i.methods[method];
+        let name = m.name;
         let mut body = m.body.take();
         let mut returns = m.return_type.clone();
         let mut params: Vec<_> = m
@@ -481,6 +593,9 @@ impl Instantiate {
                 b.bind(*name, Known::of(ty));
             }
             done = self.function_body(&mut b, body);
+            if done.is_ok() && own {
+                done = self.ends_in_value(&b.returns, name, body, span);
+            }
         }
         if let TypedDeclaration::Impl(i) = &mut self.decls[block].node {
             let m = &mut i.methods[method];
@@ -570,7 +685,15 @@ impl Instantiate {
                         };
                     }
                 }
-                b.bind(l.name, known);
+                self.unaliased(&mut l.ty);
+                let name = l.name;
+                b.declare(&mut l.name, known);
+                if b.own
+                    && l.mutability == Mutability::Immutable
+                    && let Some(local) = b.scopes.last_mut().and_then(|s| s.get_mut(&name))
+                {
+                    local.fixed = true;
+                }
             }
             TypedStatement::LetPattern(l) => {
                 let known = self.expr(b, &mut l.initializer, &anything)?;
@@ -596,14 +719,14 @@ impl Instantiate {
                 }
             }
             TypedStatement::If(i) => {
-                self.expr(b, &mut i.condition, &boolean())?;
+                self.condition(b, &mut i.condition)?;
                 self.block_of(b, &mut i.then_block)?;
                 if let Some(otherwise) = &mut i.else_block {
                     self.block_of(b, otherwise)?;
                 }
             }
             TypedStatement::While(w) => {
-                self.expr(b, &mut w.condition, &boolean())?;
+                self.condition(b, &mut w.condition)?;
                 self.block_of(b, &mut w.body)?;
             }
             TypedStatement::Block(block) => return self.block_of(b, block),
@@ -635,7 +758,7 @@ impl Instantiate {
                     done?;
                 }
                 TypedLoop::While { condition, body } | TypedLoop::DoWhile { body, condition } => {
-                    self.expr(b, condition, &boolean())?;
+                    self.condition(b, condition)?;
                     self.block_of(b, body)?;
                 }
                 TypedLoop::Infinite { body } => {
@@ -731,7 +854,9 @@ impl Instantiate {
         if let Some(init) = init {
             self.statement(b, init)?;
         }
-        self.maybe(b, condition, &boolean())?;
+        condition
+            .iter_mut()
+            .try_for_each(|c| self.condition(b, c))?;
         self.block_of(b, body)?;
         self.maybe(b, update, &Type::Unknown)
     }
@@ -764,7 +889,7 @@ impl Instantiate {
     }
 
     /// The type of an element of a list, an array or a fiber.
-    fn item_of(&self, ty: &Type) -> Option<Type> {
+    pub(super) fn item_of(&self, ty: &Type) -> Option<Type> {
         match ty {
             Type::Array { element_type, .. } => Some(self.sure(element_type)),
             Type::Fiber(ty) => Some(self.sure(ty)),
@@ -797,14 +922,14 @@ impl Instantiate {
             | TypedPattern::Regex { .. } => {}
             // A variant without a payload is spelled as a name.
             TypedPattern::Identifier { name, .. } if self.payload_of(ty, *name).is_some() => {}
-            TypedPattern::Identifier { name, .. } => b.bind(*name, Known::of(ty.clone())),
+            TypedPattern::Identifier { name, .. } => b.declare(name, Known::of(ty.clone())),
             TypedPattern::Rest { name, .. } => {
                 if let Some(name) = name {
-                    b.bind(*name, Known::unknown());
+                    b.declare(name, Known::unknown());
                 }
             }
             TypedPattern::At { name, pattern, .. } => {
-                b.bind(*name, Known::of(ty.clone()));
+                b.declare(name, Known::of(ty.clone()));
                 self.pattern(b, pattern, ty)?;
             }
             TypedPattern::Tuple(parts) => {
@@ -903,7 +1028,7 @@ impl Instantiate {
             TypedPattern::Guard { pattern, condition }
             | TypedPattern::When { pattern, condition } => {
                 self.pattern(b, pattern, ty)?;
-                self.expr(b, condition, &boolean())?;
+                self.condition(b, condition)?;
             }
             TypedPattern::Typed {
                 pattern,
@@ -928,7 +1053,7 @@ impl Instantiate {
                         }
                         TypedMapPatternEntry::Rest { name, .. } => {
                             if let Some(name) = name {
-                                b.bind(*name, Known::unknown());
+                                b.declare(name, Known::unknown());
                             }
                         }
                     }
@@ -956,11 +1081,23 @@ impl Instantiate {
         for arm in arms {
             b.scopes.push(FxHashMap::default());
             self.pattern(b, &mut arm.pattern, subject)?;
-            self.maybe(b, &mut arm.guard, &boolean())?;
+            arm.guard
+                .iter_mut()
+                .try_for_each(|c| self.condition(b, c))?;
             values.push(self.expr(b, &mut arm.body, want)?);
             b.scopes.pop();
         }
         Ok(agreed(&values))
+    }
+
+    /// Read what something is decided by.
+    fn condition(&mut self, b: &mut Body, e: &mut Expr) -> CompilerResult<()> {
+        let known = self.expr(b, e, &boolean())?;
+        if b.own {
+            self.decides(&known.ty)
+                .map_err(|message| self.refuse(b.own, e.span, message))?;
+        }
+        Ok(())
     }
 
     fn maybe(
@@ -995,6 +1132,8 @@ impl Instantiate {
         let span = e.span;
         let known = match &mut e.node {
             TypedExpression::Literal(literal) => match literal {
+                // One too wide for what is wanted is of its own type.
+                TypedLiteral::Integer(value) if !holds(want, *value) => Known::of(e.ty.clone()),
                 TypedLiteral::Integer(_) | TypedLiteral::Float(_) => {
                     let float = matches!(literal, TypedLiteral::Float(_));
                     let ty = match (want, &e.ty) {
@@ -1018,18 +1157,12 @@ impl Instantiate {
             },
             TypedExpression::Variable(name) => {
                 let name = *name;
-                if let Some(known) = b.local(name) {
-                    match (want, &known.ty) {
-                        (Type::Primitive(to), Type::Primitive(is))
-                            if known.weak && to.is_integral() && is.is_integral() =>
-                        {
-                            Known {
-                                ty: want.clone(),
-                                weak: true,
-                            }
-                        }
-                        _ => known.clone(),
+                if let Some(local) = b.find(name) {
+                    let known = local.known.clone();
+                    if let Some(renamed) = local.renamed {
+                        e.node = TypedExpression::Variable(renamed);
                     }
+                    known
                 } else if let Some(Arg::Const { value, ty }) = lookup(&b.subst, name) {
                     let ty = match want {
                         Type::Primitive(p) if p.is_integral() => want,
@@ -1058,8 +1191,11 @@ impl Instantiate {
             TypedExpression::Binary(binary) => {
                 let known = self.binary(b, binary, want, span)?;
                 // What an operator of the program's own makes is not
-                // readable from its operands.
-                if matches!(known.ty, Type::Named { .. }) && is_unknown(&stated(&e.ty)) {
+                // readable from its operands, and a comparison is typed
+                // after one of them.
+                let compared = known.ty == boolean();
+                if compared || matches!(known.ty, Type::Named { .. }) && is_unknown(&stated(&e.ty))
+                {
                     e.ty = known.ty.clone();
                 }
                 known
@@ -1120,6 +1256,14 @@ impl Instantiate {
                     values.push(known);
                 }
                 let known = agreed(&values);
+                if b.own
+                    && let Some(first) = values.iter().find(|v| !is_unknown(&v.ty))
+                {
+                    for (item, value) in items.iter().zip(&values) {
+                        self.goes(&value.ty, &first.ty, "the first element here")
+                            .map_err(|e| self.refuse(b.own, item.span, e))?;
+                    }
+                }
                 let size = i64::try_from(items.len()).unwrap_or(i64::MAX);
                 Known {
                     ty: array(known.ty, Some(ConstValue::Int(size))),
@@ -1164,7 +1308,7 @@ impl Instantiate {
                 Known::of(known.ty)
             }
             TypedExpression::If(i) => {
-                self.expr(b, &mut i.condition, &boolean())?;
+                self.condition(b, &mut i.condition)?;
                 let then = self.expr(b, &mut i.then_branch, want)?;
                 let otherwise = self.expr(b, &mut i.else_branch, want)?;
                 let branches = [then, otherwise];
@@ -1239,8 +1383,10 @@ impl Instantiate {
             TypedExpression::ListComprehension(l) => {
                 let element = self.element_of(b, &mut l.iterator)?;
                 b.scopes.push(FxHashMap::default());
-                b.bind(l.variable, Known::of(element));
-                self.maybe(b, &mut l.condition, &boolean())?;
+                b.declare(&mut l.variable, Known::of(element));
+                l.condition
+                    .iter_mut()
+                    .try_for_each(|c| self.condition(b, c))?;
                 let known = self.expr(b, &mut l.output_expr, &anything)?;
                 b.scopes.pop();
                 Known::of(array(known.ty, None))
@@ -1282,6 +1428,8 @@ impl Instantiate {
         };
         if !known.weak && self.holds_copy(&known.ty) && !matches!(known.ty, Type::Fiber(_)) {
             e.ty = known.ty.clone();
+        } else {
+            self.unaliased(&mut e.ty);
         }
         Ok(known)
     }
@@ -1304,6 +1452,10 @@ impl Instantiate {
             _ if compares => Type::Unknown,
             _ => want.clone(),
         };
+        let target = match &binary.left.node {
+            TypedExpression::Variable(name) => Some(*name),
+            _ => None,
+        };
         let left = self.expr(b, &mut binary.left, &hint)?;
         let hint = match op {
             BinaryOp::Orelse | BinaryOp::Catch => self.kept_by(&left.ty).unwrap_or(Type::Unknown),
@@ -1313,13 +1465,48 @@ impl Instantiate {
         let right = self.expr(b, &mut binary.right, &hint)?;
         if op == BinaryOp::Assign {
             if b.own {
+                if let Some(name) = target
+                    && b.find(name).is_some_and(|local| local.fixed)
+                {
+                    let name = name.as_str().unwrap_or("?");
+                    let message = format!("'{name}' is assigned to, but not declared as mutable");
+                    return Err(self.refuse(b.own, span, message));
+                }
                 self.goes(&right.ty, &left.ty, "what is assigned to")
                     .map_err(|e| self.refuse(b.own, span, e))?;
             }
             return Ok(Known::primitive(PrimitiveType::Unit));
         }
-        if compares || matches!(op, BinaryOp::And | BinaryOp::Or) {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            if b.own {
+                for (side, known) in [(&binary.left, &left), (&binary.right, &right)] {
+                    self.decides(&known.ty)
+                        .map_err(|message| self.refuse(b.own, side.span, message))?;
+                }
+            }
             return Ok(Known::of(boolean()));
+        }
+        if b.own {
+            let negative = [&binary.left, &binary.right].map(|e| is_negative(e));
+            self.operands_apply(op, (&left.ty, &right.ty), negative)
+                .map_err(|message| self.refuse(b.own, span, message))?;
+        }
+        if compares {
+            let mut result = boolean();
+            if let Some((symbol, method)) = operator_method(op)
+                && matches!(left.ty, Type::Named { .. })
+            {
+                let method = InternedString::new_global(method);
+                let given = self.method_result(b, &left.ty, method, span)?;
+                if !is_unknown(&given) {
+                    result = given;
+                }
+                if b.own {
+                    self.operator_applies(symbol, method, &left.ty)
+                        .map_err(|e| self.refuse(b.own, span, e))?;
+                }
+            }
+            return Ok(Known::of(result));
         }
         if matches!(op, BinaryOp::Orelse | BinaryOp::Catch) {
             // A default that may itself be absent leaves the result so.
@@ -1505,6 +1692,9 @@ impl Instantiate {
         // Any name may be read here, one of a module's functions by chance
         // among them, so only a function that is asked for is one.
         if !matches!(want, Type::Function { .. }) {
+            if known.untyped {
+                self.build_as_written(name)?;
+            }
             return Ok(Known::unknown());
         }
         let known = known.clone();
@@ -1598,6 +1788,47 @@ impl Instantiate {
             }
             _ => false,
         }
+    }
+
+    /// Whether `name` is what the language shows a value with, whatever its
+    /// type. A function the program declares under the name is its own.
+    fn shows(&self, name: InternedString) -> bool {
+        name.as_str()
+            .is_some_and(|name| makes_text(name) || PRINTS.contains(&name))
+            && self.functions.get(&name).is_none_or(|known| {
+                matches!(&self.decls[known.decl].node,
+                    TypedDeclaration::Function(f) if f.body.is_none() || f.is_external)
+            })
+    }
+
+    /// Read a value that is shown as text. A struct is shown as what its
+    /// `to_string` returns, where the program gives it one.
+    fn shown(&mut self, b: &mut Body, e: &mut Expr) -> CompilerResult<()> {
+        let known = self.expr(b, e, &Type::Unknown)?;
+        let method = InternedString::new_global("to_string");
+        if matches!(known.ty, Type::Named { .. }) {
+            let text = self.method_result(b, &known.ty, method, e.span)?;
+            if text == Type::Primitive(PrimitiveType::String) {
+                let span = e.span;
+                let receiver = std::mem::replace(
+                    e,
+                    TypedNode::new(TypedExpression::Literal(TypedLiteral::Unit), text, span),
+                );
+                e.node = TypedExpression::MethodCall(TypedMethodCall {
+                    receiver: Box::new(receiver),
+                    method,
+                    type_args: Vec::new(),
+                    positional_args: Vec::new(),
+                    named_args: Vec::new(),
+                });
+                return Ok(());
+            }
+        }
+        if b.own {
+            self.has_text(&known.ty)
+                .map_err(|message| self.refuse(b.own, e.span, message))?;
+        }
+        Ok(())
     }
 
     /// Read what a use of something generic is given and work out its
@@ -1766,13 +1997,31 @@ impl Instantiate {
                 return self.value_call(b, call, &callee.ty);
             }
         };
-        if let Some(local) = b.local(name) {
-            let ty = local.ty.clone();
+        if let Some(local) = b.find(name) {
+            let ty = local.known.ty.clone();
+            if let Some(renamed) = local.renamed {
+                call.callee.node = TypedExpression::Variable(renamed);
+            }
             return self.value_call(b, call, &ty);
         }
         if let Some(ty) = self.globals.get(&name) {
             let ty = ty.clone();
             return self.value_call(b, call, &ty);
+        }
+        if self.shows(name) {
+            for value in &mut call.positional_args {
+                self.shown(b, value)?;
+            }
+            let (known, ty) = if name.as_str().is_some_and(makes_text) {
+                let text = Type::Primitive(PrimitiveType::String);
+                (Known::of(text.clone()), Some(text))
+            } else {
+                (Known::primitive(PrimitiveType::Unit), None)
+            };
+            if self.functions.contains_key(&name) {
+                self.reach(name)?;
+            }
+            return Ok((known, ty));
         }
         let Some(known) = self.functions.get(&name) else {
             if let Some((ty, method)) = name.as_str().and_then(|n| n.split_once('$')) {
@@ -1806,6 +2055,18 @@ impl Instantiate {
             let callee = self.takes_what_it_says(known.decl).then_some(name);
             self.arguments(b, callee, &known.params, given(call))?;
             let result = self.sure(&known.result);
+            if b.own
+                && !matches!(result, Type::Unknown | Type::Primitive(PrimitiveType::Unit))
+                && matches!(&self.decls[known.decl].node, TypedDeclaration::Function(f)
+                    if !f.is_external && f.link_name.is_none()
+                        && f.body.as_ref().is_some_and(|body| body.statements.is_empty()))
+            {
+                let message = format!(
+                    "'{}' has nothing in its body to return, so it cannot be called",
+                    name.as_str().unwrap_or("?")
+                );
+                return Err(self.refuse(b.own, span, message));
+            }
             let own = self.holds_copy(&result).then(|| result.clone());
             return Ok((self.returned_by(known.decl, result), own));
         }

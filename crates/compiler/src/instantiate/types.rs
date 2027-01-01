@@ -302,6 +302,9 @@ impl Instantiate {
         if let Some(name) = self.bare_name(ty) {
             if let Some(Arg::Type(known)) = lookup(subst, name) {
                 *ty = known.clone();
+            } else if self.aliases.contains_key(&name) {
+                *ty = self.behind(name)?;
+                return self.make_concrete(ty, subst);
             } else if let Some(name) = self.trait_named(ty) {
                 return Err(format!(
                     "'{}' is a trait, and only a function's parameter can have a trait for its \
@@ -372,6 +375,41 @@ impl Instantiate {
             self.make_concrete(ty, subst)?;
         }
         Ok(())
+    }
+
+    /// `ty` with each alias in it replaced by what it stands for. One that
+    /// stands for itself is left to `make_concrete` to refuse.
+    pub(super) fn unaliased(&self, ty: &mut Type) {
+        if self.aliases.is_empty() {
+            return;
+        }
+        if let Some(name) = self.bare_name(ty)
+            && self.aliases.contains_key(&name)
+            && let Ok(known) = self.behind(name)
+        {
+            *ty = known;
+        }
+        for ty in inner(ty) {
+            self.unaliased(ty);
+        }
+    }
+
+    /// The type an alias stands for, through the aliases it names.
+    fn behind(&self, name: InternedString) -> Result<Type, String> {
+        let mut at = name;
+        for _ in 0..=self.aliases.len() {
+            let Some(target) = self.aliases.get(&at) else {
+                break;
+            };
+            match self.bare_name(target) {
+                Some(next) if self.aliases.contains_key(&next) => at = next,
+                _ => return Ok(target.clone()),
+            }
+        }
+        Err(format!(
+            "the type '{}' is declared as itself",
+            name.as_str().unwrap_or("?")
+        ))
     }
 
     /// The declaration behind an id a use was given before the

@@ -130,3 +130,35 @@ def main(): i64 {
     load_in(src, ZynMLRuntimeProfile::Classic).expect("the classic runtime");
     load_in(src, ZynMLRuntimeProfile::TieredDevelopment).expect("the tiered runtime");
 }
+
+#[test]
+fn a_condition_that_is_no_truth_value() {
+    says(
+        "def main() {\n    let n: i64 = 3\n    if n { println(n) }\n}",
+        &[":4:", "i64"],
+    );
+}
+
+#[test]
+fn a_path_that_returns_nothing() {
+    says(
+        "def f(a: i64): i64 {\n    if a > 0 { return 1 }\n}\ndef main() { println(f(1)) }",
+        &["'f'"],
+    );
+}
+
+#[test]
+fn a_list_of_two_kinds() {
+    says(
+        "def main() {\n    let xs = [1, \"a\"]\n    println(xs[0])\n}",
+        &["String"],
+    );
+}
+
+#[test]
+fn structs_without_eq_are_not_compared() {
+    says(
+        "struct P { x: i64 }\ndef main() {\n    let p = P { x: 1 }\n    println(p == p)\n}",
+        &["'==' is not defined for P"],
+    );
+}

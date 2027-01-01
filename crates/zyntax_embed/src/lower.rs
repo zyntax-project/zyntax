@@ -214,6 +214,11 @@ pub(crate) fn lower_typed_program_in_place(
     crate::import_chain::register_decl_types(program, &mut type_registry)?;
     lap("registry", &mut at);
 
+    if inputs.generics == Generics::Instantiate {
+        zyntax_compiler::instantiate::check_declarations(program)
+            .map_err(|e| RuntimeError::Execution(e.to_string()))?;
+    }
+
     // Imports first, so what they declare is in the program before
     // anything resolves against it. Modules that arrive already lowered
     // are collected for the lowering to link against.

@@ -215,3 +215,18 @@ def main(): i64 {
     )
     .expect_err("nothing named nowhere is declared");
 }
+
+#[test]
+fn a_lambda_at_the_end_of_a_body_is_its_result() {
+    let src = r#"
+        def adder(k: i64): (i64) => i64 {
+            let more = k * 10
+            def(x): x + more
+        }
+        def main(): i64 {
+            let add = adder(5)
+            return add(1)
+        }
+    "#;
+    assert_eq!(run(src), 51);
+}

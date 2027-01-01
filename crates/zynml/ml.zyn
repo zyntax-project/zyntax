@@ -728,13 +728,14 @@ stream_stmt = { chain:stream_chain_expr }
 // trait Iterator<T> { fn next(self) -> Option<T> }
 // trait Add<Rhs> { type Output; fn add(self, rhs: Rhs) -> Output }
 // Note: For now we simplify and just capture the name - methods/types will be parsed later
-trait_def = { "trait" ~ name:identifier ~ type_params? ~ "{" ~ trait_item* ~ "}" }
+trait_def = { "trait" ~ name:identifier ~ type_params? ~ "{" ~ items:trait_item* ~ "}" }
   -> TypedDeclaration::Interface {
       name: intern(name),
+      items: items,
   }
 
-// Trait item can be an associated type or a method
-// For now, these are parsed but produce empty results (the grammar captures the syntax)
+// Trait item can be an associated type or a method. A method keeps its name
+// only, which is what an impl of the trait is checked against.
 trait_item = { item:associated_type | item:trait_method }
   -> item
 
