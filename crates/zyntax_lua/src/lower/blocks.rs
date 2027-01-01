@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Where a `repeat` closes what its body declared: its condition's last
+/// token.
+pub(super) fn until_end(r: &ast::Repeat) -> Span {
+    let until = span_of(r.until());
+    Span::new(until.end.saturating_sub(1), until.end)
+}
+
 impl<'m, 'a> Lowerer<'m, 'a> {
     /// The chunk's outermost block as segments of at most
     /// `SEGMENT_STATEMENTS` statements each, the final `return` in the
@@ -51,6 +58,18 @@ impl<'m, 'a> Lowerer<'m, 'a> {
     }
 
     pub(super) fn block(&mut self, block: &Block) -> Result<Vec<St>> {
+        Ok(self.block_until(block, None)?.0)
+    }
+
+    /// [`Self::block`]; of a `repeat`, also the condition its body ends
+    /// in, made where the body's locals are in scope and still open.
+    /// None when the body never reaches it.
+    pub(super) fn block_until(
+        &mut self,
+        block: &Block,
+        repeat: Option<&ast::Repeat>,
+    ) -> Result<(Vec<St>, Option<Node>)> {
+        let mut until = None;
         self.depth += 1;
         let live = self.live.len();
         let mut out = Vec::new();
@@ -88,11 +107,15 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 self.record_stmt_line(None, span, at, &mut out);
             }
             None => {
-                // A function's body closes at its `end`, any other
-                // block at its last token.
-                let end = match self.end_span.filter(|_| self.depth == 1) {
-                    Some(end) => end,
-                    None => {
+                if let Some(r) = repeat {
+                    until = Some(self.until(r, &mut out)?);
+                }
+                // A function's body closes at its `end`, a `repeat` at
+                // its condition's last token, any other block at its own.
+                let end = match (self.end_span.filter(|_| self.depth == 1), repeat) {
+                    (Some(end), _) => end,
+                    (None, Some(r)) => until_end(r),
+                    (None, None) => {
                         let span = span_of(block);
                         Span::new(span.end.saturating_sub(1), span.end)
                     }
@@ -105,7 +128,24 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             .retain(|(d, c)| *d < depth || (*d == depth && matches!(c, Closable::Loop(_))));
         self.depth -= 1;
         self.live.truncate(live);
-        Ok(out)
+        Ok((out, until))
+    }
+
+    /// The truth of a `repeat`'s condition, held when the body has
+    /// something to close after it.
+    fn until(&mut self, r: &ast::Repeat, out: &mut Vec<St>) -> Result<Node> {
+        let span = span_of(r.until());
+        if self.frames {
+            let line = self.m.line_of(span_of(r.until_token()));
+            out.extend(self.debug_line(line, span));
+        }
+        let cond = self.expr(r.until())?;
+        let node = self.truthy(cond);
+        self.record_line(span, out.len(), out);
+        if self.closing(self.depth, false).is_empty() {
+            return Ok(node);
+        }
+        Ok(self.hold(Val { node, ty: Ty::Bool }, out).node)
     }
 
     /// What leaving to `depth` closes, innermost first: everything

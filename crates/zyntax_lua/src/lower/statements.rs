@@ -159,23 +159,19 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             Stmt::Repeat(r) => {
                 // `repeat body until c` is a loop leaving once `c` holds;
                 // the condition sees the body's locals.
-                // A `break` closes from the condition's last token.
-                let until = span_of(r.until());
-                let until = Span::new(until.end.saturating_sub(1), until.end);
-                let mut body = self.loop_body(r.block(), until)?;
-                if self.frames {
-                    let line = self.m.line_of(span_of(r.until_token()));
-                    body.extend(self.debug_line(line, span));
+                self.loop_depths.push((self.depth + 1, until_end(r)));
+                let lowered = self.block_until(r.block(), Some(r));
+                self.loop_depths.pop();
+                let (mut body, cond) = lowered?;
+                if let Some(cond) = cond {
+                    body.push(if_(
+                        cond,
+                        vec![stmt(TypedStatement::Break(None), span)],
+                        None,
+                        span,
+                    ));
+                    body.extend(self.debug_call("zl_dbg_back", Vec::new(), span));
                 }
-                let cond = self.expr(r.until())?;
-                let cond = self.truthy(cond);
-                body.push(if_(
-                    cond,
-                    vec![stmt(TypedStatement::Break(None), span)],
-                    None,
-                    span,
-                ));
-                body.extend(self.debug_call("zl_dbg_back", Vec::new(), span));
                 out.push(while_(bool_lit(true, span), body, span));
             }
             Stmt::NumericFor(f) => self.numeric_for(f, span, out)?,

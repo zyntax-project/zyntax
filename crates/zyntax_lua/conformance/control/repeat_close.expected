@@ -1,0 +1,14 @@
+cond	1
+close	0	nil
+cond	2
+close	1	nil
+close	break	nil
+close	break	nil
+4
+close	raised	cond
+false	cond
+close	return	nil
+value
+close	line	repeat_close.lua:32: attempt to index a nil value (local 't')
+false	repeat_close.lua:32: attempt to index a nil value (local 't')
+false	repeat_close.lua:39: attempt to index a nil value (local 't')

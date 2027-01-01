@@ -87,6 +87,7 @@ mod upvalues;
 mod value_calls;
 mod variables;
 
+use blocks::until_end;
 use builders::*;
 use context::*;
 pub(crate) use loaded::{error_text_program, loaded_program, loaded_types};
