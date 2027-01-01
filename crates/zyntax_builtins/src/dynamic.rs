@@ -1966,15 +1966,33 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     ));
     // Membership by iterating: what a container with no membership
     // test of its own answers.
+    let src = local("src", any());
+    let one = local("one", anys.clone());
     d.push(define(
         "zb_any_contains_iter",
         &[&container, &item],
         boolean(),
-        vec![ret(call(
-            "zb_list_contains_any",
-            vec![iter(container.e()), item.e()],
-            boolean(),
-        ))],
+        vec![
+            src.decl(call("zb_iter_source", vec![container.e()], any())),
+            when(
+                not(call("zb_iter_is_lazy", vec![src.e()], boolean())),
+                vec![ret(call(
+                    "zb_list_contains_any",
+                    vec![iter(src.e()), item.e()],
+                    boolean(),
+                ))],
+            ),
+            // Read no further than the item found.
+            one.decl(list(Vec::new(), anys.clone())),
+            while_(
+                call("zb_iter_refill", vec![src.e(), one.e()], boolean()),
+                vec![when(
+                    call("zb_list_contains_any", vec![one.e(), item.e()], boolean()),
+                    vec![ret(bool(true))],
+                )],
+            ),
+            ret(bool(false)),
+        ],
     ));
     d.push(define(
         "zb_any_len",
@@ -2880,6 +2898,127 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![ret(shaped_items(x.e(), anys.clone()))],
             ),
             ret(unbox(Kind::Any, x.e())),
+        ],
+    ));
+
+    // A loop over any value reads items from a list by position, and
+    // refills the list when it runs out. What is held whole (a list, a
+    // string, a dict) is that list and never refills; a source read an
+    // item at a time (a generator, an iterator instance, a text file)
+    // starts with an empty list that each refill leaves one item in.
+    //
+    // `zb_iter_source(x)`: what iterating `x` reads from, which for an
+    // instance its class says.
+    d.push(define(
+        "zb_iter_source",
+        &[&x],
+        any(),
+        vec![
+            when(
+                is_instance(x.e()),
+                vec![ret(call("zb_hook_instance_iter", vec![x.e()], any()))],
+            ),
+            ret(x.e()),
+        ],
+    ));
+    // `zb_iter_open(x)`: the same, refusing what cannot be iterated.
+    d.push(define(
+        "zb_iter_open",
+        &[&x],
+        any(),
+        vec![
+            cat.decl(category(x.e())),
+            when(
+                and(
+                    and(ne(cat.e(), int(CUSTOM)), ne(cat.e(), int(STR))),
+                    ne(cat.e(), int(BYTES)),
+                ),
+                vec![type_error(add(
+                    quoted(type_name(x.e())),
+                    text(" object is not iterable"),
+                ))],
+            ),
+            ret(call("zb_iter_source", vec![x.e()], any())),
+        ],
+    ));
+    let is_text_file = |x: Expr| {
+        and(
+            eq(tag(x.clone()), int(FILE_TAG)),
+            call("zb_file_is_text", vec![x], boolean()),
+        )
+    };
+    d.push(define(
+        "zb_iter_is_lazy",
+        &[&x],
+        boolean(),
+        vec![
+            when(eq(tag(x.e()), int(GEN_TAG)), vec![ret(bool(true))]),
+            when(is_instance(x.e()), vec![ret(bool(true))]),
+            ret(is_text_file(x.e())),
+        ],
+    ));
+    d.push(define(
+        "zb_iter_items",
+        &[&x],
+        anys.clone(),
+        vec![
+            when(
+                call("zb_iter_is_lazy", vec![x.e()], boolean()),
+                vec![ret(list(Vec::new(), anys.clone()))],
+            ),
+            ret(iter(x.e())),
+        ],
+    ));
+    let into = local("into", anys.clone());
+    let given = kept("v", any());
+    d.push(define(
+        "zb_iter_put",
+        &[&into, &given],
+        unit(),
+        vec![
+            when(
+                eq(mcall(into.e(), "len", vec![], i64()), int(0)),
+                vec![
+                    expr(mcall(into.e(), "push", vec![given.e()], unit())),
+                    ret_void(),
+                ],
+            ),
+            set_idx(into.e(), int(0), given.e()),
+        ],
+    ));
+    let line = local("line", string());
+    d.push(define(
+        "zb_iter_refill",
+        &[&x, &into],
+        boolean(),
+        vec![
+            when(
+                not(call("zb_iter_is_lazy", vec![x.e()], boolean())),
+                vec![ret(bool(false))],
+            ),
+            when(
+                ne(tag(x.e()), int(FILE_TAG)),
+                vec![ret(call(
+                    "zb_hook_iter_step",
+                    vec![x.e(), into.e()],
+                    boolean(),
+                ))],
+            ),
+            line.decl(call(
+                "zb_file_readline",
+                vec![call("zb_unbox_list_raw_any", vec![x.e()], anys.clone())],
+                string(),
+            )),
+            when(
+                eq(call("zb_str_len", vec![line.e()], i64()), int(0)),
+                vec![ret(bool(false))],
+            ),
+            expr(call(
+                "zb_iter_put",
+                vec![into.e(), call("zb_box_str", vec![line.e()], any())],
+                unit(),
+            )),
+            ret(bool(true)),
         ],
     ));
 

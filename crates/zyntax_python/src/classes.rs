@@ -2730,7 +2730,7 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
 /// `str()` of a class named `name`: a class of the program shows the
 /// module it is in.
 fn class_shown(name: &str) -> String {
-    if crate::prelude::EXCEPTION_KINDS.contains(&name) {
+    if crate::prelude::EXCEPTION_KINDS.contains(&name) || crate::lazy::is_view_class(name) {
         return format!("<class '{name}'>");
     }
     match name.rsplit_once('$') {
@@ -3254,6 +3254,8 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     out.extend(in_place_hook(module, span));
     out.push(gen_items_hook(module, span));
     out.push(instance_items_hook(module, span));
+    out.push(instance_iter_hook(module, span));
+    out.push(iter_step_hook(module, span));
     out.extend(shaped_hooks(module, span));
     out.extend(keyed_hooks(module, span));
     out
@@ -4242,6 +4244,126 @@ fn instance_items_hook(module: &Module, span: Span) -> TypedFunction {
         "zb_hook_instance_items",
         vec![param("x", Ty::Object, span)],
         objects,
+        statements,
+        span,
+    )
+}
+
+/// `zb_hook_instance_iter(x)`: what iterating an instance reads from: what
+/// its `__iter__` returns, or itself when the class has only `__next__`.
+fn instance_iter_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let plain = |c: usize, method: &str| {
+        module
+            .method_sig(c, method)
+            .is_some_and(|(sig, _)| sig.params.len() == 1)
+    };
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |c| plain(c, "__iter__") || plain(c, "__next__"),
+        |lowerer, c, obj| {
+            if !plain(c, "__iter__") {
+                return vec![ret(x.clone(), span)];
+            }
+            let Some(iterator) = lowerer.invoke(c, "__iter__", obj, Vec::new(), span) else {
+                return Vec::new();
+            };
+            let iterator = lowerer.coerce(iterator, Ty::Object);
+            let mut out = std::mem::take(&mut lowerer.hoisted);
+            // An iterator gives itself; anything else is asked in turn.
+            out.push(ret(
+                if plain(c, "__next__") {
+                    iterator
+                } else {
+                    call("zb_iter_source", vec![iterator], Ty::Object, span)
+                },
+                span,
+            ));
+            out
+        },
+        span,
+    );
+    statements.push(type_error_stmt(x.clone(), " object is not iterable", span));
+    statements.push(ret(x, span));
+    function(
+        "zb_hook_instance_iter",
+        vec![param("x", Ty::Object, span)],
+        Ty::Object,
+        statements,
+        span,
+    )
+}
+
+/// `zb_hook_iter_step(x, into)`: the next item of a boxed generator or an
+/// iterator instance put in `into`, or false when there are no more or
+/// reading it raised.
+fn iter_step_hook(module: &Module, span: Span) -> TypedFunction {
+    let objects = Ty::List(Elem::Object);
+    let x = var(intern("x"), Ty::Object, span);
+    let into = var(intern("into"), objects, span);
+    let truth = |b: bool| {
+        ret(
+            node(
+                TypedExpression::Literal(TypedLiteral::Bool(b)),
+                Ty::Bool,
+                span,
+            ),
+            span,
+        )
+    };
+    let put = |item: Node| {
+        stmt(
+            call("zb_iter_put", vec![into.clone(), item], Ty::None, span),
+            span,
+        )
+    };
+    let mut lowerer = scratch(module);
+    let (mut pulls, types) = opened_generator(&mut lowerer, span);
+    for (test, held, k) in types {
+        let item = intern("item");
+        let boxed = lowerer.coerce(lower::gen_item(item, k, span), Ty::Object);
+        let mut some = std::mem::take(&mut lowerer.hoisted);
+        some.push(put(boxed));
+        some.push(truth(true));
+        let pull = lowerer.next_match(held, k, item, some, vec![truth(false)], span);
+        pulls.push(when(test, vec![pull], span));
+    }
+    let is_gen = binary(
+        BinaryOp::Eq,
+        call("zb_any_kind", vec![x.clone()], Ty::Int, span),
+        int_lit(zyntax_builtins::GEN_TAG >> 8, span),
+        Ty::Bool,
+        span,
+    );
+    let mut statements = vec![when(is_gen, pulls, span)];
+    statements.extend(per_class(
+        module,
+        x.clone(),
+        |c| {
+            module
+                .method_sig(c, "__next__")
+                .is_some_and(|(sig, _)| sig.params.len() == 1)
+        },
+        |lowerer, c, obj| {
+            let no = node(
+                TypedExpression::Literal(TypedLiteral::Bool(false)),
+                Ty::Bool,
+                span,
+            );
+            let (mut then, item) = next_item(lowerer, c, obj, vec![truth(false)], no, span);
+            then.push(put(item));
+            then.push(truth(true));
+            then
+        },
+        span,
+    ));
+    statements.push(type_error_stmt(x, " object is not an iterator", span));
+    statements.push(truth(false));
+    function(
+        "zb_hook_iter_step",
+        vec![param("x", Ty::Object, span), param("into", objects, span)],
+        Ty::Bool,
         statements,
         span,
     )

@@ -656,6 +656,9 @@ enum Produce<'a> {
     Dict(Ty, &'a py::Expr, &'a py::Expr),
     /// A generator body: each element yielded.
     Yield(&'a py::Expr),
+    /// Whether an element is the truth value given: the loops end at the
+    /// first that is.
+    Found(bool, &'a py::Expr),
 }
 
 /// Something a test can settle the nullness of: a variable, or a field
@@ -1148,7 +1151,7 @@ fn step_ir(k: u16) -> Type {
 }
 
 /// What the step a generator type `Gen(k)` bound to `item` stands for.
-fn gen_item(item: InternedString, k: u16, span: Span) -> Val {
+pub(crate) fn gen_item(item: InternedString, k: u16, span: Span) -> Val {
     match k {
         0 => Val {
             node: var(item, Ty::Object, span),
@@ -6856,8 +6859,8 @@ impl<'m> Lowerer<'m> {
         if let Ty::Gen(_) = seq.ty {
             return self.for_generator(f, seq, extra, span);
         }
-        // An instance whose `__iter__` returns a generator, or an
-        // iterator class, is advanced item by item.
+        // An instance is read through what its `__iter__` gives; one
+        // without the method is an iterator itself.
         let mut seq = seq;
         if let Ty::Class(k) = seq.ty
             && self.module.method_sig(k as usize, "__iter__").is_some()
@@ -6872,50 +6875,318 @@ impl<'m> Lowerer<'m> {
             let held = self.hold(obj, &mut pre, span);
             self.hoisted.extend(pre);
             let iterator = self.dunder(k as usize, "__iter__", held.node.clone(), Vec::new(), span);
-            let Some(mut iterator) = iterator else {
+            let Some(iterator) = iterator else {
                 return unsupported(
                     "iterating an instance whose __iter__ takes arguments",
                     &*f.iter,
                 );
             };
-            // An iterator class is pulled from by its generator.
-            if let Ty::Class(k2) = iterator.ty
-                && self
-                    .module
-                    .method_sig(k2 as usize, "__iter_gen__")
-                    .is_some()
-            {
-                let mut pre = Vec::new();
-                let it = self.hold(iterator, &mut pre, span);
-                self.hoisted.extend(pre);
-                let pulled = self.dunder(
-                    k2 as usize,
-                    "__iter_gen__",
-                    it.node.clone(),
-                    Vec::new(),
-                    span,
-                );
-                match pulled {
-                    Some(g) => iterator = g,
-                    None => iterator = it,
-                }
-            }
-            if let Ty::Gen(_) = iterator.ty {
-                return self.for_generator(f, iterator, extra, span);
-            }
             seq = iterator;
         }
-        // An instance is iterated as the list its class makes of it, and
-        // a text file as its lines.
-        let seq = if let Ty::Class(_) | Ty::Classes(_) | Ty::File(types::Mode::Text) = seq.ty {
-            Val {
-                node: self.iterable(seq, span),
-                ty: Ty::List(Elem::Object),
+        match seq.ty {
+            Ty::Gen(_) => return self.for_generator(f, seq, extra, span),
+            Ty::Class(k) if self.is_iterator_class(k) => {
+                return self.for_iterator(f, seq, k, extra, span);
             }
-        } else {
-            seq
-        };
+            _ => {}
+        }
         self.for_items(f, seq, None, extra, span)
+    }
+
+    /// Whether the instances of class `k` are iterators.
+    fn is_iterator_class(&self, k: u16) -> bool {
+        self.module
+            .method_sig(k as usize, "__next__")
+            .is_some_and(|(sig, _)| sig.params.len() == 1)
+    }
+
+    /// `while True { x = it.__next__(); if StopIteration { break }; body }`
+    /// for an iterator of class `k`.
+    fn for_iterator(
+        &mut self,
+        f: &py::StmtFor,
+        it: Val,
+        k: u16,
+        extra: Vec<Stmt>,
+        span: Span,
+    ) -> Result<TypedStatement> {
+        let it = self.checked_instance_as(
+            it,
+            "TypeError",
+            "'NoneType' object is not an iterator",
+            span,
+        );
+        let mut prologue = std::mem::take(&mut self.hoisted);
+        let held = self.hold(it, &mut prologue, span);
+        let item = self
+            .invoke(k as usize, "__next__", held.node, Vec::new(), span)
+            .expect("an iterator class");
+        let mut body = std::mem::take(&mut self.hoisted);
+        let item = self.hold(item, &mut body, span);
+        let ended = vec![TypedNode::new(
+            TypedStatement::Break(None),
+            Type::Unknown,
+            span,
+        )];
+        let ended = self.take_exhausted(ended, span);
+        body.extend(ended);
+        body.push(self.pending_check(span));
+        self.bind_after(&f.target, item, span, &mut body)?;
+        self.in_loop(|this| -> Result<()> {
+            for s in &f.body {
+                this.stmt(s, &mut body)?;
+            }
+            Ok(())
+        })?;
+        body.extend(extra);
+        prologue.push(one_pass(body, span));
+        Ok(TypedStatement::Block(TypedBlock {
+            statements: prologue,
+            span,
+        }))
+    }
+
+    /// Whether a loop over a value of type `ty` reads it an item at a
+    /// time, as what it is when it runs says.
+    fn is_pulled(ty: Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Object
+                | Ty::Unknown
+                | Ty::Gen(_)
+                | Ty::Class(_)
+                | Ty::Classes(_)
+                | Ty::File(types::Mode::Text)
+                // Refused when it runs.
+                | Ty::Int
+                | Ty::Float
+                | Ty::Bool
+                | Ty::None
+        )
+    }
+
+    /// A loop over `sources` in step, which ends with the first to run
+    /// out. Each is a list read by position; one that gives its items one
+    /// at a time refills its list when it is read past the end (see
+    /// `zb_iter_source`). The target binds the item of a lone source, or
+    /// one target each; with `index_from`, the pair of the position
+    /// counted from there and that.
+    fn for_pulled(
+        &mut self,
+        f: &py::StmtFor,
+        sources: Vec<Val>,
+        index_from: Option<Node>,
+        extra: Vec<Stmt>,
+        span: Span,
+    ) -> Result<TypedStatement> {
+        struct Cursor {
+            items: Node,
+            elem: Elem,
+            /// What refills `items`, for a source that is not a list.
+            source: Option<Node>,
+            at: InternedString,
+        }
+        let assign = |name: InternedString, value: Node| {
+            expression_stmt(
+                binary(
+                    BinaryOp::Assign,
+                    var(name, Ty::Int, span),
+                    value,
+                    Ty::None,
+                    span,
+                ),
+                span,
+            )
+        };
+        let counter = |name: InternedString, from: Node| {
+            TypedNode::new(
+                TypedStatement::Let(TypedLet {
+                    name,
+                    ty: ir(Ty::Int),
+                    mutability: Mutability::Mutable,
+                    initializer: Some(Box::new(from)),
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            )
+        };
+        let plus_one = |name: InternedString| {
+            binary(
+                BinaryOp::Add,
+                var(name, Ty::Int, span),
+                int_lit(1, span),
+                Ty::Int,
+                span,
+            )
+        };
+        let leave = || TypedNode::new(TypedStatement::Break(None), Type::Unknown, span);
+        let when = |condition: Node, statements: Vec<Stmt>| {
+            TypedNode::new(
+                TypedStatement::If(TypedIf {
+                    condition: Box::new(condition),
+                    then_block: TypedBlock { statements, span },
+                    else_block: None,
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            )
+        };
+        let mut prologue = std::mem::take(&mut self.hoisted);
+        // Every source is evaluated before any is read from.
+        let given: Vec<Val> = sources
+            .into_iter()
+            .map(|v| {
+                let v = match v.ty {
+                    Ty::List(_) => v,
+                    ty if Self::is_pulled(ty) => Val {
+                        node: self.coerce(v, Ty::Object),
+                        ty: Ty::Object,
+                    },
+                    _ => Val {
+                        node: self.iterable(v, span),
+                        ty: Ty::List(Elem::Object),
+                    },
+                };
+                prologue.append(&mut self.hoisted);
+                self.hold(v, &mut prologue, span)
+            })
+            .collect();
+        let index = index_from.map(|start| {
+            let name = self.temp();
+            prologue.push(counter(name, start));
+            name
+        });
+        let mut cursors = Vec::with_capacity(given.len());
+        for v in given {
+            let at = self.temp();
+            let (items, elem, source) = match v.ty {
+                Ty::List(e) => (v.node, e, None),
+                _ => {
+                    let mut held = |node: Node, ty: Ty| {
+                        let held = self.hold(Val { node, ty }, &mut prologue, span);
+                        prologue.push(self.pending_check(span));
+                        held.node
+                    };
+                    let source = held(
+                        call("zb_iter_source", vec![v.node], Ty::Object, span),
+                        Ty::Object,
+                    );
+                    let anys = Ty::List(Elem::Object);
+                    let items = held(
+                        call("zb_iter_items", vec![source.clone()], anys, span),
+                        anys,
+                    );
+                    (items, Elem::Object, Some(source))
+                }
+            };
+            prologue.push(counter(at, int_lit(0, span)));
+            cursors.push(Cursor {
+                items,
+                elem,
+                source,
+                at,
+            });
+        }
+        let mut body = Vec::new();
+        let mut items = Vec::with_capacity(cursors.len());
+        for c in cursors {
+            let past = binary(
+                BinaryOp::Ge,
+                var(c.at, Ty::Int, span),
+                method_call(c.items.clone(), "len", vec![], Ty::Int, span),
+                Ty::Bool,
+                span,
+            );
+            let refill = match c.source {
+                None => vec![leave()],
+                Some(source) => {
+                    let more = self.temp();
+                    let more_let = TypedNode::new(
+                        TypedStatement::Let(TypedLet {
+                            name: more,
+                            ty: ir(Ty::Bool),
+                            mutability: Mutability::Immutable,
+                            initializer: Some(Box::new(call(
+                                "zb_iter_refill",
+                                vec![source, c.items.clone()],
+                                Ty::Bool,
+                                span,
+                            ))),
+                            span,
+                        }),
+                        Type::Unknown,
+                        span,
+                    );
+                    let none_left = node(
+                        TypedExpression::Unary(TypedUnary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(var(more, Ty::Bool, span)),
+                        }),
+                        Ty::Bool,
+                        span,
+                    );
+                    vec![
+                        more_let,
+                        self.pending_check(span),
+                        when(none_left, vec![leave()]),
+                        assign(c.at, int_lit(0, span)),
+                    ]
+                }
+            };
+            body.push(when(past, refill));
+            let read = Val {
+                node: list_slot(c.items, var(c.at, Ty::Int, span), c.elem, span),
+                ty: c.elem.ty(),
+            };
+            items.push(self.hold(read, &mut body, span));
+            body.push(assign(c.at, plus_one(c.at)));
+        }
+        let index = index.map(|name| {
+            let held = self.hold(
+                Val {
+                    node: var(name, Ty::Int, span),
+                    ty: Ty::Int,
+                },
+                &mut body,
+                span,
+            );
+            body.push(assign(name, plus_one(name)));
+            held
+        });
+        let target = match index {
+            Some(index) => {
+                let py::Expr::Tuple(t) = &*f.target else {
+                    unreachable!("an enumerate loop binds a pair");
+                };
+                self.bind_after(&t.elts[0], index, span, &mut body)?;
+                &t.elts[1]
+            }
+            None => &*f.target,
+        };
+        if let [item] = &items[..] {
+            self.bind_after(target, item.clone(), span, &mut body)?;
+        } else {
+            let py::Expr::Tuple(targets) = target else {
+                unreachable!("a zip loop binds a tuple");
+            };
+            for (target, item) in targets.elts.iter().zip(items) {
+                self.bind_after(target, item, span, &mut body)?;
+            }
+        }
+        self.in_loop(|this| -> Result<()> {
+            for s in &f.body {
+                this.stmt(s, &mut body)?;
+            }
+            Ok(())
+        })?;
+        body.extend(extra);
+        prologue.push(one_pass(body, span));
+        Ok(TypedStatement::Block(TypedBlock {
+            statements: prologue,
+            span,
+        }))
     }
 
     /// A loop over the items of `seq` by position. With `index_from`,
@@ -6929,15 +7200,9 @@ impl<'m> Lowerer<'m> {
         extra: Vec<Stmt>,
         span: Span,
     ) -> Result<TypedStatement> {
-        // A generator's items are pulled into a list first.
-        let seq = if let Ty::Gen(_) = seq.ty {
-            Val {
-                node: self.iterable(seq, span),
-                ty: Ty::List(Elem::Object),
-            }
-        } else {
-            seq
-        };
+        if Self::is_pulled(seq.ty) {
+            return self.for_pulled(f, vec![seq], index_from, extra, span);
+        }
         // A tuple iterates as the list of its elements, whose kind is
         // the element the loop variable takes.
         let seq = self.tuple_as_list(seq);
@@ -6945,22 +7210,7 @@ impl<'m> Lowerer<'m> {
         // The iterator is evaluated once, before the loop.
         let mut prologue = std::mem::take(&mut self.hoisted);
         let seq = match seq.ty {
-            // A dynamic iterable is snapshotted into a list of objects,
-            // and a dict iterates over a snapshot of its keys.
-            Ty::Object => {
-                let items = call("zb_any_iter", vec![seq.node], Ty::List(Elem::Object), span);
-                let held = self.hold(
-                    Val {
-                        node: items,
-                        ty: Ty::List(Elem::Object),
-                    },
-                    &mut prologue,
-                    span,
-                );
-                // A value that is not iterable raised: the loop does not run.
-                prologue.push(self.pending_check(span));
-                held
-            }
+            // A dict iterates over a snapshot of its keys.
             Ty::Dict(_) => {
                 let keys = self.table_items(seq, span);
                 self.hold(keys, &mut prologue, span)
@@ -7371,6 +7621,26 @@ impl<'m> Lowerer<'m> {
         Ok(Some((table, walk)))
     }
 
+    /// The call `iter` is when it is `zip` of several iterables and
+    /// `target` has a name for the item of each.
+    fn zip_bound_by<'e>(&self, iter: &'e py::Expr, target: &py::Expr) -> Option<&'e py::ExprCall> {
+        let py::Expr::Call(c) = iter else {
+            return None;
+        };
+        let py::Expr::Tuple(targets) = target else {
+            return None;
+        };
+        let starred = |es: &[py::Expr]| es.iter().any(|e| matches!(e, py::Expr::Starred(_)));
+        (types::is_name(&c.func, "zip")
+            && self.names_builtin("zip")
+            && c.arguments.keywords.is_empty()
+            && (2..=8).contains(&c.arguments.args.len())
+            && targets.elts.len() == c.arguments.args.len()
+            && !starred(&targets.elts)
+            && !starred(&c.arguments.args))
+        .then_some(c)
+    }
+
     /// `for x in range(...)` as a counted loop; anything else iterates
     /// by index over a sequence. `extra` statements follow the body.
     fn for_with_body(
@@ -7393,36 +7663,46 @@ impl<'m> Lowerer<'m> {
                 .iter()
                 .all(|k| k.arg.as_ref().is_some_and(|a| a == "start"))
             && c.arguments.args.len() + c.arguments.keywords.len() <= 2
+            && !matches!(c.arguments.args[0], py::Expr::Starred(_))
             && matches!(&*f.target, py::Expr::Tuple(t) if t.elts.len() == 2 && !t.elts.iter().any(|e| matches!(e, py::Expr::Starred(_))))
         {
-            let seq = self.expr(&c.arguments.args[0])?;
+            let py::Expr::Tuple(pair) = &*f.target else {
+                unreachable!("matched a pair");
+            };
+            // `for i, (a, b) in enumerate(zip(xs, ys))` the same way.
+            let zipped = self.zip_bound_by(&c.arguments.args[0], &pair.elts[1]);
+            let read: &[py::Expr] = match zipped {
+                Some(z) => &z.arguments.args,
+                None => &c.arguments.args[..1],
+            };
+            let mut seqs = Vec::with_capacity(read.len());
+            for a in read {
+                let v = self.expr(a)?;
+                seqs.push(self.hold_ahead(v, span));
+            }
             let start = match (c.arguments.args.get(1), c.arguments.keywords.first()) {
                 (Some(s), _) => self.expr_as(s, Ty::Int)?,
                 (None, Some(kw)) => self.expr_as(&kw.value, Ty::Int)?,
                 (None, None) => int_lit(0, span),
             };
+            if zipped.is_some() {
+                return self.for_pulled(f, seqs, Some(start), extra, span);
+            }
+            let seq = seqs.pop().expect("one sequence");
             return self.for_items(f, seq, Some(start), extra, span);
         }
-        // `for a, b in zip(xs, ys)` over lists counts along them all: no
-        // list of pairs is built.
-        if let py::Expr::Call(c) = &*f.iter
-            && types::is_name(&c.func, "zip")
-            && self.names_builtin("zip")
-            && c.arguments.keywords.is_empty()
-            && (2..=4).contains(&c.arguments.args.len())
-            && c.arguments
-                .args
-                .iter()
-                .all(|a| matches!(self.ty_of(a), Ty::List(_)))
-            && matches!(&*f.target, py::Expr::Tuple(t)
-                if t.elts.len() == c.arguments.args.len()
-                    && !t.elts.iter().any(|e| matches!(e, py::Expr::Starred(_))))
-        {
+        // `for a, b in zip(xs, ys)` reads them all in step: no pair is
+        // built.
+        if let Some(c) = self.zip_bound_by(&f.iter, &f.target) {
             let mut seqs = Vec::with_capacity(c.arguments.args.len());
             for a in c.arguments.args.iter() {
-                seqs.push(self.expr(a)?);
+                let v = self.expr(a)?;
+                seqs.push(self.hold_ahead(v, span));
             }
-            return self.for_zip(f, seqs, extra, span);
+            if seqs.len() > 1 && seqs.iter().all(|v| matches!(v.ty, Ty::List(_))) {
+                return self.for_zip(f, seqs, extra, span);
+            }
+            return self.for_pulled(f, seqs, None, extra, span);
         }
         // A dict's keys, values or pairs, or a set's values, read in
         // place.
@@ -8545,7 +8825,7 @@ impl<'m> Lowerer<'m> {
             }
             Ty::Object => call("zb_any_iter", vec![v.node], Ty::List(Elem::Object), span),
             // An instance iterates by its class, found from the box.
-            Ty::Class(_) | Ty::Classes(_) => {
+            Ty::Class(_) | Ty::Classes(_) | Ty::Int | Ty::Float | Ty::Bool | Ty::None => {
                 let boxed = self.coerce(v, Ty::Object);
                 call("zb_any_iter", vec![boxed], Ty::List(Elem::Object), span)
             }
@@ -9205,73 +9485,106 @@ impl<'m> Lowerer<'m> {
                 };
                 call("zb_list_enumerate", vec![xs, start], anys, span)
             }
-            ("zip", 2 | 3) => {
-                let mut lists = Vec::new();
+            ("zip", _) if keywords.is_empty() => {
+                let mut given = Vec::with_capacity(args.len());
                 for a in args {
                     let v = self.expr(a)?;
-                    lists.push(self.iterable(v, span));
+                    given.push(self.hold_ahead(v, span));
                 }
-                let f = if lists.len() == 2 {
-                    "zb_list_zip2"
-                } else {
-                    "zb_list_zip3"
-                };
-                call(f, lists, anys, span)
+                let none = node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span);
+                self.rows(none, given, ["zb_list_zip2", "zb_list_zip3"], span)
             }
-            ("map", 2 | 3) => {
+            ("map", 2..) if keywords.is_empty() => {
                 // Read before the sequence, which may bind the name anew.
-                let f = self.callable_value(&args[0])?;
                 let f = Val {
-                    node: f,
+                    node: self.callable_value(&args[0])?,
                     ty: Ty::Object,
                 };
-                let mut pre = Vec::new();
-                let f = self.hold(f, &mut pre, span).node;
-                self.hoisted.extend(pre);
-                let mut lowered = vec![f];
+                let f = self.hold_ahead(f, span).node;
+                let mut given = Vec::with_capacity(args.len() - 1);
                 for a in &args[1..] {
                     let v = self.expr(a)?;
-                    lowered.push(self.iterable(v, span));
+                    given.push(self.hold_ahead(v, span));
                 }
-                let f = if lowered.len() == 2 {
-                    "zb_list_map1"
+                if let [only] = &given[..] {
+                    let only = only.clone();
+                    if Self::is_pulled(only.ty) {
+                        let x = self.coerce(only, Ty::Object);
+                        call("zb_iter_map", vec![f, x], anys, span)
+                    } else {
+                        let xs = self.iterable(only, span);
+                        call("zb_list_map1", vec![f, xs], anys, span)
+                    }
                 } else {
-                    "zb_list_map2"
-                };
-                call(f, lowered, anys, span)
+                    self.rows(f, given, ["zb_list_map2", ""], span)
+                }
             }
             ("filter", 2) => {
-                if matches!(&args[0], py::Expr::NoneLiteral(_)) {
-                    let v = self.expr(&args[1])?;
-                    let xs = self.iterable(v, span);
-                    call("zb_list_filter_truthy", vec![xs], anys, span)
+                let f = match &args[0] {
+                    py::Expr::NoneLiteral(_) => None,
+                    f => {
+                        let f = Val {
+                            node: self.callable_value(f)?,
+                            ty: Ty::Object,
+                        };
+                        Some(self.hold_ahead(f, span).node)
+                    }
+                };
+                let v = self.expr(&args[1])?;
+                if Self::is_pulled(v.ty) {
+                    let x = self.coerce(v, Ty::Object);
+                    let f = f.unwrap_or_else(|| {
+                        node(
+                            TypedExpression::Literal(TypedLiteral::Null),
+                            Ty::Object,
+                            span,
+                        )
+                    });
+                    call("zb_iter_filter", vec![f, x], anys, span)
                 } else {
-                    let f = Val {
-                        node: self.callable_value(&args[0])?,
-                        ty: Ty::Object,
-                    };
-                    let mut pre = Vec::new();
-                    let f = self.hold(f, &mut pre, span).node;
-                    self.hoisted.extend(pre);
-                    let v = self.expr(&args[1])?;
                     let xs = self.iterable(v, span);
-                    call("zb_list_filter", vec![f, xs], anys, span)
+                    match f {
+                        None => call("zb_list_filter_truthy", vec![xs], anys, span),
+                        Some(f) => call("zb_list_filter", vec![f, xs], anys, span),
+                    }
                 }
             }
             ("any" | "all", 1) => {
-                let v = self.consumed(&args[0], span)?;
-                let xs = self.iterable(v, span);
-                let f = if name == "any" {
-                    "zb_list_any"
+                let sought = name == "any";
+                let found = if let py::Expr::Generator(g) = &args[0] {
+                    let found =
+                        self.comprehension(&g.generators, Produce::Found(sought, &g.elt), span)?;
+                    if sought {
+                        found
+                    } else {
+                        Val {
+                            node: node(
+                                TypedExpression::Unary(TypedUnary {
+                                    op: UnaryOp::Not,
+                                    operand: Box::new(found.node),
+                                }),
+                                Ty::Bool,
+                                span,
+                            ),
+                            ty: Ty::Bool,
+                        }
+                    }
                 } else {
-                    "zb_list_all"
-                };
-                let v = Val {
-                    node: call(f, vec![xs], Ty::Bool, span),
-                    ty: Ty::Bool,
+                    let v = self.consumed(&args[0], span)?;
+                    let (f, xs) = if Self::is_pulled(v.ty) {
+                        let x = self.coerce(v, Ty::Object);
+                        (if sought { "zb_iter_any" } else { "zb_iter_all" }, x)
+                    } else {
+                        let xs = self.iterable(v, span);
+                        (if sought { "zb_list_any" } else { "zb_list_all" }, xs)
+                    };
+                    Val {
+                        node: call(f, vec![xs], Ty::Bool, span),
+                        ty: Ty::Bool,
+                    }
                 };
                 return Ok(Some(Val {
-                    node: self.coerce(v, ty),
+                    node: self.coerce(found, ty),
                     ty,
                 }));
             }
@@ -9346,6 +9659,33 @@ impl<'m> Lowerer<'m> {
             _ => return Ok(None),
         };
         Ok(Some(Val { node, ty: anys }))
+    }
+
+    /// The rows `zip` makes of `given`, or `f` of each row. Two or three
+    /// lists are read by the library function `over_lists` has for that
+    /// many, when it has one; what is read an item at a time is stepped.
+    fn rows(&mut self, f: Node, given: Vec<Val>, over_lists: [&str; 2], span: Span) -> Node {
+        let anys = Ty::List(Elem::Object);
+        let function = match given.len() {
+            n @ (2 | 3) => over_lists[n - 2],
+            _ => "",
+        };
+        if !function.is_empty() && !given.iter().any(|v| Self::is_pulled(v.ty)) {
+            let mut lowered = Vec::with_capacity(given.len() + 1);
+            if function.starts_with("zb_list_map") {
+                lowered.push(f);
+            }
+            for v in given {
+                lowered.push(self.iterable(v, span));
+            }
+            return call(function, lowered, anys, span);
+        }
+        let f = Node {
+            ty: ir(Ty::Object),
+            ..f
+        };
+        let its = self.list_of(given, Elem::Object, span);
+        call("zb_iter_zip", vec![f, its], anys, span)
     }
 
     // ─── Expressions ────────────────────────────────────────────────
@@ -11777,6 +12117,7 @@ impl<'m> Lowerer<'m> {
             Produce::List(elem, _) => Ty::List(elem),
             Produce::Set(ty, _) | Produce::Dict(ty, ..) => ty,
             Produce::Yield(_) => Ty::None,
+            Produce::Found(..) => Ty::Bool,
         };
         let out = self.temp();
         // Loop variables are the comprehension's own; they shadow the
@@ -11793,7 +12134,9 @@ impl<'m> Lowerer<'m> {
         // cell for the whole comprehension, as Python shares it.
         let saved_cells = self.cells.clone();
         let read = match produce {
-            Produce::List(_, e) | Produce::Set(_, e) | Produce::Yield(e) => vec![e],
+            Produce::List(_, e) | Produce::Set(_, e) | Produce::Yield(e) | Produce::Found(_, e) => {
+                vec![e]
+            }
             Produce::Dict(_, k, v) => vec![k, v],
         };
         let inner_parts = generators
@@ -11846,14 +12189,18 @@ impl<'m> Lowerer<'m> {
         let initializer = match produce {
             Produce::List(elem, _) => Some(self.list_of(Vec::new(), elem, span)),
             Produce::Set(..) | Produce::Dict(..) => Some(self.new_table(ty, span)),
-            _ => None,
+            Produce::Found(..) => Some(truth_lit(false, span)),
+            Produce::Yield(_) => None,
         };
         if let Some(initializer) = initializer {
             statements[0] = TypedNode::new(
                 TypedStatement::Let(TypedLet {
                     name: out,
                     ty: ir(ty),
-                    mutability: Mutability::Immutable,
+                    mutability: match produce {
+                        Produce::Found(..) => Mutability::Mutable,
+                        _ => Mutability::Immutable,
+                    },
                     initializer: Some(Box::new(initializer)),
                     span,
                 }),
@@ -11902,18 +12249,54 @@ impl<'m> Lowerer<'m> {
                 )
             }
             Produce::Yield(elt) => self.expr_as(elt, Ty::Object)?,
+            Produce::Found(sought, elt) => {
+                let test = self.expr_num(elt)?;
+                let test = self.truthy(test);
+                if sought {
+                    test
+                } else {
+                    node(
+                        TypedExpression::Unary(TypedUnary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(test),
+                        }),
+                        Ty::Bool,
+                        span,
+                    )
+                }
+            }
         };
         let mut inner: Vec<Stmt> = std::mem::take(&mut self.hoisted);
         inner.push(TypedNode::new(
-            if matches!(produce, Produce::Yield(_)) {
-                TypedStatement::Yield(Box::new(add))
-            } else {
-                TypedStatement::Expression(Box::new(add))
+            match produce {
+                Produce::Yield(_) => TypedStatement::Yield(Box::new(add)),
+                Produce::Found(..) => TypedStatement::If(TypedIf {
+                    condition: Box::new(add),
+                    then_block: TypedBlock {
+                        statements: vec![
+                            expression_stmt(
+                                binary(
+                                    BinaryOp::Assign,
+                                    var(out, Ty::Bool, span),
+                                    truth_lit(true, span),
+                                    Ty::None,
+                                    span,
+                                ),
+                                span,
+                            ),
+                            TypedNode::new(TypedStatement::Break(None), Type::Unknown, span),
+                        ],
+                        span,
+                    },
+                    else_block: None,
+                    span,
+                }),
+                _ => TypedStatement::Expression(Box::new(add)),
             },
             Type::Unknown,
             span,
         ));
-        for g in generators.iter().rev() {
+        for (depth, g) in generators.iter().enumerate().rev() {
             for cond in g.ifs.iter().rev() {
                 let test = self.expr_num(cond)?;
                 let condition = self.truthy(test);
@@ -11981,6 +12364,26 @@ impl<'m> Lowerer<'m> {
                 Type::Unknown,
                 span,
             )];
+            // What ended an inner loop ends the one around it.
+            if matches!(produce, Produce::Found(..)) && depth > 0 {
+                inner.push(TypedNode::new(
+                    TypedStatement::If(TypedIf {
+                        condition: Box::new(var(out, Ty::Bool, span)),
+                        then_block: TypedBlock {
+                            statements: vec![TypedNode::new(
+                                TypedStatement::Break(None),
+                                Type::Unknown,
+                                span,
+                            )],
+                            span,
+                        },
+                        else_block: None,
+                        span,
+                    }),
+                    Type::Unknown,
+                    span,
+                ));
+            }
         }
         self.locals.vars = saved_vars;
         self.comp_symbols = saved_symbols;
@@ -14012,6 +14415,20 @@ impl<'m> Lowerer<'m> {
                 }
                 // `type(x)` compared with a value: an instance's class as
                 // the value its name is, anything else's type by name.
+                crate::sugar::ITER_OF => {
+                    let v = self.expr(&args[0])?;
+                    return Ok(match v.ty {
+                        Ty::Object | Ty::Int | Ty::Float | Ty::Bool | Ty::None => {
+                            let x = self.coerce(v, Ty::Object);
+                            let source = Val {
+                                node: call("zb_iter_open", vec![x], Ty::Object, span),
+                                ty: Ty::Object,
+                            };
+                            self.guard(source, span)
+                        }
+                        _ => v,
+                    });
+                }
                 "__type_of__" => {
                     let v = self.expr(&args[0])?;
                     let mut pre = Vec::new();
@@ -15738,7 +16155,7 @@ impl<'m> Lowerer<'m> {
 
     /// `match gen.next() { Some(x) => { ... }, _ => { ... } }` as a
     /// statement, with `x` bound as `item` in the first arm.
-    fn next_match(
+    pub(crate) fn next_match(
         &mut self,
         r#gen: Node,
         k: u16,
@@ -15929,7 +16346,7 @@ impl<'m> Lowerer<'m> {
             Type::Unknown,
             span,
         )];
-        // A generator also ends by raising.
+        // A body that raised is over too, with that error pending.
         let mut exhausted = vec![self.pending_check(span)];
         if default.is_none() {
             self.raise_named("StopIteration", str_lit("", span), span, &mut exhausted);
@@ -19700,7 +20117,10 @@ impl<'m> Lowerer<'m> {
             .module
             .classes
             .iter()
-            .filter(|c| !crate::prelude::EXCEPTION_KINDS.contains(&c.name.to_string().as_str()))
+            .filter(|c| {
+                !crate::prelude::EXCEPTION_KINDS.contains(&c.name.as_str())
+                    && !crate::lazy::is_view_class(&c.name)
+            })
             .map(|c| format!("{} ", c.name))
             .collect();
         let name = match v.ty {
@@ -20972,6 +21392,14 @@ fn raw_add(value: Node, k: i64, span: Span) -> Node {
             right: Box::new(int_lit(k, span)),
         }),
         ty,
+        span,
+    )
+}
+
+fn truth_lit(b: bool, span: Span) -> Node {
+    node(
+        TypedExpression::Literal(TypedLiteral::Bool(b)),
+        Ty::Bool,
         span,
     )
 }

@@ -1,0 +1,62 @@
+iter
+next 1
+body 1
+next 2
+body 2
+iter
+next 1
+got 1
+next 2
+got 2
+got 1
+got 2
+got 1
+got 2
+iter
+next 1
+got 1
+next 2
+got 2
+iter
+next 1
+next 2
+iter
+next 1
+next 2
+next 3
+iter
+next 1
+next 2
+[1, 2] 6 True
+iter
+next 1
+1 a
+next 2
+2 b
+next 3
+next 1
+next 2
+1 2 None
+stop
+[3, 4] [3, 4] [3, 4] 4 (3, 4) True
+[3, 4]
+3 3
+3 4
+4 3
+4 4
+[1, 2, 3, 4]
+0
+1
+4
+[0, 1, 4] [0, 1, 4]
+t 1
+t 2
+t 3
+True
+iter
+next 1
+next 2
+False
+iter
+next 1
+True True True

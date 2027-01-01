@@ -47,6 +47,7 @@ mod host_bytes;
 mod host_numbers;
 mod infer_deps;
 mod kwargs;
+mod lazy;
 mod lower;
 mod modules;
 mod name;
@@ -665,6 +666,7 @@ fn parse_program_once(
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);
     patterns::rewrite(&mut statements, &mut origins)?;
+    lazy::rewrite(&mut statements, &mut origins);
     generators::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
     })?;

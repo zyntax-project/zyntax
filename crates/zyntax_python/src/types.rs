@@ -8537,10 +8537,11 @@ impl Walker<'_> {
                     return;
                 }
                 self.locals.returns_other = true;
-                // A tuple held as its list is returned as its box.
+                // A tuple held as its list is returned as its box, and so is
+                // a generator: a function typed to return one runs as one.
                 let ty = match &r.value {
                     Some(v) => match self.expr_num(v) {
-                        Ty::TupleOf(_) => Ty::Object,
+                        Ty::TupleOf(_) | Ty::Gen(_) => Ty::Object,
                         t => t,
                     },
                     None => Ty::None,
@@ -9600,14 +9601,18 @@ impl Typer<'_> {
             match (n.id.as_str(), c.arguments.args.len()) {
                 ("range", 1..=3) => return Ty::Int,
                 ("enumerate", 1 | 2) => {
-                    let item = self
-                        .expr(&c.arguments.args[0])
-                        .element()
-                        .unwrap_or(Ty::Object);
+                    let item = match &c.arguments.args[0] {
+                        zip @ py::Expr::Call(z)
+                            if is_name(&z.func, "zip") && !self.is_variable("zip") =>
+                        {
+                            self.item_ty(zip)
+                        }
+                        e => self.expr(e).element().unwrap_or(Ty::Object),
+                    };
                     return tuple_of(vec![Ty::Int, item]);
                 }
                 // One element of each sequence, while all last.
-                ("zip", 2..=4)
+                ("zip", 2..=8)
                     if !c
                         .arguments
                         .args
@@ -10480,6 +10485,10 @@ impl Typer<'_> {
         match name {
             "print" => Ty::None,
             "__absent__" => Ty::Bool,
+            crate::sugar::ITER_OF => match arg(0) {
+                Ty::Int | Ty::Float | Ty::Bool | Ty::None => Ty::Object,
+                ty => ty,
+            },
             crate::protocol::RAW_SET => Ty::None,
             "__missing__" | "__variadic__" | "__signature__" | "__call_packed__"
             | "__class_of__" | "__type_of__" => Ty::Object,

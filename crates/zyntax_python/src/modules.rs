@@ -40,7 +40,7 @@ pub(crate) fn bundled(module: &str) -> Option<&'static str> {
 /// code, each with the class and method that do. A reading starts with a
 /// class held where that method is kept, so the program is not read again
 /// to find it.
-pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 7] = {
+pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 8] = {
     const DICT: &str = "collections$_Dict";
     const DEQUE: &str = "collections$deque";
     const DECIMAL: &str = "decimal$Decimal";
@@ -52,6 +52,7 @@ pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 7] = {
         (DEQUE, DEQUE, "__iter_all__"),
         (DECIMAL, DECIMAL, "_coerce"),
         ("re$Match", "re$Pattern", "subn"),
+        ("re$Match", "re$_ListIter", "__next__"),
     ]
 };
 

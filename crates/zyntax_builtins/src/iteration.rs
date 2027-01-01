@@ -585,6 +585,173 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         s
     }));
 
+    // The same over any iterable, each item read when it is wanted: what
+    // a source makes as it is read, and where it stops being read, are as
+    // the program wrote them.
+    let src = local("src", any());
+    let pulled = local("pulled", anys.clone());
+    let at_item = local("at_item", i64());
+    let more = local("more", boolean());
+    let source = local("x", any());
+    let each = |item: &Local, body: Vec<Stmt>| {
+        let mut step = vec![
+            item.decl(at(&pulled, at_item.e())),
+            at_item.add_assign(int(1)),
+        ];
+        step.extend(body);
+        vec![
+            src.decl(call("zb_iter_source", vec![source.e()], any())),
+            pulled.decl(call("zb_iter_items", vec![src.e()], anys.clone())),
+            at_item.decl(int(0)),
+            more.decl(bool(true)),
+            while_(
+                more.e(),
+                vec![
+                    when(
+                        ge(at_item.e(), len(&pulled)),
+                        vec![
+                            more.set(call("zb_iter_refill", vec![src.e(), pulled.e()], boolean())),
+                            at_item.set(int(0)),
+                        ],
+                    ),
+                    when(more.e(), step),
+                ],
+            ),
+        ]
+    };
+    d.push(define("zb_iter_map", &[&f, &source], anys.clone(), {
+        let mut s = vec![out.decl(empty())];
+        s.extend(each(&x, vec![y.decl(call1(&f, x.e())), push(&out, y.e())]));
+        s.push(ret(out.e()));
+        s
+    }));
+    // No function keeps the items that are true.
+    let kept_item = local("kept_item", boolean());
+    d.push(define("zb_iter_filter", &[&f, &source], anys.clone(), {
+        let none = eq(call("zb_any_category", vec![f.e()], i64()), int(0));
+        let mut s = vec![out.decl(empty())];
+        s.extend(each(
+            &x,
+            vec![
+                y.decl(x.e()),
+                when(not(none), vec![y.set(call1(&f, x.e()))]),
+                kept_item.decl(truthy(y.e())),
+                when(kept_item.e(), vec![push(&out, x.e())]),
+            ],
+        ));
+        s.push(ret(out.e()));
+        s
+    }));
+    for (name, stops_at) in [("zb_iter_any", true), ("zb_iter_all", false)] {
+        d.push(define(name, &[&source], boolean(), {
+            let mut s = each(
+                &x,
+                vec![
+                    kept_item.decl(truthy(x.e())),
+                    when(
+                        if stops_at {
+                            kept_item.e()
+                        } else {
+                            not(kept_item.e())
+                        },
+                        vec![ret(bool(stops_at))],
+                    ),
+                ],
+            );
+            s.push(ret(bool(!stops_at)));
+            s
+        }));
+    }
+
+    // `zip` and `map` over any number of iterables, which end with the
+    // first to run out. `f` makes an item of a row, or `None` for the row
+    // as a tuple.
+    let its = local("its", anys.clone());
+    let sources = local("sources", anys.clone());
+    let buffers = local("buffers", anys.clone());
+    let places = local("places", list_of(list_type, i64()));
+    let buffer = local("buffer", anys.clone());
+    d.push(define("zb_iter_zip", &[&f, &its], anys.clone(), {
+        let none = eq(call("zb_any_category", vec![f.e()], i64()), int(0));
+        let mut s = vec![
+            out.decl(empty()),
+            n.decl(len(&its)),
+            when(eq(n.e(), int(0)), vec![ret(out.e())]),
+            sources.decl(empty()),
+            buffers.decl(empty()),
+            places.decl(list(Vec::new(), list_of(list_type, i64()))),
+        ];
+        s.extend(for_range(
+            &i,
+            int(0),
+            n.e(),
+            vec![
+                src.decl(call("zb_iter_source", vec![at(&its, i.e())], any())),
+                buffer.decl(call("zb_iter_items", vec![src.e()], anys.clone())),
+                push(&sources, src.e()),
+                push(&buffers, call("zb_list_box_any", vec![buffer.e()], any())),
+                expr(mcall(places.e(), "push", vec![int(0)], unit())),
+            ],
+        ));
+        let mut round = vec![parts.decl(empty())];
+        round.extend(for_range(
+            &j,
+            int(0),
+            n.e(),
+            vec![
+                buffer.decl(call(
+                    "zb_list_unbox_any",
+                    vec![at(&buffers, j.e())],
+                    anys.clone(),
+                )),
+                when(
+                    ge(idx(places.e(), j.e(), i64()), len(&buffer)),
+                    vec![
+                        more.decl(call(
+                            "zb_iter_refill",
+                            vec![at(&sources, j.e()), buffer.e()],
+                            boolean(),
+                        )),
+                        when(not(more.e()), vec![ret(out.e())]),
+                        set_idx(places.e(), j.e(), int(0)),
+                    ],
+                ),
+                push(&parts, at(&buffer, idx(places.e(), j.e(), i64()))),
+                set_idx(
+                    places.e(),
+                    j.e(),
+                    add(idx(places.e(), j.e(), i64()), int(1)),
+                ),
+            ],
+        ));
+        round.push(if_(
+            none,
+            vec![push(&out, call("zb_box_tuple", vec![parts.e()], any()))],
+            vec![
+                y.decl(call("zb_call_unpacked", vec![f.e(), parts.e()], any())),
+                push(&out, y.e()),
+            ],
+        ));
+        s.push(while_(bool(true), round));
+        s.push(ret(out.e()));
+        s
+    }));
+    // `f(*parts)`, for as many as a call through a value passes.
+    d.push(define("zb_call_unpacked", &[&f, &parts], any(), {
+        let mut s = vec![n.decl(len(&parts))];
+        for count in 1..=crate::functions::MAX_CALL_ARITY {
+            let mut passed = vec![f.e()];
+            passed.extend((0..count).map(|k| at(&parts, int(k as i64))));
+            s.push(when(
+                eq(n.e(), int(count as i64)),
+                vec![ret(call(&format!("zb_call_{count}"), passed, any()))],
+            ));
+        }
+        s.push(fatal("TypeError", text("too many arguments for a call")));
+        s.push(ret(null(any())));
+        s
+    }));
+
     // A dict from a list of pairs, later pairs winning.
     let items = local("items", anys.clone());
     let kv = local("kv", anys.clone());

@@ -198,9 +198,28 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             }
         }
         class_info.push(info);
+        let defines = |name: &str| {
+            kept.iter()
+                .any(|m| matches!(m, py::Stmt::FunctionDef(f) if f.name.as_str() == name))
+        };
+        // A class with items and no `__iter__` iterates by position, from
+        // 0 to the first IndexError. Another base may say otherwise.
+        // The bundled libraries' classes write out how they iterate.
+        let bundled = origin
+            .as_deref()
+            .is_some_and(|m| crate::modules::bundled(m).is_some());
+        if defines("__getitem__") && !defines("__iter__") && builtin_base.is_some() && !bundled {
+            let source = "def __iter__(self):\n    at = 0\n    while True:\n        try:\n            item = self[at]\n        except IndexError:\n            return\n        yield item\n        at += 1\n";
+            kept.extend(
+                ruff_python_parser::parse_module(source)
+                    .expect("the method parses")
+                    .into_syntax()
+                    .body,
+            );
+        }
         // A class that defines `__iter__` or `__next__` gets the method
         // that lists what it iterates, which the library calls to
-        // iterate an instance it holds boxed.
+        // read all of an instance it holds boxed.
         let defines = |name: &str| {
             kept.iter()
                 .any(|m| matches!(m, py::Stmt::FunctionDef(f) if f.name.as_str() == name))
@@ -209,12 +228,15 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             // An iterator class is read through its `__next__` until
             // StopIteration; any other through the iterator `__iter__`
             // returns.
-            // The iterator class also has the generator that pulls from
-            // it, which a `for` loop advances item by item.
-            let source = if defines("__next__") {
-                "def __iter_all__(self):\n    out = []\n    while True:\n        try:\n            out.append(self.__next__())\n        except StopIteration:\n            break\n    return out\n\ndef __iter_gen__(self):\n    while True:\n        try:\n            item = self.__next__()\n        except StopIteration:\n            return\n        yield item\n"
-            } else {
-                "def __iter_all__(self):\n    return list(self.__iter__())\n"
+            let own = !defines("__iter__") || returns_self(&kept);
+            let source = match (defines("__next__") && own, defines("__iter__")) {
+                (true, iter) => {
+                    let first = if iter { "    self.__iter__()\n" } else { "" };
+                    &format!(
+                        "def __iter_all__(self):\n{first}    out = []\n    while True:\n        try:\n            out.append(self.__next__())\n        except StopIteration:\n            break\n    return out\n"
+                    )
+                }
+                _ => "def __iter_all__(self):\n    return list(self.__iter__())\n",
             };
             if let Ok(parsed) = ruff_python_parser::parse_module(source) {
                 kept.extend(parsed.into_syntax().body);
@@ -362,6 +384,42 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         body.push(s);
         origins.push(origin);
     }
+}
+
+/// What iterating its argument reads from, or a TypeError.
+pub(crate) const ITER_OF: &str = "__iter_of__";
+
+/// Whether every `return` of the `__iter__` among `methods` is of the
+/// instance itself.
+fn returns_self(methods: &[py::Stmt]) -> bool {
+    struct Returns<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Returns<'_> {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            match s {
+                py::Stmt::FunctionDef(_) | py::Stmt::ClassDef(_) => {}
+                py::Stmt::Return(r) => {
+                    self.1 &= r.value.as_deref().is_some_and(|v| is_name(v, self.0));
+                }
+                _ => visitor::walk_stmt(self, s),
+            }
+        }
+    }
+    methods.iter().any(|m| {
+        let py::Stmt::FunctionDef(f) = m else {
+            return false;
+        };
+        let Some(this) = f.parameters.args.first() else {
+            return false;
+        };
+        if f.name.as_str() != "__iter__" || crate::types::is_generator(&f.body) {
+            return false;
+        }
+        let mut v = Returns(this.parameter.name.as_str(), true);
+        for s in &f.body {
+            v.visit_stmt(s);
+        }
+        v.1
+    })
 }
 
 fn pass(range: ruff_text_size::TextRange) -> py::Stmt {
@@ -1370,11 +1428,11 @@ impl Transformer for Rewriter {
                 let n = self.map_items.get();
                 self.map_items.set(n + 1);
                 let item = format!("iter$item{n}");
-                let mut iter = std::mem::take(&mut c.arguments.args)
-                    .into_vec()
-                    .pop()
-                    .expect("one argument");
-                self.visit_expr(&mut iter);
+                self.visit_expr(&mut c.arguments.args[0]);
+                // What cannot be iterated is refused here, not at the
+                // first item.
+                *c.func = name_expr(ITER_OF, range);
+                let iter = py::Expr::Call(c.clone());
                 let mut target = name_expr(&item, range);
                 if let py::Expr::Name(t) = &mut target {
                     t.ctx = py::ExprContext::Store;

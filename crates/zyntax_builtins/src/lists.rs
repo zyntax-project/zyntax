@@ -2732,6 +2732,23 @@ pub(crate) fn shape_hook_declarations(policy: &Policy, list_type: TypeId) -> Vec
             anys.clone(),
             None,
         ));
+        // What iterating an instance reads from: the instance itself when
+        // it is an iterator, or what its class gives. Anything else is an
+        // error.
+        d.push(extern_fn(
+            "zb_hook_instance_iter",
+            &[("x", any())],
+            any(),
+            None,
+        ));
+        // The next item of a generator or an iterator instance put in the
+        // list, by `zb_iter_put`; false when there are no more.
+        d.push(extern_fn(
+            "zb_hook_iter_step",
+            &[("x", any()), ("into", anys.clone())],
+            boolean(),
+            None,
+        ));
         d.push(extern_fn(
             "zb_hook_shaped_items",
             &[("x", any())],
@@ -2805,6 +2822,25 @@ pub(crate) fn shape_hook_declarations(policy: &Policy, list_type: TypeId) -> Vec
         vec![
             fatal("TypeError", text("an instance of an unknown kind")),
             ret(list(Vec::new(), anys.clone())),
+        ],
+    ));
+    d.push(define(
+        "zb_hook_instance_iter",
+        &[&x],
+        any(),
+        vec![
+            fatal("TypeError", text("an instance of an unknown kind")),
+            ret(null(any())),
+        ],
+    ));
+    let into = local("into", anys.clone());
+    d.push(define(
+        "zb_hook_iter_step",
+        &[&x, &into],
+        boolean(),
+        vec![
+            fatal("TypeError", text("a generator of an unknown kind")),
+            ret(bool(false)),
         ],
     ));
     let unknown = || fatal("TypeError", text("a list of an unknown kind"));

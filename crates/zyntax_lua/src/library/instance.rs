@@ -212,6 +212,19 @@ pub(super) fn instance_hooks(t: &Types) -> Vec<Decl> {
         ],
     ));
     d.push(define(
+        "zb_hook_instance_iter",
+        &[&x],
+        any(),
+        vec![ret(nil())],
+    ));
+    let into = local("into", t.anys());
+    d.push(define(
+        "zb_hook_iter_step",
+        &[&x, &into],
+        boolean(),
+        vec![ret(bool(false))],
+    ));
+    d.push(define(
         "zb_hook_shaped_items",
         &[&x],
         t.anys(),

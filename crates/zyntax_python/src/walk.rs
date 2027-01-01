@@ -62,7 +62,7 @@ pub(crate) fn lists(s: &mut py::Stmt, f: &mut dyn FnMut(&mut py::Suite)) {
     }
 }
 
-fn block<B>(body: &mut B, f: &mut dyn FnMut(py::Stmt) -> Vec<py::Stmt>)
+pub(crate) fn block<B>(body: &mut B, f: &mut dyn FnMut(py::Stmt) -> Vec<py::Stmt>)
 where
     B: Default + IntoIterator<Item = py::Stmt> + FromIterator<py::Stmt>,
 {
