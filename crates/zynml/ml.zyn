@@ -21,7 +21,8 @@
     name: "ZynML",
     version: "1.0",
     file_extensions: [".ml", ".zynml"],
-    entry_point: "main"
+    entry_point: "main",
+    returns_tail_expression: true
 }
 
 // ============================================================================

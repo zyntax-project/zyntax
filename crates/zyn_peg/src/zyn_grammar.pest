@@ -25,6 +25,7 @@ language_field = {
   | "version" ~ ":" ~ string_literal
   | "file_extensions" ~ ":" ~ "[" ~ string_literal ~ ("," ~ string_literal)* ~ "]"
   | "entry_point" ~ ":" ~ string_literal
+  | "returns_tail_expression" ~ ":" ~ ("true" | "false")
 }
 
 // @imports { use zyntax_typed_ast::*; }

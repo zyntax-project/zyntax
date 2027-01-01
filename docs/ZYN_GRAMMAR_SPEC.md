@@ -69,6 +69,7 @@ Defines metadata about the language.
 | `version` | string | Yes | Language version |
 | `file_extensions` | string[] | No | File extensions to associate |
 | `entry_point` | string | No | Function to call with `--run` flag |
+| `returns_tail_expression` | `true` or `false` | No | A function that declares a result returns the value its body ends in, through the branches of a final `if`, `match` or `with`. Default `false` |
 
 ### @types
 

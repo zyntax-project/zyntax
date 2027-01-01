@@ -156,6 +156,17 @@ impl<'a> GrammarParser<'a> {
                 "entry_point" => {
                     metadata.entry_point = Some(self.parse_string_literal()?);
                 }
+                "returns_tail_expression" => {
+                    metadata.returns_tail_expression = match self.parse_identifier()?.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(self.error(&format!(
+                                "returns_tail_expression is true or false, not `{other}`"
+                            )));
+                        }
+                    };
+                }
                 _ => {
                     // Skip unknown fields
                     self.skip_to_next_field()?;

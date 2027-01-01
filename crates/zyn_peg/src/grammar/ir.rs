@@ -35,6 +35,10 @@ pub struct GrammarMetadata {
     pub version: String,
     pub file_extensions: Vec<String>,
     pub entry_point: Option<String>,
+    /// Whether a function that declares a result returns the value its
+    /// body ends in. See `zyntax_typed_ast::tail_expressions`.
+    #[serde(default)]
+    pub returns_tail_expression: bool,
 }
 
 /// Type declarations from @types directive

@@ -113,7 +113,7 @@ pub struct LanguageGrammar {
 }
 
 const COMPILED_GRAMMAR_MAGIC: &[u8; 4] = b"ZGRM";
-const COMPILED_GRAMMAR_SCHEMA: u32 = 2;
+const COMPILED_GRAMMAR_SCHEMA: u32 = 3;
 const COMPILED_GRAMMAR_HEADER_LEN: usize =
     COMPILED_GRAMMAR_MAGIC.len() + std::mem::size_of::<u32>();
 

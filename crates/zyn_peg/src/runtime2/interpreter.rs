@@ -246,7 +246,13 @@ impl<'g> GrammarInterpreter<'g> {
     /// Parse input from the entry rule
     pub fn parse<'a>(&self, state: &mut ParserState<'a>) -> ParseResult<ParsedValue> {
         let entry = &self.grammar.entry_rule;
-        self.parse_rule(entry, state)
+        let mut result = self.parse_rule(entry, state);
+        if self.grammar.metadata.returns_tail_expression
+            && let ParseResult::Success(ParsedValue::Program(program), _) = &mut result
+        {
+            zyntax_typed_ast::tail_expressions::return_tail_expressions(program);
+        }
+        result
     }
 
     /// Execute a rule

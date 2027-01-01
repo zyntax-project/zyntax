@@ -65,6 +65,7 @@ pub mod checker_interface;
 pub mod constraint_solver;
 pub mod import_resolver;
 pub mod names;
+pub mod tail_expressions;
 pub mod type_checker;
 pub mod type_inference;
 pub mod type_registry;
