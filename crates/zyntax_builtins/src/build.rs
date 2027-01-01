@@ -767,42 +767,38 @@ fn callees_of_expr(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
     }
 }
 
-/// The functions `stmt` calls by name, into `out`, with `opaque` set
+/// The functions `stmt` calls by name, to `out`, with `opaque` set
 /// when it may call something no name says: a call through a value, a
 /// method call, or a construct this walk does not look into.
-pub fn named_calls_of_stmt(
-    stmt: &Stmt,
-    out: &mut std::collections::BTreeSet<String>,
-    opaque: &mut bool,
-) {
+pub fn each_call_of_stmt(stmt: &Stmt, out: &mut dyn FnMut(&'static str), opaque: &mut bool) {
     let block = |b: &zyntax_typed_ast::typed_ast::TypedBlock,
-                 out: &mut std::collections::BTreeSet<String>,
+                 out: &mut dyn FnMut(&'static str),
                  opaque: &mut bool| {
         for s in &b.statements {
-            named_calls_of_stmt(s, out, opaque);
+            each_call_of_stmt(s, out, opaque);
         }
     };
     match &stmt.node {
-        TypedStatement::Expression(e) => named_calls_of_expr(e, out, opaque),
+        TypedStatement::Expression(e) => each_call_of_expr(e, out, opaque),
         TypedStatement::Let(l) => {
             if let Some(init) = &l.initializer {
-                named_calls_of_expr(init, out, opaque);
+                each_call_of_expr(init, out, opaque);
             }
         }
         TypedStatement::Return(e) | TypedStatement::Break(e) => {
             if let Some(e) = e {
-                named_calls_of_expr(e, out, opaque);
+                each_call_of_expr(e, out, opaque);
             }
         }
         TypedStatement::If(i) => {
-            named_calls_of_expr(&i.condition, out, opaque);
+            each_call_of_expr(&i.condition, out, opaque);
             block(&i.then_block, out, opaque);
             if let Some(e) = &i.else_block {
                 block(e, out, opaque);
             }
         }
         TypedStatement::While(w) => {
-            named_calls_of_expr(&w.condition, out, opaque);
+            each_call_of_expr(&w.condition, out, opaque);
             block(&w.body, out, opaque);
         }
         TypedStatement::Block(b) => block(b, out, opaque),
@@ -813,22 +809,18 @@ pub fn named_calls_of_stmt(
 
 /// The library and program functions `e` calls, by name, and whether it
 /// calls through anything else.
-pub fn named_calls_of_expr(
-    e: &Expr,
-    out: &mut std::collections::BTreeSet<String>,
-    opaque: &mut bool,
-) {
-    fn each(es: &[Expr], out: &mut std::collections::BTreeSet<String>, opaque: &mut bool) {
+pub fn each_call_of_expr(e: &Expr, out: &mut dyn FnMut(&'static str), opaque: &mut bool) {
+    fn each(es: &[Expr], out: &mut dyn FnMut(&'static str), opaque: &mut bool) {
         for a in es {
-            named_calls_of_expr(a, out, opaque);
+            each_call_of_expr(a, out, opaque);
         }
     }
     match &e.node {
         TypedExpression::Literal(_) | TypedExpression::Variable(_) => {}
         TypedExpression::Call(c) => {
             match &c.callee.node {
-                TypedExpression::Variable(n) if n.resolve_global().is_some() => {
-                    out.insert(n.resolve_global().unwrap_or_default());
+                TypedExpression::Variable(n) if n.as_str().is_some() => {
+                    out(n.as_str().unwrap_or_default());
                 }
                 _ => *opaque = true,
             }
@@ -839,41 +831,71 @@ pub fn named_calls_of_expr(
         }
         TypedExpression::MethodCall(m) => {
             *opaque = true;
-            named_calls_of_expr(&m.receiver, out, opaque);
+            each_call_of_expr(&m.receiver, out, opaque);
             each(&m.positional_args, out, opaque);
         }
         TypedExpression::Binary(b) => {
-            named_calls_of_expr(&b.left, out, opaque);
-            named_calls_of_expr(&b.right, out, opaque);
+            each_call_of_expr(&b.left, out, opaque);
+            each_call_of_expr(&b.right, out, opaque);
         }
-        TypedExpression::Unary(u) => named_calls_of_expr(&u.operand, out, opaque),
-        TypedExpression::Field(f) => named_calls_of_expr(&f.object, out, opaque),
+        TypedExpression::Unary(u) => each_call_of_expr(&u.operand, out, opaque),
+        TypedExpression::Field(f) => each_call_of_expr(&f.object, out, opaque),
         TypedExpression::Index(i) => {
-            named_calls_of_expr(&i.object, out, opaque);
-            named_calls_of_expr(&i.index, out, opaque);
+            each_call_of_expr(&i.object, out, opaque);
+            each_call_of_expr(&i.index, out, opaque);
         }
-        TypedExpression::Cast(c) => named_calls_of_expr(&c.expr, out, opaque),
+        TypedExpression::Cast(c) => each_call_of_expr(&c.expr, out, opaque),
         TypedExpression::If(i) => {
-            named_calls_of_expr(&i.condition, out, opaque);
-            named_calls_of_expr(&i.then_branch, out, opaque);
-            named_calls_of_expr(&i.else_branch, out, opaque);
+            each_call_of_expr(&i.condition, out, opaque);
+            each_call_of_expr(&i.then_branch, out, opaque);
+            each_call_of_expr(&i.else_branch, out, opaque);
         }
         TypedExpression::Array(items) | TypedExpression::Tuple(items) => each(items, out, opaque),
         TypedExpression::Struct(s) => {
             for f in &s.fields {
-                named_calls_of_expr(&f.value, out, opaque);
+                each_call_of_expr(&f.value, out, opaque);
             }
         }
         TypedExpression::Block(b) => {
             *opaque = true;
             for s in &b.statements {
-                named_calls_of_stmt(s, out, opaque);
+                each_call_of_stmt(s, out, opaque);
             }
         }
-        TypedExpression::Reference(r) => named_calls_of_expr(&r.expr, out, opaque),
-        TypedExpression::Dereference(d) => named_calls_of_expr(d, out, opaque),
+        TypedExpression::Reference(r) => each_call_of_expr(&r.expr, out, opaque),
+        TypedExpression::Dereference(d) => each_call_of_expr(d, out, opaque),
         _ => *opaque = true,
     }
+}
+
+/// The names [`each_call_of_stmt`] finds.
+pub fn named_calls_of_stmt(
+    stmt: &Stmt,
+    out: &mut std::collections::BTreeSet<&'static str>,
+    opaque: &mut bool,
+) {
+    each_call_of_stmt(
+        stmt,
+        &mut |n| {
+            out.insert(n);
+        },
+        opaque,
+    );
+}
+
+/// The names [`each_call_of_expr`] finds.
+pub fn named_calls_of_expr(
+    e: &Expr,
+    out: &mut std::collections::BTreeSet<&'static str>,
+    opaque: &mut bool,
+) {
+    each_call_of_expr(
+        e,
+        &mut |n| {
+            out.insert(n);
+        },
+        opaque,
+    );
 }
 
 /// Every call whose result type differs from its callee's declared

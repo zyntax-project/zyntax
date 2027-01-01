@@ -445,7 +445,7 @@ fn nothrow_functions(
 ) -> std::collections::BTreeSet<String> {
     use std::collections::{BTreeMap, BTreeSet};
     use zyntax_typed_ast::typed_ast::TypedDeclaration;
-    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut calls: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     let mut externs: BTreeSet<String> = BTreeSet::new();
     let mut quiet: BTreeSet<String> = BTreeSet::new();
     for d in declarations {
@@ -480,7 +480,7 @@ fn nothrow_functions(
             .filter(|n| {
                 calls[*n]
                     .iter()
-                    .any(|c| !quiet.contains(c) && !externs.contains(c))
+                    .any(|c| !quiet.contains(*c) && !externs.contains(*c))
             })
             .cloned()
             .collect();

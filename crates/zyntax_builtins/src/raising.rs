@@ -37,13 +37,13 @@ pub fn raising_functions(
     declarations: &[Decl],
     elsewhere: &dyn Fn(&str) -> bool,
 ) -> BTreeSet<String> {
-    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut externs: BTreeSet<String> = BTreeSet::new();
+    let mut calls: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut externs: BTreeSet<&str> = BTreeSet::new();
     for d in declarations {
         let TypedDeclaration::Function(f) = &d.node else {
             continue;
         };
-        let Some(name) = f.name.resolve_global() else {
+        let Some(name) = f.name.as_str() else {
             continue;
         };
         match &f.body {
@@ -61,23 +61,22 @@ pub fn raising_functions(
     }
     let mut raising: BTreeSet<String> = externs
         .iter()
-        .filter(|n| n.starts_with("zb_hook_") && !QUIET_HOOKS.contains(&n.as_str()))
-        .cloned()
+        .filter(|n| n.starts_with("zb_hook_") && !QUIET_HOOKS.contains(n))
+        .map(|n| n.to_string())
         .collect();
     raising.extend(
         calls
             .values()
             .flatten()
             .filter(|c| !calls.contains_key(*c) && !externs.contains(*c) && elsewhere(c))
-            .cloned(),
+            .map(|c| c.to_string()),
     );
     raising.insert("zb_fatal".to_string());
     loop {
         let before = raising.len();
         for (name, callees) in &calls {
-            if !QUIET_HOOKS.contains(&name.as_str()) && callees.iter().any(|c| raising.contains(c))
-            {
-                raising.insert(name.clone());
+            if !QUIET_HOOKS.contains(name) && callees.iter().any(|c| raising.contains(*c)) {
+                raising.insert(name.to_string());
             }
         }
         if raising.len() == before {
@@ -97,6 +96,13 @@ pub fn guard(declarations: &mut [Decl], raising: &dyn Fn(&str) -> bool) {
             continue;
         };
         if f.name.as_str() == Some(ENDS_THE_PROGRAM) {
+            continue;
+        }
+        let mut raises = false;
+        for s in &body.statements {
+            each_call_of_stmt(s, &mut |n| raises = raises || raising(n), &mut false);
+        }
+        if !raises {
             continue;
         }
         let mut g = Guard {
@@ -494,9 +500,9 @@ impl Guard<'_> {
 }
 
 fn may_raise(e: &Expr, raising: &dyn Fn(&str) -> bool) -> bool {
-    let mut calls = BTreeSet::new();
-    named_calls_of_expr(e, &mut calls, &mut false);
-    calls.iter().any(|c| raising(c))
+    let mut found = false;
+    each_call_of_expr(e, &mut |name| found = found || raising(name), &mut false);
+    found
 }
 
 /// The name of a function's `n`th held value, shared by all functions.
@@ -566,7 +572,7 @@ mod tests {
             TypedStatement::Return(_) => "return",
             _ => "do",
         };
-        let calls: Vec<String> = calls.into_iter().collect();
+        let calls: Vec<&str> = calls.into_iter().collect();
         format!("{kind} {}", calls.join(" ")).trim_end().to_string()
     }
 
