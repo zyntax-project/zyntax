@@ -192,8 +192,9 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             if has(&set) || !has(&format!("{name}$get")) {
                 continue;
             }
+            // Arguments are packed by now.
             let source = format!(
-                "def setter(self, value):\n    raise AttributeError(\"property '{name}' of '\" + type(self).__name__ + \"' object has no setter\")\n"
+                "def setter(self, value):\n    raise AttributeError((\"property '{name}' of '\" + type(self).__name__ + \"' object has no setter\",))\n"
             );
             if let Ok(parsed) = ruff_python_parser::parse_module(&source) {
                 for mut m in parsed.into_syntax().body {

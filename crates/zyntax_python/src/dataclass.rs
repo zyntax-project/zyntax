@@ -298,7 +298,7 @@ pub(crate) fn rewrite_class(
     }
     if options.frozen {
         methods.push(parse(
-            "def __setattr__(self, name, value):\n    raise FrozenInstanceError(\"cannot assign to field \" + repr(name))\n",
+            "def __setattr__(self, name, value):\n    raise FrozenInstanceError((\"cannot assign to field \" + repr(name),))\n",
         ));
     }
     if options.order {
@@ -383,19 +383,19 @@ fn replace_method(class: &str, fields: &[Field], extended: bool) -> String {
     let mut body = String::from("def __replace__(self, changes: dict):\n");
     if extended {
         body.push_str(&format!(
-            "    if type(self) is not {class}:\n        raise TypeError(\"replace() of an instance of a class derived from a dataclass and not one itself\")\n"
+            "    if type(self) is not {class}:\n        raise TypeError((\"replace() of an instance of a class derived from a dataclass and not one itself\",))\n"
         ));
     }
     for f in fields.iter().filter(|f| !f.init) {
         body.push_str(&format!(
-            "    if {n:?} in changes:\n        raise TypeError(\"field {n} is declared with init=False, it cannot be specified with replace()\")\n",
+            "    if {n:?} in changes:\n        raise TypeError((\"field {n} is declared with init=False, it cannot be specified with replace()\",))\n",
             n = f.name
         ));
     }
     let taken: Vec<&Field> = fields.iter().filter(|f| f.init).collect();
     let names: String = taken.iter().map(|f| format!("{:?}, ", f.name)).collect();
     body.push_str(&format!(
-        "    for name in changes:\n        if name not in ({names}):\n            raise TypeError(\"{class}.__init__() got an unexpected keyword argument \" + repr(name))\n"
+        "    for name in changes:\n        if name not in ({names}):\n            raise TypeError((\"{class}.__init__() got an unexpected keyword argument \" + repr(name),))\n"
     ));
     let given: Vec<String> = taken
         .iter()
