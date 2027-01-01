@@ -62,7 +62,7 @@ type AtomicMap = HashMap<u64, Box<AtomicI64>>;
 type MutexMap = HashMap<u64, Arc<Mutex<()>>>;
 type ThreadRefMap = HashMap<u64, Thread>;
 type SenderMap = HashMap<u64, Sender<i64>>;
-type ReceiverMap = HashMap<u64, Receiver<i64>>;
+type ReceiverMap = HashMap<u64, Arc<Mutex<Receiver<i64>>>>;
 
 static THREADS: Mutex<Option<ThreadMap>> = Mutex::new(None);
 static ATOMICS: Mutex<Option<AtomicMap>> = Mutex::new(None);
@@ -76,12 +76,17 @@ fn next_handle() -> u64 {
 }
 
 /// Lock `m`. A wait for it counts as blocking, so a collection on
-/// another thread does not wait for this one.
-fn lock_wait<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
-    if let Ok(guard) = m.try_lock() {
-        return guard;
+/// another thread does not wait for this one. The end of that region can
+/// wait for a collection, so the lock is given up inside it and taken
+/// again outside.
+fn lock_wait<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    loop {
+        match m.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+            Err(TryLockError::WouldBlock) => blocking(|| drop(m.lock())),
+        }
     }
-    blocking(|| m.lock().unwrap())
 }
 
 /// A word the program may have made from a heap pointer.
@@ -116,6 +121,15 @@ macro_rules! get_map {
         }
         guard
     }};
+}
+
+/// The receiver `handle` names. A wait on it holds its own lock and not the
+/// table's.
+fn receiver(handle: u64) -> Option<Arc<Mutex<Receiver<i64>>>> {
+    get_map!(RECEIVERS, ReceiverMap)
+        .as_ref()?
+        .get(&handle)
+        .cloned()
 }
 
 // ============================================================================
@@ -649,7 +663,7 @@ pub extern "C" fn channel_new() -> ChannelPair {
     {
         let mut receivers = get_map!(RECEIVERS, ReceiverMap);
         if let Some(ref mut m) = *receivers {
-            m.insert(receiver_handle, rx);
+            m.insert(receiver_handle, Arc::new(Mutex::new(rx)));
         }
     }
 
@@ -699,7 +713,7 @@ pub extern "C" fn channel_bounded(capacity: u64) -> ChannelPair {
     {
         let mut receivers = get_map!(RECEIVERS, ReceiverMap);
         if let Some(ref mut m) = *receivers {
-            m.insert(receiver_handle, rx);
+            m.insert(receiver_handle, Arc::new(Mutex::new(rx)));
         }
     }
 
@@ -749,13 +763,11 @@ pub extern "C" fn channel_send_ptr(sender_handle: u64, ptr: *const u8) -> i32 {
 /// On error/disconnect, returns i64::MIN.
 #[no_mangle]
 pub extern "C" fn channel_recv(receiver_handle: u64) -> i64 {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            match blocking(|| receiver.recv()) {
-                Ok(value) => return received(value),
-                Err(_) => return i64::MIN, // Sender disconnected
-            }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        match blocking(|| receiver.recv()) {
+            Ok(value) => return received(value),
+            Err(_) => return i64::MIN, // Sender disconnected
         }
     }
     i64::MIN
@@ -768,13 +780,11 @@ pub extern "C" fn channel_recv(receiver_handle: u64) -> i64 {
 /// Use channel_try_recv_status for distinguishing empty vs disconnected.
 #[no_mangle]
 pub extern "C" fn channel_try_recv(receiver_handle: u64) -> i64 {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            match receiver.try_recv() {
-                Ok(value) => return received(value),
-                Err(_) => return i64::MIN,
-            }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        match receiver.try_recv() {
+            Ok(value) => return received(value),
+            Err(_) => return i64::MIN,
         }
     }
     i64::MIN
@@ -795,27 +805,25 @@ pub struct TryRecvResult {
 /// Status: 0 = received value, 1 = channel empty, -1 = channel disconnected
 #[no_mangle]
 pub extern "C" fn channel_try_recv_status(receiver_handle: u64) -> TryRecvResult {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            match receiver.try_recv() {
-                Ok(value) => {
-                    return TryRecvResult {
-                        value: received(value),
-                        status: 0,
-                    }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        match receiver.try_recv() {
+            Ok(value) => {
+                return TryRecvResult {
+                    value: received(value),
+                    status: 0,
                 }
-                Err(TryRecvError::Empty) => {
-                    return TryRecvResult {
-                        value: 0,
-                        status: 1,
-                    }
+            }
+            Err(TryRecvError::Empty) => {
+                return TryRecvResult {
+                    value: 0,
+                    status: 1,
                 }
-                Err(TryRecvError::Disconnected) => {
-                    return TryRecvResult {
-                        value: 0,
-                        status: -1,
-                    }
+            }
+            Err(TryRecvError::Disconnected) => {
+                return TryRecvResult {
+                    value: 0,
+                    status: -1,
                 }
             }
         }
@@ -832,14 +840,12 @@ pub extern "C" fn channel_try_recv_status(receiver_handle: u64) -> TryRecvResult
 /// Returns the value if received, i64::MIN on timeout or error.
 #[no_mangle]
 pub extern "C" fn channel_recv_timeout(receiver_handle: u64, timeout_ms: u64) -> i64 {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            let timeout = Duration::from_millis(timeout_ms);
-            match blocking(|| receiver.recv_timeout(timeout)) {
-                Ok(value) => return received(value),
-                Err(_) => return i64::MIN,
-            }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        let timeout = Duration::from_millis(timeout_ms);
+        match blocking(|| receiver.recv_timeout(timeout)) {
+            Ok(value) => return received(value),
+            Err(_) => return i64::MIN,
         }
     }
     i64::MIN
@@ -863,28 +869,26 @@ pub extern "C" fn channel_recv_timeout_status(
     receiver_handle: u64,
     timeout_ms: u64,
 ) -> RecvTimeoutResult {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            let timeout = Duration::from_millis(timeout_ms);
-            match blocking(|| receiver.recv_timeout(timeout)) {
-                Ok(value) => {
-                    return RecvTimeoutResult {
-                        value: received(value),
-                        status: 0,
-                    }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        let timeout = Duration::from_millis(timeout_ms);
+        match blocking(|| receiver.recv_timeout(timeout)) {
+            Ok(value) => {
+                return RecvTimeoutResult {
+                    value: received(value),
+                    status: 0,
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    return RecvTimeoutResult {
-                        value: 0,
-                        status: 1,
-                    }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return RecvTimeoutResult {
+                    value: 0,
+                    status: 1,
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return RecvTimeoutResult {
-                        value: 0,
-                        status: -1,
-                    }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return RecvTimeoutResult {
+                    value: 0,
+                    status: -1,
                 }
             }
         }
@@ -940,13 +944,15 @@ pub extern "C" fn channel_close_sender(sender_handle: u64) {
 /// Once the receiver is closed, all senders will get send errors.
 #[no_mangle]
 pub extern "C" fn channel_close_receiver(receiver_handle: u64) {
-    let mut receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref mut m) = *receivers {
-        if let Some(receiver) = m.remove(&receiver_handle) {
-            // What is queued is dropped with the receiver: let it go.
-            while let Ok(value) = receiver.try_recv() {
-                unhold(address(value));
-            }
+    let receiver = {
+        let mut receivers = get_map!(RECEIVERS, ReceiverMap);
+        receivers.as_mut().and_then(|m| m.remove(&receiver_handle))
+    };
+    if let Some(receiver) = receiver {
+        // What is queued is dropped with the receiver: let it go.
+        let receiver = lock_wait(&receiver);
+        while let Ok(value) = receiver.try_recv() {
+            unhold(address(value));
         }
     }
 }
@@ -958,20 +964,18 @@ pub extern "C" fn channel_close_receiver(receiver_handle: u64) {
 /// Returns 1 if empty, 0 if not empty, -1 if handle invalid.
 #[no_mangle]
 pub extern "C" fn channel_is_empty(receiver_handle: u64) -> i32 {
-    let receivers = get_map!(RECEIVERS, ReceiverMap);
-    if let Some(ref m) = *receivers {
-        if let Some(receiver) = m.get(&receiver_handle) {
-            // Try non-blocking peek via try_recv - if Empty, it's empty
-            match receiver.try_recv() {
-                Err(TryRecvError::Empty) => return 1,
-                Err(TryRecvError::Disconnected) => return -1,
-                Ok(value) => {
-                    unhold(address(value));
-                    // Oops, we consumed a value - this is why is_empty is racy
-                    // We can't put it back easily. Return 0 (not empty).
-                    // Note: This implementation is problematic, better to use try_recv_status
-                    return 0;
-                }
+    if let Some(receiver) = receiver(receiver_handle) {
+        let receiver = lock_wait(&receiver);
+        // Try non-blocking peek via try_recv - if Empty, it's empty
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return 1,
+            Err(TryRecvError::Disconnected) => return -1,
+            Ok(value) => {
+                unhold(address(value));
+                // Oops, we consumed a value - this is why is_empty is racy
+                // We can't put it back easily. Return 0 (not empty).
+                // Note: This implementation is problematic, better to use try_recv_status
+                return 0;
             }
         }
     }
@@ -1049,6 +1053,28 @@ mod tests {
 
     unsafe extern "C" fn count_poll() {
         POLLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_receive_holds_no_lock_of_the_others() {
+        zrtl::heap::set_blocking(count_run, count_poll);
+        let pair = channel_new();
+        let (receiver, sender) = (pair.receiver, pair.sender);
+        let waiter = thread::spawn(move || channel_recv(receiver));
+        let (send, done) = mpsc::channel();
+        thread::spawn(move || {
+            // Long enough that the receive waits.
+            thread::sleep(Duration::from_millis(50));
+            let other = channel_new();
+            channel_send(other.sender, 5);
+            send.send(channel_recv(other.receiver))
+        });
+        let other = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the receive holds a lock the other channel needs");
+        assert_eq!(other, 5);
+        channel_send(sender, 6);
+        assert_eq!(waiter.join().unwrap(), 6);
     }
 
     // A host that records what is held, so a test can see when the plugin

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use zrtl::StringPtr;
+use zrtl::heap::blocking;
 
 use crate::host::Numeral;
 
@@ -86,11 +87,12 @@ impl Stream {
         self.ahead.clear();
         self.at = 0;
         let mut buf = vec![0u8; CHUNK];
+        // A terminal or a pipe may have nothing yet.
         let n = match &mut self.inner {
-            Inner::Stdin => std::io::stdin().lock().read(&mut buf)?,
+            Inner::Stdin => blocking(|| std::io::stdin().lock().read(&mut buf))?,
             Inner::Disk(f) => f.read(&mut buf)?,
             Inner::Pipe { child, read: true } => match child.stdout.as_mut() {
-                Some(out) => out.read(&mut buf)?,
+                Some(out) => blocking(|| out.read(&mut buf))?,
                 None => 0,
             },
             _ => 0,
@@ -492,7 +494,7 @@ pub(crate) extern "C" fn host_io_close(h: i64) -> i64 {
     match stream.inner {
         Inner::Pipe { mut child, .. } => {
             drop(child.stdin.take());
-            match child.wait() {
+            match blocking(|| child.wait()) {
                 Ok(status) => status_word(status) << 1 | 1,
                 Err(e) => note(&e, None),
             }

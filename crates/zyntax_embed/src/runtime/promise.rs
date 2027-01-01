@@ -9,6 +9,7 @@ use super::{ZyntaxRuntime, native_call::call_with_signature};
 use crate::convert::FromZyntax;
 use crate::value::ZyntaxValue;
 use std::sync::{Arc, Mutex};
+use zyntax_compiler::host_heap::{lock, yield_now};
 use zyntax_compiler::zrtl::DynamicValue;
 
 /// A promise representing an async operation
@@ -40,6 +41,7 @@ use zyntax_compiler::zrtl::DynamicValue;
 /// }
 /// ```
 pub struct ZyntaxPromise {
+    /// Taken through [`lock`]: a poll runs program code while it holds it.
     state: Arc<Mutex<PromiseInner>>,
 }
 
@@ -281,7 +283,7 @@ impl ZyntaxPromise {
     ///
     /// Call this before polling if the promise was created with just an init function.
     pub fn set_poll_fn(&self, poll_fn: *const u8) {
-        let mut inner = self.state.lock().unwrap();
+        let mut inner = lock(&self.state).unwrap();
         inner.poll_fn = Some(poll_fn);
     }
 
@@ -297,7 +299,7 @@ impl ZyntaxPromise {
     ///
     /// The poll function advances the state machine until it yields or completes.
     pub fn poll(&self) -> PromiseState {
-        let mut inner = self.state.lock().unwrap();
+        let mut inner = lock(&self.state).unwrap();
 
         // If already complete or cancelled, return the state
         match &inner.state {
@@ -420,10 +422,10 @@ impl ZyntaxPromise {
     /// This is useful for avoiding infinite loops when the async function
     /// might be stuck or taking too long.
     pub fn poll_with_limit(&self, max_polls: usize) -> PromiseState {
-        let inner = self.state.lock().unwrap();
+        let inner = lock(&self.state).unwrap();
         if inner.poll_count >= max_polls {
             drop(inner);
-            let mut inner = self.state.lock().unwrap();
+            let mut inner = lock(&self.state).unwrap();
             inner.state = PromiseState::Failed(format!(
                 "Async operation timed out after {} polls",
                 max_polls
@@ -440,7 +442,7 @@ impl ZyntaxPromise {
             match self.poll() {
                 PromiseState::Pending => {
                     // Yield to allow other work
-                    wait_yield();
+                    yield_now();
                 }
                 PromiseState::Ready(value) => {
                     return T::from_zyntax(value).map_err(RuntimeError::from);
@@ -484,19 +486,19 @@ impl ZyntaxPromise {
 
     /// Check if the promise is complete
     pub fn is_complete(&self) -> bool {
-        let inner = self.state.lock().unwrap();
+        let inner = lock(&self.state).unwrap();
         !matches!(inner.state, PromiseState::Pending)
     }
 
     /// Check if the promise is pending
     pub fn is_pending(&self) -> bool {
-        let inner = self.state.lock().unwrap();
+        let inner = lock(&self.state).unwrap();
         matches!(inner.state, PromiseState::Pending)
     }
 
     /// Check if the promise was cancelled
     pub fn is_cancelled(&self) -> bool {
-        let inner = self.state.lock().unwrap();
+        let inner = lock(&self.state).unwrap();
         matches!(inner.state, PromiseState::Cancelled)
     }
 
@@ -520,7 +522,7 @@ impl ZyntaxPromise {
     /// }
     /// ```
     pub fn cancel(&self) -> bool {
-        let mut inner = self.state.lock().unwrap();
+        let mut inner = lock(&self.state).unwrap();
         if matches!(inner.state, PromiseState::Pending) {
             inner.state = PromiseState::Cancelled;
             // Wake any waiting futures
@@ -535,7 +537,7 @@ impl ZyntaxPromise {
 
     /// Get the current state without polling
     pub fn state(&self) -> PromiseState {
-        self.state.lock().unwrap().state.clone()
+        lock(&self.state).unwrap().state.clone()
     }
 
     /// Block until the promise completes with a timeout.
@@ -589,7 +591,7 @@ impl ZyntaxPromise {
 
     /// Get the number of times this promise has been polled
     pub fn poll_count(&self) -> usize {
-        self.state.lock().unwrap().poll_count
+        lock(&self.state).unwrap().poll_count
     }
 
     /// Chain another operation to run when this promise completes
@@ -623,21 +625,21 @@ impl ZyntaxPromise {
         std::thread::spawn(move || {
             let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
             loop {
-                let source_state = source.lock().unwrap().state.clone();
+                let source_state = lock(&source).unwrap().state.clone();
                 match source_state {
                     PromiseState::Ready(value) => {
                         // The callback runs program code.
                         zyntax_compiler::host_heap::attach();
                         let result = f(value);
-                        target.lock().unwrap().state = PromiseState::Ready(result);
+                        lock(&target).unwrap().state = PromiseState::Ready(result);
                         break;
                     }
                     PromiseState::Failed(err) => {
-                        target.lock().unwrap().state = PromiseState::Failed(err);
+                        lock(&target).unwrap().state = PromiseState::Failed(err);
                         break;
                     }
                     PromiseState::Cancelled => {
-                        target.lock().unwrap().state = PromiseState::Cancelled;
+                        lock(&target).unwrap().state = PromiseState::Cancelled;
                         break;
                     }
                     PromiseState::Pending => {
@@ -679,23 +681,23 @@ impl ZyntaxPromise {
         std::thread::spawn(move || {
             let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
             loop {
-                let source_state = source.lock().unwrap().state.clone();
+                let source_state = lock(&source).unwrap().state.clone();
                 match source_state {
                     PromiseState::Ready(value) => {
-                        target.lock().unwrap().state = PromiseState::Ready(value);
+                        lock(&target).unwrap().state = PromiseState::Ready(value);
                         break;
                     }
                     PromiseState::Failed(err) => {
                         zyntax_compiler::host_heap::attach();
                         let result = f(err);
-                        target.lock().unwrap().state = PromiseState::Ready(result);
+                        lock(&target).unwrap().state = PromiseState::Ready(result);
                         break;
                     }
                     PromiseState::Cancelled => {
                         // For catch, treat cancellation as an error to recover from
                         zyntax_compiler::host_heap::attach();
                         let result = f("Promise was cancelled".to_string());
-                        target.lock().unwrap().state = PromiseState::Ready(result);
+                        lock(&target).unwrap().state = PromiseState::Ready(result);
                         break;
                     }
                     PromiseState::Pending => {
@@ -707,13 +709,6 @@ impl ZyntaxPromise {
 
         new_promise
     }
-}
-
-/// One turn of a wait that polls: stop for a collection that waits for
-/// this thread, then yield.
-fn wait_yield() {
-    zyntax_compiler::host_heap::safepoint();
-    std::thread::yield_now();
 }
 
 impl Clone for ZyntaxPromise {
@@ -761,7 +756,7 @@ pub(crate) fn drive_until(
     // finish it — and must NOT re-poll it (the finished SM would re-enter).
     let harvest = |promises: &[ZyntaxPromise]| {
         for p in promises.iter() {
-            let mut inner = p.state.lock().unwrap();
+            let mut inner = lock(&p.state).unwrap();
             if matches!(inner.state, PromiseState::Pending) {
                 if let Some(sm) = inner.state_machine {
                     if let Some(v) = crate::host_futures::take_sm_completion(sm) {
@@ -811,7 +806,7 @@ pub(crate) fn drive_until(
                 }
                 if let Some((task_id, ResolveOutcome::Ready(v))) = drive_next_timer_with_task() {
                     if let Some(p) = promises.get(task_id as usize) {
-                        let mut inner = p.state.lock().unwrap();
+                        let mut inner = lock(&p.state).unwrap();
                         if matches!(inner.state, PromiseState::Pending) {
                             inner.state = PromiseState::Ready(ZyntaxValue::Int(v));
                         }
@@ -831,7 +826,7 @@ pub(crate) fn drive_until(
                         poll_task(i, p);
                     }
                 }
-                wait_yield();
+                yield_now();
             }
         }
     }
@@ -960,7 +955,7 @@ impl HostTask {
         set_current_task_id(previous);
         if let HostTaskStep::Ready(value) = step {
             self.result = Some(value);
-            self.promise.state.lock().unwrap().state = PromiseState::Ready(ZyntaxValue::Int(value));
+            lock(&self.promise.state).unwrap().state = PromiseState::Ready(ZyntaxValue::Int(value));
         }
         step
     }
@@ -970,7 +965,7 @@ impl HostTask {
             resolve_future, take_due_timer, take_sm_completion, task_has_parked, task_next_deadline,
         };
         let (state_machine, poll_fn) = {
-            let inner = self.promise.state.lock().unwrap();
+            let inner = lock(&self.promise.state).unwrap();
             (inner.state_machine, inner.poll_fn)
         };
         // A promise with no machine is a synchronous function's, finished.
@@ -1025,7 +1020,7 @@ impl Drop for HostTask {
         if self.result.is_some() {
             return;
         }
-        let mut inner = self.promise.state.lock().unwrap();
+        let mut inner = lock(&self.promise.state).unwrap();
         if std::thread::current().id() != inner.owner_thread {
             return;
         }
@@ -1349,7 +1344,7 @@ impl PromiseRace {
             }
             match self.poll() {
                 PromiseRaceState::Pending => {
-                    wait_yield();
+                    yield_now();
                 }
                 PromiseRaceState::Winner(index, value) => {
                     return Ok((index, value));
@@ -1464,7 +1459,7 @@ impl PromiseAllSettled {
             if let Some(results) = self.poll() {
                 return results;
             }
-            wait_yield();
+            yield_now();
         }
     }
 
@@ -1484,7 +1479,7 @@ impl PromiseAllSettled {
             if let Some(results) = self.poll() {
                 return Ok(results);
             }
-            wait_yield();
+            yield_now();
         }
     }
 
@@ -1518,7 +1513,7 @@ impl std::future::Future for ZyntaxPromise {
     ) -> std::task::Poll<Self::Output> {
         // Store the waker for later notification
         {
-            let mut inner = self.state.lock().unwrap();
+            let mut inner = lock(&self.state).unwrap();
             inner.waker = Some(cx.waker().clone());
         }
 

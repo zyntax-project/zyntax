@@ -74,7 +74,7 @@ impl ZyntaxCraneliftBackend {
     /// The thread leaves able to run JIT code, whatever `f` left half
     /// written.
     pub fn with_lock<R>(&self, f: impl FnOnce(&mut CraneliftBackend) -> R) -> R {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::host_heap::lock(&self.inner).unwrap_or_else(|e| e.into_inner());
         let result = f(&mut guard);
         crate::jit_memory::end_code_writes();
         result
@@ -499,6 +499,10 @@ mod llvm_impl {
             let Some(until) = self.until else {
                 return true;
             };
+            crate::host_heap::blocking(|| self.wait_until(until))
+        }
+
+        fn wait_until(&self, until: web_time::Instant) -> bool {
             let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if *closed {
@@ -546,7 +550,7 @@ mod llvm_impl {
         }
 
         pub fn with_lock<R>(&self, f: impl FnOnce(&mut LLVMJitBackend<'static>) -> R) -> R {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = crate::host_heap::lock(&self.inner).unwrap_or_else(|e| e.into_inner());
             f(&mut guard)
         }
 

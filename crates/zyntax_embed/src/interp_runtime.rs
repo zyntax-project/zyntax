@@ -72,6 +72,8 @@ use zyntax_compiler::hir_interp::{
     HirInterpreter, InterpError, Memory, ProfileSample, WasmTier, jit_dispatch_supported,
 };
 #[cfg(feature = "native")]
+use zyntax_compiler::host_heap::DropsInRegion;
+#[cfg(feature = "native")]
 use zyntax_compiler::tiered_backend::{TieredConfig, make_policies};
 use zyntax_compiler::{CompilationConfig, CompilerError};
 use zyntax_typed_ast::{TypeRegistry, TypedProgram};
@@ -103,7 +105,7 @@ pub struct InterpRuntime {
     /// which fails on wasm32 (no threads). On wasm the interpreter
     /// is the entire execution path — no tier-up infrastructure.
     #[cfg(feature = "native")]
-    tiered: Arc<TieredAdapter>,
+    tiered: Arc<DropsInRegion<TieredAdapter>>,
     /// Per-function `TieredBound` carrying the bead and per-tier
     /// queued-state. Indexed by `HirFunction::id`. Native-only,
     /// same reasoning as `tiered`.
@@ -137,7 +139,7 @@ impl Drop for InterpRuntime {
         // entered, so this waits rather than cancels; it is tens to a
         // few hundred milliseconds and only on the last runtime to go.
         for h in self.llvm_tierup.drain(..) {
-            let _ = h.join();
+            let _ = zyntax_compiler::host_heap::blocking(|| h.join());
         }
     }
 }
@@ -205,7 +207,9 @@ impl InterpRuntime {
             #[cfg(all(feature = "native", feature = "llvm-backend"))]
             llvm_tierup: Vec::new(),
             #[cfg(feature = "native")]
-            tiered: Arc::new(TieredAdapter::new(default_tier_policies())),
+            tiered: Arc::new(DropsInRegion::new(TieredAdapter::new(
+                default_tier_policies(),
+            ))),
             #[cfg(feature = "native")]
             bounds: HashMap::new(),
             #[cfg(feature = "native")]
@@ -240,7 +244,7 @@ impl InterpRuntime {
                 interp: HirInterpreter::new(),
                 #[cfg(all(feature = "native", feature = "llvm-backend"))]
                 llvm_tierup: Vec::new(),
-                tiered: Arc::new(TieredAdapter::new(policies)),
+                tiered: Arc::new(DropsInRegion::new(TieredAdapter::new(policies))),
                 bounds: HashMap::new(),
                 bead_ids: HashMap::new(),
                 tier_config: cfg,
@@ -676,7 +680,7 @@ impl InterpRuntime {
         let hot = config.profile_config.hot_threshold.min(u32::MAX as u64) as u32;
         let policies: Vec<Box<dyn beadie::HotnessPolicy>> =
             vec![Box::new(ThresholdPolicy::new(warm))];
-        let new_tiered = Arc::new(TieredAdapter::new(policies));
+        let new_tiered = Arc::new(DropsInRegion::new(TieredAdapter::new(policies)));
         let mut new_bounds = HashMap::new();
         let mut new_bead_ids = HashMap::new();
         for func_id in module.functions.keys() {
@@ -1005,9 +1009,11 @@ impl InterpRuntime {
                         .unwrap_or(std::ptr::null_mut())
                 });
                 let deadline = web_time::Instant::now() + std::time::Duration::from_millis(500);
-                while bound.bead().compiled().is_none() && web_time::Instant::now() < deadline {
-                    std::hint::spin_loop();
-                }
+                zyntax_compiler::host_heap::blocking(|| {
+                    while bound.bead().compiled().is_none() && web_time::Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                });
             }
         }
 

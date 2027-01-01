@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// The table layout this runtime reads. A host fills [`HostHeap::version`]
@@ -143,7 +144,7 @@ pub struct HostHeap {
     /// included.
     pub owns: unsafe extern "C" fn(cx: *mut c_void, ptr: *const u8) -> bool,
     /// Memory outside the heap to scan word by word for as long as it is
-    /// registered.
+    /// registered. Roots come and go on any thread, entered or not.
     pub add_root_range: unsafe extern "C" fn(cx: *mut c_void, start: *const u8, len: usize),
     /// A root whose spans `reader` gives at each collection, passed
     /// `start` and `word` as registered.
@@ -584,6 +585,41 @@ pub fn lock<T>(mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
             Err(TryLockError::Poisoned(e)) => return Err(e),
             Err(TryLockError::WouldBlock) => blocking(|| drop(mutex.lock())),
         }
+    }
+}
+
+/// One turn of a wait that polls: give the processor up, and stop for a
+/// collection that waits for this thread.
+pub fn yield_now() {
+    if knows_waits() {
+        blocking(std::thread::yield_now);
+    } else {
+        safepoint();
+        std::thread::yield_now();
+    }
+}
+
+/// A value whose drop waits, for threads it joins say: it drops in a
+/// [`blocking`] region, so it holds no object of the heap and no root.
+pub struct DropsInRegion<T>(ManuallyDrop<T>);
+
+impl<T> DropsInRegion<T> {
+    pub fn new(value: T) -> Self {
+        Self(ManuallyDrop::new(value))
+    }
+}
+
+impl<T> std::ops::Deref for DropsInRegion<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Drop for DropsInRegion<T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped here alone, and not used again.
+        blocking(|| unsafe { ManuallyDrop::drop(&mut self.0) });
     }
 }
 

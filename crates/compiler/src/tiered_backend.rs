@@ -48,6 +48,7 @@ use crate::beadie_adapter::{ZyntaxCraneliftBackend, ZyntaxFunctionDef};
 use crate::bytecode::LazyModule;
 use crate::cranelift_backend::CraneliftBackend;
 use crate::hir::{HirFunction, HirId, HirModule};
+use crate::host_heap::DropsInRegion;
 use crate::osr::{self, RuntimeCallbacks};
 use crate::profiling::{ProfileConfig, ProfileData};
 use crate::{CompilerError, CompilerResult};
@@ -293,7 +294,22 @@ fn record_profile_sample(counter: &AtomicU64, calls: &AtomicU64, sample_rate: u6
 }
 
 /// A function's optimised body; see [`OptimizedBodies`].
-type BodyCell = Arc<std::sync::OnceLock<Arc<HirFunction>>>;
+#[derive(Default)]
+struct Body {
+    made: std::sync::OnceLock<Arc<HirFunction>>,
+    /// Held by the thread that makes the body, and taken through
+    /// [`crate::host_heap::lock`]: the one that makes it can wait for a
+    /// collection.
+    making: Mutex<()>,
+}
+
+type BodyCell = Arc<Body>;
+
+impl Body {
+    fn get(&self) -> Option<&Arc<HirFunction>> {
+        self.made.get()
+    }
+}
 
 /// Each lazy function's optimised body, beside the lowered one its
 /// module holds. A cell is filled at most once per load or reload, by
@@ -338,9 +354,10 @@ impl OptimizedBodies {
     }
 
     fn filled(body: Arc<HirFunction>) -> BodyCell {
-        let cell = std::sync::OnceLock::new();
-        let _ = cell.set(body);
-        Arc::new(cell)
+        Arc::new(Body {
+            made: body.into(),
+            making: Mutex::new(()),
+        })
     }
 }
 
@@ -769,7 +786,7 @@ struct Facts {
 impl Facts {
     fn of(&self, module: &Arc<HirModule>) -> Arc<crate::drop_insert::ModuleFacts> {
         let key = Arc::as_ptr(module) as usize;
-        let mut built = self.facts.lock().unwrap();
+        let mut built = crate::host_heap::lock(&self.facts).unwrap();
         Arc::clone(built.entry(key).or_insert_with(|| {
             let started = web_time::Instant::now();
             let facts =
@@ -827,13 +844,13 @@ struct FollowingLoops {
 /// Make, on threads of their own, the regions of the standalone loops
 /// that come after the one a frame asked at, which that frame, still in
 /// the interpreter, reaches next. A loop whose region another thread is
-/// making, or made, is left to it.
+/// making, or made, is left to it. These threads hold nothing of the
+/// program's heap, and are not announced to it.
 fn spawn_following_loop_regions(task: FollowingLoops) {
     let _ = std::thread::Builder::new()
         .name("zyntax-loop-regions".into())
         .stack_size(16 << 20)
         .spawn(move || {
-            let _heap = crate::host_heap::ThreadGuard::enter();
             let flat = crate::loop_facts::flat_loops(&task.body);
             let headers = osr::find_loop_headers(&task.body);
             let Some(asked) = headers.get(task.after as usize) else {
@@ -891,7 +908,8 @@ fn spawn_following_loop_regions(task: FollowingLoops) {
 
 /// The resume point of one loop of one body: made once, by whichever
 /// request gets there first, and held by it meanwhile, so a request made
-/// during that waits for it.
+/// during that waits for it. Taken through [`crate::host_heap::lock`]: the
+/// request that holds it can wait for a collection.
 #[derive(Default)]
 enum LoopRegion {
     #[default]
@@ -1091,7 +1109,8 @@ struct CompileQueue {
 /// the thread that stops the runtime, which must not join one that is
 /// entering. Either that one sees the flag, or the stop sees it entering;
 /// left alone then, it does nothing once in. Hence the one order all four
-/// operations share.
+/// operations share. A host told of the wait does not wait for the thread
+/// that stops the runtime, which then joins them all.
 struct WarmUpThread {
     handle: std::thread::JoinHandle<()>,
     entry: Arc<HeapEntry>,
@@ -1127,10 +1146,12 @@ impl HeapEntry {
 impl WarmUpThread {
     /// Wait for the thread's end, its stop flag being set.
     fn join(self) {
-        if crate::host_heap::is_installed() && self.entry.entering.load(Ordering::SeqCst) {
+        if crate::host_heap::blocking_counts_as_running()
+            && self.entry.entering.load(Ordering::SeqCst)
+        {
             return;
         }
-        let _ = self.handle.join();
+        let _ = crate::host_heap::blocking(|| self.handle.join());
     }
 }
 
@@ -1411,12 +1432,14 @@ type FirstCompiles = (
 /// Waits while a first compile of `bead_id` is under way, up to `limit`.
 fn await_first_compile(first: &FirstCompiles, bead_id: u64, limit: std::time::Duration) {
     let (table, published) = first;
-    let table = table.lock().unwrap();
-    drop(
-        published
-            .wait_timeout_while(table, limit, |t| matches!(t.get(&bead_id), Some(None)))
-            .unwrap(),
-    );
+    crate::host_heap::blocking(|| {
+        let table = table.lock().unwrap();
+        drop(
+            published
+                .wait_timeout_while(table, limit, |t| matches!(t.get(&bead_id), Some(None)))
+                .unwrap(),
+        );
+    });
 }
 
 /// The longest a first call waits in [`await_first_compile`].
@@ -1574,10 +1597,11 @@ struct RuntimeSymbol {
 
 pub struct TieredBackend {
     drop_policy: crate::drop_insert::DropPolicy,
-    /// Beadie's tiered adapter: owns broker threads + per-bead state.
+    /// Beadie's tiered adapter: owns broker threads + per-bead state, and
+    /// joins the threads as it drops.
     /// Shared so a promotion request raised from running JIT'd code can
     /// submit a compile without reaching back into the backend.
-    adapter: Arc<TieredAdapter>,
+    adapter: Arc<DropsInRegion<TieredAdapter>>,
 
     /// Cranelift backend, locked behind a `Mutex` and shared with worker
     /// threads via `Arc`.
@@ -1775,7 +1799,9 @@ impl TieredBackend {
             });
         }
 
-        let adapter = Arc::new(TieredAdapter::new(make_policies(&config)));
+        let adapter = Arc::new(DropsInRegion::new(TieredAdapter::new(make_policies(
+            &config,
+        ))));
         lap("brokers");
 
         Ok(Self {
@@ -4121,7 +4147,9 @@ impl TieredBackend {
                         }
                     }
                 }
-                let body = cell.get_or_init(|| {
+                let _making =
+                    crate::host_heap::lock(&cell.making).unwrap_or_else(|e| e.into_inner());
+                let body = cell.made.get_or_init(|| {
                     if finished {
                         let mut f = body_sources
                             .get(func_id)
@@ -4328,8 +4356,8 @@ impl TieredBackend {
             let mut replacing: Option<usize> = None;
             let mut began = false;
             {
-                let (table, published) = &*done;
-                let mut table = table.lock().unwrap();
+                let (first, published) = &*done;
+                let mut table = first.lock().unwrap();
                 let waited = web_time::Instant::now();
                 let mut did_wait = false;
                 loop {
@@ -4350,7 +4378,16 @@ impl TieredBackend {
                         }
                         Some(None) => {
                             did_wait = true;
-                            table = published.wait(table).unwrap();
+                            drop(table);
+                            // The table's lock stays inside the region,
+                            // whose end can wait for a collection.
+                            crate::host_heap::blocking(|| {
+                                let table = first.lock().unwrap();
+                                let under_way =
+                                    |t: &mut HashMap<_, _>| matches!(t.get(&bead_id), Some(None));
+                                drop(published.wait_while(table, under_way).unwrap());
+                            });
+                            table = first.lock().unwrap();
                         }
                         None => {
                             table.insert(bead_id, None);
@@ -4759,7 +4796,8 @@ impl TieredBackend {
         // compile runs on a thread with room and the caller waits. A
         // pointer taken before the entry was published reaches the
         // stub again: the entry is answered from the table then, with
-        // no thread.
+        // no thread. The caller waits in a region, and the thread, which
+        // holds nothing of the program's heap, is not announced to it.
         self.callbacks.set_lazy_compiler(move |bead_id| {
             let _busy = BaselineBusy::enter();
             if let Some(entry) = published_beads
@@ -4782,11 +4820,8 @@ impl TieredBackend {
                 std::thread::Builder::new()
                     .name("zyntax-first-call-compile".into())
                     .stack_size(FIRST_CALL_STACK)
-                    .spawn_scoped(scope, || {
-                        let _heap = crate::host_heap::ThreadGuard::enter();
-                        compile_lazy_function(bead_id, quick) as usize
-                    })
-                    .map(|handle| handle.join().unwrap_or(0))
+                    .spawn_scoped(scope, || compile_lazy_function(bead_id, quick) as usize)
+                    .map(|handle| crate::host_heap::blocking(|| handle.join()).unwrap_or(0))
                     .unwrap_or(0) as *const u8
             })
         });
@@ -4934,7 +4969,7 @@ impl TieredBackend {
                                                 return None;
                                             }
                                             let made = loop_region(loop_regions, bead, site);
-                                            let mut made = made.lock().unwrap();
+                                            let mut made = crate::host_heap::lock(&made).unwrap();
                                             if !matches!(*made, LoopRegion::Unmade) {
                                                 return None;
                                             }
@@ -4960,10 +4995,12 @@ impl TieredBackend {
                                         .ok()
                                 })
                                 .collect();
-                            tasks
-                                .into_iter()
-                                .filter_map(|task| task.join().ok().flatten())
-                                .collect()
+                            crate::host_heap::blocking(|| {
+                                tasks
+                                    .into_iter()
+                                    .filter_map(|task| task.join().ok().flatten())
+                                    .collect()
+                            })
                         })
                     } else {
                         Vec::new()
@@ -4977,7 +5014,7 @@ impl TieredBackend {
                         continue;
                     };
                     let made = loop_region(&loop_regions, bead, site);
-                    let mut made = made.lock().unwrap();
+                    let mut made = crate::host_heap::lock(&made).unwrap();
                     if matches!(*made, LoopRegion::Unmade) {
                         let def = ZyntaxFunctionDef {
                             id,
@@ -5335,7 +5372,7 @@ impl TieredBackend {
                     // outlined already has its resume point.
                     (Some((body, optimized)), Some(optimize)) => {
                         let made = loop_region(&loop_regions, bead_id, site);
-                        let mut made = made.lock().unwrap();
+                        let mut made = crate::host_heap::lock(&made).unwrap();
                         match &mut *made {
                             LoopRegion::Unmade => {
                                 let optimize = Arc::clone(optimize);
@@ -5386,7 +5423,7 @@ impl TieredBackend {
                                 {
                                     let whole =
                                         loop_region(&loop_regions, bead_id, layout.site_key());
-                                    let mut whole = whole.lock().unwrap();
+                                    let mut whole = crate::host_heap::lock(&whole).unwrap();
                                     if matches!(*whole, LoopRegion::Unmade) {
                                         let attempted = publish_outlined_resume_point(
                                             &cranelift,
@@ -6244,7 +6281,6 @@ fn ensure_baseline(
                     .name("zyntax-baseline-compile".into())
                     .stack_size(16 << 20)
                     .spawn_scoped(scope, || {
-                        let _heap = crate::host_heap::ThreadGuard::enter();
                         compile_at_tier(
                             0,
                             &bead,
@@ -6259,7 +6295,7 @@ fn ensure_baseline(
                             verbosity,
                         ) as usize
                     })
-                    .map(|h| h.join().unwrap_or(0))
+                    .map(|h| crate::host_heap::blocking(|| h.join()).unwrap_or(0))
                     .unwrap_or(0)
             })
         }
@@ -6376,7 +6412,6 @@ fn outline_resume_point(
             .name("zyntax-resume-points".into())
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                let _heap = crate::host_heap::ThreadGuard::enter();
                 let out = if loop_only {
                     cranelift.outlined_loop_at(def, header, optimize)
                 } else {
@@ -6391,7 +6426,7 @@ fn outline_resume_point(
                     (sites, out.region_id, out.region, out.loop_info)
                 })
             })
-            .map(|h| h.join().unwrap_or_default())
+            .map(|h| crate::host_heap::blocking(|| h.join()).unwrap_or_default())
             .unwrap_or_default()
     });
     let (sites, region_id, region, loop_info) = outlined?;
@@ -6522,14 +6557,13 @@ fn publish_baseline_resume_points(
             .name("zyntax-resume-points".into())
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                let _heap = crate::host_heap::ThreadGuard::enter();
                 cranelift
                     .resume_point_at(&def, header)
                     .into_iter()
                     .map(|(site, code)| (site, code as usize))
                     .collect::<Vec<_>>()
             })
-            .map(|h| h.join().unwrap_or_default())
+            .map(|h| crate::host_heap::blocking(|| h.join()).unwrap_or_default())
             .unwrap_or_default()
     });
     for (site, code) in points {
@@ -6637,7 +6671,7 @@ struct BindingParts {
     verbosity: u8,
     baseline_threshold: u32,
     enable_osr: bool,
-    adapter: Arc<TieredAdapter>,
+    adapter: Arc<DropsInRegion<TieredAdapter>>,
     optimized_bodies: Arc<OptimizedBodies>,
     interp_bodies: Arc<InterpBodies>,
     make_interp_body: Option<Arc<dyn Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync>>,

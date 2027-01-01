@@ -104,7 +104,7 @@ pub(crate) extern "C" fn host_local_offset(t: i64) -> i64 {
 
 pub(crate) extern "C" fn host_sleep(seconds: f64) {
     if let Ok(time) = std::time::Duration::try_from_secs_f64(seconds) {
-        std::thread::sleep(time);
+        zrtl::heap::blocking(|| std::thread::sleep(time));
     }
 }
 
@@ -127,7 +127,7 @@ pub(crate) extern "C" fn host_stdin_rest() -> StringPtr {
     use std::io::Read;
     let mut bytes = Vec::new();
     // What was read before an error is the input.
-    let _ = std::io::stdin().lock().read_to_end(&mut bytes);
+    let _ = zrtl::heap::blocking(|| std::io::stdin().lock().read_to_end(&mut bytes));
     string_new(&String::from_utf8_lossy(&bytes))
 }
 

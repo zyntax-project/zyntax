@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
+use zrtl::heap::blocking;
 use zrtl::{zrtl_plugin, StringPtr, string_new, string_as_str, ZrtlPromise, PollResult, StateMachineHeader};
 
 // ============================================================================
@@ -55,6 +56,13 @@ lazy_static::lazy_static! {
     static ref RESPONSES: Mutex<HashMap<i64, ResponseData>> = Mutex::new(HashMap::new());
 }
 
+/// The body of the response to `request`, empty on any error. The caller
+/// copied what `request` reads out of the program's heap.
+fn fetch(request: impl FnOnce() -> Result<ureq::Response, ureq::Error>) -> StringPtr {
+    let body = blocking(|| request().ok().and_then(|r| r.into_string().ok()));
+    string_new(&body.unwrap_or_default())
+}
+
 // ============================================================================
 // Simple GET
 // ============================================================================
@@ -63,26 +71,18 @@ lazy_static::lazy_static! {
 #[no_mangle]
 pub extern "C" fn http_get(url: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
 
-    match ureq::get(url_str).call() {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::get(&url_str).call())
 }
 
 /// GET request with timeout (milliseconds)
 #[no_mangle]
 pub extern "C" fn http_get_timeout(url: StringPtr, timeout_ms: u64) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
 
@@ -90,15 +90,7 @@ pub extern "C" fn http_get_timeout(url: StringPtr, timeout_ms: u64) -> StringPtr
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build();
 
-    match agent.get(url_str).call() {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| agent.get(&url_str).call())
 }
 
 // ============================================================================
@@ -109,69 +101,42 @@ pub extern "C" fn http_get_timeout(url: StringPtr, timeout_ms: u64) -> StringPtr
 #[no_mangle]
 pub extern "C" fn http_post(url: StringPtr, body: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let body_str = unsafe { string_as_str(body) }.unwrap_or("");
+    let body_str = unsafe { string_as_str(body) }.unwrap_or("").to_string();
 
-    match ureq::post(url_str)
-        .set("Content-Type", "text/plain")
-        .send_string(body_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::post(&url_str)
+            .set("Content-Type", "text/plain")
+            .send_string(&body_str))
 }
 
 /// POST request with JSON body (automatically sets Content-Type)
 #[no_mangle]
 pub extern "C" fn http_post_json(url: StringPtr, json_body: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let body_str = unsafe { string_as_str(json_body) }.unwrap_or("{}");
+    let body_str = unsafe { string_as_str(json_body) }.unwrap_or("{}").to_string();
 
-    match ureq::post(url_str)
-        .set("Content-Type", "application/json")
-        .send_string(body_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::post(&url_str)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str))
 }
 
 /// POST form data (URL-encoded)
 #[no_mangle]
 pub extern "C" fn http_post_form(url: StringPtr, form_data: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let form_str = unsafe { string_as_str(form_data) }.unwrap_or("");
+    let form_str = unsafe { string_as_str(form_data) }.unwrap_or("").to_string();
 
-    match ureq::post(url_str)
-        .set("Content-Type", "application/x-www-form-urlencoded")
-        .send_string(form_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::post(&url_str)
+            .set("Content-Type", "application/x-www-form-urlencoded")
+            .send_string(&form_str))
 }
 
 // ============================================================================
@@ -182,76 +147,50 @@ pub extern "C" fn http_post_form(url: StringPtr, form_data: StringPtr) -> String
 #[no_mangle]
 pub extern "C" fn http_put(url: StringPtr, body: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let body_str = unsafe { string_as_str(body) }.unwrap_or("");
+    let body_str = unsafe { string_as_str(body) }.unwrap_or("").to_string();
 
-    match ureq::put(url_str)
-        .set("Content-Type", "application/json")
-        .send_string(body_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::put(&url_str)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str))
 }
 
 /// PATCH request with body
 #[no_mangle]
 pub extern "C" fn http_patch(url: StringPtr, body: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let body_str = unsafe { string_as_str(body) }.unwrap_or("");
+    let body_str = unsafe { string_as_str(body) }.unwrap_or("").to_string();
 
-    match ureq::request("PATCH", url_str)
-        .set("Content-Type", "application/json")
-        .send_string(body_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::request("PATCH", &url_str)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str))
 }
 
 /// DELETE request
 #[no_mangle]
 pub extern "C" fn http_delete(url: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
 
-    match ureq::delete(url_str).call() {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::delete(&url_str).call())
 }
 
 /// HEAD request, returns status code
 #[no_mangle]
 pub extern "C" fn http_head(url: StringPtr) -> i32 {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return -1,
     };
 
-    match ureq::head(url_str).call() {
+    match blocking(|| ureq::head(&url_str).call()) {
         Ok(response) => response.status() as i32,
         Err(ureq::Error::Status(code, _)) => code as i32,
         Err(_) => -1,
@@ -266,72 +205,45 @@ pub extern "C" fn http_head(url: StringPtr) -> i32 {
 #[no_mangle]
 pub extern "C" fn http_get_with_header(url: StringPtr, header_name: StringPtr, header_value: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let name = unsafe { string_as_str(header_name) }.unwrap_or("");
-    let value = unsafe { string_as_str(header_value) }.unwrap_or("");
+    let name = unsafe { string_as_str(header_name) }.unwrap_or("").to_string();
+    let value = unsafe { string_as_str(header_value) }.unwrap_or("").to_string();
 
-    match ureq::get(url_str)
-        .set(name, value)
-        .call()
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::get(&url_str)
+            .set(&name, &value)
+            .call())
 }
 
 /// GET with Authorization Bearer token
 #[no_mangle]
 pub extern "C" fn http_get_with_bearer(url: StringPtr, token: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let token_str = unsafe { string_as_str(token) }.unwrap_or("");
+    let token_str = unsafe { string_as_str(token) }.unwrap_or("").to_string();
 
-    match ureq::get(url_str)
-        .set("Authorization", &format!("Bearer {}", token_str))
-        .call()
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::get(&url_str)
+            .set("Authorization", &format!("Bearer {}", token_str))
+            .call())
 }
 
 /// POST JSON with Authorization Bearer token
 #[no_mangle]
 pub extern "C" fn http_post_json_with_bearer(url: StringPtr, json_body: StringPtr, token: StringPtr) -> StringPtr {
     let url_str = match unsafe { string_as_str(url) } {
-        Some(s) => s,
+        Some(s) => s.to_string(),
         None => return string_new(""),
     };
-    let body_str = unsafe { string_as_str(json_body) }.unwrap_or("{}");
-    let token_str = unsafe { string_as_str(token) }.unwrap_or("");
+    let body_str = unsafe { string_as_str(json_body) }.unwrap_or("{}").to_string();
+    let token_str = unsafe { string_as_str(token) }.unwrap_or("").to_string();
 
-    match ureq::post(url_str)
-        .set("Content-Type", "application/json")
-        .set("Authorization", &format!("Bearer {}", token_str))
-        .send_string(body_str)
-    {
-        Ok(response) => {
-            match response.into_string() {
-                Ok(body) => string_new(&body),
-                Err(_) => string_new(""),
-            }
-        }
-        Err(_) => string_new(""),
-    }
+    fetch(|| ureq::post(&url_str)
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {}", token_str))
+            .send_string(&body_str))
 }
 
 // ============================================================================
@@ -534,79 +446,45 @@ pub extern "C" fn http_request_send(handle: i64) -> i64 {
         request = request.set(name, value);
     }
 
-    // Send with or without body
-    let result = if let Some(body) = &builder.body {
-        request.send_string(body)
-    } else {
-        request.call()
+    // Send with or without body, and read the whole response
+    let received = blocking(|| {
+        let result = match &builder.body {
+            Some(body) => request.send_string(body),
+            None => request.call(),
+        };
+        let response = match result {
+            // A response all the same for error status codes
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(_) => return None,
+        };
+        let status = response.status();
+        let mut headers = HashMap::new();
+        for name in response.headers_names() {
+            if let Some(value) = response.header(&name) {
+                headers.insert(name.to_lowercase(), value.to_string());
+            }
+        }
+        let body = response.into_string().unwrap_or_default();
+        Some(ResponseData { status, body, headers })
+    });
+    let Some(response_data) = received else {
+        return 0;
     };
-
-    match result {
-        Ok(response) => {
-            let status = response.status();
-
-            // Collect headers
-            let mut headers = HashMap::new();
-            for name in response.headers_names() {
-                if let Some(value) = response.header(&name) {
-                    headers.insert(name.to_lowercase(), value.to_string());
-                }
-            }
-
-            // Get body
-            let body = response.into_string().unwrap_or_default();
-
-            let response_id = NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst);
-            let response_data = ResponseData {
-                status,
-                body,
-                headers,
-            };
-
-            if let Ok(mut responses) = RESPONSES.lock() {
-                responses.insert(response_id, response_data);
-                response_id
-            } else {
-                0
-            }
-        }
-        Err(ureq::Error::Status(code, response)) => {
-            // Still create response for error status codes
-            let mut headers = HashMap::new();
-            for name in response.headers_names() {
-                if let Some(value) = response.header(&name) {
-                    headers.insert(name.to_lowercase(), value.to_string());
-                }
-            }
-            let body = response.into_string().unwrap_or_default();
-
-            let response_id = NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst);
-            let response_data = ResponseData {
-                status: code,
-                body,
-                headers,
-            };
-
-            if let Ok(mut responses) = RESPONSES.lock() {
-                responses.insert(response_id, response_data);
-                response_id
-            } else {
-                0
-            }
-        }
-        Err(_) => 0,
+    let response_id = NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut responses) = RESPONSES.lock() {
+        responses.insert(response_id, response_data);
+        response_id
+    } else {
+        0
     }
 }
 
 /// Get the response body
 #[no_mangle]
 pub extern "C" fn http_response_body(handle: i64) -> StringPtr {
-    if let Ok(responses) = RESPONSES.lock() {
-        if let Some(response) = responses.get(&handle) {
-            return string_new(&response.body);
-        }
-    }
-    string_new("")
+    // Copied out, so that the string is made with no lock held.
+    let body = RESPONSES.lock().ok().and_then(|r| Some(r.get(&handle)?.body.clone()));
+    string_new(&body.unwrap_or_default())
 }
 
 /// Get the response status code
@@ -628,14 +506,11 @@ pub extern "C" fn http_response_header(handle: i64, name: StringPtr) -> StringPt
         None => return string_new(""),
     };
 
-    if let Ok(responses) = RESPONSES.lock() {
-        if let Some(response) = responses.get(&handle) {
-            if let Some(value) = response.headers.get(&name_str) {
-                return string_new(value);
-            }
-        }
-    }
-    string_new("")
+    let value = RESPONSES
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&handle)?.headers.get(&name_str).cloned());
+    string_new(&value.unwrap_or_default())
 }
 
 /// Free a response handle

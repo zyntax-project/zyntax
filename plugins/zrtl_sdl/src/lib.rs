@@ -41,6 +41,7 @@ use sdl2::video::Window;
 use sdl2::EventPump;
 use sdl2::Sdl;
 
+use zrtl::heap::blocking;
 use zrtl::{zrtl_plugin, StringPtr, string_as_str};
 
 // ============================================================================
@@ -642,7 +643,7 @@ pub extern "C" fn sdl_poll_event() -> SdlEvent {
 pub extern "C" fn sdl_wait_event() -> SdlEvent {
     SDL_CONTEXT.with(|ctx| {
         if let Some(state) = ctx.borrow_mut().as_mut() {
-            let event = state.event_pump.wait_event();
+            let event = blocking(|| state.event_pump.wait_event());
             convert_event(event)
         } else {
             SdlEvent::default()
@@ -655,7 +656,7 @@ pub extern "C" fn sdl_wait_event() -> SdlEvent {
 pub extern "C" fn sdl_wait_event_timeout(timeout_ms: u32) -> SdlEvent {
     SDL_CONTEXT.with(|ctx| {
         if let Some(state) = ctx.borrow_mut().as_mut() {
-            match state.event_pump.wait_event_timeout(timeout_ms) {
+            match blocking(|| state.event_pump.wait_event_timeout(timeout_ms)) {
                 Some(event) => convert_event(event),
                 None => SdlEvent::default(),
             }
@@ -678,7 +679,7 @@ pub extern "C" fn sdl_get_ticks() -> u32 {
 /// Delay for specified milliseconds
 #[no_mangle]
 pub extern "C" fn sdl_delay(ms: u32) {
-    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    blocking(|| std::thread::sleep(std::time::Duration::from_millis(ms as u64)));
 }
 
 // ============================================================================

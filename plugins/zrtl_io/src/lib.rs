@@ -26,6 +26,7 @@
 //! - `$IO$format_bool` - Format boolean as ZRTL string
 
 use std::io::{self, BufRead, Write};
+use zrtl::heap::blocking;
 use zrtl::{string_free, string_length, string_new, zrtl_plugin, StringConstPtr, StringPtr};
 
 // ============================================================================
@@ -224,11 +225,9 @@ pub extern "C" fn io_flush_stderr() -> i32 {
 /// Returns null on EOF or error.
 #[no_mangle]
 pub extern "C" fn io_read_line() -> StringPtr {
-    let stdin = io::stdin();
-    let mut handle = stdin.lock();
     let mut buffer = String::new();
 
-    match handle.read_line(&mut buffer) {
+    match blocking(|| io::stdin().lock().read_line(&mut buffer)) {
         Ok(0) => std::ptr::null_mut(), // EOF
         Ok(_) => {
             // Remove trailing newline

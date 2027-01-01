@@ -30,9 +30,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::thread;
+use zrtl::heap::blocking;
 use zrtl::{
     zrtl_plugin,
     StringConstPtr, ArrayPtr,
@@ -47,9 +48,10 @@ use zrtl::{
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-type TcpStreamMap = HashMap<u64, TcpStream>;
-type TcpListenerMap = HashMap<u64, TcpListener>;
-type UdpSocketMap = HashMap<u64, UdpSocket>;
+// Shared, so that a wait on a socket holds no lock on its table.
+type TcpStreamMap = HashMap<u64, Arc<TcpStream>>;
+type TcpListenerMap = HashMap<u64, Arc<TcpListener>>;
+type UdpSocketMap = HashMap<u64, Arc<UdpSocket>>;
 
 static TCP_STREAMS: Mutex<Option<TcpStreamMap>> = Mutex::new(None);
 static TCP_LISTENERS: Mutex<Option<TcpListenerMap>> = Mutex::new(None);
@@ -73,8 +75,41 @@ macro_rules! get_map {
 // Helper
 // ============================================================================
 
-unsafe fn zrtl_string_to_str<'a>(s: StringConstPtr) -> Option<&'a str> {
-    zrtl::string_as_str(s)
+/// A copy of a program's string: what a wait reads is not in its heap.
+unsafe fn zrtl_string_to_str(s: StringConstPtr) -> Option<String> {
+    zrtl::string_as_str(s).map(str::to_string)
+}
+
+/// The socket `handle` names.
+fn socket<S>(table: &Mutex<Option<HashMap<u64, Arc<S>>>>, handle: u64) -> Option<Arc<S>> {
+    table.lock().unwrap().as_ref()?.get(&handle).cloned()
+}
+
+/// A copy of a program's bytes, or none of a null pointer.
+unsafe fn copied(data: *const u8, len: usize) -> Vec<u8> {
+    if data.is_null() {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(data, len).to_vec()
+}
+
+fn byte_array(bytes: &[u8]) -> ArrayPtr {
+    let arr = array_new::<u8>(bytes.len());
+    if !arr.is_null() {
+        for &byte in bytes {
+            unsafe { array_push(arr, byte) };
+        }
+    }
+    arr
+}
+
+/// Read up to `max_bytes` with `read`, which waits.
+fn read_array(max_bytes: u32, read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>) -> ArrayPtr {
+    let mut buf = vec![0u8; max_bytes as usize];
+    match blocking(|| read(&mut buf)) {
+        Ok(n) => byte_array(&buf[..n]),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 // ============================================================================
@@ -95,12 +130,12 @@ pub unsafe extern "C" fn net_tcp_connect(address: StringConstPtr) -> u64 {
         None => return 0,
     };
 
-    match TcpStream::connect(addr_str) {
+    match blocking(|| TcpStream::connect(&addr_str)) {
         Ok(stream) => {
             let handle = next_handle();
             let mut streams = get_map!(TCP_STREAMS);
             if let Some(ref mut m) = *streams {
-                m.insert(handle, stream);
+                m.insert(handle, Arc::new(stream));
             }
             handle
         }
@@ -120,7 +155,7 @@ pub unsafe extern "C" fn net_tcp_connect_timeout(address: StringConstPtr, timeou
     };
 
     // Resolve address
-    let addrs: Vec<SocketAddr> = match addr_str.to_socket_addrs() {
+    let addrs: Vec<SocketAddr> = match blocking(|| addr_str.to_socket_addrs()) {
         Ok(iter) => iter.collect(),
         Err(_) => return 0,
     };
@@ -129,12 +164,13 @@ pub unsafe extern "C" fn net_tcp_connect_timeout(address: StringConstPtr, timeou
         return 0;
     }
 
-    match TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms)) {
+    let timeout = Duration::from_millis(timeout_ms);
+    match blocking(|| TcpStream::connect_timeout(&addrs[0], timeout)) {
         Ok(stream) => {
             let handle = next_handle();
             let mut streams = get_map!(TCP_STREAMS);
             if let Some(ref mut m) = *streams {
-                m.insert(handle, stream);
+                m.insert(handle, Arc::new(stream));
             }
             handle
         }
@@ -151,30 +187,19 @@ pub unsafe extern "C" fn net_tcp_connect_timeout(address: StringConstPtr, timeou
 /// Handle must be valid.
 #[no_mangle]
 pub extern "C" fn net_tcp_read(handle: u64, max_bytes: u32) -> ArrayPtr {
-    let mut streams = get_map!(TCP_STREAMS);
-    let stream = match &mut *streams {
-        Some(ref mut m) => match m.get_mut(&handle) {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        },
-        None => return std::ptr::null_mut(),
-    };
+    match socket(&TCP_STREAMS, handle) {
+        Some(stream) => read_array(max_bytes, |buf| (&*stream).read(buf)),
+        None => std::ptr::null_mut(),
+    }
+}
 
-    let mut buf = vec![0u8; max_bytes as usize];
-    match stream.read(&mut buf) {
-        Ok(n) => {
-            let arr = array_new::<u8>(n);
-            if arr.is_null() {
-                return std::ptr::null_mut();
-            }
-            unsafe {
-                for i in 0..n {
-                    array_push(arr, buf[i]);
-                }
-            }
-            arr
-        }
-        Err(_) => std::ptr::null_mut(),
+fn tcp_write(handle: u64, bytes: Vec<u8>) -> i64 {
+    let Some(stream) = socket(&TCP_STREAMS, handle) else {
+        return -1;
+    };
+    match blocking(|| (&*stream).write(&bytes)) {
+        Ok(n) => n as i64,
+        Err(_) => -1,
     }
 }
 
@@ -189,33 +214,12 @@ pub unsafe extern "C" fn net_tcp_write(handle: u64, data: ArrayPtr) -> i64 {
     if data.is_null() {
         return -1;
     }
-
-    let mut streams = get_map!(TCP_STREAMS);
-    let stream = match &mut *streams {
-        Some(ref mut m) => match m.get_mut(&handle) {
-            Some(s) => s,
-            None => return -1,
-        },
-        None => return -1,
-    };
-
     let len = array_length(data) as usize;
     let ptr = array_data::<u8>(data);
-
     if ptr.is_null() && len > 0 {
         return -1;
     }
-
-    let bytes = if len > 0 {
-        std::slice::from_raw_parts(ptr, len)
-    } else {
-        &[]
-    };
-
-    match stream.write(bytes) {
-        Ok(n) => n as i64,
-        Err(_) => -1,
-    }
+    tcp_write(handle, copied(ptr, len))
 }
 
 /// Write a ZRTL string to a TCP connection
@@ -229,29 +233,7 @@ pub unsafe extern "C" fn net_tcp_write_string(handle: u64, data: StringConstPtr)
     if data.is_null() {
         return -1;
     }
-
-    let mut streams = get_map!(TCP_STREAMS);
-    let stream = match &mut *streams {
-        Some(ref mut m) => match m.get_mut(&handle) {
-            Some(s) => s,
-            None => return -1,
-        },
-        None => return -1,
-    };
-
-    let len = string_length(data) as usize;
-    let ptr = string_data(data);
-
-    let bytes = if len > 0 && !ptr.is_null() {
-        std::slice::from_raw_parts(ptr, len)
-    } else {
-        &[]
-    };
-
-    match stream.write(bytes) {
-        Ok(n) => n as i64,
-        Err(_) => -1,
-    }
+    tcp_write(handle, copied(string_data(data), string_length(data) as usize))
 }
 
 /// Close a TCP connection
@@ -326,7 +308,7 @@ pub unsafe extern "C" fn net_tcp_listen(address: StringConstPtr) -> u64 {
             let handle = next_handle();
             let mut listeners = get_map!(TCP_LISTENERS);
             if let Some(ref mut m) = *listeners {
-                m.insert(handle, listener);
+                m.insert(handle, Arc::new(listener));
             }
             handle
         }
@@ -340,22 +322,15 @@ pub unsafe extern "C" fn net_tcp_listen(address: StringConstPtr) -> u64 {
 /// This call blocks until a connection arrives.
 #[no_mangle]
 pub extern "C" fn net_tcp_accept(listener_handle: u64) -> u64 {
-    let listeners = get_map!(TCP_LISTENERS);
-    let listener = match &*listeners {
-        Some(ref m) => match m.get(&listener_handle) {
-            Some(l) => l,
-            None => return 0,
-        },
-        None => return 0,
+    let Some(listener) = socket(&TCP_LISTENERS, listener_handle) else {
+        return 0;
     };
-
-    match listener.accept() {
+    match blocking(|| listener.accept()) {
         Ok((stream, _addr)) => {
-            drop(listeners); // Release lock before acquiring another
             let handle = next_handle();
             let mut streams = get_map!(TCP_STREAMS);
             if let Some(ref mut m) = *streams {
-                m.insert(handle, stream);
+                m.insert(handle, Arc::new(stream));
             }
             handle
         }
@@ -395,7 +370,7 @@ pub unsafe extern "C" fn net_udp_bind(address: StringConstPtr) -> u64 {
             let handle = next_handle();
             let mut sockets = get_map!(UDP_SOCKETS);
             if let Some(ref mut m) = *sockets {
-                m.insert(handle, socket);
+                m.insert(handle, Arc::new(socket));
             }
             handle
         }
@@ -420,25 +395,11 @@ pub unsafe extern "C" fn net_udp_send_to(handle: u64, address: StringConstPtr, d
         return -1;
     }
 
-    let sockets = get_map!(UDP_SOCKETS);
-    let socket = match &*sockets {
-        Some(ref m) => match m.get(&handle) {
-            Some(s) => s,
-            None => return -1,
-        },
-        None => return -1,
+    let Some(socket) = socket(&UDP_SOCKETS, handle) else {
+        return -1;
     };
-
-    let len = array_length(data) as usize;
-    let ptr = array_data::<u8>(data);
-
-    let bytes = if len > 0 && !ptr.is_null() {
-        std::slice::from_raw_parts(ptr, len)
-    } else {
-        &[]
-    };
-
-    match socket.send_to(bytes, addr_str) {
+    let bytes = copied(array_data::<u8>(data), array_length(data) as usize);
+    match blocking(|| socket.send_to(&bytes, &addr_str)) {
         Ok(n) => n as i64,
         Err(_) => -1,
     }
@@ -450,30 +411,9 @@ pub unsafe extern "C" fn net_udp_send_to(handle: u64, address: StringConstPtr, d
 /// The source address is not returned in this simple API.
 #[no_mangle]
 pub extern "C" fn net_udp_recv(handle: u64, max_bytes: u32) -> ArrayPtr {
-    let sockets = get_map!(UDP_SOCKETS);
-    let socket = match &*sockets {
-        Some(ref m) => match m.get(&handle) {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        },
-        None => return std::ptr::null_mut(),
-    };
-
-    let mut buf = vec![0u8; max_bytes as usize];
-    match socket.recv(&mut buf) {
-        Ok(n) => {
-            let arr = array_new::<u8>(n);
-            if arr.is_null() {
-                return std::ptr::null_mut();
-            }
-            unsafe {
-                for i in 0..n {
-                    array_push(arr, buf[i]);
-                }
-            }
-            arr
-        }
-        Err(_) => std::ptr::null_mut(),
+    match socket(&UDP_SOCKETS, handle) {
+        Some(socket) => read_array(max_bytes, |buf| socket.recv(buf)),
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -578,7 +518,7 @@ impl NetFuture {
                     let handle = next_handle();
                     let mut streams = get_map!(TCP_STREAMS);
                     if let Some(ref mut m) = *streams {
-                        m.insert(handle, stream);
+                        m.insert(handle, Arc::new(stream));
                         Ok(handle)
                     } else {
                         Err(-2)
@@ -605,28 +545,21 @@ impl NetFuture {
 
         let state_clone = state.clone();
         thread::spawn(move || {
-            let result = {
-                let listeners = get_map!(TCP_LISTENERS);
-                match &*listeners {
-                    Some(ref m) => match m.get(&listener_handle) {
-                        Some(l) => match l.accept() {
-                            Ok((stream, _addr)) => {
-                                drop(listeners);
-                                let handle = next_handle();
-                                let mut streams = get_map!(TCP_STREAMS);
-                                if let Some(ref mut m) = *streams {
-                                    m.insert(handle, stream);
-                                    Ok(handle)
-                                } else {
-                                    Err(-3)
-                                }
-                            }
-                            Err(_) => Err(-1),
-                        },
-                        None => Err(-2),
-                    },
-                    None => Err(-2),
-                }
+            let result = match socket(&TCP_LISTENERS, listener_handle) {
+                Some(listener) => match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let handle = next_handle();
+                        let mut streams = get_map!(TCP_STREAMS);
+                        if let Some(ref mut m) = *streams {
+                            m.insert(handle, Arc::new(stream));
+                            Ok(handle)
+                        } else {
+                            Err(-3)
+                        }
+                    }
+                    Err(_) => Err(-1),
+                },
+                None => Err(-2),
             };
 
             if let Ok(mut state) = state_clone.lock() {
@@ -647,27 +580,21 @@ impl NetFuture {
 
         let state_clone = state.clone();
         thread::spawn(move || {
-            let result = {
-                let mut streams = get_map!(TCP_STREAMS);
-                match &mut *streams {
-                    Some(ref mut m) => match m.get_mut(&stream_handle) {
-                        Some(stream) => {
-                            let mut buf = vec![0u8; max_bytes as usize];
-                            match stream.read(&mut buf) {
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    if let Ok(mut s) = state_clone.lock() {
-                                        s.data = Some(buf);
-                                    }
-                                    Ok(n as u64)
-                                }
-                                Err(_) => Err(-1),
+            let result = match socket(&TCP_STREAMS, stream_handle) {
+                Some(stream) => {
+                    let mut buf = vec![0u8; max_bytes as usize];
+                    match (&*stream).read(&mut buf) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if let Ok(mut s) = state_clone.lock() {
+                                s.data = Some(buf);
                             }
+                            Ok(n as u64)
                         }
-                        None => Err(-2),
-                    },
-                    None => Err(-2),
+                        Err(_) => Err(-1),
+                    }
                 }
+                None => Err(-2),
             };
 
             if let Ok(mut state) = state_clone.lock() {
@@ -838,25 +765,13 @@ pub extern "C" fn net_async_read_result(promise: *const ZrtlPromise) -> ArrayPtr
             return std::ptr::null_mut();
         }
 
-        if let Ok(futures) = NET_FUTURES.lock() {
-            if let Some(future) = futures.get(&(*state).future_id) {
-                if let Ok(fstate) = future.state.lock() {
-                    if let Some(data) = &fstate.data {
-                        let arr = array_new::<u8>(data.len());
-                        if arr.is_null() {
-                            return std::ptr::null_mut();
-                        }
-                        for &byte in data {
-                            array_push(arr, byte);
-                        }
-                        return arr;
-                    }
-                }
-            }
-        }
+        // Copied out, so that the array is made with no lock held.
+        let data = NET_FUTURES.lock().ok().and_then(|futures| {
+            let state = futures.get(&(*state).future_id)?.state.lock().ok()?;
+            state.data.clone()
+        });
+        data.map_or(std::ptr::null_mut(), |data| byte_array(&data))
     }
-
-    std::ptr::null_mut()
 }
 
 /// Free a network promise after use
@@ -881,7 +796,63 @@ pub extern "C" fn net_promise_free(promise: *mut ZrtlPromise) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicUsize;
     use zrtl::{string_free, string_new};
+
+    // A host that counts the waits a plugin tells it of.
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn wait(call: unsafe extern "C" fn(*mut c_void), data: *mut c_void) {
+        WAITS.fetch_add(1, Ordering::SeqCst);
+        unsafe { call(data) };
+    }
+
+    unsafe extern "C" fn poll() {}
+
+    /// Run `f` on a thread, and go on once it waits.
+    fn waiting<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> thread::JoinHandle<R> {
+        zrtl::heap::set_blocking(wait, poll);
+        let before = WAITS.load(Ordering::SeqCst);
+        let waiter = thread::spawn(f);
+        while WAITS.load(Ordering::SeqCst) == before {
+            thread::yield_now();
+        }
+        waiter
+    }
+
+    /// Run `f` beside a wait: it must not need a lock the wait holds.
+    fn beside<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (send, done) = std::sync::mpsc::channel();
+        thread::spawn(move || send.send(f()));
+        done.recv_timeout(Duration::from_secs(20))
+            .expect("the wait holds a lock")
+    }
+
+    #[test]
+    fn a_wait_on_a_socket_holds_no_lock() {
+        let listener = unsafe { net_tcp_listen(string_new("127.0.0.1:0")) };
+        assert_ne!(listener, 0);
+        let address = socket(&TCP_LISTENERS, listener).unwrap().local_addr().unwrap();
+        let accept = waiting(move || net_tcp_accept(listener));
+        let other = beside(|| unsafe { net_tcp_listen(string_new("127.0.0.1:0")) });
+        assert_ne!(other, 0);
+        net_tcp_listener_close(other);
+        let near = unsafe { net_tcp_connect(string_new(&address.to_string())) };
+        let far = accept.join().unwrap();
+
+        let read = waiting(move || {
+            let array = net_tcp_read(far, 16);
+            unsafe { copied(array_data::<u8>(array), array_length(array) as usize) }
+        });
+        let sent = beside(move || unsafe { net_tcp_write_string(near, string_new("hello")) });
+        assert_eq!(sent, 5);
+        assert_eq!(read.join().unwrap(), b"hello");
+        for stream in [near, far] {
+            net_tcp_close(stream);
+        }
+        net_tcp_listener_close(listener);
+    }
 
     #[test]
     fn test_tcp_listener() {
