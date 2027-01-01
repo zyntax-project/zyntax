@@ -33,6 +33,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use zrtl::heap::{blocking, outside_heap};
 use zrtl::{
     array_data, array_length, array_new, array_push, string_data, string_length, string_new,
     zrtl_plugin, ArrayPtr, StringConstPtr, StringPtr,
@@ -68,7 +69,8 @@ pub unsafe extern "C" fn fs_read_file(path: StringConstPtr) -> StringPtr {
         None => return std::ptr::null_mut(),
     };
 
-    match fs::read_to_string(path_str) {
+    let path = outside_heap(path_str);
+    match blocking(|| fs::read_to_string(&*path)) {
         Ok(contents) => string_new(&contents),
         Err(_) => std::ptr::null_mut(),
     }
@@ -88,7 +90,8 @@ pub unsafe extern "C" fn fs_read_bytes(path: StringConstPtr) -> ArrayPtr {
         None => return std::ptr::null_mut(),
     };
 
-    match fs::read(path_str) {
+    let path = outside_heap(path_str);
+    match blocking(|| fs::read(&*path)) {
         Ok(bytes) => {
             // Create array with capacity for all bytes
             let arr = array_new::<u8>(bytes.len());
@@ -135,7 +138,8 @@ pub unsafe extern "C" fn fs_write_file(path: StringConstPtr, contents: StringCon
         &[]
     };
 
-    match fs::write(path_str, bytes) {
+    let (path, bytes) = (outside_heap(path_str), outside_heap(bytes));
+    match blocking(|| fs::write(&*path, &bytes)) {
         Ok(()) => 0,
         Err(_) => -1,
     }
@@ -167,7 +171,8 @@ pub unsafe extern "C" fn fs_write_bytes(path: StringConstPtr, bytes: ArrayPtr) -
         &[]
     };
 
-    match fs::write(path_str, slice) {
+    let (path, bytes) = (outside_heap(path_str), outside_heap(slice));
+    match blocking(|| fs::write(&*path, &bytes)) {
         Ok(()) => 0,
         Err(_) => -1,
     }
@@ -195,11 +200,14 @@ pub unsafe extern "C" fn fs_append_file(path: StringConstPtr, contents: StringCo
         &[]
     };
 
-    match OpenOptions::new().append(true).create(true).open(path_str) {
-        Ok(mut file) => match file.write_all(bytes) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        },
+    let (path, bytes) = (outside_heap(path_str), outside_heap(bytes));
+    let appended = blocking(|| {
+        let mut options = OpenOptions::new();
+        let mut file = options.append(true).create(true).open(&*path)?;
+        file.write_all(&bytes)
+    });
+    match appended {
+        Ok(()) => 0,
         Err(_) => -1,
     }
 }
@@ -446,7 +454,8 @@ pub unsafe extern "C" fn fs_copy(from: StringConstPtr, to: StringConstPtr) -> i6
         None => return -1,
     };
 
-    match fs::copy(from_str, to_str) {
+    let (from, to) = (outside_heap(from_str), outside_heap(to_str));
+    match blocking(|| fs::copy(&*from, &*to)) {
         Ok(bytes) => bytes as i64,
         Err(_) => -1,
     }

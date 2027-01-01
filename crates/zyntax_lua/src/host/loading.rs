@@ -124,7 +124,7 @@ pub(super) extern "C" fn host_dump(key: i64, strip: bool) -> StringPtr {
 /// held for `$Lua$load_error`.
 pub(super) extern "C" fn host_read_file(path: zrtl::StringConstPtr) -> StringPtr {
     let path = String::from_utf8_lossy(unsafe { bytes_of(path) }).into_owned();
-    match std::fs::read(&path) {
+    match zrtl::heap::blocking(|| std::fs::read(&path)) {
         Ok(bytes) => zrtl::string::string_from_bytes(crate::chunk_bytes(&bytes)),
         Err(e) => {
             let (_, reason) = host_os::c_error(&e);

@@ -1,10 +1,12 @@
 //! Native primitives; storage lifetimes are handled by the shared drop pass.
 
+use zrtl::heap::{blocking, outside_heap};
+
 extern "C" fn print_number(value: f64) {
     if value == 0.0 {
-        print!("{}", if value.is_sign_negative() { "-0" } else { "0" });
+        blocking(|| print!("{}", if value.is_sign_negative() { "-0" } else { "0" }));
     } else {
-        print!("{}", dragonbox_ecma::Buffer::new().format(value));
+        blocking(|| print!("{}", dragonbox_ecma::Buffer::new().format(value)));
     }
 }
 
@@ -94,8 +96,10 @@ extern "C" fn math_max(a: f64, b: f64) -> f64 {
 /// reclaims everything at exit, so every way out of a run goes through here.
 pub fn exit_process(code: i32) -> ! {
     use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
+    blocking(|| {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    });
     #[cfg(unix)]
     {
         // SAFETY: a null stream flushes every open C stream; `_exit` takes no pointers and
@@ -118,15 +122,17 @@ extern "C" fn index_trap(index: f64, length: f64) {
     } else {
         dragonbox_ecma::Buffer::new().format(index).to_string()
     };
-    eprintln!(
-        "RangeError: array index {shown} is outside 0..{length}; TypeScript would read undefined or grow the array"
-    );
+    blocking(|| {
+        eprintln!(
+            "RangeError: array index {shown} is outside 0..{length}; TypeScript would read undefined or grow the array"
+        )
+    });
     exit_process(1);
 }
 
 /// A length `new Array(n)` rejects: negative, fractional, NaN or past 2^32 - 1.
 extern "C" fn array_length_trap(_length: f64) {
-    eprintln!("RangeError: Invalid array length");
+    blocking(|| eprintln!("RangeError: Invalid array length"));
     exit_process(1);
 }
 
@@ -137,7 +143,8 @@ extern "C" fn binding_check(ready: bool, name: zrtl::StringConstPtr) {
     }
     // SAFETY: the compiler passes the binding's name as a string literal.
     let name = unsafe { zrtl::string_as_str(name) }.unwrap_or_default();
-    eprintln!("ReferenceError: Cannot access '{name}' before initialization");
+    let name = outside_heap(name);
+    blocking(|| eprintln!("ReferenceError: Cannot access '{name}' before initialization"));
     exit_process(1);
 }
 
@@ -148,7 +155,12 @@ extern "C" fn assigned_check(assigned: bool, name: zrtl::StringConstPtr) {
     }
     // SAFETY: the compiler passes the binding's name as a string literal.
     let name = unsafe { zrtl::string_as_str(name) }.unwrap_or_default();
-    eprintln!("TypeError: '{name}' is read before it is assigned; TypeScript would read undefined");
+    let name = outside_heap(name);
+    blocking(|| {
+        eprintln!(
+            "TypeError: '{name}' is read before it is assigned; TypeScript would read undefined"
+        )
+    });
     exit_process(1);
 }
 
@@ -159,15 +171,22 @@ extern "C" fn enum_check(ready: bool, name: zrtl::StringConstPtr) {
     }
     // SAFETY: the compiler passes the enum's name as a string literal.
     let name = unsafe { zrtl::string_as_str(name) }.unwrap_or_default();
-    eprintln!("TypeError: Cannot read properties of undefined (enum '{name}' is not declared yet)");
+    let name = outside_heap(name);
+    blocking(|| {
+        eprintln!(
+            "TypeError: Cannot read properties of undefined (enum '{name}' is not declared yet)"
+        )
+    });
     exit_process(1);
 }
 
 /// A switch over an enum whose cases cover every member received a number that is not one.
 extern "C" fn switch_trap() {
-    eprintln!(
-        "TypeError: no case matches the switch value; TypeScript would run past the switch with undefined results"
-    );
+    blocking(|| {
+        eprintln!(
+            "TypeError: no case matches the switch value; TypeScript would run past the switch with undefined results"
+        )
+    });
     exit_process(1);
 }
 
@@ -198,14 +217,14 @@ extern "C" fn performance_now() -> f64 {
 }
 
 extern "C" fn print_undefined() {
-    print!("undefined");
+    blocking(|| print!("undefined"));
 }
 
 extern "C" fn print_space() {
-    print!(" ");
+    blocking(|| print!(" "));
 }
 extern "C" fn print_newline() {
-    println!();
+    blocking(|| println!());
 }
 
 zrtl::zrtl_plugin! {

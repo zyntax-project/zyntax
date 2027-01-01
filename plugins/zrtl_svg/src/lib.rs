@@ -97,7 +97,8 @@ pub extern "C" fn svg_parse_file(path: StringPtr) -> u64 {
         None => return 0,
     };
 
-    let svg_data = match std::fs::read_to_string(path_str) {
+    let path = zrtl::heap::outside_heap(path_str);
+    let svg_data = match zrtl::heap::blocking(|| std::fs::read_to_string(&*path)) {
         Ok(d) => d,
         Err(_) => return 0,
     };

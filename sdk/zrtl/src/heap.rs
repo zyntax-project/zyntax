@@ -21,6 +21,7 @@
 //! [`hold`]s a pointer it keeps where no collector reads, such as a
 //! queue or a table of its own, until it gives the pointer back.
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, TryLockError};
@@ -131,6 +132,17 @@ pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
         Some(Ok(r)) => r,
         Some(Err(panic)) => std::panic::resume_unwind(panic),
         None => unreachable!("the host's blocking region did not call back"),
+    }
+}
+
+/// What a [`blocking`] region may read of `value`, which lies in the
+/// program's heap: a copy where a host installed a region, `value` itself
+/// otherwise.
+pub fn outside_heap<T: ToOwned + ?Sized>(value: &T) -> Cow<'_, T> {
+    if BLOCKING.load(Ordering::Relaxed) == 0 {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_owned())
     }
 }
 

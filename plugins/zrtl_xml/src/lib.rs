@@ -97,7 +97,8 @@ pub extern "C" fn xml_parse_file(path: StringPtr) -> u64 {
         None => return 0,
     };
 
-    match std::fs::read_to_string(path_str) {
+    let path = zrtl::heap::outside_heap(path_str);
+    match zrtl::heap::blocking(|| std::fs::read_to_string(&*path)) {
         Ok(content) => parse_xml_string(&content),
         Err(_) => 0,
     }

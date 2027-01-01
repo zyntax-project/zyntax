@@ -1587,23 +1587,34 @@ pub extern "C" fn tensor_contiguous(tensor: TensorPtr) -> TensorPtr {
 pub extern "C" fn tensor_print(tensor: TensorPtr) {
     use std::io::Write;
 
+    let text = printed(tensor);
+    zrtl::heap::blocking(|| {
+        print!("{text}");
+        std::io::stdout().flush().ok();
+    });
+}
+
+/// What [`tensor_print`] writes.
+fn printed(tensor: TensorPtr) -> String {
+    use std::fmt::Write;
+
     if tensor.is_null() {
-        print!("tensor(null)");
-        return;
+        return "tensor(null)".to_string();
     }
+    let mut text = String::new();
 
     unsafe {
         let t = &*tensor;
         let numel = t.numel();
         let shape = &t.shape[..t.ndim as usize];
 
-        print!("tensor([");
+        let _ = write!(text, "tensor([");
 
         // Print elements (limit to first 10 for readability)
         let max_print = 10.min(numel);
         for i in 0..max_print {
             if i > 0 {
-                print!(", ");
+                let _ = write!(text, ", ");
             }
 
             // Get element value based on dtype
@@ -1611,57 +1622,73 @@ pub extern "C" fn tensor_print(tensor: TensorPtr) {
                 DType::F32 => {
                     let val = *(t.data as *const f32).add(i);
                     if val.fract() == 0.0 && val.abs() < 1e6 {
-                        print!("{:.1}", val);
+                        let _ = write!(text, "{:.1}", val);
                     } else {
-                        print!("{:.6}", val);
+                        let _ = write!(text, "{:.6}", val);
                     }
                 }
                 DType::F64 => {
                     let val = *(t.data as *const f64).add(i);
                     if val.fract() == 0.0 && val.abs() < 1e6 {
-                        print!("{:.1}", val);
+                        let _ = write!(text, "{:.1}", val);
                     } else {
-                        print!("{:.6}", val);
+                        let _ = write!(text, "{:.6}", val);
                     }
                 }
-                DType::I32 => print!("{}", *(t.data as *const i32).add(i)),
-                DType::I64 => print!("{}", *(t.data as *const i64).add(i)),
-                _ => print!("?"),
+                DType::I32 => {
+                    let _ = write!(text, "{}", *(t.data as *const i32).add(i));
+                }
+                DType::I64 => {
+                    let _ = write!(text, "{}", *(t.data as *const i64).add(i));
+                }
+                _ => {
+                    let _ = write!(text, "?");
+                }
             }
         }
 
         if numel > max_print {
-            print!(", ... ({} more)", numel - max_print);
+            let _ = write!(text, ", ... ({} more)", numel - max_print);
         }
 
-        print!("], shape=[");
+        let _ = write!(text, "], shape=[");
         for (i, &dim) in shape.iter().enumerate() {
             if i > 0 {
-                print!(", ");
+                let _ = write!(text, ", ");
             }
-            print!("{}", dim);
+            let _ = write!(text, "{}", dim);
         }
-        print!("]");
+        let _ = write!(text, "]");
 
         // Print dtype
         match t.dtype {
-            DType::F32 => print!(", dtype=f32"),
-            DType::F64 => print!(", dtype=f64"),
-            DType::I32 => print!(", dtype=i32"),
-            DType::I64 => print!(", dtype=i64"),
-            _ => print!(", dtype=?"),
+            DType::F32 => {
+                let _ = write!(text, ", dtype=f32");
+            }
+            DType::F64 => {
+                let _ = write!(text, ", dtype=f64");
+            }
+            DType::I32 => {
+                let _ = write!(text, ", dtype=i32");
+            }
+            DType::I64 => {
+                let _ = write!(text, ", dtype=i64");
+            }
+            _ => {
+                let _ = write!(text, ", dtype=?");
+            }
         }
 
-        print!(")");
-        std::io::stdout().flush().ok();
+        let _ = write!(text, ")");
     }
+    text
 }
 
 /// Print tensor contents to stdout with newline
 #[no_mangle]
 pub extern "C" fn tensor_println(tensor: TensorPtr) {
     tensor_print(tensor);
-    println!();
+    zrtl::heap::blocking(|| println!());
 }
 
 /// Convert tensor to string representation (for Display trait)

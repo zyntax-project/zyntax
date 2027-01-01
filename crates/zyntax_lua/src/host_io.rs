@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use zrtl::StringPtr;
-use zrtl::heap::blocking;
+use zrtl::heap::{blocking, outside_heap};
 
 use crate::host::Numeral;
 
@@ -73,7 +73,7 @@ impl Stream {
         }
         let bytes = std::mem::take(&mut self.pending);
         match &mut self.inner {
-            Inner::Disk(f) => f.write_all(&bytes),
+            Inner::Disk(f) => blocking(|| f.write_all(&bytes)),
             _ => Ok(()),
         }
     }
@@ -87,10 +87,10 @@ impl Stream {
         self.ahead.clear();
         self.at = 0;
         let mut buf = vec![0u8; CHUNK];
-        // A terminal or a pipe may have nothing yet.
+        // A terminal or a pipe, named ones too, may have nothing yet.
         let n = match &mut self.inner {
             Inner::Stdin => blocking(|| std::io::stdin().lock().read(&mut buf))?,
-            Inner::Disk(f) => f.read(&mut buf)?,
+            Inner::Disk(f) => blocking(|| f.read(&mut buf))?,
             Inner::Pipe { child, read: true } => match child.stdout.as_mut() {
                 Some(out) => blocking(|| out.read(&mut buf))?,
                 None => 0,
@@ -183,13 +183,18 @@ impl Stream {
             return if due { self.drain() } else { Ok(()) };
         }
         match &mut self.inner {
-            Inner::Stdout => std::io::stdout().lock().write_all(bytes),
-            Inner::Stderr => std::io::stderr().lock().write_all(bytes),
+            // Each can wait for what reads it, so it writes a copy.
+            Inner::Stdout => {
+                let bytes = outside_heap(bytes);
+                blocking(|| std::io::stdout().lock().write_all(&bytes))
+            }
+            Inner::Stderr => {
+                let bytes = outside_heap(bytes);
+                blocking(|| std::io::stderr().lock().write_all(&bytes))
+            }
             Inner::Pipe { child, read: false } => match child.stdin.as_mut() {
-                // The write can wait for the process to read, so it reads a
-                // copy.
                 Some(stdin) => {
-                    let bytes = bytes.to_vec();
+                    let bytes = outside_heap(bytes);
                     blocking(|| stdin.write_all(&bytes))
                 }
                 None => Ok(()),
@@ -215,8 +220,8 @@ impl Stream {
     fn flush(&mut self) -> std::io::Result<()> {
         self.drain()?;
         match &mut self.inner {
-            Inner::Stdout => std::io::stdout().lock().flush(),
-            Inner::Stderr => std::io::stderr().lock().flush(),
+            Inner::Stdout => blocking(|| std::io::stdout().lock().flush()),
+            Inner::Stderr => blocking(|| std::io::stderr().lock().flush()),
             Inner::Disk(f) => f.flush(),
             Inner::Pipe { child, read: false } => match child.stdin.as_mut() {
                 Some(stdin) => stdin.flush(),
@@ -346,7 +351,8 @@ pub(crate) extern "C" fn host_io_open(
             options.append(true).create(true).read(plus);
         }
     }
-    match options.open(&name) {
+    // A named pipe opens once its other end does.
+    match blocking(|| options.open(&name)) {
         Ok(f) => register(Stream::new(Inner::Disk(f))),
         Err(e) => {
             note(&e, Some(&name));
@@ -706,7 +712,7 @@ pub(crate) extern "C" fn host_io_flush_all() {
             let _ = stream.flush();
         }
     });
-    let _ = std::io::stdout().lock().flush();
+    let _ = blocking(|| std::io::stdout().lock().flush());
 }
 
 pub(crate) extern "C" fn host_io_flush(h: i64) -> i64 {

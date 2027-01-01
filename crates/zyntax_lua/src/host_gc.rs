@@ -682,21 +682,21 @@ pub(crate) extern "C" fn host_warn(message: zrtl::StringConstPtr, tocont: bool) 
         return;
     }
     use std::io::Write;
-    let mut err = std::io::stderr().lock();
-    match s.warn {
+    let mut out = match s.warn {
         Warn::Off => return,
-        Warn::On => {
-            let _ = err.write_all(b"Lua warning: ");
-        }
-        Warn::Continued => {}
-    }
-    let _ = err.write_all(text);
+        Warn::On => b"Lua warning: ".to_vec(),
+        Warn::Continued => Vec::new(),
+    };
+    out.extend_from_slice(text);
     if tocont {
         s.warn = Warn::Continued;
     } else {
-        let _ = err.write_all(b"\n");
+        out.push(b'\n');
         s.warn = Warn::On;
     }
+    // The write can wait, which nothing that asks the state does.
+    drop(s);
+    let _ = zrtl::heap::blocking(|| std::io::stderr().lock().write_all(&out));
 }
 
 pub(crate) static SYMBOLS: [zrtl::ZrtlSymbol; 8] = [

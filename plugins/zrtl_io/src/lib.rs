@@ -26,8 +26,24 @@
 //! - `$IO$format_bool` - Format boolean as ZRTL string
 
 use std::io::{self, BufRead, Write};
-use zrtl::heap::blocking;
+use zrtl::heap::{blocking, outside_heap};
 use zrtl::{string_free, string_length, string_new, zrtl_plugin, StringConstPtr, StringPtr};
+
+// The standard streams can wait for what reads them, so each write is a
+// region, which takes and gives back the stream's lock inside. What is
+// written lies outside the program's heap.
+macro_rules! out {
+    ($($text:tt)*) => { blocking(|| print!($($text)*)) };
+}
+macro_rules! outln {
+    ($($text:tt)*) => { blocking(|| println!($($text)*)) };
+}
+macro_rules! err {
+    ($($text:tt)*) => { blocking(|| eprint!($($text)*)) };
+}
+macro_rules! errln {
+    ($($text:tt)*) => { blocking(|| eprintln!($($text)*)) };
+}
 
 // ============================================================================
 // DynamicBox Dropper Functions
@@ -56,8 +72,8 @@ pub unsafe extern "C" fn io_print(s: StringConstPtr) {
         return;
     }
     if string_length(s) > 0 {
-        if let Some(str_slice) = zrtl::string_as_str(s) {
-            print!("{}", str_slice);
+        if let Some(text) = zrtl::string_as_str(s).map(outside_heap) {
+            out!("{text}");
         }
     }
 }
@@ -69,17 +85,17 @@ pub unsafe extern "C" fn io_print(s: StringConstPtr) {
 #[no_mangle]
 pub unsafe extern "C" fn io_println(s: StringConstPtr) {
     if s.is_null() {
-        println!();
+        outln!();
         return;
     }
     if string_length(s) > 0 {
-        if let Some(str_slice) = zrtl::string_as_str(s) {
-            println!("{}", str_slice);
+        if let Some(text) = zrtl::string_as_str(s).map(outside_heap) {
+            outln!("{text}");
         } else {
-            println!();
+            outln!();
         }
     } else {
-        println!();
+        outln!();
     }
 }
 
@@ -93,8 +109,8 @@ pub unsafe extern "C" fn io_eprint(s: StringConstPtr) {
         return;
     }
     if string_length(s) > 0 {
-        if let Some(str_slice) = zrtl::string_as_str(s) {
-            eprint!("{}", str_slice);
+        if let Some(text) = zrtl::string_as_str(s).map(outside_heap) {
+            err!("{text}");
         }
     }
 }
@@ -106,17 +122,17 @@ pub unsafe extern "C" fn io_eprint(s: StringConstPtr) {
 #[no_mangle]
 pub unsafe extern "C" fn io_eprintln(s: StringConstPtr) {
     if s.is_null() {
-        eprintln!();
+        errln!();
         return;
     }
     if string_length(s) > 0 {
-        if let Some(str_slice) = zrtl::string_as_str(s) {
-            eprintln!("{}", str_slice);
+        if let Some(text) = zrtl::string_as_str(s).map(outside_heap) {
+            errln!("{text}");
         } else {
-            eprintln!();
+            errln!();
         }
     } else {
-        eprintln!();
+        errln!();
     }
 }
 
@@ -127,56 +143,56 @@ pub unsafe extern "C" fn io_eprintln(s: StringConstPtr) {
 /// Print an i64 to stdout
 #[no_mangle]
 pub extern "C" fn io_print_i64(value: i64) {
-    print!("{}", value);
+    out!("{}", value);
 }
 
 /// Print an i64 to stdout with newline
 #[no_mangle]
 pub extern "C" fn io_println_i64(value: i64) {
-    println!("{}", value);
+    outln!("{}", value);
 }
 
 /// Print a u64 to stdout
 #[no_mangle]
 pub extern "C" fn io_print_u64(value: u64) {
-    print!("{}", value);
+    out!("{}", value);
 }
 
 /// Print a u64 to stdout with newline
 #[no_mangle]
 pub extern "C" fn io_println_u64(value: u64) {
-    println!("{}", value);
+    outln!("{}", value);
 }
 
 /// Print an f64 to stdout
 #[no_mangle]
 pub extern "C" fn io_print_f64(value: f64) {
-    print!("{}", value);
+    out!("{}", value);
 }
 
 /// Print an f64 to stdout with newline
 #[no_mangle]
 pub extern "C" fn io_println_f64(value: f64) {
-    println!("{}", value);
+    outln!("{}", value);
 }
 
 /// Print a boolean to stdout
 #[no_mangle]
 pub extern "C" fn io_print_bool(value: bool) {
-    print!("{}", value);
+    out!("{}", value);
 }
 
 /// Print a boolean to stdout with newline
 #[no_mangle]
 pub extern "C" fn io_println_bool(value: bool) {
-    println!("{}", value);
+    outln!("{}", value);
 }
 
 /// Print a single character (Unicode codepoint) to stdout
 #[no_mangle]
 pub extern "C" fn io_print_char(codepoint: u32) {
     if let Some(c) = char::from_u32(codepoint) {
-        print!("{}", c);
+        out!("{}", c);
     }
 }
 
@@ -184,9 +200,9 @@ pub extern "C" fn io_print_char(codepoint: u32) {
 #[no_mangle]
 pub extern "C" fn io_println_char(codepoint: u32) {
     if let Some(c) = char::from_u32(codepoint) {
-        println!("{}", c);
+        outln!("{}", c);
     } else {
-        println!();
+        outln!();
     }
 }
 
@@ -198,7 +214,7 @@ pub extern "C" fn io_println_char(codepoint: u32) {
 /// Returns 0 on success, -1 on error
 #[no_mangle]
 pub extern "C" fn io_flush() -> i32 {
-    match io::stdout().flush() {
+    match blocking(|| io::stdout().flush()) {
         Ok(()) => 0,
         Err(_) => -1,
     }
@@ -208,7 +224,7 @@ pub extern "C" fn io_flush() -> i32 {
 /// Returns 0 on success, -1 on error
 #[no_mangle]
 pub extern "C" fn io_flush_stderr() -> i32 {
-    match io::stderr().flush() {
+    match blocking(|| io::stderr().flush()) {
         Ok(()) => 0,
         Err(_) => -1,
     }
@@ -256,7 +272,7 @@ pub unsafe extern "C" fn io_input(prompt: StringConstPtr) -> StringPtr {
     // Print prompt if provided
     if !prompt.is_null() {
         io_print(prompt);
-        let _ = io::stdout().flush();
+        let _ = blocking(|| io::stdout().flush());
     }
     io_read_line()
 }
@@ -737,48 +753,48 @@ unsafe fn format_dynamic_box(value: &zrtl::DynamicBox, output: &mut String) {
 #[no_mangle]
 pub unsafe extern "C" fn io_print_dynamic(value_ptr: *const zrtl::DynamicBox) {
     if value_ptr.is_null() {
-        print!("null");
+        out!("null");
         return;
     }
     let mut output = String::new();
     format_dynamic_box(&*value_ptr, &mut output);
-    print!("{}", output);
+    out!("{}", output);
 }
 
 /// Print any DynamicBox value with newline
 #[no_mangle]
 pub unsafe extern "C" fn io_println_dynamic(value_ptr: *const zrtl::DynamicBox) {
     if value_ptr.is_null() {
-        println!("null");
+        outln!("null");
         return;
     }
     let mut output = String::new();
     format_dynamic_box(&*value_ptr, &mut output);
-    println!("{}", output);
+    outln!("{}", output);
 }
 
 /// Print any DynamicBox value to stderr
 #[no_mangle]
 pub unsafe extern "C" fn io_eprint_dynamic(value_ptr: *const zrtl::DynamicBox) {
     if value_ptr.is_null() {
-        eprint!("null");
+        err!("null");
         return;
     }
     let mut output = String::new();
     format_dynamic_box(&*value_ptr, &mut output);
-    eprint!("{}", output);
+    err!("{}", output);
 }
 
 /// Print any DynamicBox value to stderr with newline
 #[no_mangle]
 pub unsafe extern "C" fn io_eprintln_dynamic(value_ptr: *const zrtl::DynamicBox) {
     if value_ptr.is_null() {
-        eprintln!("null");
+        errln!("null");
         return;
     }
     let mut output = String::new();
     format_dynamic_box(&*value_ptr, &mut output);
-    eprintln!("{}", output);
+    errln!("{}", output);
 }
 
 /// Format a DynamicBox value to a ZRTL string
@@ -934,128 +950,82 @@ pub unsafe extern "C" fn io_format_text_as(text: StringConstPtr, format: i64) ->
 // Array Print Functions (direct, without DynamicBox wrapper)
 // ============================================================================
 
+/// The first elements of an array, in brackets.
+unsafe fn array_text<T: std::fmt::Display>(arr: zrtl::ArrayConstPtr) -> String {
+    if arr.is_null() {
+        return "[]".to_string();
+    }
+    let len = zrtl::array_length(arr) as usize;
+    let data: *const T = zrtl::array_data(arr);
+
+    let mut text = String::from("[");
+    for i in 0..len.min(10) {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        let _ = write!(text, "{}", *data.add(i));
+    }
+    if len > 10 {
+        let _ = write!(text, ", ... ({} more)", len - 10);
+    }
+    text.push(']');
+    text
+}
+
 /// Print a ZRTL array of f32 values
 #[no_mangle]
 pub unsafe extern "C" fn io_print_array_f32(arr: zrtl::ArrayConstPtr) {
-    if arr.is_null() {
-        print!("[]");
-        return;
-    }
-
-    let len = zrtl::array_length(arr) as usize;
-    let data: *const f32 = zrtl::array_data(arr);
-
-    print!("[");
-    for i in 0..len.min(10) {
-        if i > 0 {
-            print!(", ");
-        }
-        print!("{}", *data.add(i));
-    }
-    if len > 10 {
-        print!(", ... ({} more)", len - 10);
-    }
-    print!("]");
+    let text = array_text::<f32>(arr);
+    out!("{text}");
 }
 
 /// Print a ZRTL array of i32 values
 #[no_mangle]
 pub unsafe extern "C" fn io_print_array_i32(arr: zrtl::ArrayConstPtr) {
-    if arr.is_null() {
-        print!("[]");
-        return;
-    }
-
-    let len = zrtl::array_length(arr) as usize;
-    let data: *const i32 = zrtl::array_data(arr);
-
-    print!("[");
-    for i in 0..len.min(10) {
-        if i > 0 {
-            print!(", ");
-        }
-        print!("{}", *data.add(i));
-    }
-    if len > 10 {
-        print!(", ... ({} more)", len - 10);
-    }
-    print!("]");
+    let text = array_text::<i32>(arr);
+    out!("{text}");
 }
 
 /// Print a ZRTL array of i64 values
 #[no_mangle]
 pub unsafe extern "C" fn io_print_array_i64(arr: zrtl::ArrayConstPtr) {
-    if arr.is_null() {
-        print!("[]");
-        return;
-    }
-
-    let len = zrtl::array_length(arr) as usize;
-    let data: *const i64 = zrtl::array_data(arr);
-
-    print!("[");
-    for i in 0..len.min(10) {
-        if i > 0 {
-            print!(", ");
-        }
-        print!("{}", *data.add(i));
-    }
-    if len > 10 {
-        print!(", ... ({} more)", len - 10);
-    }
-    print!("]");
+    let text = array_text::<i64>(arr);
+    out!("{text}");
 }
 
 /// Print a ZRTL array of f64 values
 #[no_mangle]
 pub unsafe extern "C" fn io_print_array_f64(arr: zrtl::ArrayConstPtr) {
-    if arr.is_null() {
-        print!("[]");
-        return;
-    }
-
-    let len = zrtl::array_length(arr) as usize;
-    let data: *const f64 = zrtl::array_data(arr);
-
-    print!("[");
-    for i in 0..len.min(10) {
-        if i > 0 {
-            print!(", ");
-        }
-        print!("{}", *data.add(i));
-    }
-    if len > 10 {
-        print!(", ... ({} more)", len - 10);
-    }
-    print!("]");
+    let text = array_text::<f64>(arr);
+    out!("{text}");
 }
 
 /// Print a ZRTL array with newline (f32)
 #[no_mangle]
 pub unsafe extern "C" fn io_println_array_f32(arr: zrtl::ArrayConstPtr) {
     io_print_array_f32(arr);
-    println!();
+    outln!();
 }
 
 /// Print a ZRTL array with newline (i32)
 #[no_mangle]
 pub unsafe extern "C" fn io_println_array_i32(arr: zrtl::ArrayConstPtr) {
     io_print_array_i32(arr);
-    println!();
+    outln!();
 }
 
 /// Print a ZRTL array with newline (i64)
 #[no_mangle]
 pub unsafe extern "C" fn io_println_array_i64(arr: zrtl::ArrayConstPtr) {
     io_print_array_i64(arr);
-    println!();
+    outln!();
 }
 
 /// Print a ZRTL array with newline (f64)
 #[no_mangle]
 pub unsafe extern "C" fn io_println_array_f64(arr: zrtl::ArrayConstPtr) {
     io_print_array_f64(arr);
-    println!();
+    outln!();
 }
 
 // ============================================================================

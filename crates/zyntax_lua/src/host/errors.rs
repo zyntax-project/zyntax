@@ -14,7 +14,7 @@ pub(super) extern "C" fn host_report_pending(err: *const DynamicBox) {
         out.push(b'\n');
     }
     host_io::host_io_flush_all();
-    let _ = std::io::stderr().write_all(&out);
+    let _ = zrtl::heap::blocking(|| std::io::stderr().write_all(&out));
 }
 
 /// The end of the program with status 1, after an uncaught error is

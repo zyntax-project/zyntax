@@ -275,16 +275,18 @@ extern "C" fn host_file_write(path: StringConstPtr, data: StringConstPtr, append
         return -1;
     };
     // SAFETY: a blob the program holds.
-    let data = unsafe { blob(data) };
-    let written = if append != 0 {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, data))
-    } else {
-        std::fs::write(&path, data)
-    };
+    let data = zrtl::heap::outside_heap(unsafe { blob(data) });
+    let written = zrtl::heap::blocking(|| {
+        if append != 0 {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &data))
+        } else {
+            std::fs::write(&path, &data)
+        }
+    });
     if written.is_ok() { 0 } else { -1 }
 }
 
@@ -293,7 +295,7 @@ extern "C" fn host_file_read(path: StringConstPtr) -> StringPtr {
     let Some(path) = path_of(path) else {
         return std::ptr::null_mut();
     };
-    match std::fs::read(&path) {
+    match zrtl::heap::blocking(|| std::fs::read(&path)) {
         Ok(bytes) => zrtl::string::string_from_bytes(&bytes),
         Err(_) => std::ptr::null_mut(),
     }
