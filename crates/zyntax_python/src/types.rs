@@ -10369,17 +10369,31 @@ impl Typer<'_> {
                 if a.attr.as_str() == "get"
                     && let Ty::Dict(k) = self.expr(&a.value) =>
             {
-                let value = dict_shape(k).1;
-                match c.arguments.args.get(1) {
-                    Some(default) => value.join(self.expr(default)),
-                    None => value.join(Ty::None),
-                }
+                self.value_or(k, c.arguments.args.get(1))
+            }
+            py::Expr::Attribute(a)
+                if matches!(a.attr.as_str(), "pop" | "setdefault")
+                    && let Some(default) = c.arguments.args.get(1)
+                    && let Ty::Dict(k) = self.expr(&a.value) =>
+            {
+                self.value_or(k, Some(default))
             }
             // A method on a value whose type is known, or not yet.
             py::Expr::Attribute(a) => {
                 self.method_call_ret(self.expr(&a.value), a.attr.as_str(), &c.arguments)
             }
             _ => Ty::Object,
+        }
+    }
+
+    /// A value of dict shape `k`, or `default`, None when it is not given.
+    /// A dict nothing is known to write may still hold anything.
+    fn value_or(&self, k: u16, default: Option<&py::Expr>) -> Ty {
+        let default = default.map_or(Ty::None, |d| self.expr(d));
+        match dict_shape(k).1 {
+            Ty::Unknown if default == Ty::None && self.inferring => Ty::Unknown,
+            Ty::Unknown if default == Ty::None => Ty::Object,
+            value => value.join(default),
         }
     }
 
@@ -10523,6 +10537,13 @@ impl Typer<'_> {
         match name {
             "print" => Ty::None,
             "__absent__" => Ty::Bool,
+            crate::widen::WIDENED => match arg(0) {
+                ty @ Ty::Class(_) => {
+                    crate::records::demote_reached(self.module, ty);
+                    ty
+                }
+                ty => crate::widen::widened(ty),
+            },
             crate::sugar::ITER_OF => match arg(0) {
                 Ty::Int | Ty::Float | Ty::Bool | Ty::None => Ty::Object,
                 ty => ty,

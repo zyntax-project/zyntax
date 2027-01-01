@@ -70,6 +70,7 @@ mod unpack;
 mod varargs;
 mod walk;
 mod walrus;
+mod widen;
 
 pub use zyntax_embed::host::{
     HostClass, HostField, HostMethod, HostModule, HostResolver, HostType, NativeBinding,
@@ -507,10 +508,15 @@ fn parse_with_host(
     // would use.
     let mut kept: Option<Library> = None;
     let mut late = false;
+    // The containers a lowering found written with another kind than
+    // they were made with.
+    let mut widened: HashSet<widen::Place> = HashSet::default();
     loop {
+        widen::reset();
         let readings = Readings {
             demoted: &demoted,
             held: &held,
+            widened: &widened,
             late,
         };
         let result =
@@ -531,9 +537,15 @@ fn parse_with_host(
             .into_iter()
             .filter(|c| !held.contains(c))
             .collect();
-        if found.is_empty() && !grew && !newly_late {
+        let mut written = widen::take_written();
+        written.retain(|at| !widened.contains(at));
+        if found.is_empty() && !grew && !newly_late && written.is_empty() {
             return result;
         }
+        if std::env::var_os("ZYNTAX_TRACE_TYPES").is_some() && !written.is_empty() {
+            eprintln!("[types] read again: written with another kind {written:?}");
+        }
+        widened.extend(written);
         if std::env::var_os("ZYNTAX_TRACE_TYPES").is_some() && !newly_held.is_empty() {
             eprintln!(
                 "[types] read again: held {}, first in {}",
@@ -554,6 +566,8 @@ struct Readings<'a> {
     demoted: &'a HashSet<Vec<String>>,
     /// Classes held as dynamic values, by name.
     held: &'a HashSet<String>,
+    /// The containers written with values of more than one kind.
+    widened: &'a HashSet<widen::Place>,
     /// Whether a call binds its arguments when it runs.
     late: bool,
 }
@@ -570,6 +584,7 @@ fn parse_program_once(
     let Readings {
         demoted,
         held,
+        widened,
         late,
     } = readings;
     // `ZYNTAX_TRACE_LOWER_PHASES=1` times the frontend's steps on stderr,
@@ -691,6 +706,12 @@ fn parse_program_once(
     if matches!(uncaught, Uncaught::Report) && linked.hosts.is_empty() {
         prune::libraries(&mut statements, &mut origins, &libraries, |origin| {
             origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+        });
+    }
+    if !widened.is_empty() {
+        widen::rewrite(&mut statements, widened, &|i| match &origins[i] {
+            Some(name) => files[name],
+            None => 0,
         });
     }
     module.body = statements.into_iter().collect();
@@ -1419,6 +1440,7 @@ fn parse_program_once(
     unchecked.push(adapters_from..declarations.len());
     emit_lifted(&inferred, &mut declarations);
     records::watch(false);
+    widen::settle(&module.body, &|i| inferred.file_of(origins[i].as_deref()));
     if !records::demoted().is_empty() {
         return Err(Error::unsupported_span(
             "a dict literal used as a record",
@@ -2200,6 +2222,7 @@ mod readings {
             let readings = Readings {
                 demoted: &demoted,
                 held: &held,
+                widened: &HashSet::default(),
                 late: false,
             };
             parse_program_once(

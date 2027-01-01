@@ -5791,8 +5791,21 @@ impl<'m> Lowerer<'m> {
         } else {
             self.expr(&a.value)?
         };
+        if a.op == py::Operator::Add
+            && let Ty::List(e) = held.ty
+            && e.code().is_none()
+        {
+            let item = value.ty.element().unwrap_or(Ty::Object);
+            crate::widen::note_write(&a.target, e.ty(), item);
+        }
+        if a.op == py::Operator::Add && held.ty == Ty::Object {
+            crate::widen::note_dynamic(&a.target);
+        }
         let combined = self.combine_in_place(a.op, held, value, &a.value, span)?;
         let combined = self.checked(combined);
+        if let (Place::Item(held), py::Expr::Subscript(sub)) = (&place, &*a.target) {
+            note_store(&sub.value, held.0.ty, held.1.ty, combined.ty);
+        }
         match place {
             Place::Item(held) => {
                 let (seq, index) = *held;
@@ -6231,6 +6244,12 @@ impl<'m> Lowerer<'m> {
                             ty: Ty::List(Elem::Object),
                         }
                     };
+                    if let Some(e) = elem
+                        && e.code().is_none()
+                    {
+                        let item = source.ty.element().unwrap_or(Ty::Object);
+                        crate::widen::note_write(&sub.value, e.ty(), item);
+                    }
                     let typed = match elem {
                         Some(e) => self.coerce(source, Ty::List(e)),
                         None => self.coerce(source, Ty::List(Elem::Object)),
@@ -6290,6 +6309,7 @@ impl<'m> Lowerer<'m> {
                     );
                 }
                 let index = self.index_val(seq.ty, &sub.slice)?;
+                note_store(&sub.value, seq.ty, index.ty, value.ty);
                 return self.store_item(seq, index, value, span, out);
             }
             // `a, b = value`: the value once, then each name an element.
@@ -9661,6 +9681,44 @@ impl<'m> Lowerer<'m> {
         Ok(Some(Val { node, ty: anys }))
     }
 
+    /// Note what the method call `receiver.name(args)` puts in a container
+    /// that is not of the kind it holds.
+    fn note_method_write(&self, receiver: &py::Expr, ty: Ty, name: &str, args: &[py::Expr]) {
+        let item = |e: &py::Expr| {
+            let given = self.ty_of(e);
+            given.element().unwrap_or(Ty::Object)
+        };
+        let note = |slot: Ty, value: Ty| crate::widen::note_write(receiver, slot, value);
+        match (ty, name, args) {
+            (Ty::Object, "append" | "insert" | "extend" | "add" | "update" | "setdefault", _) => {
+                crate::widen::note_dynamic(receiver);
+            }
+            (Ty::List(e), _, _) if e.code().is_some() => {}
+            (Ty::List(e), "append", [v]) | (Ty::List(e), "insert", [_, v]) => {
+                note(e.ty(), self.ty_of(v));
+            }
+            (Ty::List(e), "extend", [v]) => note(e.ty(), item(v)),
+            (Ty::Set(k), "add", [v]) => note(types::set_shape(k).0, self.ty_of(v)),
+            (Ty::Set(k), "update", all) => {
+                for v in all {
+                    note(types::set_shape(k).0, item(v));
+                }
+            }
+            (Ty::Dict(_), "setdefault", [key, rest @ ..]) => {
+                let value = rest.first().map_or(Ty::None, |v| self.ty_of(v));
+                note_store(receiver, ty, self.ty_of(key), value);
+            }
+            (Ty::Dict(k), "update", [other]) => {
+                if let Ty::Dict(j) = self.ty_of(other) {
+                    let (a, b) = (types::dict_shape(k), types::dict_shape(j));
+                    note(a.0, b.0);
+                    note(a.1, b.1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The rows `zip` makes of `given`, or `f` of each row. Two or three
     /// lists are read by the library function `over_lists` has for that
     /// many, when it has one; what is read an item at a time is stepped.
@@ -9908,6 +9966,7 @@ impl<'m> Lowerer<'m> {
             self.check_bound(n, span)?;
         }
         let ty = self.typer_here().expr_num(e);
+        crate::widen::note_made(e, ty);
         let lit = |x: TypedExpression, ty: Ty| Val {
             node: node(x, ty, span),
             ty,
@@ -10256,7 +10315,11 @@ impl<'m> Lowerer<'m> {
             }
             py::Expr::Subscript(sub) => self.subscript(sub, ty, span)?,
             py::Expr::ListComp(c) => {
-                let Ty::List(elem) = ty else { unreachable!() };
+                let elem = match ty {
+                    Ty::List(elem) => elem,
+                    // No item has a type: none is ever made.
+                    _ => Elem::Object,
+                };
                 self.comprehension(&c.generators, Produce::List(elem, &c.elt), span)?
             }
             py::Expr::SetComp(c) => {
@@ -12657,7 +12720,19 @@ impl<'m> Lowerer<'m> {
                     // An array extends from a list as a list does.
                     "extend" | "fromlist" => {
                         expect(1, self)?;
-                        let other = self.expr_as(&args[0], Ty::List(e))?;
+                        let other = self.expr(&args[0])?;
+                        let other = match other.ty {
+                            Ty::List(_) => other,
+                            // What is read once the iterable is.
+                            _ => {
+                                let node = self.iterable(other, span);
+                                self.checked(Val {
+                                    node,
+                                    ty: Ty::List(Elem::Object),
+                                })
+                            }
+                        };
+                        let other = self.coerce(other, Ty::List(e));
                         call(&list_fn("extend", e), vec![list, other], Ty::None, span)
                     }
                     "sort" | "reverse" | "copy" => {
@@ -13201,9 +13276,8 @@ impl<'m> Lowerer<'m> {
                         let arg = lowered.pop().unwrap();
                         // A dynamic operand may be a tuple, which only
                         // iteration reads.
-                        let items = if arg.ty == Ty::Object {
-                            let each =
-                                call("zb_any_iter", vec![arg.node], Ty::List(Elem::Object), span);
+                        let items = if Self::is_pulled(arg.ty) {
+                            let each = self.iterable(arg, span);
                             call(
                                 &list_fn("from_any", Elem::Str),
                                 vec![each],
@@ -14057,6 +14131,9 @@ impl<'m> Lowerer<'m> {
                                 );
                             }
                             Ty::List(_) if keywords.is_empty() => {
+                                let of =
+                                    py::Expr::Name(self.module.bounds[k as usize].receiver.clone());
+                                self.note_method_write(&of, receiver.ty, &info.method, args);
                                 return self.method(receiver, &info.method, args, ty, span);
                             }
                             _ => {}
@@ -14137,6 +14214,7 @@ impl<'m> Lowerer<'m> {
             {
                 return self.method(receiver, a.attr.as_str(), &positional, ty, span);
             }
+            self.note_method_write(&a.value, receiver.ty, a.attr.as_str(), args);
             if let Ty::Class(k) = receiver.ty {
                 return self.method_on(
                     k as usize,
@@ -14268,6 +14346,7 @@ impl<'m> Lowerer<'m> {
         }
         if let py::Expr::Attribute(a) = &*c.func {
             let receiver = self.expr(&a.value)?;
+            self.note_method_write(&a.value, receiver.ty, a.attr.as_str(), args);
             return self.method(receiver, a.attr.as_str(), args, ty, span);
         }
         if !matches!(&*c.func, py::Expr::Name(_)) {
@@ -14422,6 +14501,14 @@ impl<'m> Lowerer<'m> {
                 }
                 // `type(x)` compared with a value: an instance's class as
                 // the value its name is, anything else's type by name.
+                crate::widen::WIDENED => {
+                    let v = self.expr(&args[0])?;
+                    let wide = crate::widen::widened(v.ty);
+                    return Ok(Val {
+                        node: self.coerce(v, wide),
+                        ty: wide,
+                    });
+                }
                 crate::sugar::ITER_OF => {
                     let v = self.expr(&args[0])?;
                     return Ok(match v.ty {
@@ -21412,6 +21499,23 @@ fn order_methods(op: py::CmpOp) -> Option<(&'static str, &'static str)> {
         py::CmpOp::GtE => ("__ge__", "__le__"),
         _ => return None,
     })
+}
+
+/// Note the store `receiver[key] = value` when it is not of the kind the
+/// container, of type `ty`, holds.
+fn note_store(receiver: &py::Expr, ty: Ty, key: Ty, value: Ty) {
+    match ty {
+        Ty::List(e) if e.code().is_none() => {
+            crate::widen::note_write(receiver, e.ty(), value);
+        }
+        Ty::Dict(k) => {
+            let (slot, held) = types::dict_shape(k);
+            crate::widen::note_key(receiver, slot, key);
+            crate::widen::note_write(receiver, held, value);
+        }
+        Ty::Object => crate::widen::note_dynamic(receiver),
+        _ => {}
+    }
 }
 
 fn truth_lit(b: bool, span: Span) -> Node {
