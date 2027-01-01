@@ -122,6 +122,14 @@ pub struct ExternalFunction {
 unsafe impl Send for ExternalFunction {}
 unsafe impl Sync for ExternalFunction {}
 
+/// The interpreter of a runtime whose backend holds every function as native
+/// code and runs what the interpreter refuses.
+fn interpreter_beside_native() -> crate::interp_runtime::InterpRuntime {
+    let mut interp = crate::interp_runtime::InterpRuntime::new();
+    interp.set_native_fallback();
+    interp
+}
+
 impl ZyntaxRuntime {
     /// Create a new runtime with default configuration
     pub fn new() -> RuntimeResult<Self> {
@@ -164,7 +172,7 @@ impl ZyntaxRuntime {
             run_interp_opts: true,
             runtime_events: Vec::new(),
             event_sink: None,
-            interp: std::sync::Mutex::new(crate::interp_runtime::InterpRuntime::new()),
+            interp: std::sync::Mutex::new(interpreter_beside_native()),
             builtin_registry: Arc::new(std::sync::Mutex::new(
                 zyntax_compiler::builtin_class::BuiltinRegistry::with_defaults(),
             )),
@@ -220,7 +228,7 @@ impl ZyntaxRuntime {
             run_interp_opts: true,
             runtime_events: Vec::new(),
             event_sink: None,
-            interp: std::sync::Mutex::new(crate::interp_runtime::InterpRuntime::new()),
+            interp: std::sync::Mutex::new(interpreter_beside_native()),
             builtin_registry: Arc::new(std::sync::Mutex::new(
                 zyntax_compiler::builtin_class::BuiltinRegistry::with_defaults(),
             )),

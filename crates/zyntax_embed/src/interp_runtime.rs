@@ -352,6 +352,12 @@ impl InterpRuntime {
         self.interp.symbol_table_snapshot()
     }
 
+    /// Say that the caller runs what this runtime refuses as native code;
+    /// see [`HirInterpreter::set_native_fallback`].
+    pub fn set_native_fallback(&mut self) {
+        self.interp.set_native_fallback();
+    }
+
     /// Have `tier` compile functions to WebAssembly and run them there. This
     /// is the one tier above the interpreter on wasm32, where the native
     /// ladder of [`Self::set_jit_compiler`] does not exist.

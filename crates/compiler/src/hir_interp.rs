@@ -308,6 +308,20 @@ fn write_constant(c: &HirConstant, ty: &HirType, out: &mut [u8]) {
     }
 }
 
+/// The field a constant of a struct held as its one field is held as, and
+/// any other constant itself.
+fn the_field<'c>(c: &'c HirConstant, ty: &HirType) -> &'c HirConstant {
+    match (c, ty) {
+        (HirConstant::Struct(fields), HirType::Struct(s)) if fields.len() == 1 => {
+            match crate::abi::struct_carried_as_its_field(s) {
+                Some(field) => the_field(&fields[0], field),
+                None => c,
+            }
+        }
+        _ => c,
+    }
+}
+
 fn const_to_zyntax(c: &HirConstant) -> ZyntaxValue {
     match c {
         HirConstant::Bool(b) => ZyntaxValue::Bool(*b),
@@ -421,15 +435,19 @@ pub enum Op {
         lhs: Reg,
         rhs: Reg,
     },
+    /// The amount of a shift counts modulo the width of its type, of which
+    /// `most` is the largest amount.
     IShl {
         dst: Reg,
         lhs: Reg,
         rhs: Reg,
+        most: u8,
     },
     IShr {
         dst: Reg,
         lhs: Reg,
         rhs: Reg,
+        most: u8,
     },
     INeg {
         dst: Reg,
@@ -582,6 +600,7 @@ pub enum Op {
         dst: Reg,
         lhs: Reg,
         rhs: Reg,
+        most: u8,
     },
     UCmpLt {
         dst: Reg,
@@ -1456,7 +1475,7 @@ pub fn compile_function_with(
                         })?;
                     ZyntaxValue::Int(address as i64)
                 }
-                c => const_to_zyntax(c),
+                c => const_to_zyntax(the_field(c, &val_def.ty)),
             };
             let idx = cf.const_pool.len() as u32;
             cf.const_pool.push(value);
@@ -2050,6 +2069,7 @@ fn lower_inst(
                     ty,
                     HirType::U8 | HirType::U16 | HirType::U32 | HirType::U64 | HirType::USize
                 );
+                let most = narrow_int(ty).map_or(63, |(bits, _)| bits - 1);
                 match op {
                     BinaryOp::Add => Op::IAdd { dst, lhs, rhs },
                     BinaryOp::Sub => Op::ISub { dst, lhs, rhs },
@@ -2061,9 +2081,24 @@ fn lower_inst(
                     BinaryOp::And => Op::IAnd { dst, lhs, rhs },
                     BinaryOp::Or => Op::IOr { dst, lhs, rhs },
                     BinaryOp::Xor => Op::IXor { dst, lhs, rhs },
-                    BinaryOp::Shl => Op::IShl { dst, lhs, rhs },
-                    BinaryOp::Shr if unsigned => Op::UShr { dst, lhs, rhs },
-                    BinaryOp::Shr => Op::IShr { dst, lhs, rhs },
+                    BinaryOp::Shl => Op::IShl {
+                        dst,
+                        lhs,
+                        rhs,
+                        most,
+                    },
+                    BinaryOp::Shr if unsigned => Op::UShr {
+                        dst,
+                        lhs,
+                        rhs,
+                        most,
+                    },
+                    BinaryOp::Shr => Op::IShr {
+                        dst,
+                        lhs,
+                        rhs,
+                        most,
+                    },
                     BinaryOp::Eq => Op::ICmpEq { dst, lhs, rhs },
                     BinaryOp::Ne => Op::ICmpNe { dst, lhs, rhs },
                     BinaryOp::Lt if unsigned => Op::UCmpLt { dst, lhs, rhs },
@@ -2090,15 +2125,7 @@ fn lower_inst(
             };
             // Integer ops compute in 64 bits; a narrower result keeps
             // the bits its type has.
-            let narrow = match ty {
-                HirType::I8 => Some((8, true)),
-                HirType::I16 => Some((16, true)),
-                HirType::I32 => Some((32, true)),
-                HirType::U8 => Some((8, false)),
-                HirType::U16 => Some((16, false)),
-                HirType::U32 => Some((32, false)),
-                _ => None,
-            };
+            let narrow = narrow_int(ty);
             let overflows = matches!(
                 op,
                 Op::IAdd { .. }
@@ -3057,22 +3084,12 @@ fn lower_terminator(
         } => {
             let scrut = reg(*value)?;
             let table_idx = cf.switch_pool.len() as u32;
-            // Build table now; we patch case targets afterwards.
+            // Targets are patched afterwards.
             let mut table: Vec<(i64, Pc)> = Vec::with_capacity(cases.len());
-            for (c, _target_bid) in cases {
-                let k = match c {
-                    HirConstant::I32(n) => *n as i64,
-                    HirConstant::I64(n) => *n,
-                    HirConstant::U32(n) => *n as i64,
-                    HirConstant::U64(n) => *n as i64,
-                    HirConstant::Bool(b) => *b as i64,
-                    other => {
-                        return Err(InterpError::UnsupportedInstruction(format!(
-                            "switch case const {:?}",
-                            other
-                        )));
-                    }
-                };
+            for (c, _) in cases {
+                let k = constant_int(c).ok_or_else(|| {
+                    InterpError::UnsupportedInstruction(format!("switch case const {c:?}"))
+                })?;
                 table.push((k, 0));
             }
             cf.switch_pool.push(table);
@@ -3082,9 +3099,35 @@ fn lower_terminator(
                 table: table_idx,
                 default: 0,
             });
-            patches.push((switch_op_idx, 0, *default));
-            for (i, (_, target_bid)) in cases.iter().enumerate() {
-                switch_case_patches.push((table_idx, i, *target_bid));
+            // An edge into phis copies their values on its way, in a thunk
+            // all the edges to one block share.
+            let mut thunks: Vec<(HirId, Option<Pc>)> = Vec::new();
+            let edges = cases.iter().map(|(_, to)| *to).enumerate();
+            for (case, to) in edges.map(|(i, to)| (Some(i), to)).chain([(None, *default)]) {
+                let thunk = match thunks.iter().find(|(known, _)| *known == to) {
+                    Some((_, thunk)) => *thunk,
+                    None => {
+                        let has_phis = func.blocks.get(&to).is_some_and(|b| !b.phis.is_empty());
+                        let thunk = has_phis.then_some(cf.code.len() as Pc);
+                        if has_phis {
+                            emit_phi_copies(cf, to)?;
+                            patches.push((cf.code.len(), 0, to));
+                            cf.code.push(Op::Jump { target: 0 });
+                        }
+                        thunks.push((to, thunk));
+                        thunk
+                    }
+                };
+                match (case, thunk) {
+                    (Some(i), Some(pc)) => cf.switch_pool[table_idx as usize][i].1 = pc,
+                    (Some(i), None) => switch_case_patches.push((table_idx, i, to)),
+                    (None, Some(pc)) => {
+                        if let Op::Switch { default, .. } = &mut cf.code[switch_op_idx] {
+                            *default = pc;
+                        }
+                    }
+                    (None, None) => patches.push((switch_op_idx, 0, to)),
+                }
             }
         }
         HirTerminator::Unreachable => {
@@ -3406,6 +3449,8 @@ pub struct HirInterpreter {
     /// has no code yet is interpreted rather than compiled on the spot.
     #[allow(clippy::type_complexity)]
     address_source: Option<Box<dyn Fn(usize) -> Option<HirId> + Send + Sync>>,
+    /// See [`Self::set_native_fallback`].
+    native_fallback: bool,
     /// The beads of the running frames that asked for resume points,
     /// innermost last; `run` reports each frame gone as it returns.
     waiting_marks: Vec<u64>,
@@ -3554,6 +3599,7 @@ impl HirInterpreter {
             entry_source: None,
             bead_source: None,
             address_source: None,
+            native_fallback: false,
             waiting_marks: Vec::new(),
             run_top: 0,
             frame_extent: 0,
@@ -3821,6 +3867,19 @@ impl HirInterpreter {
         source: Box<dyn Fn(usize) -> Option<HirId> + Send + Sync>,
     ) {
         self.address_source = Some(source);
+    }
+
+    /// Say that native code runs the calls this interpreter refuses. That
+    /// code calls through real addresses, so taking the address of a function
+    /// without a native entry is refused here, and the whole call goes there.
+    pub fn set_native_fallback(&mut self) {
+        self.native_fallback = true;
+    }
+
+    /// Whether the id of a function serves as its address: only where this
+    /// interpreter makes every call through one.
+    fn ids_are_addresses(&self) -> bool {
+        self.entry_source.is_none() && !self.native_fallback
     }
 
     /// How many frames have left this interpreter for compiled code at a
@@ -4943,17 +5002,27 @@ impl HirInterpreter {
                         ibin(&regs[*lhs as usize], &regs[*rhs as usize], |a, b| a ^ b)?;
                     pc += 1;
                 }
-                Op::IShl { dst, lhs, rhs } => {
+                Op::IShl {
+                    dst,
+                    lhs,
+                    rhs,
+                    most,
+                } => {
                     regs[*dst as usize] =
                         ibin(&regs[*lhs as usize], &regs[*rhs as usize], |a, b| {
-                            a.wrapping_shl(b as u32)
+                            a.wrapping_shl(b as u32 & u32::from(*most))
                         })?;
                     pc += 1;
                 }
-                Op::IShr { dst, lhs, rhs } => {
+                Op::IShr {
+                    dst,
+                    lhs,
+                    rhs,
+                    most,
+                } => {
                     regs[*dst as usize] =
                         ibin(&regs[*lhs as usize], &regs[*rhs as usize], |a, b| {
-                            a.wrapping_shr(b as u32)
+                            a.wrapping_shr(b as u32 & u32::from(*most))
                         })?;
                     pc += 1;
                 }
@@ -5150,10 +5219,15 @@ impl HirInterpreter {
                     regs[*dst as usize] = v;
                     pc += 1;
                 }
-                Op::UShr { dst, lhs, rhs } => {
+                Op::UShr {
+                    dst,
+                    lhs,
+                    rhs,
+                    most,
+                } => {
                     regs[*dst as usize] =
                         ibin(&regs[*lhs as usize], &regs[*rhs as usize], |a, b| {
-                            (a as u64).wrapping_shr(b as u32) as i64
+                            (a as u64).wrapping_shr(b as u32 & u32::from(*most)) as i64
                         })?;
                     pc += 1;
                 }
@@ -5213,7 +5287,9 @@ impl HirInterpreter {
                 }
                 Op::Cast { dst, src, op, ty } => {
                     let target = &cf.type_pool[*ty as usize];
-                    regs[*dst as usize] = eval_cast(*op, regs[*src as usize].clone(), target)?;
+                    let from = &cf.reg_types[*src as usize];
+                    regs[*dst as usize] =
+                        eval_cast(*op, regs[*src as usize].clone(), from, target)?;
                     pc += 1;
                 }
                 Op::MakeUnion {
@@ -5370,11 +5446,10 @@ impl HirInterpreter {
                 }
                 Op::FuncAddr { dst, fn_id } => {
                     // With a native tier the address is the function's
-                    // entry; without one it is the handle a host
-                    // dispatcher resolves (the wasm shim's closure table).
+                    // entry; without one it is its id.
                     let addr = match self.native_entry(*fn_id) {
                         Some(entry) => entry as usize,
-                        None if self.entry_source.is_none() => fn_id.to_handle_hash() as usize,
+                        None if self.ids_are_addresses() => fn_id.to_handle_hash() as usize,
                         None => {
                             return Err(InterpError::UnsupportedInstruction(
                                 "taking the address of a function no tier holds".to_string(),
@@ -6117,8 +6192,7 @@ impl HirInterpreter {
                         None
                     } else if let Some(source) = &self.address_source {
                         source(handle as usize)
-                    } else if self.entry_source.is_none() {
-                        // With no native tier a function's address is its id.
+                    } else if self.ids_are_addresses() {
                         u32::try_from(handle).ok().map(HirId::from_raw)
                     } else {
                         None
@@ -6370,7 +6444,37 @@ fn apply_lane_minmax(kind: VectorMinMaxKind, a: &ZyntaxValue, b: &ZyntaxValue) -
     }
 }
 
-fn eval_cast(op: CastOp, o: ZyntaxValue, ty: &HirType) -> Result<ZyntaxValue, InterpError> {
+/// Width and sign of an integer type narrower than 64 bits.
+fn narrow_int(ty: &HirType) -> Option<(u8, bool)> {
+    Some(match ty {
+        HirType::I8 => (8, true),
+        HirType::I16 => (16, true),
+        HirType::I32 => (32, true),
+        HirType::U8 => (8, false),
+        HirType::U16 => (16, false),
+        HirType::U32 => (32, false),
+        _ => return None,
+    })
+}
+
+/// The bits an integer `n` of type `ty` has, read as signed or unsigned.
+fn reread(n: i64, ty: &HirType, signed: bool) -> i64 {
+    let unused = narrow_int(ty).map_or(0, |(bits, _)| 64 - u32::from(bits));
+    if signed {
+        (n << unused) >> unused
+    } else {
+        ((n << unused) as u64 >> unused) as i64
+    }
+}
+
+/// Cast `o`, of type `from`, to `ty`. The operation and not `from` says by
+/// which sign an integer is read.
+fn eval_cast(
+    op: CastOp,
+    o: ZyntaxValue,
+    from: &HirType,
+    ty: &HirType,
+) -> Result<ZyntaxValue, InterpError> {
     let raw_i64 = value_to_i64(&o);
     let raw_f64 = value_to_f64(&o);
     match op {
@@ -6391,6 +6495,10 @@ fn eval_cast(op: CastOp, o: ZyntaxValue, ty: &HirType) -> Result<ZyntaxValue, In
         }
         CastOp::Trunc | CastOp::ZExt | CastOp::SExt => {
             if let Some(n) = raw_i64 {
+                let n = match op {
+                    CastOp::Trunc => n,
+                    _ => reread(n, from, op == CastOp::SExt),
+                };
                 Ok(value_from_i64_as(ty, n))
             } else {
                 Ok(o)
@@ -6412,15 +6520,12 @@ fn eval_cast(op: CastOp, o: ZyntaxValue, ty: &HirType) -> Result<ZyntaxValue, In
                 Ok(o)
             }
         }
-        // Float widening / narrowing. ZyntaxValue stores all floats as
-        // f64; for `FpTrunc` to f32 we narrow then re-widen so the
-        // resulting `Float` has f32-precision content.
         CastOp::FpExt => match raw_f64 {
             Some(x) => Ok(ZyntaxValue::Float(x)),
             None => Ok(o),
         },
         CastOp::FpTrunc => match raw_f64 {
-            Some(x) => Ok(ZyntaxValue::Float(x as f32 as f64)),
+            Some(x) => Ok(ZyntaxValue::F32(x as f32)),
             None => Ok(o),
         },
         CastOp::FpToSi | CastOp::FpToUi => match raw_f64 {
@@ -6434,9 +6539,13 @@ fn eval_cast(op: CastOp, o: ZyntaxValue, ty: &HirType) -> Result<ZyntaxValue, In
         },
         CastOp::SiToFp | CastOp::UiToFp => {
             if let Some(n) = raw_i64 {
-                match ty {
-                    HirType::F64 => Ok(ZyntaxValue::Float(n as f64)),
-                    HirType::F32 => Ok(ZyntaxValue::Float(n as f32 as f64)),
+                let signed = op == CastOp::SiToFp;
+                let n = reread(n, from, signed);
+                match (ty, signed) {
+                    (HirType::F64, true) => Ok(ZyntaxValue::Float(n as f64)),
+                    (HirType::F64, false) => Ok(ZyntaxValue::Float(n as u64 as f64)),
+                    (HirType::F32, true) => Ok(ZyntaxValue::F32(n as f32)),
+                    (HirType::F32, false) => Ok(ZyntaxValue::F32(n as u64 as f32)),
                     _ => Ok(o),
                 }
             } else {
@@ -7253,18 +7362,22 @@ mod tests {
         ] {
             let value = ZyntaxValue::Float(f64::from_bits(bits));
             let ZyntaxValue::Float(same) =
-                eval_cast(CastOp::Bitcast, value.clone(), &HirType::F64).unwrap()
+                eval_cast(CastOp::Bitcast, value.clone(), &HirType::F64, &HirType::F64).unwrap()
             else {
                 panic!("expected float")
             };
             assert_eq!(same.to_bits(), bits);
             assert_eq!(
-                eval_cast(CastOp::Bitcast, value, &HirType::U64).unwrap(),
+                eval_cast(CastOp::Bitcast, value, &HirType::F64, &HirType::U64).unwrap(),
                 ZyntaxValue::UInt(bits)
             );
-            let ZyntaxValue::Float(back) =
-                eval_cast(CastOp::Bitcast, ZyntaxValue::UInt(bits), &HirType::F64).unwrap()
-            else {
+            let ZyntaxValue::Float(back) = eval_cast(
+                CastOp::Bitcast,
+                ZyntaxValue::UInt(bits),
+                &HirType::U64,
+                &HirType::F64,
+            )
+            .unwrap() else {
                 panic!("expected float")
             };
             assert_eq!(back.to_bits(), bits);
@@ -7278,13 +7391,13 @@ mod tests {
         ] {
             let value = ZyntaxValue::F32(f32::from_bits(bits));
             let ZyntaxValue::F32(same) =
-                eval_cast(CastOp::Bitcast, value.clone(), &HirType::F32).unwrap()
+                eval_cast(CastOp::Bitcast, value.clone(), &HirType::F32, &HirType::F32).unwrap()
             else {
                 panic!("expected float")
             };
             assert_eq!(same.to_bits(), bits);
             assert_eq!(
-                eval_cast(CastOp::Bitcast, value, &HirType::U32).unwrap(),
+                eval_cast(CastOp::Bitcast, value, &HirType::F32, &HirType::U32).unwrap(),
                 ZyntaxValue::U32(bits)
             );
         }
