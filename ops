@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798545130,"nonce":"h6/EWsCf4ZF4gYsrRDnqPSAlY40=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820999,"nonce":"p3xHTHF2SOQ2kxiSdhGw5o/JDu4=","message":"Fixed by f4a707094faa65cd654eeda7e25727fbf42795b4 (\"Lua: ...negative zero...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
