@@ -63,6 +63,7 @@ pub mod effect_handler_resolution; // Handler resolution for effect dispatch
 pub mod error_flag; // Pending-error checks the error flag's state decides
 pub mod exclusive_args; // An exclusive argument may not be a second name for another
 pub mod exit_merge; // Equal ways out of a function become one
+pub mod extern_signatures; // Types of externs declared without any, from their calls
 pub mod fiber_backend; // `FiberCfg` trait + global install slot for fiber primitives
 pub mod fiber_lowering; // First-class fiber HIR ops → Call::Symbol("krio_fiber_*") rewrite
 pub mod fma_contract; // FMA contraction: rewrite fadd(fmul a b, c) → fma(a, b, c)
@@ -1923,6 +1924,13 @@ pub fn run_native_only_opts(module: &mut HirModule) -> parallel_dispatch::Dispat
 
 pub fn run_interp_safe_opts(module: &mut HirModule) -> InterpOptStats {
     run_interp_safe_opts_with(module, true, None, false, None)
+}
+
+/// [`run_interp_safe_opts`] over a whole program compiled before it runs:
+/// its loops take the counter vectors its functions' first compiles would
+/// give them, since nothing optimises its bodies again.
+pub fn run_program_opts(module: &mut HirModule) -> InterpOptStats {
+    run_interp_safe_opts_with(module, true, None, true, None)
 }
 
 /// What the passes learn about a module as a whole and optimising one

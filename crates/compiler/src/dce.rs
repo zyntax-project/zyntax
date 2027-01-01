@@ -46,10 +46,11 @@ pub fn reachable_function_ids_with(
     entry_names: &[&str],
     shell_callees: &dyn Fn(HirId) -> Option<Vec<HirId>>,
 ) -> ResultSet {
+    let entry_names: rustc_hash::FxHashSet<&str> = entry_names.iter().copied().collect();
     let mut roots: Vec<HirId> = Vec::new();
     for (id, function) in &module.functions {
         if let Some(name) = function.name.as_str() {
-            if entry_names.contains(&name) {
+            if entry_names.contains(name) {
                 roots.push(*id);
             }
         }

@@ -849,11 +849,20 @@ fn compile_preserving_request(request: *const u8) -> CompilerResult<usize> {
 }
 
 /// The ISA for the target `triple` names, configured as [`host_isa`]
-/// configures the host's. Code compiled for another target is for
-/// inspection and must never be run.
-fn isa_for_triple(triple: &str) -> CompilerResult<Arc<dyn cranelift_codegen::isa::TargetIsa>> {
-    let builder = cranelift_codegen::isa::lookup_by_name(triple)
+/// configures the host's: what every processor of it has, and the
+/// features a `level` of them adds. Code compiled for another target is
+/// for inspection and must never be run.
+fn isa_for_triple(
+    triple: &str,
+    level: &[&str],
+) -> CompilerResult<Arc<dyn cranelift_codegen::isa::TargetIsa>> {
+    let mut builder = cranelift_codegen::isa::lookup_by_name(triple)
         .map_err(|e| CompilerError::Backend(format!("no Cranelift ISA for {triple}: {e}")))?;
+    for feature in level {
+        builder
+            .enable(feature)
+            .map_err(|e| CompilerError::Backend(format!("no {feature} on {triple}: {e}")))?;
+    }
     let windows = builder.triple().operating_system.to_string() == "windows";
     Ok(configured_isa(builder, windows))
 }
@@ -991,16 +1000,17 @@ impl CraneliftBackend {
     /// the host, to inspect the code it would get there. Its functions
     /// compile but must never be called.
     pub fn for_target(triple: &str) -> CompilerResult<Self> {
-        Self::new_internal(isa_for_triple(triple)?, None)
+        Self::new_internal(isa_for_triple(triple, &[])?, None)
     }
 
     /// A backend that compiles for `triple` and writes its code out to run
     /// in another process instead of installing it; see
     /// [`crate::portable_code`]. Every call goes through its callee's cell.
     /// The functions it compiles came from a snapshot decoded with its ids
-    /// shifted by `id_base`.
-    pub fn portable_for_target(triple: &str, id_base: u32) -> CompilerResult<Self> {
-        let mut backend = Self::for_target(triple)?;
+    /// shifted by `id_base`. The code runs on every processor `triple`
+    /// names that has the features of `level`.
+    pub fn portable_for_target(triple: &str, level: &[&str], id_base: u32) -> CompilerResult<Self> {
+        let mut backend = Self::new_internal(isa_for_triple(triple, level)?, None)?;
         backend.portable = Some(Box::new(PortableCapture {
             id_base,
             ..Default::default()
@@ -1012,7 +1022,8 @@ impl CraneliftBackend {
     /// Have the next [`Self::compile_module`] define the functions portable
     /// code covers from it instead of compiling them: those in `eligible`,
     /// whose bodies are the snapshot's the code was compiled from, from the
-    /// variant compiled as this backend compiles. The snapshot was decoded
+    /// variant compiled as this backend compiles that uses the most of
+    /// this processor. The snapshot was decoded
     /// here with its ids shifted by `id_base`.
     pub fn set_portable_code(
         &mut self,
@@ -1020,17 +1031,10 @@ impl CraneliftBackend {
         id_base: u32,
         eligible: HashSet<HirId>,
     ) {
-        let platform = self.platform();
+        let here = self.portable_target(self.emit_osr_probes);
         let targets: Vec<Option<crate::portable_code::PortableTarget>> =
             variants.iter().map(|code| code.target().ok()).collect();
-        let chosen = targets.iter().position(|target| {
-            target.as_ref().is_some_and(|target| {
-                target.platform == platform
-                    && target.compiler == crate::BUILD_ID
-                    && target.probes == self.emit_osr_probes
-            })
-        });
-        let Some(chosen) = chosen else {
+        let Some(chosen) = here.fittest(&targets) else {
             if std::env::var_os("ZYNTAX_TRACE_PORTABLE").is_some() {
                 let offered: Vec<String> = targets
                     .iter()
@@ -1038,8 +1042,8 @@ impl CraneliftBackend {
                     .map(|t| format!("{} probes {}", t.triple, t.probes))
                     .collect();
                 eprintln!(
-                    "[portable] placing none: no variant for {platform} probes {} among {offered:?}",
-                    self.emit_osr_probes
+                    "[portable] placing none: no variant for {} probes {} among {offered:?}",
+                    here.platform, here.probes
                 );
             }
             return;
@@ -1058,6 +1062,24 @@ impl CraneliftBackend {
     pub fn platform(&self) -> String {
         let triple = self.isa.triple();
         format!("{}-{}", triple.architecture, triple.operating_system)
+    }
+
+    /// What this backend compiles for, as portable code records it.
+    pub fn portable_target(&self, probes: bool) -> crate::portable_code::PortableTarget {
+        let features = self
+            .isa
+            .isa_flags()
+            .iter()
+            .filter(|flag| flag.name.starts_with("has_") && flag.as_bool() == Some(true))
+            .map(|flag| flag.name.to_string())
+            .collect();
+        crate::portable_code::PortableTarget {
+            triple: self.isa.triple().to_string(),
+            platform: self.platform(),
+            features,
+            compiler: crate::BUILD_ID.to_string(),
+            probes,
+        }
     }
 
     /// The functions placed from portable code since the last call.
@@ -2370,58 +2392,8 @@ impl CraneliftBackend {
     /// Pre-scan call sites to infer param types for extern functions with 0-param placeholders.
     /// Must be called BEFORE declare_function pass so the first declaration is already correct.
     fn prescan_extern_call_sites(&mut self, module: &HirModule) {
-        // Collect HirIds of extern functions with 0 params
-        let mut zero_param_externs: HashSet<HirId> = HashSet::default();
-        for (id, function) in &module.functions {
-            if function.is_external && function.signature.params.is_empty() {
-                zero_param_externs.insert(*id);
-            }
-        }
-
-        if zero_param_externs.is_empty() {
-            return;
-        }
-
-        // Scan all function bodies for calls to these extern functions
-        for (_caller_id, caller_func) in &module.functions {
-            if caller_func.is_external {
-                continue;
-            }
-            for block in caller_func.blocks.values() {
-                for inst in &block.instructions {
-                    if let HirInstruction::Call {
-                        callee: HirCallable::Function(func_id),
-                        args,
-                        result,
-                        ..
-                    } = inst
-                    {
-                        if zero_param_externs.contains(func_id)
-                            && !args.is_empty()
-                            && !self.inferred_extern_sigs.contains_key(func_id)
-                        {
-                            // Infer param types from call arguments' HIR types
-                            let param_types: Vec<HirType> = args
-                                .iter()
-                                .map(|arg_id| {
-                                    caller_func
-                                        .values
-                                        .get(arg_id)
-                                        .map(|v| v.ty.clone())
-                                        .unwrap_or(HirType::I64)
-                                })
-                                .collect();
-
-                            // Infer return type from call result
-                            let ret_type = result
-                                .and_then(|r| caller_func.values.get(&r).map(|v| v.ty.clone()));
-
-                            self.inferred_extern_sigs
-                                .insert(*func_id, (param_types, ret_type));
-                        }
-                    }
-                }
-            }
+        for (id, types) in crate::extern_signatures::from_calls(module) {
+            self.inferred_extern_sigs.entry(id).or_insert(types);
         }
     }
 
@@ -12270,6 +12242,28 @@ impl CraneliftBackend {
     /// Get all runtime symbols (for backend recreation)
     pub fn runtime_symbols(&self) -> &[(String, *const u8)] {
         &self.runtime_symbols
+    }
+
+    /// Register every runtime symbol and signature registered with
+    /// `other`, so calls to them compile here as they do there.
+    pub fn register_symbols_of(&mut self, other: &Self) {
+        self.register_runtime_symbols(
+            other
+                .runtime_symbols
+                .iter()
+                .map(|(name, ptr)| (name.as_str(), *ptr)),
+        );
+        self.symbol_signatures.extend(
+            other
+                .symbol_signatures
+                .iter()
+                .map(|(name, signature)| (name.clone(), signature.clone())),
+        );
+    }
+
+    /// Whether a signature is registered for the runtime symbol `name`.
+    pub fn has_symbol_signature(&self, name: &str) -> bool {
+        self.symbol_signatures.contains_key(name)
     }
 
     /// Check if a module has unresolved external symbols that require existing exports

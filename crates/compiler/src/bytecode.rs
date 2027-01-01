@@ -941,27 +941,44 @@ fn to_postcard<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 /// checking the image against its checksum first. Any other format is
 /// decoded whole and wrapped.
 pub fn deserialize_module_lazy(bytes: impl Into<Cow<'static, [u8]>>) -> Result<LazyModule> {
-    lazy_module(bytes.into(), true, true)
+    lazy_module(bytes.into(), true, HirId::next_unminted())
 }
 
 /// [`deserialize_module_lazy`] without the checksum, for an image this
 /// build embedded in its own executable. An image from anywhere else
 /// goes through the checked read.
 pub fn deserialize_module_lazy_trusted(bytes: &'static [u8]) -> Result<LazyModule> {
-    lazy_module(Cow::Borrowed(bytes), false, true)
+    lazy_module(Cow::Borrowed(bytes), false, HirId::next_unminted())
+}
+
+/// A [`Format::Split`] image read with every id shifted by `base` rather
+/// than above those minted so far: for an image another module already
+/// names the contents of by their shifted ids. The caller vouches that
+/// nothing else was given those ids. `checked` is whether the image is
+/// checked against its checksum.
+pub fn deserialize_module_lazy_at(
+    bytes: impl Into<Cow<'static, [u8]>>,
+    base: u32,
+    checked: bool,
+) -> Result<LazyModule> {
+    let bytes = bytes.into();
+    let (header, _) = header_and_payload(&bytes)?;
+    if Format::from_u8(header.format)? != Format::Split {
+        return Err(BytecodeError::InvalidFormat);
+    }
+    lazy_module(bytes, checked, base)
 }
 
 /// `module` as a [`Format::Split`] image held in memory, its ids as they
 /// are: each body decodes to the function it was, for a module whose
 /// code is installed and whose HIR is rarely read again.
 pub fn encode_module_in_place(module: &HirModule) -> Result<LazyModule> {
-    lazy_module(Cow::Owned(serialize_module_split(module)?), false, false)
+    lazy_module(Cow::Owned(serialize_module_split(module)?), false, 0)
 }
 
-/// `relocate` shifts every id above those minted so far, for an image
-/// from elsewhere; without it the ids are the ones the image was made
-/// with.
-fn lazy_module(bytes: Cow<'static, [u8]>, checked: bool, relocate: bool) -> Result<LazyModule> {
+/// `base` is what every id is shifted by: the next unminted one for an
+/// image from elsewhere, 0 for the ids the image was made with.
+fn lazy_module(bytes: Cow<'static, [u8]>, checked: bool, base: u32) -> Result<LazyModule> {
     let (header, payload) = if checked {
         checked_payload(&bytes)?
     } else {
@@ -970,7 +987,6 @@ fn lazy_module(bytes: Cow<'static, [u8]>, checked: bool, relocate: bool) -> Resu
     if Format::from_u8(header.format)? != Format::Split {
         return deserialize_module(&bytes).map(LazyModule::eager);
     }
-    let base = if relocate { HirId::next_unminted() } else { 0 };
     let (image, blob): (SplitPayload, &[u8]) = HirId::relocated_by(base, || {
         postcard::take_from_bytes(payload)
             .map_err(|e| BytecodeError::DeserializationError(e.to_string()))
@@ -1295,7 +1311,8 @@ pub fn deserialize_module(bytes: &[u8]) -> Result<HirModule> {
     let (header, payload) = checked_payload(bytes)?;
     let format = Format::from_u8(header.format)?;
     if format == Format::Split {
-        return lazy_module(Cow::Owned(bytes.to_vec()), false, true).map(LazyModule::into_module);
+        return lazy_module(Cow::Owned(bytes.to_vec()), false, HirId::next_unminted())
+            .map(LazyModule::into_module);
     }
 
     // Deserialize payload. The module's ids were minted by whichever
@@ -1680,6 +1697,40 @@ mod tests {
         assert_eq!(whole.functions.len(), 3);
         let names: Vec<String> = whole.functions.values().map(name_of).collect();
         assert_eq!(names, ["zeta", "alpha", "puts"]);
+    }
+
+    #[test]
+    fn a_split_module_reads_at_the_ids_it_is_told() {
+        let module = split_test_module();
+        let bytes = serialize_module(&module, Format::Split).unwrap();
+        let first = deserialize_module_lazy(bytes.clone()).unwrap();
+        // Ids minted since do not move a second read of the same module.
+        HirId::new();
+        let again = deserialize_module_lazy_at(bytes.clone(), first.id_base(), true).unwrap();
+        assert_eq!(again.id_base(), first.id_base());
+        let id = first.function_id("zeta").unwrap();
+        assert_eq!(again.function_id("zeta"), Some(id));
+        assert_eq!(
+            first.function(id).unwrap().entry_block,
+            again.function(id).unwrap().entry_block
+        );
+
+        let in_place = deserialize_module_lazy_at(bytes.clone(), 0, false).unwrap();
+        for id in module.functions.keys() {
+            assert!(in_place.has_function(*id), "base 0 keeps the ids");
+        }
+
+        let mut damaged = bytes;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            deserialize_module_lazy_at(damaged, 0, true),
+            Err(BytecodeError::ChecksumMismatch)
+        ));
+        let whole = serialize_module(&module, Format::Postcard).unwrap();
+        assert!(matches!(
+            deserialize_module_lazy_at(whole, 0, true),
+            Err(BytecodeError::InvalidFormat)
+        ));
     }
 
     #[test]

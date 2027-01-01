@@ -236,10 +236,47 @@ pub struct PortableTarget {
     /// set and the calling convention: what the placing process's own
     /// target must share.
     pub platform: String,
+    /// The processor features the code may use, by Cranelift's names.
+    pub features: Vec<String>,
     /// The compiler the code came from ([`crate::BUILD_ID`]).
     pub compiler: String,
     /// Whether loops carry OSR probes and entries count calls.
     pub probes: bool,
+}
+
+impl PortableTarget {
+    /// Which of `offered` a process that compiles for this target uses:
+    /// of those compiled as it compiles and needing no processor feature
+    /// it lacks, the one that uses the most.
+    pub fn fittest(&self, offered: &[Option<PortableTarget>]) -> Option<usize> {
+        offered
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| Some((index, target.as_ref()?)))
+            .filter(|(_, target)| {
+                target.platform == self.platform
+                    && target.compiler == self.compiler
+                    && target.probes == self.probes
+                    && target.features.iter().all(|f| self.features.contains(f))
+            })
+            .max_by_key(|(_, target)| target.features.len())
+            .map(|(index, _)| index)
+    }
+}
+
+/// The levels of processor worth code of their own in a program for
+/// `triple` that will run on processors not known when it is compiled,
+/// each as the features it adds to the target's, by Cranelift's names.
+/// Every x86-64 processor runs the first, and most the second, whose
+/// shifts, fused multiplication and vectors the first does without.
+pub fn code_levels(triple: &str) -> &'static [&'static [&'static str]] {
+    if triple.starts_with("x86_64") {
+        // The preset leaves out AVX itself, without which Cranelift uses
+        // neither AVX2 nor fused multiplication.
+        &[&[], &["x86-64-v3", "has_avx"]]
+    } else {
+        &[&[]]
+    }
 }
 
 /// A snapshot's functions as machine code for one target.
@@ -635,6 +672,37 @@ pub fn compile_snapshot_module(
     probes: bool,
     symbols: &[crate::zrtl::RuntimeSymbolInfo],
 ) -> crate::CompilerResult<PortableCode> {
+    compile_split_module(source, triple, &[], probes, |backend| {
+        backend.register_runtime_symbols(symbols.iter().map(|s| (s.name, s.ptr)));
+        backend.register_symbol_signatures(symbols);
+    })
+}
+
+/// [`compile_snapshot_module`] for the target `running` compiles for,
+/// against every runtime symbol registered with it: the code a process
+/// that registers the same would compile of `source`, on a processor of
+/// `level` (see [`code_levels`]).
+#[cfg(feature = "cranelift-backend")]
+pub fn compile_module_as(
+    running: &crate::cranelift_backend::CraneliftBackend,
+    source: &crate::bytecode::LazyModule,
+    level: &[&str],
+    probes: bool,
+) -> crate::CompilerResult<PortableCode> {
+    let triple = running.isa().triple().to_string();
+    compile_split_module(source, &triple, level, probes, |backend| {
+        backend.register_symbols_of(running);
+    })
+}
+
+#[cfg(feature = "cranelift-backend")]
+fn compile_split_module(
+    source: &crate::bytecode::LazyModule,
+    triple: &str,
+    level: &[&str],
+    probes: bool,
+    register_symbols: impl FnOnce(&mut crate::cranelift_backend::CraneliftBackend),
+) -> crate::CompilerResult<PortableCode> {
     use crate::hir::HirId;
     crate::boxes::set_interning(true);
     let mut module = source.shell().clone();
@@ -657,23 +725,20 @@ pub fn compile_snapshot_module(
         }
         module.functions.insert(id, f);
     }
-    let mut backend =
-        crate::cranelift_backend::CraneliftBackend::portable_for_target(triple, source.id_base())?;
+    let mut backend = crate::cranelift_backend::CraneliftBackend::portable_for_target(
+        triple,
+        level,
+        source.id_base(),
+    )?;
     backend.set_emit_osr_probes(probes);
     backend.set_probe_calling_loops(false);
-    backend.register_runtime_symbols(symbols.iter().map(|s| (s.name, s.ptr)));
-    backend.register_symbol_signatures(symbols);
+    register_symbols(&mut backend);
     backend.compile_module(&module)?;
     backend.write_stub_templates()?;
     if probes {
         backend.write_preserving_request()?;
     }
-    let target = PortableTarget {
-        triple: triple.to_string(),
-        platform: backend.platform(),
-        compiler: crate::BUILD_ID.to_string(),
-        probes,
-    };
+    let target = backend.portable_target(probes);
     Ok(backend
         .take_portable_code(target)
         .expect("a portable backend writes portable code"))
@@ -733,11 +798,60 @@ mod tests {
     }
 
     #[test]
+    fn a_processor_runs_the_code_that_uses_the_most_of_it() {
+        let target = |features: &[&str], probes| {
+            Some(PortableTarget {
+                triple: "t".into(),
+                platform: "p".into(),
+                features: features.iter().map(|f| f.to_string()).collect(),
+                compiler: "c".into(),
+                probes,
+            })
+        };
+        let offered = [
+            target(&[], false),
+            target(&["has_avx", "has_fma"], false),
+            target(&["has_avx", "has_fma"], true),
+            None,
+        ];
+        let on = |features: &[&str], probes| target(features, probes).unwrap().fittest(&offered);
+        assert_eq!(on(&["has_bmi1", "has_fma", "has_avx"], false), Some(1));
+        assert_eq!(on(&["has_avx", "has_fma"], true), Some(2));
+        assert_eq!(on(&["has_avx"], false), Some(0));
+        assert_eq!(on(&["has_avx"], true), None);
+    }
+
+    #[cfg(feature = "cranelift-backend")]
+    #[test]
+    fn each_level_is_told_apart() {
+        let triple = host_triple();
+        let features: Vec<Vec<String>> = code_levels(&triple)
+            .iter()
+            .map(|level| {
+                crate::cranelift_backend::CraneliftBackend::portable_for_target(&triple, *level, 0)
+                    .unwrap()
+                    .portable_target(false)
+                    .features
+            })
+            .collect();
+        if triple.starts_with("x86_64") {
+            for used in ["has_avx", "has_avx2", "has_fma", "has_bmi2"] {
+                assert!(features[1].iter().any(|f| f == used), "{used}");
+            }
+        }
+        for pair in features.windows(2) {
+            assert!(pair[0].len() < pair[1].len(), "{pair:?}");
+            assert!(pair[0].iter().all(|f| pair[1].contains(f)), "{pair:?}");
+        }
+    }
+
+    #[test]
     fn functions_read_in_place_as_they_were_written() {
         let code = PortableCode {
             target: PortableTarget {
                 triple: "t".into(),
                 platform: "p".into(),
+                features: vec![],
                 compiler: "c".into(),
                 probes: true,
             },

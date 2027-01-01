@@ -295,12 +295,29 @@ pub struct Snapshot {
     /// Each module's signature index, and where the bytes it addresses
     /// start in its table, decoded when first asked for.
     signature_indexes: Vec<std::sync::OnceLock<Result<(SignatureIndex, usize), String>>>,
+    /// What [`Self::set_id_base`] asked each module's ids to be shifted
+    /// by; unset, they go above those minted when it is decoded.
+    id_bases: Vec<std::sync::OnceLock<u32>>,
 }
 
 /// Whether the environment permits the snapshot's precompiled code.
 #[cfg(feature = "portable-code")]
-fn portable_code_allowed() -> bool {
+pub(crate) fn portable_code_allowed() -> bool {
     std::env::vars_os().all(|(key, _)| native_policy::allows_key(&key.to_string_lossy()))
+}
+
+/// Why the environment asks for machine code compiled ahead of time to be
+/// left aside, or `None` when it may be used.
+/// `ZYNTAX_DISABLE_PORTABLE_CODE=1` leaves it aside; safe to run with.
+#[cfg(feature = "portable-code")]
+pub(crate) fn portable_code_declined() -> Option<&'static str> {
+    if std::env::var_os("ZYNTAX_DISABLE_PORTABLE_CODE").is_some() {
+        Some("ZYNTAX_DISABLE_PORTABLE_CODE is set")
+    } else if !portable_code_allowed() {
+        Some("the environment changes how code compiles")
+    } else {
+        None
+    }
 }
 
 /// A statically linked plugin's symbols as the compiler takes them: name,
@@ -383,7 +400,6 @@ fn compile_portable_at_load(module: &zyntax_compiler::bytecode::LazyModule, name
 impl Snapshot {
     /// Give `module` the machine code the snapshot carries for it, when
     /// the environment leaves the runtime compiling as the build did.
-    /// `ZYNTAX_DISABLE_PORTABLE_CODE=1` leaves it aside; safe to run with.
     #[cfg(feature = "portable-code")]
     fn attach_portable_code(
         &self,
@@ -396,14 +412,7 @@ impl Snapshot {
         if variants.is_empty() {
             return;
         }
-        let declined = if std::env::var_os("ZYNTAX_DISABLE_PORTABLE_CODE").is_some() {
-            Some("ZYNTAX_DISABLE_PORTABLE_CODE is set")
-        } else if !portable_code_allowed() {
-            Some("the environment changes how code compiles")
-        } else {
-            None
-        };
-        if let Some(why) = declined {
+        if let Some(why) = portable_code_declined() {
             if std::env::var_os("ZYNTAX_TRACE_PORTABLE").is_some() {
                 eprintln!("[portable] {name}: no machine code: {why}");
             }
@@ -506,6 +515,11 @@ impl Snapshot {
             .iter()
             .map(|_| std::sync::OnceLock::new())
             .collect();
+        let id_bases = directory
+            .modules
+            .iter()
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         Ok(Self {
             bytes,
             blobs_at: directory_end,
@@ -517,7 +531,45 @@ impl Snapshot {
             interfaces,
             decoded_hir,
             signature_indexes,
+            id_bases,
         })
+    }
+
+    /// Each module whose lowered form has been decoded, with what its ids
+    /// were shifted by: what a program lowered against it needs to name
+    /// its functions and globals in another process.
+    pub fn id_bases(&self) -> Vec<(&str, u32)> {
+        self.modules
+            .iter()
+            .zip(&self.decoded_hir)
+            .filter_map(|(module, decoded)| match decoded.get() {
+                Some(Ok(Some(hir))) => Some((module.name.as_str(), hir.id_base())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Have module `name` decode with its ids shifted by `base`, where a
+    /// program lowered in another process left them. The caller has
+    /// claimed those ids. Refused once the module is decoded elsewhere.
+    pub fn set_id_base(&self, name: &str, base: u32) -> Result<(), SnapshotError> {
+        let Some(index) = self.modules.iter().position(|m| m.name == name) else {
+            return Err(SnapshotError::Decode(format!(
+                "the snapshot for '{}' has no module '{name}'",
+                self.language
+            )));
+        };
+        let asked = *self.id_bases[index].get_or_init(|| base);
+        let placed = match self.decoded_hir[index].get() {
+            Some(Ok(Some(hir))) => hir.id_base(),
+            _ => asked,
+        };
+        if placed != base {
+            return Err(SnapshotError::Decode(format!(
+                "module '{name}' is already decoded with its ids at {placed}, not {base}"
+            )));
+        }
+        Ok(())
     }
 
     /// Everything after the directory, addressed by the extents in it.
@@ -526,27 +578,36 @@ impl Snapshot {
     }
 
     /// A module's lowered form, read in place from an embedded snapshot
-    /// and from a copy of its bytes otherwise.
+    /// and from a copy of its bytes otherwise, its ids shifted by `base`
+    /// when that is given.
     fn lazy_hir(
         &self,
         extent: Extent,
         name: &str,
+        base: Option<u32>,
     ) -> Result<(zyntax_compiler::bytecode::LazyModule, usize), SnapshotError> {
+        use zyntax_compiler::bytecode;
         let decode =
             |e: zyntax_compiler::bytecode::BytecodeError| SnapshotError::Decode(e.to_string());
         match &self.bytes {
             std::borrow::Cow::Borrowed(all) => {
                 let blobs: &'static [u8] = &all[self.blobs_at..];
                 let bytes = extent.slice(blobs, name)?;
-                zyntax_compiler::bytecode::deserialize_module_lazy_trusted(bytes)
-                    .map(|hir| (hir, bytes.len()))
-                    .map_err(decode)
+                match base {
+                    Some(base) => bytecode::deserialize_module_lazy_at(bytes, base, false),
+                    None => bytecode::deserialize_module_lazy_trusted(bytes),
+                }
+                .map(|hir| (hir, bytes.len()))
+                .map_err(decode)
             }
             std::borrow::Cow::Owned(_) => {
                 let bytes = extent.slice(self.blobs(), name)?;
-                zyntax_compiler::bytecode::deserialize_module_lazy(bytes.to_vec())
-                    .map(|hir| (hir, bytes.len()))
-                    .map_err(decode)
+                match base {
+                    Some(base) => bytecode::deserialize_module_lazy_at(bytes.to_vec(), base, true),
+                    None => bytecode::deserialize_module_lazy(bytes.to_vec()),
+                }
+                .map(|hir| (hir, bytes.len()))
+                .map_err(decode)
             }
         }
     }
@@ -642,7 +703,8 @@ impl Snapshot {
                     return Ok(None);
                 };
                 let t0 = web_time::Instant::now();
-                self.lazy_hir(lowered.hir, &entry.name)
+                let base = self.id_bases[index].get().copied();
+                self.lazy_hir(lowered.hir, &entry.name, base)
                     .map(|(hir, bytes)| {
                         if std::env::var_os("ZYNTAX_TRACE_LOWER_PHASES").is_some() {
                             eprintln!(
@@ -1597,6 +1659,32 @@ mod tests {
         assert!(snapshot.carries_hir("lib"));
         let module = snapshot.module("lib").expect("decodes").expect("present");
         assert!(module.hir().is_some(), "the HIR came with the module");
+    }
+
+    #[test]
+    fn a_module_decodes_at_the_ids_it_is_asked_for() {
+        let mut arena = zyntax_typed_ast::AstArena::new();
+        let hir = HirModule::new(arena.intern_string("lib"));
+        let bytes = SnapshotBuilder::new("demo")
+            .module_lowered("lib", empty_program(), &hir)
+            .expect("module")
+            .encode()
+            .expect("encode");
+        let built = Snapshot::load_owned(bytes.clone()).expect("load");
+        assert!(built.id_bases().is_empty(), "nothing is decoded yet");
+        built.module("lib").expect("decodes");
+        let bases = built.id_bases();
+        let &[("lib", base)] = bases.as_slice() else {
+            panic!("one module is decoded: {bases:?}");
+        };
+
+        let again = Snapshot::load_owned(bytes).expect("load");
+        again.set_id_base("lib", base).expect("not decoded yet");
+        again.module("lib").expect("decodes");
+        assert_eq!(again.id_bases(), vec![("lib", base)]);
+        again.set_id_base("lib", base).expect("where it is");
+        assert!(again.set_id_base("lib", base + 1).is_err());
+        assert!(again.set_id_base("other", base).is_err());
     }
 
     #[test]

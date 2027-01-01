@@ -5933,6 +5933,29 @@ impl TieredBackend {
         }
     }
 
+    /// Whether a signature is registered for the runtime symbol `name`.
+    pub fn has_symbol_signature(&self, name: &str) -> bool {
+        self.cranelift.with_lock(|be| be.has_symbol_signature(name))
+    }
+
+    /// `source` as machine code another process with the same runtime
+    /// symbols places, once per level of processor worth telling apart;
+    /// see [`crate::portable_code`]. `probes` is whether its loops carry
+    /// OSR probes.
+    pub fn compile_portable(
+        &self,
+        source: &LazyModule,
+        probes: bool,
+    ) -> CompilerResult<Vec<crate::portable_code::PortableCode>> {
+        use crate::portable_code::{code_levels, compile_module_as};
+        self.cranelift.with_lock(|be| {
+            code_levels(&be.isa().triple().to_string())
+                .iter()
+                .map(|level| compile_module_as(be, source, *level, probes))
+                .collect()
+        })
+    }
+
     /// Toggle emission of OSR back-edge probes in tier-0 code.
     ///
     /// Enable / disable OSR back-edge probes on the wrapped Cranelift
