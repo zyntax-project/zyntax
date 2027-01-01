@@ -390,9 +390,10 @@ impl LazyModule {
         let name = name.as_bytes();
         let name_at = |at| self.ordered(order, at).map_or(&[][..], &name_of);
         let rows = order.rows as usize;
-        partition_rows(rows, |at| name_at(at) < name)..partition_rows(rows, |at| {
-            name_at(at) <= name
-        })
+        let first = partition_rows(rows, |at| name_at(at) < name);
+        // Few functions share a name, so the end is next to the start.
+        let shared = (first..rows).take_while(|at| name_at(*at) == name);
+        first..first + shared.count()
     }
 
     /// The row of function `id`.
