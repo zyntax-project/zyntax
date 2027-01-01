@@ -45,7 +45,7 @@ pub(crate) fn resumed(e: &py::Expr) -> Option<&py::Expr> {
 }
 
 /// The generator functions, each under the name a program calls it by.
-const SOURCES: [(&str, &str); 7] = [
+const SOURCES: [(&str, &str); 9] = [
     (
         "__iter_map",
         "def __iter_map(f, xs):\n    return (__resumed__(f(x)) for x in xs)\n",
@@ -57,6 +57,14 @@ const SOURCES: [(&str, &str); 7] = [
     (
         "__iter_filter",
         "def __iter_filter(f, xs):\n    return (x for x in xs if __resumed__(f(x)))\n",
+    ),
+    (
+        "__iter_reversed",
+        "def __iter_reversed(xs):\n    if isinstance(xs, list):\n        return __iter_back(xs)\n    items: list = list(reversed(xs))\n    return (x for x in items)\n",
+    ),
+    (
+        "__iter_back",
+        "def __iter_back(xs):\n    at = len(xs) - 1\n    while at >= 0 and at < len(xs):\n        yield xs[at]\n        at -= 1\n",
     ),
     (
         "__iter_zip",
@@ -184,6 +192,9 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     }
     if called.contains("__iter_maps") {
         called.insert("__iter_zip");
+    }
+    if called.contains("__iter_reversed") {
+        called.insert("__iter_back");
     }
     if called.contains("__iter_zip") || called.contains("__iter_zip_strict") {
         called.insert("__iter_one");
@@ -819,12 +830,7 @@ impl Lazy<'_> {
                 ))
             }
             "reversed" if args.len() == 1 && !starred && c.arguments.keywords.is_empty() => {
-                let n = self.fresh();
-                Some(self.template(
-                    &format!("(__item_{n} for __item_{n} in reversed(__x))"),
-                    vec![("__x", args[0].clone())],
-                    range,
-                ))
+                call("__iter_reversed", args.to_vec())
             }
             _ => None,
         }
