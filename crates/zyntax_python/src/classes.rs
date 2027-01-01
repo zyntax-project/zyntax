@@ -993,7 +993,7 @@ fn dispatcher(
                 Ty::Bool,
                 span,
             ),
-            vec![ret(result, span)],
+            returning(&mut lowerer, result, span),
             span,
         ));
     }
@@ -1008,7 +1008,7 @@ fn dispatcher(
         },
         sig.ret,
     );
-    statements.push(ret(own, span));
+    statements.extend(returning(&mut lowerer, own, span));
     function(&dispatch_name(target), params, sig.ret, statements, span)
 }
 
@@ -1083,19 +1083,17 @@ pub(crate) fn abstract_dispatcher(
         else {
             continue;
         };
-        statements.push(when(test, vec![ret(result, span)], span));
+        statements.push(when(test, returning(&mut lowerer, result, span), span));
     }
-    statements.push(attribute_error(
-        lowerer.coerce(
-            Val {
-                node: var(intern("self"), self_ty, span),
-                ty: self_ty,
-            },
-            Ty::Object,
-        ),
-        method,
-        span,
-    ));
+    let object = lowerer.coerce(
+        Val {
+            node: var(intern("self"), self_ty, span),
+            ty: self_ty,
+        },
+        Ty::Object,
+    );
+    statements.append(&mut lowerer.hoisted);
+    statements.push(attribute_error(object, method, span));
     let none = lowerer.coerce(
         Val {
             node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
@@ -1103,7 +1101,7 @@ pub(crate) fn abstract_dispatcher(
         },
         sig.ret,
     );
-    statements.push(ret(none, span));
+    statements.extend(returning(&mut lowerer, none, span));
     function(
         &lower::abstract_name(&module.classes[k].name, method),
         params,
@@ -1157,6 +1155,13 @@ fn per_class(
             span,
         ));
     }
+    statements
+}
+
+/// What lowering `value` held ahead of it, then its return.
+fn returning(lowerer: &mut Lowerer<'_>, value: Node, span: Span) -> Vec<TypedNode<TypedStatement>> {
+    let mut statements = std::mem::take(&mut lowerer.hoisted);
+    statements.push(ret(value, span));
     statements
 }
 
@@ -2463,7 +2468,11 @@ fn keyed_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
                     },
                     Ty::Object,
                 );
-                getitem.push(when(is(&x, store.kind), vec![ret(boxed, span)], span));
+                getitem.push(when(
+                    is(&x, store.kind),
+                    returning(&mut lowerer, boxed, span),
+                    span,
+                ));
                 let kk = key(&mut lowerer, &k);
                 let vv = lowerer.table_in(
                     Val {
@@ -2472,22 +2481,18 @@ fn keyed_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
                     },
                     sv,
                 );
-                setitem.push(when(
-                    is(&x, store.kind),
-                    vec![
-                        stmt(
-                            call(
-                                &table_fn("set", ty),
-                                vec![d.clone(), kk, vv],
-                                Ty::None,
-                                span,
-                            ),
-                            span,
-                        ),
-                        ret_void(span),
-                    ],
+                let mut store_it = std::mem::take(&mut lowerer.hoisted);
+                store_it.push(stmt(
+                    call(
+                        &table_fn("set", ty),
+                        vec![d.clone(), kk, vv],
+                        Ty::None,
+                        span,
+                    ),
                     span,
                 ));
+                store_it.push(ret_void(span));
+                setitem.push(when(is(&x, store.kind), store_it, span));
                 delitem.push(when(
                     is(&x, store.kind),
                     vec![

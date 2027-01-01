@@ -1138,11 +1138,13 @@ pub(crate) fn class_adapter(module: &Module, k: usize) -> TypedFunction {
         ty: Ty::Class(k as u16),
     };
     let boxed = lowerer.coerce(instance, Ty::Object);
-    let statements = vec![TypedNode::new(
+    // What the conversions hold runs ahead of the value.
+    let mut statements = std::mem::take(&mut lowerer.hoisted);
+    statements.push(TypedNode::new(
         TypedStatement::Return(Some(Box::new(boxed))),
         Type::Unknown,
         span,
-    )];
+    ));
     TypedFunction {
         name: intern(&class_adapter_name(&class.name)),
         annotations: Vec::new(),
@@ -1197,36 +1199,36 @@ pub(crate) fn adapter(module: &Module, name: &str, sig: &Sig) -> TypedFunction {
             *ty,
         ));
     }
-    let result = Val {
-        node: call(name, args, sig.ret, span),
-        ty: sig.ret,
-    };
-    let statements = if sig.ret == Ty::None {
-        let none = Val {
-            node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
-            ty: Ty::None,
-        };
-        let none = lowerer.coerce(none, Ty::Object);
-        vec![
-            TypedNode::new(
-                TypedStatement::Expression(Box::new(result.node)),
-                Type::Unknown,
-                span,
-            ),
-            TypedNode::new(
-                TypedStatement::Return(Some(Box::new(none))),
-                Type::Unknown,
-                span,
-            ),
-        ]
+    // A generator function's value starts its fiber, as a call does.
+    let result = if let Ty::Gen(_) = sig.ret {
+        lowerer.start_generator(name, sig, args, Vec::new(), span)
     } else {
-        let boxed = lowerer.coerce(result, Ty::Object);
-        vec![TypedNode::new(
-            TypedStatement::Return(Some(Box::new(boxed))),
+        Val {
+            node: call(name, args, sig.ret, span),
+            ty: sig.ret,
+        }
+    };
+    let value = if sig.ret == Ty::None {
+        lowerer.hoisted.push(TypedNode::new(
+            TypedStatement::Expression(Box::new(result.node)),
             Type::Unknown,
             span,
-        )]
+        ));
+        Val {
+            node: node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span),
+            ty: Ty::None,
+        }
+    } else {
+        result
     };
+    let boxed = lowerer.coerce(value, Ty::Object);
+    // What the conversions hold runs ahead of the value.
+    let mut statements = std::mem::take(&mut lowerer.hoisted);
+    statements.push(TypedNode::new(
+        TypedStatement::Return(Some(Box::new(boxed))),
+        Type::Unknown,
+        span,
+    ));
     TypedFunction {
         name: intern(&adapter_name(name)),
         annotations: Vec::new(),
@@ -18938,6 +18940,8 @@ impl<'m> Lowerer<'m> {
                     },
                     local,
                 );
+                // What the conversion holds runs ahead of the binding.
+                statements.append(&mut self.hoisted);
                 statements.push(TypedNode::new(
                     TypedStatement::Let(TypedLet {
                         name: intern(pname),
@@ -19017,9 +19021,21 @@ impl<'m> Lowerer<'m> {
             statements.append(&mut self.hoisted);
             args.push(value);
         }
-        let result = Val {
-            node: call(typed, args, ret, span),
-            ty: ret,
+        let result = if let Ty::Gen(_) = ret {
+            let sig = Sig {
+                ret,
+                ..self.sig.clone()
+            };
+            let env = var(intern("env"), Ty::List(Elem::Object), span);
+            if with_env {
+                args.remove(0);
+            }
+            self.start_generator_from(typed, &sig, env, args, span)
+        } else {
+            Val {
+                node: call(typed, args, ret, span),
+                ty: ret,
+            }
         };
         let boxed = self.coerce(result, Ty::Object);
         statements.append(&mut self.hoisted);
