@@ -112,6 +112,8 @@ impl Scope {
     /// a property of its syntax, and inference reads it again every
     /// round. `reset_cache` clears it between programs, whose syntax
     /// trees may reuse addresses.
+    /// Only for a tree that stays where it is: one still being rewritten
+    /// or moved reads its scope with [`Self::of_body`].
     pub(crate) fn shared(body: &[py::Stmt]) -> Rc<Scope> {
         let key = (body.as_ptr() as usize, body.len());
         if let Some(scope) = BODY_SCOPES.with(|c| c.borrow().get(&key).cloned()) {

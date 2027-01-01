@@ -140,7 +140,7 @@ pub(crate) fn link(
     let mut main = main;
     let mut imports = linker.link_imports(&mut main)?;
     main.splice(0..0, std::mem::take(&mut imports.foreign));
-    let main_scope = Scope::shared(&main);
+    let main_scope = Scope::of_body(&main);
     Qualifier::new(None, &main_scope, imports).run(&mut main);
     let mut statements = linker.out;
     statements.extend(main.into_iter().map(|s| (s, None)));
@@ -429,7 +429,7 @@ impl Linker<'_> {
         with_name.append(&mut imports.foreign);
         with_name.append(&mut body);
         let mut body = with_name;
-        let scope = Scope::shared(&body);
+        let scope = Scope::of_body(&body);
         Qualifier::new(Some(module), &scope, imports).run(&mut body);
         self.in_progress.pop();
         self.done.insert(module.to_string());
@@ -470,7 +470,7 @@ impl Linker<'_> {
                     .collect());
             }
         }
-        let scope = Scope::shared(&body);
+        let scope = Scope::of_body(&body);
         let mut names: Vec<String> = scope
             .bound
             .iter()
@@ -712,7 +712,7 @@ impl Transformer for Qualifier {
                     self.visit_arguments(args);
                 }
                 // A class body binds its methods; they are not module names.
-                let scope = Scope::shared(&c.body);
+                let scope = Scope::of_body(&c.body);
                 self.with_scope(scope.bound.clone(), true, || {
                     for s in &mut c.body {
                         self.visit_stmt(s);
