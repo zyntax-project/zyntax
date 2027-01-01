@@ -2047,8 +2047,9 @@ pub fn mark_optimized(module: &mut HirModule) {
 
 /// `ZYNTAX_CHECK_HIR_USES=1`: after each pass, every operand of every
 /// function being optimised must have a definition (a parameter, a
-/// constant, a phi or an instruction result); the pass that left one
-/// without is named and the process panics. Slow; safe to run with.
+/// constant, a phi or an instruction result) on every way to where it is
+/// read; the pass that left one without is named and the process panics.
+/// Slow; safe to run with.
 fn check_hir_uses(module: &HirModule, after: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("ZYNTAX_CHECK_HIR_USES").is_some()) {
@@ -2058,37 +2059,53 @@ fn check_hir_uses(module: &HirModule, after: &str) {
         if f.attributes.optimized || f.is_external {
             continue;
         }
-        let mut defined: std::collections::HashSet<HirId> = f
-            .values
-            .iter()
-            .filter(|(_, v)| !matches!(v.kind, crate::hir::HirValueKind::Instruction))
-            .map(|(id, _)| *id)
-            .collect();
-        for b in f.blocks.values() {
-            defined.extend(b.phis.iter().map(|p| p.result));
-            for inst in &b.instructions {
-                if let Some(r) = inst.result_id() {
-                    defined.insert(r);
-                }
+        let mut shape = f.clone();
+        shape.rebuild_cfg_edges();
+        let dt = analysis::DominatorTree::of(&shape);
+        // Where each result is made, and how far into the block. A phi is
+        // made ahead of its block's instructions.
+        let mut made: std::collections::HashMap<HirId, (HirId, usize)> = Default::default();
+        for (bid, b) in &f.blocks {
+            made.extend(b.phis.iter().map(|p| (p.result, (*bid, 0))));
+            for (n, inst) in b.instructions.iter().enumerate() {
+                made.extend(inst.result_id().map(|r| (r, (*bid, n + 1))));
             }
         }
         let name = f.name.resolve_global().unwrap_or_default();
-        let report = |what: &str, id: HirId| {
-            if !defined.contains(&id) {
+        let report = |what: &str, id: HirId, at: HirId, n: usize| {
+            if f.values
+                .get(&id)
+                .is_some_and(|v| !matches!(v.kind, crate::hir::HirValueKind::Instruction))
+            {
+                return;
+            }
+            let Some(&(block, from)) = made.get(&id) else {
                 panic!("after {after}: {name} reads {id:?} in {what}, which nothing defines");
+            };
+            // What nothing reaches may read what it likes.
+            let runs = dt.rpo_position(at).is_some();
+            if runs
+                && !(if block == at {
+                    from < n
+                } else {
+                    dt.dominates(block, at)
+                })
+            {
+                panic!("after {after}: {name} reads {id:?} in {what}, which a way there skips");
             }
         };
         for (bid, b) in &f.blocks {
             for p in &b.phis {
-                for (v, _) in &p.incoming {
-                    report(&format!("a phi of {bid:?}"), *v);
+                for (v, from) in &p.incoming {
+                    report(&format!("a phi of {bid:?}"), *v, *from, usize::MAX);
                 }
             }
-            for inst in &b.instructions {
-                inst.for_each_operand(|id| report(&format!("{bid:?}"), id));
+            for (n, inst) in b.instructions.iter().enumerate() {
+                inst.for_each_operand(|id| report(&format!("{bid:?}"), id, *bid, n + 1));
             }
+            let what = format!("the terminator of {bid:?}");
             b.terminator
-                .for_each_operand(|id| report(&format!("the terminator of {bid:?}"), id));
+                .for_each_operand(|id| report(&what, id, *bid, usize::MAX));
         }
     }
 }
