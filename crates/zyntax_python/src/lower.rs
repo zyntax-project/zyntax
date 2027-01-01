@@ -8108,6 +8108,31 @@ impl<'m> Lowerer<'m> {
         self.module.module_member(m.id.as_str(), attr)
     }
 
+    /// The AttributeError of a name the imported module does not have.
+    fn absent_member(&mut self, a: &py::ExprAttribute, ty: Ty, span: Span) -> Option<Val> {
+        let py::Expr::Name(m) = &*a.value else {
+            return None;
+        };
+        if self.is_variable(m.id.as_str()) {
+            return None;
+        }
+        let module = self.module.imports.get(m.id.as_str())?;
+        let submodule = module == "os" && a.attr.as_str() == "path";
+        if !stdlib::is_known(module)
+            || submodule
+            || matches!(module.as_str(), "typing" | "__future__")
+            || self
+                .module
+                .module_member(m.id.as_str(), a.attr.as_str())
+                .is_some()
+        {
+            return None;
+        }
+        let message = format!("module '{module}' has no attribute '{}'", a.attr);
+        let node = self.raised_value(Vec::new(), "AttributeError", &message, ty, span);
+        Some(Val { node, ty })
+    }
+
     /// A module member read as a value: a constant, or what the library
     /// computes for it. A function is not a value here.
     fn member_value(
@@ -10173,20 +10198,8 @@ impl<'m> Lowerer<'m> {
                     let attr = self.class_attr_of(k, a.attr.as_str(), span)?;
                     return Ok(self.class_attr_read(&attr, span));
                 }
-                // A name the imported module does not have.
-                if let py::Expr::Name(m) = &*a.value
-                    && !self.is_variable(m.id.as_str())
-                    && let Some(module) = self.module.imports.get(m.id.as_str())
-                    && stdlib::is_known(module)
-                    && !matches!(module.as_str(), "os" | "typing" | "__future__")
-                    && self
-                        .module
-                        .module_member(m.id.as_str(), a.attr.as_str())
-                        .is_none()
-                {
-                    let message = format!("module '{module}' has no attribute '{}'", a.attr);
-                    let node = self.raised_value(Vec::new(), "AttributeError", &message, ty, span);
-                    return Ok(Val { node, ty });
+                if let Some(missing) = self.absent_member(a, ty, span) {
+                    return Ok(missing);
                 }
                 // `type(v).__name__`: `type(v)` evaluates to the name.
                 if a.attr.as_str() == "__name__"
@@ -14185,6 +14198,9 @@ impl<'m> Lowerer<'m> {
             }
         }
         if let py::Expr::Attribute(a) = &*c.func {
+            if let Some(missing) = self.absent_member(a, ty, span) {
+                return Ok(missing);
+            }
             if types::is_super_call(&a.value) {
                 return self.super_call(a.attr.as_str(), args, keywords, c, span);
             }
