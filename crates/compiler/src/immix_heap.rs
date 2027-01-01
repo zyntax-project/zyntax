@@ -987,8 +987,12 @@ impl Heap {
 
     /// Count this thread as stopped, its roots published from `sp` up. One
     /// that has not joined the world does so for the region alone: it may
-    /// run no program code, and would then answer no stop after it.
+    /// run no program code, and would then answer no stop after it. One that
+    /// is ending, its [`MINE`] dropped, has left the world for good.
     fn native_enter(&self, sp: usize) {
+        if MINE.try_with(|_| ()).is_err() {
+            return;
+        }
         let depth = NATIVE.with(|n| n.get());
         NATIVE.with(|n| n.set(depth + 1));
         if depth > 0 {
@@ -2268,6 +2272,41 @@ mod tests {
         tx.send(()).unwrap();
         worker.join().unwrap();
         collect_all(h);
+    }
+
+    /// What a thread local holds can wait as it drops, after the thread's
+    /// place in the world went.
+    #[test]
+    fn a_wait_as_a_thread_ends() {
+        struct Waits(&'static Heap, Arc<AtomicBool>);
+        impl Drop for Waits {
+            fn drop(&mut self) {
+                let low = 0u8;
+                let cx = self.0 as *const Heap as *mut c_void;
+                // SAFETY: the heap is leaked.
+                unsafe {
+                    thread_block(cx, &low);
+                    thread_unblock(cx);
+                }
+                self.1.store(MINE.try_with(|_| ()).is_err(), Relaxed);
+            }
+        }
+        thread_local! {
+            static LAST: RefCell<Option<Waits>> = const { RefCell::new(None) };
+        }
+        let h = threaded(1 << 20);
+        let after = Arc::new(AtomicBool::new(false));
+        let last = after.clone();
+        std::thread::spawn(move || {
+            // Dropped latest first, so the place goes before this.
+            LAST.with(|l| *l.borrow_mut() = Some(Waits(h, last)));
+            build(h, 10);
+        })
+        .join()
+        .unwrap();
+        assert!(after.load(Relaxed), "the place outlived the wait");
+        collect_all(h);
+        assert_eq!(cancelled(h), 0);
     }
 
     #[test]
