@@ -2984,7 +2984,7 @@ pub fn keyed_hook_stubs(list_type: TypeId) -> Vec<Decl> {
         .collect()
 }
 
-fn shared(_policy: &Policy, list_type: TypeId) -> Vec<Decl> {
+fn shared(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let ints = list_of(list_type, i64());
     let floats = list_of(list_type, f64());
     let strs = list_of(list_type, string());
@@ -2995,17 +2995,58 @@ fn shared(_policy: &Policy, list_type: TypeId) -> Vec<Decl> {
 
     let xs = local("xs", ints.clone());
     let s = local("s", i64());
-    d.push(define("zb_list_sum_i64", &[&xs], i64(), {
-        let mut st = vec![s.decl(int(0)), n.decl(len(xs.e()))];
+    // The halves add up apart, so a sum that passes 64 bits on the way is
+    // exact, and one that does not fit is seen at the end.
+    let (high, low) = (local("high", i64()), local("low", i64()));
+    let sum = if policy.int_overflow.is_some() {
+        let x = local("x", i64());
+        let mut st = vec![high.decl(int(0)), low.decl(int(0)), n.decl(len(xs.e()))];
         st.extend(for_range(
             &i,
             int(0),
             n.e(),
-            vec![s.set(add(s.e(), idx(xs.e(), i.e(), i64())))],
+            vec![
+                x.decl(idx(xs.e(), i.e(), i64())),
+                high.set(add(high.e(), shr(x.e(), int(32)))),
+                low.set(add(low.e(), bitand(x.e(), int(0xffff_ffff)))),
+            ],
         ));
-        st.push(ret(s.e()));
-        st
-    }));
+        st.extend([
+            high.set(add(high.e(), shr(low.e(), int(32)))),
+            when(
+                ne(shr(shl(high.e(), int(32)), int(32)), high.e()),
+                vec![
+                    expr(call("zb_int_overflow", Vec::new(), unit())),
+                    ret(int(0)),
+                ],
+            ),
+            ret(bitor(
+                shl(high.e(), int(32)),
+                bitand(low.e(), int(0xffff_ffff)),
+            )),
+        ]);
+        Some(st)
+    } else {
+        None
+    };
+    d.push(define(
+        "zb_list_sum_i64",
+        &[&xs],
+        i64(),
+        if let Some(st) = sum {
+            st
+        } else {
+            let mut st = vec![s.decl(int(0)), n.decl(len(xs.e()))];
+            st.extend(for_range(
+                &i,
+                int(0),
+                n.e(),
+                vec![s.set(add(s.e(), idx(xs.e(), i.e(), i64())))],
+            ));
+            st.push(ret(s.e()));
+            st
+        },
+    ));
     let xf = local("xs", floats.clone());
     let sf = local("s", f64());
     d.push(define("zb_list_sum_f64", &[&xf], f64(), {

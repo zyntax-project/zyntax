@@ -271,13 +271,16 @@ fn error_flag_facts_are_annotated() {
     use zyntax_typed_ast::typed_ast::TypedDeclaration;
     let source = r#"
 def quiet(a, b):
+    return a < b
+
+def widens(a, b):
     return a + b
 
 def loud(n):
     assert n > 0, "must be positive"
     return n
 
-print(quiet(1, 2), loud(3))
+print(quiet(1, 2), widens(1, 2), loud(3))
 "#;
     let program = zyntax_python::parse_program(source).expect("should lower");
     let marks = |name: &str| -> Vec<String> {
@@ -303,6 +306,8 @@ print(quiet(1, 2), loud(3))
     assert!(has("py$raise$AssertionError", "sets_error_flag"));
     assert!(has("zb_hook_raise", "sets_error_flag"));
     assert!(has("quiet", "nothrow"));
+    // A sum past 64 bits raises.
+    assert!(!has("widens", "nothrow"));
     assert!(!has("loud", "nothrow"));
     assert!(!has("py$raise$AssertionError", "nothrow"));
 }

@@ -23,6 +23,7 @@ mod iteration;
 mod json;
 pub mod lists;
 mod math;
+pub mod overflow;
 mod raising;
 mod random;
 mod strings;
@@ -82,6 +83,9 @@ pub struct Policy {
     pub container_equality: bool,
     /// Whether iterating an open text file reads its lines.
     pub files_iterate: bool,
+    /// What the OverflowError says that int arithmetic raises where its
+    /// result does not fit 64 bits. `None` when ints wrap.
+    pub int_overflow: Option<&'static str>,
 }
 
 /// The names of the dynamic value kinds, as a language spells them.
@@ -305,10 +309,13 @@ pub fn library(policy: &Policy) -> Library {
     declarations.extend(lists::declarations(policy, list_type));
     declarations.extend(functions::declarations(list_type));
     declarations.extend(dicts::declarations(policy, list_type));
-    declarations.extend(iteration::declarations(list_type));
-    declarations.extend(math::declarations());
+    declarations.extend(iteration::declarations(policy, list_type));
+    declarations.extend(math::declarations(policy));
+    if let Some(message) = policy.int_overflow {
+        declarations.extend(overflow::declarations(message));
+    }
     declarations.extend(random::declarations(list_type));
-    declarations.extend(bytes::declarations(list_type));
+    declarations.extend(bytes::declarations(policy, list_type));
     declarations.extend(bignum::declarations(list_type));
     declarations.extend(json::declarations(list_type));
     declarations.extend(foreign::declarations(list_type));
@@ -549,6 +556,7 @@ mod tests {
             bound_methods: true,
             container_equality: true,
             files_iterate: true,
+            int_overflow: None,
             type_names: TypeNames {
                 none: "NoneType",
                 bool: "bool",
@@ -603,6 +611,8 @@ mod tests {
                 bound_methods: own_rules,
                 container_equality: own_rules,
                 files_iterate: own_rules,
+                int_overflow: own_rules.then_some("too wide"),
+                pending: None,
                 type_names: TypeNames {
                     none: "NoneType",
                     bool: "bool",
@@ -639,6 +649,7 @@ mod tests {
             bound_methods: true,
             container_equality: true,
             files_iterate: true,
+            int_overflow: None,
             type_names: TypeNames {
                 none: "NoneType",
                 bool: "bool",
@@ -702,6 +713,7 @@ mod tests {
                 bound_methods: own_rules,
                 container_equality: own_rules,
                 files_iterate: own_rules,
+                int_overflow: own_rules.then_some("too wide"),
                 type_names: TypeNames {
                     none: "nil",
                     bool: "boolean",

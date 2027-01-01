@@ -54,6 +54,7 @@ mod lower;
 mod modules;
 mod name;
 mod namedtuple;
+mod overflow;
 mod overrides;
 mod patterns;
 mod prelude;
@@ -522,6 +523,7 @@ fn parse_with_host(
             held: &held,
             widened: &widened,
             late,
+            big: false,
         };
         let result =
             parse_program_once(source, file, modules, hosts, readings, &mut kept, uncaught);
@@ -574,6 +576,8 @@ struct Readings<'a> {
     widened: &'a HashSet<widen::Place>,
     /// Whether a call binds its arguments when it runs.
     late: bool,
+    /// Whether the program has big ints whatever its main file says.
+    big: bool,
 }
 
 fn parse_program_once(
@@ -590,6 +594,7 @@ fn parse_program_once(
         held,
         widened,
         late,
+        big,
     } = readings;
     // `ZYNTAX_TRACE_LOWER_PHASES=1` times the frontend's steps on stderr,
     // the same switch the embedder's phase trace reads.
@@ -616,13 +621,33 @@ fn parse_program_once(
     protocol::reset();
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
-    let big = bigint::requested(source);
+    // A constant no machine int holds asks for big ints too.
+    let big = overflow::settle(&mut main) || big || bigint::requested(source);
     typing::rewrite(&mut main, false);
     redirect::rewrite(&mut main, big);
     if big {
         main.insert(0, bigint::import());
     }
-    let linked = modules::link(main, big, modules, hosts)?;
+    let mut linked = modules::link(main, big, modules, hosts)?;
+    let bundled: HashSet<&str> = linked
+        .modules
+        .iter()
+        .filter(|(name, text)| modules::bundled(name) == Some(text.as_str()))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut wide = false;
+    for (s, origin) in &mut linked.statements {
+        if origin.as_deref().is_some_and(|m| !bundled.contains(m)) {
+            wide |= overflow::settle(std::slice::from_mut(s));
+        }
+    }
+    if wide && !big {
+        let readings = Readings {
+            big: true,
+            ..readings
+        };
+        return parse_program_once(source, file, modules, hosts, readings, kept, uncaught);
+    }
     // A host may read any attribute of what the program hands it.
     let embedded = !matches!(uncaught, Uncaught::Report) || !linked.hosts.is_empty();
     let names: Vec<HashSet<&str>> = std::iter::once(source)
@@ -647,11 +672,7 @@ fn parse_program_once(
         files.insert(name.clone(), source_files.len() as u32);
         source_files.push(zyntax_typed_ast::source::SourceFile::new(name, text));
     }
-    bigint::set_file(if big {
-        files.get(bigint::MODULE).copied()
-    } else {
-        None
-    });
+    bigint::set_file(files.get(bigint::MODULE).copied(), big);
     // The prelude's declarations come first. `origins` names, for each
     // statement of the body, the program's module it came from.
     let prelude = ruff_python_parser::parse_module(&prelude_source)
@@ -2234,6 +2255,7 @@ mod readings {
             held: &held,
             widened: &HashSet::default(),
             late: false,
+            big: false,
         };
         parse_program_once(
             source,

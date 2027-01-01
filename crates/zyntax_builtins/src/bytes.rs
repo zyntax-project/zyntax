@@ -31,7 +31,17 @@ const PLUS: i64 = 512;
 /// A file opened `a+`: each write goes to its end, wherever it was read.
 const AT_END: i64 = 1024;
 
-pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
+/// The int a text already checked to be one spells.
+pub(crate) fn parsed(policy: &crate::Policy, s: Expr) -> Expr {
+    let parse = if policy.int_overflow.is_some() {
+        "zb_str_to_i64"
+    } else {
+        "zb_str_parse_int"
+    };
+    call(parse, vec![s], i64())
+}
+
+pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Decl> {
     let anys = list_of(list_type, any());
     let bytes_buf = list_of(list_type, u8());
     let mut d = Vec::new();
@@ -1826,7 +1836,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     ),
                 )],
             ),
-            ret(call("zb_str_parse_int", vec![s.e()], i64())),
+            ret(parsed(policy, s.e())),
         ],
     ));
     d.push(define(
@@ -1858,11 +1868,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         vec![
             when(
                 ne(call("zb_str_is_int_literal", vec![s.e()], i64()), int(0)),
-                vec![ret(call(
-                    "zb_box_i64",
-                    vec![call("zb_str_parse_int", vec![s.e()], i64())],
-                    any(),
-                ))],
+                vec![ret(call("zb_box_i64", vec![parsed(policy, s.e())], any()))],
             ),
             when(
                 ne(call("zb_str_is_float_literal", vec![s.e()], i64()), int(0)),

@@ -20,11 +20,17 @@ pub(crate) const MODULE: &str = "__bigint";
 /// The file index of the bundled module's source, or `NONE` when the
 /// program did not ask for big ints.
 static FILE: AtomicU32 = AtomicU32::new(NONE);
+/// The file index of the bundled module's source wherever it is linked: a
+/// library module may use it in a program without big ints.
+static LINKED: AtomicU32 = AtomicU32::new(NONE);
 const NONE: u32 = u32::MAX;
 
-/// Record where the bundled module's source is, or that it is not.
-pub(crate) fn set_file(file: Option<u32>) {
-    FILE.store(file.unwrap_or(NONE), Ordering::Relaxed);
+/// Record where the bundled module's source is, or that it is not linked,
+/// and whether the program has big ints.
+pub(crate) fn set_file(file: Option<u32>, big: bool) {
+    let file = file.unwrap_or(NONE);
+    LINKED.store(file, Ordering::Relaxed);
+    FILE.store(if big { file } else { NONE }, Ordering::Relaxed);
 }
 
 /// Whether ints stored in a container are held as dynamic values: the
@@ -33,6 +39,13 @@ pub(crate) fn set_file(file: Option<u32>) {
 pub(crate) fn boxes_ints() -> bool {
     let file = FILE.load(Ordering::Relaxed);
     file != NONE && crate::lower::current_file() != file
+}
+
+/// Whether the code being lowered is the module that implements big ints,
+/// which reads the carry of its word arithmetic off the wrapped result.
+pub(crate) fn implementing() -> bool {
+    let file = LINKED.load(Ordering::Relaxed);
+    file != NONE && crate::lower::current_file() == file
 }
 
 /// Whether `source` asks for big ints.

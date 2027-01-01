@@ -26,6 +26,7 @@ fn policy() -> Policy {
         bound_methods: true,
         container_equality: true,
         files_iterate: true,
+        int_overflow: None,
         type_names: TypeNames {
             none: "NoneType",
             bool: "bool",

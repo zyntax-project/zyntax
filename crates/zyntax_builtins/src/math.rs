@@ -4,7 +4,17 @@
 
 use crate::build::*;
 
-pub(crate) fn declarations() -> Vec<Decl> {
+/// A whole float as an int, which raises for one no int holds where ints
+/// do not wrap.
+pub(crate) fn whole(policy: &crate::Policy, x: Expr) -> Expr {
+    if policy.int_overflow.is_some() {
+        call("zb_f64_to_i64", vec![x], i64())
+    } else {
+        cast(x, i64())
+    }
+}
+
+pub(crate) fn declarations(policy: &crate::Policy) -> Vec<Decl> {
     let x = local("x", f64());
     let y = local("y", f64());
     let mut d = Vec::new();
@@ -79,25 +89,25 @@ pub(crate) fn declarations() -> Vec<Decl> {
         "zb_math_floor",
         &[&x],
         i64(),
-        vec![ret(cast(call("floor", vec![x.e()], f64()), i64()))],
+        vec![ret(whole(policy, call("floor", vec![x.e()], f64())))],
     ));
     d.push(define(
         "zb_math_ceil",
         &[&x],
         i64(),
-        vec![ret(cast(
+        vec![ret(whole(
+            policy,
             sub(
                 float(0.0),
                 call("floor", vec![sub(float(0.0), x.e())], f64()),
             ),
-            i64(),
         ))],
     ));
     d.push(define(
         "zb_math_trunc",
         &[&x],
         i64(),
-        vec![ret(cast(x.e(), i64()))],
+        vec![ret(whole(policy, x.e()))],
     ));
     d.push(define(
         "zb_math_isnan",
@@ -216,7 +226,11 @@ pub(crate) fn declarations() -> Vec<Decl> {
             &i,
             int(2),
             add(n.e(), int(1)),
-            vec![acc.set(mul(acc.e(), i.e()))],
+            vec![acc.set(if policy.int_overflow.is_some() {
+                call("zb_mul_i64", vec![acc.e(), i.e()], i64())
+            } else {
+                mul(acc.e(), i.e())
+            })],
         ));
         s.push(ret(acc.e()));
         s

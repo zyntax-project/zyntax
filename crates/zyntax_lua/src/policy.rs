@@ -22,6 +22,7 @@ pub const POLICY: zyntax_builtins::Policy = zyntax_builtins::Policy {
     bound_methods: false,
     container_equality: false,
     files_iterate: false,
+    int_overflow: None,
     type_names: zyntax_builtins::TypeNames {
         none: "nil",
         bool: "boolean",

@@ -15,6 +15,10 @@ pub const POLICY: zyntax_builtins::Policy = zyntax_builtins::Policy {
     bound_methods: true,
     container_equality: true,
     files_iterate: true,
+    int_overflow: Some(
+        "an int result does not fit in 64 bits; the comment '# zypy: bigint' \
+         at the top of the program gives it ints of any size",
+    ),
     type_names: zyntax_builtins::TypeNames {
         none: "NoneType",
         bool: "bool",

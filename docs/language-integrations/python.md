@@ -2,14 +2,22 @@
 
 ## Integers
 
-By default an `int` is 64 bits wide, and a result that does not fit wraps
-around. A literal wider than 64 bits is refused. This keeps loops and index
-arithmetic as fast as the machine allows.
+By default an `int` is 64 bits wide, which keeps loops and index arithmetic as
+fast as the machine allows. An operation whose exact result does not fit raises
+`OverflowError`. This holds for `+`, `-`, `*`, `**`, `<<`, `//`, negation,
+`abs`, `round`, `sum`, `int(...)` and the `math` functions, on typed and on
+dynamic values. A result is never cut to 64 bits. Where a mask keeps only low
+bits, as in `(h * 33 + c) & 0xffffffff`, the masked result is exact and nothing
+is raised.
 
-If a program needs Python's unbounded integers, ask for them in one of two
-ways. Put the comment `# zypy: bigint` before the first statement. Or run the
-program with the environment variable `ZYPY_BIGINT=1` set. CPython ignores the
-comment, so the same file runs on both.
+Big integers give a program Python's unbounded ints. They are on in any of
+these cases:
+
+- The program, or a module of yours that it imports, holds a constant wider
+  than 64 bits, such as `2**100`.
+- The comment `# zypy: bigint` stands before the first statement. CPython
+  ignores the comment, so the same file runs on both.
+- The environment variable `ZYPY_BIGINT=1` is set.
 
 With big integers on:
 
@@ -33,8 +41,9 @@ What does not work with a wide integer:
   `f"{n:030}"`. The value prints in decimal, and only alignment and width apply.
 - `%d` formatting, `bin`, `hex` and `oct`.
 - `range` and indexing with a value that does not fit 64 bits.
+- `round` of an int or a float to an int past 64 bits, and `round` of a wide
+  integer. Each raises.
 - Augmented assignment to a computed target, such as `xs[f(i)] += n`.
-- Negating the smallest 64-bit integer.
 
 The wide integer type is written in Python, in
 `crates/zyntax_python/stdlib/bigint.py`, and compiled with the program.

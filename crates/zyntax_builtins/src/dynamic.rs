@@ -2205,7 +2205,10 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         i64(),
         vec![
             cat.decl(category(x.e())),
-            when(is(&cat, FLOAT), vec![ret(cast(get_f64(x.e()), i64()))]),
+            when(
+                is(&cat, FLOAT),
+                vec![ret(crate::math::whole(policy, get_f64(x.e())))],
+            ),
             when(
                 and(is(&cat, CUSTOM), is_instance(x.e())),
                 vec![ret(call(
@@ -2234,7 +2237,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             ),
                         )],
                     ),
-                    ret(call("zb_str_parse_int", vec![get_str(x.e())], i64())),
+                    ret(crate::bytes::parsed(policy, get_str(x.e()))),
                 ],
             ),
             when(
@@ -2350,6 +2353,13 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(int(0)),
         ],
     ));
+    let negated = |v: Expr| {
+        if policy.int_overflow.is_some() {
+            call("zb_sub_i64", vec![int(0), v], i64())
+        } else {
+            sub(int(0), v)
+        }
+    };
     d.push(define(
         "zb_any_neg",
         &[&x],
@@ -2379,7 +2389,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(null(any())),
                 ],
             ),
-            ret(box_i64(sub(int(0), number_i64(x.e(), cat.e())))),
+            ret(box_i64(negated(number_i64(x.e(), cat.e())))),
         ],
     ));
     d.push(define(
@@ -2439,7 +2449,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 ))],
             ),
             n.decl(number_i64(x.e(), cat.e())),
-            when(lt(n.e(), int(0)), vec![n.set(sub(int(0), n.e()))]),
+            when(lt(n.e(), int(0)), vec![n.set(negated(n.e()))]),
             ret(box_i64(n.e())),
         ],
     ));
@@ -2468,7 +2478,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
-    d.extend(arithmetic(names));
+    d.extend(arithmetic(policy));
 
     // Operator codes: 0 +, 1 -, 2 *, 3 /, 4 //, 5 %, 6 **, 7 &, 8 |,
     // 9 ^, 10 <<, 11 >>.
@@ -4316,13 +4326,23 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
-    d.extend(rounding());
+    d.extend(rounding(policy));
     d
 }
 
 /// Floor division, remainder with the divisor's sign, integer powers,
 /// and the operator-code dispatch over typed operands.
-fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
+fn arithmetic(policy: &Policy) -> Vec<Decl> {
+    let names = &policy.type_names;
+    let checks = policy.int_overflow.is_some();
+    // `f(a, b)` where ints must not wrap, `plain` where they do.
+    let checked = |f: &str, a: Expr, b: Expr, plain: fn(Expr, Expr) -> Expr| {
+        if checks {
+            call(f, vec![a, b], i64())
+        } else {
+            plain(a, b)
+        }
+    };
     let a = local("a", i64());
     let b = local("b", i64());
     let q = local("q", i64());
@@ -4560,10 +4580,14 @@ fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
                 vec![
                     when(
                         eq(bitand(exp.e(), int(1)), int(1)),
-                        vec![result.set(mul(result.e(), base.e()))],
+                        vec![result.set(checked("zb_mul_i64", result.e(), base.e(), mul))],
                     ),
-                    base.set(mul(base.e(), base.e())),
                     exp.set(shr(exp.e(), int(1))),
+                    // The last square is not part of the result.
+                    when(
+                        gt(exp.e(), int(0)),
+                        vec![base.set(checked("zb_mul_i64", base.e(), base.e(), mul))],
+                    ),
                 ],
             ),
             ret(result.e()),
@@ -4605,9 +4629,18 @@ fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
         vec![fatal("TypeError", message), ret(null(any()))]
     };
     let mut int_ops: Vec<Stmt> = vec![
-        when(is_code(0), vec![ret(box_i64(add(a.e(), b.e())))]),
-        when(is_code(1), vec![ret(box_i64(sub(a.e(), b.e())))]),
-        when(is_code(2), vec![ret(box_i64(mul(a.e(), b.e())))]),
+        when(
+            is_code(0),
+            vec![ret(box_i64(checked("zb_add_i64", a.e(), b.e(), add)))],
+        ),
+        when(
+            is_code(1),
+            vec![ret(box_i64(checked("zb_sub_i64", a.e(), b.e(), sub)))],
+        ),
+        when(
+            is_code(2),
+            vec![ret(box_i64(checked("zb_mul_i64", a.e(), b.e(), mul)))],
+        ),
         zero_division(3, eq(b.e(), int(0)), "division by zero"),
         zero_division(4, eq(b.e(), int(0)), "integer division or modulo by zero"),
         zero_division(5, eq(b.e(), int(0)), "integer modulo by zero"),
@@ -4618,15 +4651,20 @@ fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
         ),
         when(
             is_code(4),
-            vec![ret(box_i64(call(
-                "zb_floordiv_i64",
-                vec![a.e(), b.e()],
-                i64(),
+            vec![ret(box_i64(checked(
+                "zb_floordiv_checked",
+                a.e(),
+                b.e(),
+                |a, b| call("zb_floordiv_i64", vec![a, b], i64()),
             )))],
         ),
         when(
             is_code(5),
-            vec![ret(box_i64(call("zb_mod_i64", vec![a.e(), b.e()], i64())))],
+            vec![
+                // Nothing remains, and the machine's quotient may trap.
+                when(eq(b.e(), int(-1)), vec![ret(box_i64(int(0)))]),
+                ret(box_i64(call("zb_mod_i64", vec![a.e(), b.e()], i64()))),
+            ],
         ),
         when(
             is_code(6),
@@ -4645,9 +4683,15 @@ fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
         when(is_code(7), vec![ret(box_i64(bitand(a.e(), b.e())))]),
         when(is_code(8), vec![ret(box_i64(bitor(a.e(), b.e())))]),
         when(is_code(9), vec![ret(box_i64(bitxor(a.e(), b.e())))]),
-        when(is_code(10), vec![ret(box_i64(shl(a.e(), b.e())))]),
+        when(
+            is_code(10),
+            vec![ret(box_i64(checked("zb_shl_i64", a.e(), b.e(), shl)))],
+        ),
     ];
-    int_ops.push(when(is_code(11), vec![ret(box_i64(shr(a.e(), b.e())))]));
+    int_ops.push(when(
+        is_code(11),
+        vec![ret(box_i64(checked("zb_shr_i64", a.e(), b.e(), shr)))],
+    ));
     int_ops.extend(no_operator(names.int));
     d.push(define("zb_arith_i64", &[&code, &a, &b], any(), int_ops));
     // The operator a `zb_any_arith` code names, as Python writes it.
@@ -4714,7 +4758,7 @@ fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
 }
 
 /// Rounding half to even, to an integer or to a number of digits.
-fn rounding() -> Vec<Decl> {
+fn rounding(policy: &Policy) -> Vec<Decl> {
     let x = local("x", f64());
     let whole = local("whole", f64());
     let diff = local("diff", f64());
@@ -4764,7 +4808,7 @@ fn rounding() -> Vec<Decl> {
     };
     let mut d = Vec::new();
     let mut body = round_up(&x, None);
-    body.push(ret(cast(r.e(), i64())));
+    body.push(ret(crate::math::whole(policy, r.e())));
     d.push(define("zb_round_half_even", &[&x], i64(), body));
     // Scaling by a power of ten is inexact, so the tie test reads the
     // exact residual of the scaling through a fused multiply-add: a
@@ -4841,9 +4885,66 @@ fn rounding() -> Vec<Decl> {
             ret(box_i64(number_i64(v.e(), cat.e()))),
         ],
     ));
-    // With digits: a float stays a float; an int rounds only when the
-    // digits are negative, and stays an int.
+    // An int rounded to tens, half to even, without leaving the ints: the
+    // rest past the last kept digit has the sign of the int, so taking it
+    // off cannot overflow, only adding a whole ten can.
     let digits = local("digits", i64());
+    let n = local("n", i64());
+    let scale = local("scale", i64());
+    let rest = local("rest", i64());
+    let size = local("size", i64());
+    let i = local("i", i64());
+    let past_half = policy.int_overflow.map_or_else(Vec::new, |_| {
+        let half = 5_000_000_000_000_000_000;
+        vec![when(
+            and(
+                eq(digits.e(), int(-19)),
+                or(gt(n.e(), int(half)), lt(n.e(), int(-half))),
+            ),
+            vec![expr(call("zb_int_overflow", Vec::new(), unit()))],
+        )]
+    });
+    let step = if_expr(lt(n.e(), int(0)), neg(scale.e()), scale.e());
+    let kept = sub(n.e(), rest.e());
+    let mut body = vec![when(ge(digits.e(), int(0)), vec![ret(n.e())])];
+    // No int has a digit that far up.
+    let mut far = past_half;
+    far.push(ret(int(0)));
+    body.extend([
+        when(lt(digits.e(), int(-18)), far),
+        scale.decl(int(1)),
+        i.decl(digits.e()),
+        while_(
+            lt(i.e(), int(0)),
+            vec![
+                scale.set(mul(scale.e(), int(10))),
+                i.set(add(i.e(), int(1))),
+            ],
+        ),
+        rest.decl(rem(n.e(), scale.e())),
+        size.decl(if_expr(
+            lt(rest.e(), int(0)),
+            neg(mul(rest.e(), int(2))),
+            mul(rest.e(), int(2)),
+        )),
+        when(
+            or(
+                gt(size.e(), scale.e()),
+                and(
+                    eq(size.e(), scale.e()),
+                    ne(bitand(div(kept.clone(), scale.e()), int(1)), int(0)),
+                ),
+            ),
+            vec![ret(if policy.int_overflow.is_some() {
+                call("zb_add_i64", vec![kept.clone(), step], i64())
+            } else {
+                add(kept.clone(), step)
+            })],
+        ),
+        ret(kept),
+    ]);
+    d.push(define("zb_round_int_digits", &[&n, &digits], i64(), body));
+    // With digits: a float stays a float, and an int an int.
     d.push(define(
         "zb_any_round_digits",
         &[&v, &digits],
@@ -4859,16 +4960,9 @@ fn rounding() -> Vec<Decl> {
                 )))],
             ),
             when(not(is_integral(&cat)), vec![no_round(v.e())]),
-            when(
-                ge(digits.e(), int(0)),
-                vec![ret(box_i64(number_i64(v.e(), cat.e())))],
-            ),
-            ret(box_i64(cast(
-                call(
-                    "zb_round_digits",
-                    vec![number_f64(v.e(), cat.e()), digits.e()],
-                    f64(),
-                ),
+            ret(box_i64(call(
+                "zb_round_int_digits",
+                vec![number_i64(v.e(), cat.e()), digits.e()],
                 i64(),
             ))),
         ],

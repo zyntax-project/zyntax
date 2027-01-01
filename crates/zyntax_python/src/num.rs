@@ -350,6 +350,8 @@ impl Lowerer<'_> {
         }
         let mut pre = Vec::new();
         let p = self.num_held(v, &mut pre, span);
+        let is_float = p.has_tag(TAG_FLOAT, span);
+        self.float_fits(p.float.clone(), Some(is_float), span, &mut pre);
         let int = select(
             p.has_tag(TAG_FLOAT, span),
             cast(p.float.clone(), Ty::Int, span),
@@ -577,7 +579,7 @@ impl Lowerer<'_> {
                     _ => BinaryOp::Mul,
                 };
                 let tag = select(
-                    both_int,
+                    both_int.clone(),
                     int_lit(TAG_INT, span),
                     int_lit(TAG_FLOAT, span),
                     Ty::Int,
@@ -585,6 +587,7 @@ impl Lowerer<'_> {
                 );
                 let int = binary(bin, l.int.clone(), r.int.clone(), Ty::Int, span);
                 let float = binary(bin, l.as_f64(span), r.as_f64(span), Ty::Float, span);
+                self.num_fits(bin, l.int, r.int, both_int, span, &mut pre);
                 value(tag, int, float, ty, span)
             }
             // A float quotient, whose zero text depends on the kinds.
@@ -690,16 +693,28 @@ impl Lowerer<'_> {
 }
 
 impl Lowerer<'_> {
+    /// Raises into `out` where `l op r` of two Nums, `ints` saying whether
+    /// both are ints, has a result no int holds.
+    fn num_fits(
+        &mut self,
+        op: BinaryOp,
+        l: Node,
+        r: Node,
+        ints: Node,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        let wraps = Self::overflows(op, l, r, span);
+        let wraps = binary(BinaryOp::And, ints, wraps, Ty::Bool, span);
+        self.overflow_if(wraps, span, out);
+    }
+
     /// `-x` or `+x` of a Num as [`num_unary`] types it, on the parts: the
     /// tag is FLOAT or INT, and both words follow.
     pub(crate) fn num_negate(&mut self, v: Val, negate: bool, ty: Ty, span: Span) -> Node {
         if ty == Ty::Int {
             let n = self.coerce(v, Ty::Int);
-            return if negate {
-                binary(BinaryOp::Sub, int_lit(0, span), n, Ty::Int, span)
-            } else {
-                n
-            };
+            return if negate { self.int_negated(n, span) } else { n };
         }
         let mut pre = Vec::new();
         let p = self.num_held(v, &mut pre, span);
@@ -711,8 +726,24 @@ impl Lowerer<'_> {
             span,
         );
         let (int, float) = if negate {
+            let is_int = binary(
+                BinaryOp::Ne,
+                p.tag.clone(),
+                int_lit(TAG_FLOAT, span),
+                Ty::Bool,
+                span,
+            );
+            let zero = int_lit(0, span);
+            self.num_fits(
+                BinaryOp::Sub,
+                zero.clone(),
+                p.int.clone(),
+                is_int,
+                span,
+                &mut pre,
+            );
             (
-                binary(BinaryOp::Sub, int_lit(0, span), p.int, Ty::Int, span),
+                binary(BinaryOp::Sub, zero, p.int, Ty::Int, span),
                 node(
                     TypedExpression::Unary(zyntax_typed_ast::typed_ast::TypedUnary {
                         op: zyntax_typed_ast::UnaryOp::Minus,

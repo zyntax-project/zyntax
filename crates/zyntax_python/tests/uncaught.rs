@@ -33,3 +33,20 @@ fn an_uncaught_exception_is_shown_by_its_own_str() {
     assert!(shown.contains("E: <boom>7"), "got: {shown}");
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn an_int_past_64_bits_says_how_to_have_wider_ones() {
+    let path = std::env::temp_dir().join(format!("zypy-overflow-{}.py", std::process::id()));
+    std::fs::write(&path, "n = 1\nfor i in range(100):\n    n *= 2\nprint(n)\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zypy"))
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let shown = String::from_utf8_lossy(&out.stderr);
+    assert!(shown.contains("OverflowError"), "{shown}");
+    assert!(shown.contains("# zypy: bigint"), "{shown}");
+}

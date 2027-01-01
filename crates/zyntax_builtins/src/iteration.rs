@@ -9,7 +9,7 @@ use crate::build::*;
 use crate::list_of;
 use zyntax_typed_ast::TypeId;
 
-pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
+pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Decl> {
     let anys = list_of(list_type, any());
     let empty = || list(Vec::new(), anys.clone());
     let pair = |a: Expr, b: Expr| call("zb_box_tuple", vec![list(vec![a, b], anys.clone())], any());
@@ -807,6 +807,19 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let acc = local("acc", i64());
     let b = local("b", i64());
     let e = local("e", i64());
+    let below = local("below", boolean());
+    let (product, magnitude): (Box<dyn Fn(&Local, &Local) -> Expr>, Expr) =
+        if policy.int_overflow.is_some() {
+            (
+                Box::new(|a, b| call("zb_mul_mod_i64", vec![a.e(), b.e(), m.e()], i64())),
+                call("zb_sub_i64", vec![int(0), m.e()], i64()),
+            )
+        } else {
+            (
+                Box::new(|a, b| rem(mul(a.e(), b.e()), m.e())),
+                sub(int(0), m.e()),
+            )
+        };
     d.push(define(
         "zb_int_pow_mod",
         &[&base, &exp, &m],
@@ -823,27 +836,26 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     text("pow() with a negative exponent and a modulus is not supported"),
                 )],
             ),
+            // By the magnitude of the modulus; the result takes its sign.
+            below.decl(lt(m.e(), int(0))),
+            when(below.e(), vec![m.set(magnitude)]),
             acc.decl(rem(int(1), m.e())),
-            b.decl(rem(base.e(), m.e())),
+            b.decl(call("zb_mod_i64", vec![base.e(), m.e()], i64())),
             e.decl(exp.e()),
             while_(
                 gt(e.e(), int(0)),
                 vec![
                     when(
-                        eq(rem(e.e(), int(2)), int(1)),
-                        vec![acc.set(rem(mul(acc.e(), b.e()), m.e()))],
+                        eq(bitand(e.e(), int(1)), int(1)),
+                        vec![acc.set(product(&acc, &b))],
                     ),
-                    b.set(rem(mul(b.e(), b.e()), m.e())),
-                    e.set(div(e.e(), int(2))),
+                    b.set(product(&b, &b)),
+                    e.set(shr(e.e(), int(1))),
                 ],
             ),
-            // `rem` follows the dividend; Python follows the divisor.
             when(
-                and(
-                    ne(acc.e(), int(0)),
-                    ne(lt(acc.e(), int(0)), lt(m.e(), int(0))),
-                ),
-                vec![acc.set(add(acc.e(), m.e()))],
+                and(below.e(), ne(acc.e(), int(0))),
+                vec![acc.set(sub(acc.e(), m.e()))],
             ),
             ret(acc.e()),
         ],

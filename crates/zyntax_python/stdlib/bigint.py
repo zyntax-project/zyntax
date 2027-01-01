@@ -753,33 +753,39 @@ def _digits_in(m: list[int], base: int) -> str:
 
 def add(a, b):
     if isinstance(a, int) and isinstance(b, int):
-        r = a + b
-        if ((a ^ r) & (b ^ r)) < 0:
-            return _addsub(a, b, False)
+        x: int = a
+        y: int = b
+        r = x + y
+        if ((x ^ r) & (y ^ r)) < 0:
+            return _addsub(x, y, False)
         return r
     return a + b
 
 
 def sub(a, b):
     if isinstance(a, int) and isinstance(b, int):
-        r = a - b
-        if ((a ^ b) & (a ^ r)) < 0:
-            return _addsub(a, b, True)
+        x: int = a
+        y: int = b
+        r = x - y
+        if ((x ^ y) & (x ^ r)) < 0:
+            return _addsub(x, y, True)
         return r
     return a - b
 
 
 def mul(a, b):
     if isinstance(a, int) and isinstance(b, int):
-        r = a * b
-        if a == 0:
+        x: int = a
+        y: int = b
+        r = x * y
+        if x == 0:
             return 0
-        if a == -1:
-            if b == MIN:
-                return _mulvals(a, b)
+        if x == -1:
+            if y == MIN:
+                return _mulvals(x, y)
             return r
-        if r // a != b:
-            return _mulvals(a, b)
+        if r // x != y:
+            return _mulvals(x, y)
         return r
     return a * b
 
@@ -827,8 +833,10 @@ def lshift(a, n):
         if a == 0:
             return 0
         if n < 62:
-            r = a << n
-            if (r >> n) == a:
+            x: int = a
+            places: int = n
+            r = x << places
+            if (r >> places) == x:
                 return r
         sa, ma = _of_int(a)
         return _make(sa, _shl_mag(ma, n))
