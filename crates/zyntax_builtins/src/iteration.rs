@@ -664,78 +664,79 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     }
 
     // `zip` and `map` over any number of iterables, which end with the
-    // first to run out. `f` makes an item of a row, or `None` for the row
-    // as a tuple.
+    // first to run out: an item is the row as a tuple, or what `f` makes
+    // of it.
     let its = local("its", anys.clone());
     let sources = local("sources", anys.clone());
     let buffers = local("buffers", anys.clone());
     let places = local("places", list_of(list_type, i64()));
     let buffer = local("buffer", anys.clone());
-    d.push(define("zb_iter_zip", &[&f, &its], anys.clone(), {
-        let none = eq(call("zb_any_category", vec![f.e()], i64()), int(0));
-        let mut s = vec![
-            out.decl(empty()),
-            n.decl(len(&its)),
-            when(eq(n.e(), int(0)), vec![ret(out.e())]),
-            sources.decl(empty()),
-            buffers.decl(empty()),
-            places.decl(list(Vec::new(), list_of(list_type, i64()))),
-        ];
-        s.extend(for_range(
-            &i,
-            int(0),
-            n.e(),
-            vec![
-                src.decl(call("zb_iter_source", vec![at(&its, i.e())], any())),
-                buffer.decl(call("zb_iter_items", vec![src.e()], anys.clone())),
-                push(&sources, src.e()),
-                push(&buffers, call("zb_list_box_any", vec![buffer.e()], any())),
-                expr(mcall(places.e(), "push", vec![int(0)], unit())),
-            ],
-        ));
-        let mut round = vec![parts.decl(empty())];
-        round.extend(for_range(
-            &j,
-            int(0),
-            n.e(),
-            vec![
-                buffer.decl(call(
-                    "zb_list_unbox_any",
-                    vec![at(&buffers, j.e())],
-                    anys.clone(),
-                )),
-                when(
-                    ge(idx(places.e(), j.e(), i64()), len(&buffer)),
-                    vec![
-                        more.decl(call(
-                            "zb_iter_refill",
-                            vec![at(&sources, j.e()), buffer.e()],
-                            boolean(),
-                        )),
-                        when(not(more.e()), vec![ret(out.e())]),
-                        set_idx(places.e(), j.e(), int(0)),
-                    ],
-                ),
-                push(&parts, at(&buffer, idx(places.e(), j.e(), i64()))),
-                set_idx(
-                    places.e(),
-                    j.e(),
-                    add(idx(places.e(), j.e(), i64()), int(1)),
-                ),
-            ],
-        ));
-        round.push(if_(
-            none,
-            vec![push(&out, call("zb_box_tuple", vec![parts.e()], any()))],
-            vec![
-                y.decl(call("zb_call_unpacked", vec![f.e(), parts.e()], any())),
-                push(&out, y.e()),
-            ],
-        ));
-        s.push(while_(bool(true), round));
-        s.push(ret(out.e()));
-        s
-    }));
+    for (name, of_row) in [("zb_iter_zip", None), ("zb_iter_map_rows", Some(&f))] {
+        let params: Vec<&Local> = of_row.into_iter().chain([&its]).collect();
+        d.push(define(name, &params, anys.clone(), {
+            let mut s = vec![
+                out.decl(empty()),
+                n.decl(len(&its)),
+                when(eq(n.e(), int(0)), vec![ret(out.e())]),
+                sources.decl(empty()),
+                buffers.decl(empty()),
+                places.decl(list(Vec::new(), list_of(list_type, i64()))),
+            ];
+            s.extend(for_range(
+                &i,
+                int(0),
+                n.e(),
+                vec![
+                    src.decl(call("zb_iter_source", vec![at(&its, i.e())], any())),
+                    buffer.decl(call("zb_iter_items", vec![src.e()], anys.clone())),
+                    push(&sources, src.e()),
+                    push(&buffers, call("zb_list_box_any", vec![buffer.e()], any())),
+                    expr(mcall(places.e(), "push", vec![int(0)], unit())),
+                ],
+            ));
+            let mut round = vec![parts.decl(empty())];
+            round.extend(for_range(
+                &j,
+                int(0),
+                n.e(),
+                vec![
+                    buffer.decl(call(
+                        "zb_list_unbox_any",
+                        vec![at(&buffers, j.e())],
+                        anys.clone(),
+                    )),
+                    when(
+                        ge(idx(places.e(), j.e(), i64()), len(&buffer)),
+                        vec![
+                            more.decl(call(
+                                "zb_iter_refill",
+                                vec![at(&sources, j.e()), buffer.e()],
+                                boolean(),
+                            )),
+                            when(not(more.e()), vec![ret(out.e())]),
+                            set_idx(places.e(), j.e(), int(0)),
+                        ],
+                    ),
+                    push(&parts, at(&buffer, idx(places.e(), j.e(), i64()))),
+                    set_idx(
+                        places.e(),
+                        j.e(),
+                        add(idx(places.e(), j.e(), i64()), int(1)),
+                    ),
+                ],
+            ));
+            match of_row {
+                None => round.push(push(&out, call("zb_box_tuple", vec![parts.e()], any()))),
+                Some(f) => {
+                    round.push(y.decl(call("zb_call_unpacked", vec![f.e(), parts.e()], any())));
+                    round.push(push(&out, y.e()));
+                }
+            }
+            s.push(while_(bool(true), round));
+            s.push(ret(out.e()));
+            s
+        }));
+    }
     // `f(*parts)`, for as many as a call through a value passes.
     d.push(define("zb_call_unpacked", &[&f, &parts], any(), {
         let mut s = vec![n.decl(len(&parts))];

@@ -9646,8 +9646,7 @@ impl<'m> Lowerer<'m> {
                     let v = self.expr(a)?;
                     given.push(self.hold_ahead(v, span));
                 }
-                let none = node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span);
-                self.rows(none, given, ["zb_list_zip2", "zb_list_zip3"], span)
+                self.rows(None, given, ["zb_list_zip2", "zb_list_zip3"], span)
             }
             ("map", 2..) if keywords.is_empty() => {
                 // Read before the sequence, which may bind the name anew.
@@ -9671,7 +9670,7 @@ impl<'m> Lowerer<'m> {
                         call("zb_list_map1", vec![f, xs], anys, span)
                     }
                 } else {
-                    self.rows(f, given, ["zb_list_map2", ""], span)
+                    self.rows(Some(f), given, ["zb_list_map2", ""], span)
                 }
             }
             ("filter", 2) => {
@@ -9857,7 +9856,13 @@ impl<'m> Lowerer<'m> {
     /// The rows `zip` makes of `given`, or `f` of each row. Two or three
     /// lists are read by the library function `over_lists` has for that
     /// many, when it has one; what is read an item at a time is stepped.
-    fn rows(&mut self, f: Node, given: Vec<Val>, over_lists: [&str; 2], span: Span) -> Node {
+    fn rows(
+        &mut self,
+        f: Option<Node>,
+        given: Vec<Val>,
+        over_lists: [&str; 2],
+        span: Span,
+    ) -> Node {
         let anys = Ty::List(Elem::Object);
         let function = match given.len() {
             n @ (2 | 3) => over_lists[n - 2],
@@ -9865,20 +9870,23 @@ impl<'m> Lowerer<'m> {
         };
         if !function.is_empty() && !given.iter().any(|v| Self::is_pulled(v.ty)) {
             let mut lowered = Vec::with_capacity(given.len() + 1);
-            if function.starts_with("zb_list_map") {
-                lowered.push(f);
-            }
+            lowered.extend(f);
             for v in given {
                 lowered.push(self.iterable(v, span));
             }
             return call(function, lowered, anys, span);
         }
-        let f = Node {
-            ty: ir(Ty::Object),
-            ..f
-        };
         let its = self.list_of(given, Elem::Object, span);
-        call("zb_iter_zip", vec![f, its], anys, span)
+        match f {
+            Some(f) => {
+                let f = Node {
+                    ty: ir(Ty::Object),
+                    ..f
+                };
+                call("zb_iter_map_rows", vec![f, its], anys, span)
+            }
+            None => call("zb_iter_zip", vec![its], anys, span),
+        }
     }
 
     // ─── Expressions ────────────────────────────────────────────────
