@@ -1,5 +1,5 @@
-//! A host's collector can stop the world while the runtime's threads are
-//! idle, and no thread of the program is left waiting for one that the
+//! A host's collector can stop the world while the runtime's threads idle
+//! or compile, and no thread of the program is left waiting for one that the
 //! collection holds at the heap's door.
 //!
 //! The host here stops the world as a real one does: every entered thread
@@ -26,7 +26,6 @@ use zyntax_compiler::zrtl::{BandPool, zyntax_parallel_for};
 
 /// How long a stop, or a program that must not hang, is given.
 const LIMIT: Duration = Duration::from_secs(10);
-const WORKER: &str = "zyntax-warm-up";
 
 #[derive(Default)]
 struct World {
@@ -34,12 +33,8 @@ struct World {
     entered: HashMap<ThreadId, String>,
     /// Those of them at a safepoint.
     parked: usize,
-    /// The threads held in `thread_enter`, by name.
-    held: HashMap<ThreadId, String>,
     /// Entries so far, by thread name.
     entries: HashMap<String, usize>,
-    /// The stack top each thread gave first.
-    tops: HashMap<ThreadId, usize>,
     stopping: bool,
 }
 
@@ -72,17 +67,9 @@ unsafe extern "C" fn thread_enter(_cx: *mut c_void, top: *const u8) {
     let (id, name) = me();
     let mut guard = world();
     while guard.as_ref().unwrap().stopping {
-        guard.as_mut().unwrap().held.insert(id, name.clone());
-        CHANGED.notify_all();
         guard = wait(guard);
     }
     let w = guard.as_mut().unwrap();
-    w.held.remove(&id);
-    assert_eq!(
-        *w.tops.entry(id).or_insert(top as usize),
-        top as usize,
-        "{name} entered again under another stack top"
-    );
     *w.entries.entry(name.clone()).or_default() += 1;
     let again = w.entered.insert(id, name);
     assert!(again.is_none(), "{again:?} entered twice");
@@ -154,19 +141,15 @@ fn stop_the_world() -> Result<(), String> {
     result
 }
 
+/// The runtime's threads that only compile never enter.
 #[track_caller]
-fn until(what: &str, done: impl Fn(&World) -> bool) {
-    let deadline = Instant::now() + LIMIT;
-    while !done(world().as_ref().unwrap()) {
-        assert!(Instant::now() < deadline, "{what} did not happen");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn worker_entries() -> usize {
+fn no_compiler_entered() {
     let world = world();
-    let entries = &world.as_ref().unwrap().entries;
-    entries.get(WORKER).copied().unwrap_or(0)
+    let compilers = world.as_ref().unwrap().entries.keys();
+    let compilers: Vec<_> = compilers
+        .filter(|name| name.starts_with("zyntax-"))
+        .collect();
+    assert!(compilers.is_empty(), "{compilers:?} entered");
 }
 
 /// Take a turn, with the host's table installed.
@@ -230,26 +213,18 @@ impl Drop for Mutator {
 }
 
 #[test]
-fn the_world_stops_while_the_workers_are_idle() {
+fn a_stop_waits_for_no_worker() {
     let _turn = turn();
-    on_a_thread("an idle runtime", || {
+    on_a_thread("a runtime beside stops", || {
         let mut adders = Adders::loaded(0, 8);
-        until("the workers' start", |w| {
-            w.entries.get(WORKER).is_some_and(|n| *n >= 2)
-        });
         for _ in 0..20 {
             stop_the_world().expect("idle before any work");
             std::thread::sleep(Duration::from_millis(3));
         }
 
         // The first calls leave the workers the optimised compiles.
-        let before = worker_entries();
         adders.check_all();
         stop_the_world().expect("with work under way");
-        adders.check_all();
-        until("the workers' return to work", |w| {
-            w.entries[WORKER] > before
-        });
         adders.check_all();
         stop_the_world().expect("idle after work");
 
@@ -258,31 +233,23 @@ fn the_world_stops_while_the_workers_are_idle() {
         adders.check_all();
         stop_the_world().expect("after a second module");
         drop(adders);
-        until("every thread's end", |w| w.entered.is_empty());
+        no_compiler_entered();
     });
 }
 
-/// Stopping a runtime does not wait for a worker that a collection holds.
+/// A runtime starts, compiles and stops while the world is stopped.
 #[test]
-fn a_runtime_stops_while_its_worker_waits_to_enter() {
+fn the_workers_work_during_a_stop() {
     let _turn = turn();
     for _ in 0..20 {
-        on_a_thread("stopping a runtime", || {
+        close_heap();
+        on_a_thread("a runtime during a stop", || {
             let adders = Adders::loaded(0, 2);
-            until("the workers' idling", |w| {
-                w.entries.contains_key(WORKER) && w.entered.is_empty()
-            });
-            close_heap();
             adders.check_all();
-            until("a worker's wait", |w| {
-                w.held.values().any(|name| name == WORKER)
-            });
             drop(adders);
         });
         open_heap();
-        until("every thread's end", |w| {
-            w.entered.is_empty() && w.held.is_empty()
-        });
+        no_compiler_entered();
     }
 }
 

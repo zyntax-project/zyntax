@@ -527,6 +527,7 @@ pub unsafe extern "C" fn zyntax_unhold(address: *const u8) {
 /// with [`zyntax_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zyntax_alloc(size: usize) -> *mut u8 {
+    crate::host_heap::uses_heap();
     if let Some(host) = crate::host_heap::installed() {
         return (host.alloc)(
             host.context,
@@ -812,6 +813,7 @@ pub unsafe extern "C" fn zyntax_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
+    crate::host_heap::uses_heap();
     // A host's block goes back to the host; one from before the host's
     // heap, or from another allocator, takes the path it always did.
     if let Some(host) = crate::host_heap::installed()
@@ -953,6 +955,7 @@ unsafe fn usable_size(ptr: *mut u8) -> Option<usize> {
 /// be used afterwards except through the returned pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zyntax_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
+    crate::host_heap::uses_heap();
     if ptr.is_null() {
         return zyntax_alloc(new_size);
     }

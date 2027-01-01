@@ -305,6 +305,34 @@ thread_local! {
     static READERS_LOCK: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The calling thread said that it [`only_compiles`].
+    static ONLY_COMPILES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The calling thread uses no object of the program's heap from here to its
+/// end: what it reads and makes is the compiler's. A collector therefore
+/// neither waits for it nor reads its stack, and it is not announced. It may
+/// register and forget roots, which a thread outside the heap does too. A
+/// debug build refuses it an allocation, a release and a [`hold`].
+#[inline]
+pub fn only_compiles() {
+    #[cfg(debug_assertions)]
+    ONLY_COMPILES.with(|only| only.set(true));
+}
+
+/// The calling thread uses an object of the program's heap.
+#[inline(always)]
+pub(crate) fn uses_heap() {
+    // A thread may use the heap while its thread locals are dropped.
+    #[cfg(debug_assertions)]
+    assert!(
+        !ONLY_COMPILES.try_with(Cell::get).unwrap_or(false),
+        "a thread that only compiles uses the program's heap"
+    );
+}
+
 /// Whether a host heap is installed.
 #[inline]
 pub fn is_installed() -> bool {
@@ -319,6 +347,7 @@ pub fn is_installed() -> bool {
 /// As [`crate::pool_alloc::zyntax_alloc`]; release it with
 /// [`crate::pool_alloc::zyntax_free`].
 pub unsafe fn alloc_held(size: usize) -> *mut u8 {
+    uses_heap();
     match installed() {
         Some(h) => (h.alloc)(h.context, size.max(1), HeapKind::Held),
         None => crate::pool_alloc::zyntax_alloc(size),
@@ -381,9 +410,9 @@ pub(crate) fn remove_root(h: &HostHeap, start: *const u8) {
 }
 
 /// A thread the runtime started, announced to the host's heap for as
-/// long as the guard lives, but for the waits [`ThreadGuard::idle`] makes.
+/// long as the guard lives.
 /// Made first thing on the thread, so its stack top is above anything the
-/// thread later holds. Holds that address, 0 while not announced.
+/// thread later holds. Holds that address, 0 if not announced.
 pub struct ThreadGuard(usize);
 
 thread_local! {
@@ -414,40 +443,16 @@ impl ThreadGuard {
         ENTERED.with(|e| e.set(true));
         ThreadGuard(top)
     }
+}
 
-    fn leave(&mut self) -> usize {
-        let top = std::mem::take(&mut self.0);
-        if top != 0
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        if self.0 != 0
             && let Some(h) = installed()
         {
             ENTERED.with(|e| e.set(false));
             unsafe { (h.thread_leave)(h.context) };
         }
-        top
-    }
-
-    /// Run `wait` with the thread out of the host's heap, whose collector
-    /// then neither waits for the thread nor reads its stack, and enter
-    /// again, under the same stack top, if it gives something. A thread
-    /// with nothing more to do stays out.
-    ///
-    /// Only for a thread between jobs: neither its frames nor its thread
-    /// locals may hold a pointer into the heap across the call. Entering
-    /// can wait for a collection, so no announced thread may be waiting
-    /// for this one to get through it.
-    pub(crate) fn idle<R>(&mut self, wait: impl FnOnce() -> Option<R>) -> Option<R> {
-        let top = self.leave();
-        let found = wait()?;
-        if top != 0 {
-            *self = ThreadGuard::enter_below(top);
-        }
-        Some(found)
-    }
-}
-
-impl Drop for ThreadGuard {
-    fn drop(&mut self) {
-        self.leave();
     }
 }
 
@@ -513,6 +518,7 @@ fn hold_spans(_start: *const u8, _len: usize, visit: &mut dyn FnMut(usize, usize
 /// Keep `address`, a program object the runtime is about to name from a
 /// table of its own, alive until [`unhold`].
 pub fn hold(address: *const u8) {
+    uses_heap();
     // With no collector nothing reads the holds, and none is turned on
     // once a program has run.
     if address.is_null() || !crate::collector::roots_wanted() {
@@ -685,8 +691,7 @@ fn knows_waits() -> bool {
 }
 
 /// Whether a collector counts a thread in [`blocking`] as running, its
-/// table having no slots for a wait. An idle thread then leaves the heap
-/// instead ([`ThreadGuard::idle`]).
+/// table having no slots for a wait.
 pub(crate) fn blocking_counts_as_running() -> bool {
     is_installed() && !knows_waits()
 }

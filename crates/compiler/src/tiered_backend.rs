@@ -844,13 +844,13 @@ struct FollowingLoops {
 /// Make, on threads of their own, the regions of the standalone loops
 /// that come after the one a frame asked at, which that frame, still in
 /// the interpreter, reaches next. A loop whose region another thread is
-/// making, or made, is left to it. These threads hold nothing of the
-/// program's heap, and are not announced to it.
+/// making, or made, is left to it.
 fn spawn_following_loop_regions(task: FollowingLoops) {
     let _ = std::thread::Builder::new()
         .name("zyntax-loop-regions".into())
         .stack_size(16 << 20)
         .spawn(move || {
+            crate::host_heap::only_compiles();
             let flat = crate::loop_facts::flat_loops(&task.body);
             let headers = osr::find_loop_headers(&task.body);
             let Some(asked) = headers.get(task.after as usize) else {
@@ -869,6 +869,7 @@ fn spawn_following_loop_regions(task: FollowingLoops) {
                     let _ = std::thread::Builder::new()
                         .name("zyntax-loop-region".into())
                         .spawn_scoped(scope, move || {
+                            crate::host_heap::only_compiles();
                             if task.stop.load(std::sync::atomic::Ordering::Acquire) {
                                 return;
                             }
@@ -1101,58 +1102,6 @@ struct CompileQueue {
     workers: std::sync::atomic::AtomicUsize,
     /// Idle workers available for OSR requests and scratch reclamation.
     idle_workers: std::sync::atomic::AtomicUsize,
-}
-
-/// A thread joined when its runtime stops, which the stop flag ends.
-///
-/// Entering a host's heap can wait for a collection, and the collection for
-/// the thread that stops the runtime, which must not join one that is
-/// entering. Either that one sees the flag, or the stop sees it entering;
-/// left alone then, it does nothing once in. Hence the one order all four
-/// operations share. A host told of the wait does not wait for the thread
-/// that stops the runtime, which then joins them all.
-struct WarmUpThread {
-    handle: std::thread::JoinHandle<()>,
-    entry: Arc<HeapEntry>,
-}
-
-struct HeapEntry {
-    entering: std::sync::atomic::AtomicBool,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl HeapEntry {
-    /// For a thread about to start, which enters first thing.
-    fn new(stop: Arc<std::sync::atomic::AtomicBool>) -> Arc<Self> {
-        Arc::new(Self {
-            entering: std::sync::atomic::AtomicBool::new(true),
-            stop,
-        })
-    }
-
-    /// The thread is about to enter; whether it still should.
-    fn begin(&self) -> bool {
-        self.entering.store(true, Ordering::SeqCst);
-        !self.stop.load(Ordering::SeqCst)
-    }
-
-    /// The thread is in; whether it may take work.
-    fn end(&self) -> bool {
-        self.entering.store(false, Ordering::SeqCst);
-        !self.stop.load(Ordering::SeqCst)
-    }
-}
-
-impl WarmUpThread {
-    /// Wait for the thread's end, its stop flag being set.
-    fn join(self) {
-        if crate::host_heap::blocking_counts_as_running()
-            && self.entry.entering.load(Ordering::SeqCst)
-        {
-            return;
-        }
-        let _ = crate::host_heap::blocking(|| self.handle.join());
-    }
 }
 
 enum Job {
@@ -1693,7 +1642,7 @@ pub struct TieredBackend {
     /// of the calls that need it, and the flag that stops them between
     /// two compiles. Joined at shutdown, before anything they compile
     /// into goes away.
-    warm_up: Vec<WarmUpThread>,
+    warm_up: Vec<std::thread::JoinHandle<()>>,
     warm_up_stop: Arc<std::sync::atomic::AtomicBool>,
     /// What the warm-up thread compiles next: the requests of frames
     /// waiting on code, ahead of its own order. `None` without the
@@ -4707,17 +4656,12 @@ impl TieredBackend {
                 let stop = Arc::clone(&stop);
                 let worker_queue = Arc::clone(&queue);
                 let scratch_shared = Arc::clone(&scratch_shared);
-                let entry = HeapEntry::new(Arc::clone(&stop));
-                let worker_entry = Arc::clone(&entry);
                 let spawned = std::thread::Builder::new()
                     .name("zyntax-warm-up".into())
                     .stack_size(16 << 20)
                     .spawn(move || {
-                        let (queue, entry) = (worker_queue, worker_entry);
-                        let mut heap = crate::host_heap::ThreadGuard::enter();
-                        if !entry.end() {
-                            return;
-                        }
+                        let queue = worker_queue;
+                        crate::host_heap::only_compiles();
                         ON_WARM_UP.with(|on| on.set(true));
                         let mut in_job = false;
                         loop {
@@ -4761,27 +4705,18 @@ impl TieredBackend {
                                     scratch_shared.release_if_unused();
                                     queue.leave_job();
                                     in_job = false;
-                                    // Between jobs the worker has compiler
-                                    // state alone, in its frames and its
-                                    // thread locals: it runs no program code.
-                                    let more = heap.idle(|| {
-                                        while !queue.has_request() && !scratch_shared.unused() {
-                                            if stop.load(std::sync::atomic::Ordering::Acquire) {
-                                                return None;
-                                            }
-                                            queue.wait();
+                                    while !queue.has_request() && !scratch_shared.unused() {
+                                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                            return;
                                         }
-                                        entry.begin().then_some(())
-                                    });
-                                    if more.is_none() || !entry.end() {
-                                        return;
+                                        queue.wait();
                                     }
                                 }
                             }
                         }
                     });
                 match spawned {
-                    Ok(handle) => self.warm_up.push(WarmUpThread { handle, entry }),
+                    Ok(handle) => self.warm_up.push(handle),
                     // A worker never started is never idle.
                     Err(_) => queue.retire_worker(),
                 }
@@ -4796,8 +4731,7 @@ impl TieredBackend {
         // compile runs on a thread with room and the caller waits. A
         // pointer taken before the entry was published reaches the
         // stub again: the entry is answered from the table then, with
-        // no thread. The caller waits in a region, and the thread, which
-        // holds nothing of the program's heap, is not announced to it.
+        // no thread. The caller waits in a region.
         self.callbacks.set_lazy_compiler(move |bead_id| {
             let _busy = BaselineBusy::enter();
             if let Some(entry) = published_beads
@@ -4820,7 +4754,10 @@ impl TieredBackend {
                 std::thread::Builder::new()
                     .name("zyntax-first-call-compile".into())
                     .stack_size(FIRST_CALL_STACK)
-                    .spawn_scoped(scope, || compile_lazy_function(bead_id, quick) as usize)
+                    .spawn_scoped(scope, || {
+                        crate::host_heap::only_compiles();
+                        compile_lazy_function(bead_id, quick) as usize
+                    })
                     .map(|handle| crate::host_heap::blocking(|| handle.join()).unwrap_or(0))
                     .unwrap_or(0) as *const u8
             })
@@ -4863,7 +4800,7 @@ impl TieredBackend {
     /// first call waits a moment for it and interprets if it is still
     /// pending, so the thread returned makes the resume point that call is
     /// going to want.
-    fn precompile_static_hot(&self, lazy: &HashSet<HirId>) -> Option<WarmUpThread> {
+    fn precompile_static_hot(&self, lazy: &HashSet<HirId>) -> Option<std::thread::JoinHandle<()>> {
         let queue = self.compile_queue.as_ref()?;
         let mut pending: Vec<(HirId, TieredBound, u64)> = Vec::new();
         for id in lazy {
@@ -4897,7 +4834,7 @@ impl TieredBackend {
     fn make_first_resume_points(
         &self,
         functions: Vec<(HirId, TieredBound, u64)>,
-    ) -> Option<WarmUpThread> {
+    ) -> Option<std::thread::JoinHandle<()>> {
         if functions.is_empty()
             || !self.config.enable_osr
             || std::env::var_os("ZYNTAX_DISABLE_EARLY_RESUME").is_some()
@@ -4917,16 +4854,11 @@ impl TieredBackend {
         let loop_regions = Arc::clone(&self.loop_regions);
         let cranelift = Arc::clone(&self.cranelift);
         let stop = Arc::clone(&self.warm_up_stop);
-        let entry = HeapEntry::new(Arc::clone(&stop));
-        let thread_entry = Arc::clone(&entry);
         std::thread::Builder::new()
             .name("zyntax-early-resume".into())
             .stack_size(16 << 20)
             .spawn(move || {
-                let _heap = crate::host_heap::ThreadGuard::enter();
-                if !thread_entry.end() {
-                    return;
-                }
+                crate::host_heap::only_compiles();
                 for (id, module, bound, bead) in functions {
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         return;
@@ -4965,6 +4897,7 @@ impl TieredBackend {
                                     std::thread::Builder::new()
                                         .name("zyntax-early-loop".into())
                                         .spawn_scoped(scope, move || {
+                                            crate::host_heap::only_compiles();
                                             if stop.load(std::sync::atomic::Ordering::Acquire) {
                                                 return None;
                                             }
@@ -5039,7 +4972,6 @@ impl TieredBackend {
                 }
             })
             .ok()
-            .map(|handle| WarmUpThread { handle, entry })
     }
 
     fn install_promotion_requester(&mut self) {
@@ -5265,7 +5197,7 @@ impl TieredBackend {
                     .name("zyntax-promotion".into())
                     .stack_size(16 << 20)
                     .spawn(move || {
-                        let _heap = crate::host_heap::ThreadGuard::enter();
+                        crate::host_heap::only_compiles();
                         ON_WARM_UP.with(|on| on.set(true));
                         on_thread.run_promotions(bead_id, site);
                     });
@@ -5837,7 +5769,7 @@ impl TieredBackend {
             queue.wake();
         }
         for thread in self.warm_up.drain(..) {
-            thread.join();
+            let _ = crate::host_heap::blocking(|| thread.join());
         }
         for entry in self.functions.values() {
             // Queued broker jobs are obsolete once the runtime stops.
@@ -6131,7 +6063,7 @@ fn spawn_late_resume_points(
         .name("zyntax-resume-points".into())
         .stack_size(64 << 20)
         .spawn(move || {
-            let _heap = crate::host_heap::ThreadGuard::enter();
+            crate::host_heap::only_compiles();
             for site in made {
                 publish_late_resume_point(&llvm, &bodies, &module_arc, bead_id, site);
             }
