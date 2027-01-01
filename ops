@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1790292537,"nonce":"xABQaGcDmP4Yls5Ii0VIC5xYbLc=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820999,"nonce":"BNDLdzpLgZQY3VAaG2f5ir45b8U=","message":"Fixed by 7a72d2ce345bbbb91f637576707c6a753335b792 (\"Lua: ...float loop once...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
