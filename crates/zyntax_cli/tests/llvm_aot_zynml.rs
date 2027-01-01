@@ -224,7 +224,6 @@ def main(): i64 {{
 
 /// A lambda held in a local and called.
 #[test]
-#[ignore = "the LLVM backend has no lowering for closure types; git-bug 018d88f114e47bd5c04dca1a77a4a27899d253d6f17f8e3e8ac585ee977f1f57"]
 fn a_lambda_is_called() {
     let source = format!(
         "{PRINT_I64}
