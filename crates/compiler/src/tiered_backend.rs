@@ -1254,6 +1254,31 @@ impl CompileQueue {
         self.ahead.lock().unwrap().contains(&bead_id)
     }
 
+    /// Take `bead_id`'s waiting compile out of the queue, for the caller
+    /// to make. False when none waits: a worker has it, or made it. The
+    /// bead stays queued for, so no later request repeats the compile.
+    fn claim(&self, bead_id: u64) -> bool {
+        let mut compile = self.compile.lock().unwrap();
+        let Some(at) = compile.iter().position(|job| job.0 == bead_id) else {
+            return false;
+        };
+        compile.remove(at);
+        true
+    }
+
+    /// Put `bead_id`'s waiting compile ahead of the others: the function
+    /// runs now, those ahead of it may not be called for long. False
+    /// when none waits.
+    fn hurry(&self, bead_id: u64) -> bool {
+        let mut compile = self.compile.lock().unwrap();
+        let at = compile.iter().position(|job| job.0 == bead_id);
+        let Some(job) = at.and_then(|at| compile.remove(at)) else {
+            return false;
+        };
+        compile.push_front(job);
+        true
+    }
+
     /// Ask for the compile that replaces `bead_id`'s quick baseline,
     /// ahead of every other request: the function is running now, the
     /// functions queued behind it may never be called. Never stale.
@@ -1440,6 +1465,39 @@ fn await_first_compile(first: &FirstCompiles, bead_id: u64, limit: std::time::Du
                 .unwrap(),
         );
     });
+}
+
+/// A first call of a function whose compile was asked for ahead of it.
+/// A compile no worker took is claimed: `compile` makes it on the
+/// caller's behalf, since the call would otherwise interpret the hot loop
+/// while the code sits in the queue. One that is not `small` is only put
+/// first, its loop's resume point being made beside it. A compile under
+/// way is waited for, up to `limit`. A zero `limit` waits for nothing.
+/// Gives whether the caller compiled.
+///
+/// Holds no lock while it compiles, so `compile` may wait on a worker's
+/// compile as any stub's first call does.
+fn run_or_await_first_compile(
+    queue: &CompileQueue,
+    first: &FirstCompiles,
+    bead_id: u64,
+    small: impl FnOnce() -> bool,
+    limit: std::time::Duration,
+    compile: impl FnOnce(),
+) -> bool {
+    if limit.is_zero() {
+        return false;
+    }
+    if small() {
+        if queue.claim(bead_id) {
+            compile();
+            return true;
+        }
+    } else if queue.hurry(bead_id) {
+        return false;
+    }
+    await_first_compile(first, bead_id, limit);
+    false
 }
 
 /// The longest a first call waits in [`await_first_compile`].
@@ -6750,14 +6808,31 @@ impl BindingParts {
                 if let Some(counter) = &counter {
                     counter.store(count, std::sync::atomic::Ordering::Relaxed);
                 }
-                // A loop hot before the first call: that call waits a
-                // moment for the compile under way, and interprets if the
-                // code does not land.
-                if count == 1 && queue.as_ref().is_some_and(|q| q.asked_ahead(ctx.bead_id)) {
+                // A loop hot before the first call: that call makes the
+                // compile still queued, or waits a moment for the one
+                // under way, and interprets if the code does not land.
+                if count == 1
+                    && let Some(queue) = &queue
+                    && queue.asked_ahead(ctx.bead_id)
+                {
                     let from = web_time::Instant::now();
-                    await_first_compile(&first_compiles, ctx.bead_id, first_call_wait());
+                    let claimed = run_or_await_first_compile(
+                        queue,
+                        &first_compiles,
+                        ctx.bead_id,
+                        || {
+                            ctx.module
+                                .functions
+                                .get(&ctx.func_id)
+                                .is_some_and(|f| instruction_count(f) < EARLY_RESUME_INSTRUCTIONS)
+                        },
+                        first_call_wait(),
+                        || {
+                            osr::try_lazy_compile(ctx.bead_id);
+                        },
+                    );
                     crate::profiling::install_trace(format_args!(
-                        "first call bead={} waited {:.3} ms code={}",
+                        "first call bead={} claimed={claimed} waited {:.3} ms code={}",
                         ctx.bead_id,
                         from.elapsed().as_secs_f64() * 1e3,
                         bound.bead().compiled().is_some()
@@ -7716,6 +7791,64 @@ mod tests {
         record_profile_sample(&counter, &calls, 0);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_first_call_makes_the_compile_no_worker_took() {
+        use super::{CompileQueue, FirstCompiles, run_or_await_first_compile};
+        use std::time::Duration;
+
+        let queue = CompileQueue::new(Default::default(), 1);
+        let first = FirstCompiles::default();
+        let long = Duration::from_secs(60);
+        for bead in [1, 2, 3] {
+            queue.request_ahead(bead);
+        }
+        let mut made = Vec::new();
+        // Small and queued: the caller compiles it, and the worker no
+        // longer finds it. Asked for again, it is not queued twice.
+        assert!(run_or_await_first_compile(
+            &queue,
+            &first,
+            2,
+            || true,
+            long,
+            || made.push(2)
+        ));
+        assert_eq!(made, [2]);
+        queue.request_compile(2, Some(9));
+        // Large and queued: the worker makes it next.
+        assert!(!run_or_await_first_compile(
+            &queue,
+            &first,
+            3,
+            || false,
+            long,
+            || unreachable!("a large function is left to the worker")
+        ));
+        // No wait allowed: nothing is claimed.
+        assert!(!run_or_await_first_compile(
+            &queue,
+            &first,
+            1,
+            || true,
+            Duration::ZERO,
+            || unreachable!("the call was not to wait")
+        ));
+        let mut order = Vec::new();
+        while let Some(super::Job::Compile(bead, ..)) = queue.take() {
+            order.push(bead);
+        }
+        assert_eq!(order, [3, 1]);
+        // Taken by a worker and finished: neither claimed nor waited for.
+        assert!(!run_or_await_first_compile(
+            &queue,
+            &first,
+            1,
+            || true,
+            long,
+            || unreachable!("a worker took the compile")
+        ));
     }
 
     #[test]

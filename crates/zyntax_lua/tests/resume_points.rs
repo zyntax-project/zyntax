@@ -56,6 +56,58 @@ fn a_first_call_runs_the_code_that_lands_within_the_wait() {
     assert!(waited, "every run interpreted the loop");
 }
 
+/// Many functions with a loop hot before their first call, each called
+/// once as soon as the program starts: a call whose compile no worker
+/// has taken makes it itself and runs the code.
+#[test]
+fn a_first_call_makes_its_own_queued_compile() {
+    use std::fmt::Write;
+    const FUNCTIONS: usize = 40;
+    let mut source = String::new();
+    let mut calls = String::from("local t = 0\n");
+    for k in 0..FUNCTIONS {
+        writeln!(
+            source,
+            "local function f{k}(a) local s = a \
+             for i = 1, 20000 do s = (s * 3 + i + {k}) % 65521 end return s end"
+        )
+        .unwrap();
+        writeln!(calls, "t = t + f{k}({k})").unwrap();
+    }
+    source += &calls;
+    source += "print(t)\n";
+    let script =
+        std::env::temp_dir().join(format!("zylua-queued-compiles-{}.lua", std::process::id()));
+    std::fs::write(&script, source).unwrap();
+    for workers in ["1", "3"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zylua"))
+            .arg("run")
+            .arg(&script)
+            .env_remove("ZYLUA_LLVM")
+            .env_remove("ZYNTAX_FIRST_CALL_WAIT_US")
+            .env("ZYNTAX_COMPILE_WORKERS", workers)
+            .env("ZYNTAX_TRACE_INSTALLS", "1")
+            .output()
+            .expect("zylua starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stdout.trim(), "1298297", "{workers} workers: {stderr}");
+        let claimed: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("first call ") && l.contains("claimed=true"))
+            .collect();
+        if workers == "1" {
+            assert!(!claimed.is_empty(), "no call claimed a compile:\n{stderr}");
+        }
+        assert!(
+            claimed.iter().all(|l| l.contains("code=true")),
+            "a claimed compile left no code:\n{stderr}"
+        );
+    }
+    let _ = std::fs::remove_file(&script);
+}
+
 /// The function returns the table its loop fills. The frame runs the
 /// loop natively, which hands the table back, and the call after runs
 /// the compiled body.
