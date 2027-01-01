@@ -621,8 +621,11 @@ fn parse_program_once(
         main.insert(0, bigint::import());
     }
     let linked = modules::link(main, big, modules, hosts)?;
+    // A host may read any attribute of what the program hands it.
+    let embedded = !matches!(uncaught, Uncaught::Report) || !linked.hosts.is_empty();
     let prelude_source = prelude::source(
         std::iter::once(source).chain(linked.modules.iter().map(|(_, text)| text.as_str())),
+        embedded,
     );
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
@@ -1450,16 +1453,19 @@ fn parse_program_once(
             Span::new(0, 0),
         ));
     }
-    declarations.push(TypedNode::new(
-        TypedDeclaration::Function(classes::raise_hook(&inferred)),
-        Type::Unknown,
-        Span::new(0, 0),
-    ));
-    declarations.push(TypedNode::new(
-        TypedDeclaration::Function(classes::pending_hook()),
-        Type::Unknown,
-        Span::new(0, 0),
-    ));
+    for hook in [
+        classes::plain_raiser(&inferred),
+        classes::bare_raiser(&inferred),
+        classes::text_raiser(&inferred),
+        classes::raise_hook(&inferred),
+        classes::pending_hook(),
+    ] {
+        declarations.push(TypedNode::new(
+            TypedDeclaration::Function(hook),
+            Type::Unknown,
+            Span::new(0, 0),
+        ));
+    }
     let generated_from = declarations.len();
     for func in classes::generated(&inferred) {
         declarations.push(TypedNode::new(
@@ -2208,6 +2214,42 @@ pub fn class_exports(source: &str, class: &str) -> Result<Option<Vec<String>>> {
 mod readings {
     use super::*;
 
+    /// Read `source` once, and expect nothing that has it read again.
+    fn reads_once(source: &str) {
+        let (demoted, held) = Default::default();
+        types::take_held();
+        widen::reset();
+        let readings = Readings {
+            demoted: &demoted,
+            held: &held,
+            widened: &HashSet::default(),
+            late: false,
+        };
+        parse_program_once(
+            source,
+            "<test>",
+            &|_| None,
+            &|_| None,
+            readings,
+            &mut None,
+            Uncaught::Report,
+        )
+        .expect(source);
+        records::watch(false);
+        assert!(records::demoted().is_empty(), "{source}");
+        assert!(
+            !callables::take_late(),
+            "{source}: arguments bound when it runs"
+        );
+        assert!(
+            !types::new_hold(),
+            "{source}: held {:?}",
+            types::take_held()
+        );
+        let written = widen::take_written();
+        assert!(written.is_empty(), "{source}: widened {written:?}");
+    }
+
     /// What a bundled library's own code holds as dynamic is known ahead,
     /// so a program using one is read once.
     #[test]
@@ -2221,36 +2263,46 @@ mod readings {
             "import itertools\nprint(list(itertools.chain([1], [2])))\n",
             "import re\nprint(re.search('a', 'a').group())\n",
             "import re\nprint(re.sub('a', 'b', 'a'))\n",
+            "from datetime import date, timedelta\nprint(date(2020, 1, 1) + timedelta(1))\n",
+            "from fractions import Fraction\nprint(Fraction(1, 2) + Fraction(1, 3))\n",
+            "from pathlib import Path\nprint(Path('a') / 'b')\n",
+            "from functools import cmp_to_key\n\
+             print(sorted([2, 1], key=cmp_to_key(lambda a, b: a - b)))\n",
+            "d = dict([('a', 1)])\nv = [d.keys(), d.items()]\nprint(v)\n",
         ] {
-            let (demoted, held) = Default::default();
-            types::take_held();
-            let readings = Readings {
-                demoted: &demoted,
-                held: &held,
-                widened: &HashSet::default(),
-                late: false,
-            };
-            parse_program_once(
-                source,
-                "<test>",
-                &|_| None,
-                &|_| None,
-                readings,
-                &mut None,
-                Uncaught::Report,
-            )
-            .expect(source);
-            records::watch(false);
-            assert!(records::demoted().is_empty(), "{source}");
-            assert!(
-                !callables::take_late(),
-                "{source}: arguments bound when it runs"
-            );
-            assert!(
-                !types::new_hold(),
-                "{source}: held {:?}",
-                types::take_held()
-            );
+            reads_once(source);
         }
+    }
+
+    /// Comparing two instances of known classes, one of which may be None,
+    /// makes neither a dynamic value.
+    #[test]
+    fn an_equality_of_instances_holds_no_class() {
+        reads_once(
+            "class V:\n    def __init__(self, x):\n        self.x = x\n\
+             \x20   def __eq__(self, other):\n        return self.x == other.x\n\
+             \x20   def same(self):\n        return V(self.x)\n\
+             a = V(1)\nassert a.same() == a\n",
+        );
+    }
+
+    /// A list keeps its kind where what another class's method of the same
+    /// name takes, or another place of a tuple, is of another kind.
+    #[test]
+    fn a_list_written_with_its_own_kind_keeps_it() {
+        reads_once(
+            "class Cells:\n    def __init__(self):\n        self.free = [0]\n\
+             \x20   def put(self, at):\n        self.free.append(at)\n\
+             class Options:\n    def __init__(self):\n        self.of = {}\n\
+             \x20   def put(self, name):\n        self.of[name] = name\n\
+             def fill(cells, at):\n    cells.put(at)\n\
+             o = Options()\no.put('a')\nc = Cells()\nfill(c, 1)\nprint(c.free)\n",
+        );
+        reads_once(
+            "def offsets(ido):\n    out = [0]\n    for o in ido:\n\
+             \x20       out.append(out[-1] + o)\n    return out\n\
+             def parts():\n    return ([1, 2], {(1, 2): [3]}, [[4]])\n\
+             a, b, c = parts()\nprint(offsets(a), [offsets(p) for p in c], len(b))\n",
+        );
     }
 }

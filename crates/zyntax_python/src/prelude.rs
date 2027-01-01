@@ -3,6 +3,8 @@
 //! come first, so `raise ValueError("x")` names an ordinary class and a
 //! library error becomes an instance of one.
 
+use rustc_hash::FxHashSet as HashSet;
+
 /// The classes the library's error kinds map onto, by name.
 pub(crate) const EXCEPTION_KINDS: &[&str] = &[
     "ValueError",
@@ -34,18 +36,9 @@ class BaseException:
         self.args = args
         self.__cause__: Any = None
     def __str__(self) -> str:
-        args = self.args
-        count = len(args)
-        if count == 0:
-            return ""
-        if count == 1:
-            return str(args[0])
-        return str(args)
+        return __args_text__(self.args)
     def __repr__(self) -> str:
-        args = self.args
-        if len(args) == 1:
-            return type(self).__name__ + "(" + repr(args[0]) + ")"
-        return type(self).__name__ + repr(args)
+        return __args_repr__(self, self.args)
 class Exception(BaseException):
     pass
 class ArithmeticError(Exception):
@@ -63,12 +56,7 @@ class KeyError(LookupError):
         self.args = args
         self._text = _text
     def __str__(self) -> str:
-        args = self.args
-        if self._text:
-            return self._text
-        if len(args) == 1:
-            return repr(args[0])
-        return "" if len(args) == 0 else str(args)
+        return __key_text__(self.args, self._text)
 class ValueError(Exception):
     pass
 class TypeError(Exception):
@@ -85,13 +73,81 @@ class RuntimeError(Exception):
     pass
 class NotImplementedError(RuntimeError):
     pass
-class StopIteration(Exception):
-    def __init__(self, *args: Any):
-        self.args = args
-        self.value: Any = args[0] if len(args) > 0 else None
 class AssertionError(Exception):
     pass
 "#;
+
+/// `StopIteration` with the result a generator hands back, and as a
+/// program that cannot read it has it.
+const STOP_ITERATION: [&str; 2] = [
+    r#"
+class StopIteration(Exception):
+    def __init__(self, *args: Any):
+        self.args = args
+        self.value: Any = __args_first__(args)
+"#,
+    "class StopIteration(Exception):\n    pass\n",
+];
+
+/// What a text that reads `StopIteration.value` holds one of: the name,
+/// the builtins that take a name, and the `yield` whose rewriting reads it.
+const READS_RESULT: [&str; 9] = [
+    "value",
+    "getattr",
+    "hasattr",
+    "setattr",
+    "attrgetter",
+    "yield",
+    "send",
+    "vars",
+    "__dict__",
+];
+
+/// The names a text uses, those in its strings with them and those in its
+/// comments without.
+fn names(text: &str) -> HashSet<&str> {
+    let bytes = text.as_bytes();
+    let mut found = HashSet::default();
+    // The quote of the string being read, and whether three of them end it.
+    let mut quote: Option<(u8, bool)> = None;
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let triple = |at: usize| bytes.get(at..at + 3).is_some_and(|q| q == [b; 3]);
+        match (b, quote) {
+            (b'_' | b'a'..=b'z' | b'A'..=b'Z' | 0x80.., _) => {
+                let from = at;
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| matches!(b, b'_' | 0x80..) || b.is_ascii_alphanumeric())
+                {
+                    at += 1;
+                }
+                found.insert(&text[from..at]);
+                continue;
+            }
+            (b'\\', Some(_)) => at += 1,
+            (b'#', None) => {
+                while bytes.get(at).is_some_and(|b| *b != b'\n') {
+                    at += 1;
+                }
+                continue;
+            }
+            (b'"' | b'\'', None) => {
+                let three = triple(at);
+                quote = Some((b, three));
+                at += if three { 2 } else { 0 };
+            }
+            (b'\n', Some((_, false))) => quote = None,
+            (_, Some((open, three))) if b == open && (!three || triple(at)) => {
+                quote = None;
+                at += if three { 2 } else { 0 };
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
 
 /// `OSError` as the operating system reports one. `_path` is the file a
 /// library error names; the class says which error it was.
@@ -133,8 +189,12 @@ class SystemExit(BaseException):
         self.code: Any = None if count == 0 else (args[0] if count == 1 else args)
 "#;
 
+/// The names of [`NAMED`] that are methods of a list too: they call for a
+/// class only where the text names a module of files.
+const REMOVES: [&str; 2] = ["remove", "unlink"];
+
 /// The classes a program has when it names one, each with its base and
-/// what else calls for it: a piece of source text whose code raises it.
+/// what else calls for it: a name whose code raises it.
 const NAMED: &[(&str, &str, &[&str])] = &[
     ("SystemExit", "BaseException", &["exit"]),
     ("KeyboardInterrupt", "BaseException", &[]),
@@ -203,19 +263,24 @@ def __print_to(file: Any, text: str) -> None:
 "#;
 
 /// The prelude of a program made of `texts`: the classes every program
-/// has, and those of the rest that one of the texts calls for.
-pub(crate) fn source<'t>(texts: impl Iterator<Item = &'t str>) -> String {
+/// has, and those of the rest that one of the texts calls for. `embedded`
+/// is whether a host program may read what the texts do not.
+pub(crate) fn source<'t>(texts: impl Iterator<Item = &'t str>, embedded: bool) -> String {
     let mut wanted = vec![false; NAMED.len()];
     let mut prints_to = false;
+    let mut reads_result = embedded;
     let mut aliased = [false; OS_ERROR_NAMES.len()];
     for text in texts {
-        prints_to |= text.contains("file");
+        let names = names(text);
+        prints_to |= names.contains("file");
+        reads_result |= READS_RESULT.iter().any(|t| names.contains(t));
+        let of_files = names.contains("os") || names.contains("pathlib");
         for (at, (name, _, triggers)) in NAMED.iter().enumerate() {
-            wanted[at] =
-                wanted[at] || text.contains(name) || triggers.iter().any(|t| text.contains(t));
+            let calls = |t: &&str| names.contains(t) && (of_files || !REMOVES.contains(t));
+            wanted[at] = wanted[at] || names.contains(name) || triggers.iter().any(calls);
         }
         for (at, name) in OS_ERROR_NAMES.iter().enumerate() {
-            aliased[at] |= text.contains(name);
+            aliased[at] |= names.contains(name);
         }
     }
     // A base comes before its subclasses, so one walk back finds them.
@@ -227,6 +292,7 @@ pub(crate) fn source<'t>(texts: impl Iterator<Item = &'t str>) -> String {
         }
     }
     let mut out = CORE.to_string();
+    out.push_str(STOP_ITERATION[usize::from(!reads_result)]);
     for (at, (name, base, _)) in NAMED.iter().enumerate() {
         if !wanted[at] {
             continue;
@@ -248,4 +314,22 @@ pub(crate) fn source<'t>(texts: impl Iterator<Item = &'t str>) -> String {
         out.push_str(PRINT_TO_SOURCE);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_calls_for_the_classes_its_names_raise() {
+        let of = |text: &str| source([text].into_iter(), false);
+        let has = |text: &str, class: &str| of(text).contains(&format!("class {class}("));
+        assert!(!has("# open a file, exit\nx = '#'\n", "OSError"));
+        assert!(!has("xs.remove(1)\nreopened = 1\n", "FileNotFoundError"));
+        assert!(has("import os\nos.remove(p)\n", "FileNotFoundError"));
+        assert!(has("t = '#'; open(t)\n", "OSError"));
+        assert!(has("t = \"\"\"it's # one\"\"\"; open(t)\n", "OSError"));
+        assert!(has("t = f'{open(\"\\'\")}'\n", "OSError"));
+        assert!(has("raise BrokenPipeError()\n", "ConnectionError"));
+    }
 }

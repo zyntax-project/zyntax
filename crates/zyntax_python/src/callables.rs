@@ -464,7 +464,9 @@ fn support(body: &[py::Stmt], late: bool) -> Vec<py::Stmt> {
     if late {
         named.0.insert(CALL_WITH.to_string());
     }
-    if named.0.is_empty() {
+    // Most programs name none of them, and the source is long to parse.
+    let wanted = |n: &String| SOURCE.contains(&format!("def {n}("));
+    if !named.0.iter().any(wanted) {
         return Vec::new();
     }
     let mut left = parse(SOURCE);
@@ -519,7 +521,8 @@ pub(crate) fn rewrite(
             }
         }
     }
-    for s in body.iter() {
+    for (s, origin) in body.iter().zip(origins.iter()) {
+        reads.in_prelude = origin.as_deref() == Some(crate::PRELUDE);
         reads.visit_stmt(s);
     }
     if !reads.any && !late {
@@ -1005,6 +1008,9 @@ fn binding_function(
 struct Reads {
     /// Whether anything here applies.
     any: bool,
+    /// Whether the statement is the prelude's: its classes apply only
+    /// where something else names one.
+    in_prelude: bool,
     decorated: bool,
     /// Whether `__doc__` is read.
     docs: bool,
@@ -1089,7 +1095,7 @@ impl<'a> Visitor<'a> for Reads {
             py::Stmt::FunctionDef(f) => {
                 if Parameters::of(&f.parameters).needs_binder() {
                     *self.defined.entry(f.name.to_string()).or_default() += 1;
-                    self.any = true;
+                    self.any |= !self.in_prelude;
                 }
                 &f.decorator_list
             }
@@ -1123,6 +1129,8 @@ impl<'a> Visitor<'a> for Reads {
                         .args
                         .iter()
                         .any(|a| matches!(a, py::Expr::Starred(_)));
+                // A class a value is of may be called with any arguments.
+                self.any |= matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "type");
                 let tests_class = match &*c.func {
                     py::Expr::Name(n) => {
                         matches!(n.id.as_str(), "isinstance" | "issubclass" | "type")

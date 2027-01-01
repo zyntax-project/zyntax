@@ -2263,6 +2263,72 @@ impl<'m> Lowerer<'m> {
         self.escape_into(span, out);
     }
 
+    /// The class and arguments of `raise C` or `raise C(a, b)` for a `C`
+    /// whose instances one cold function makes.
+    fn plain_raise<'e>(&self, e: &'e py::Expr) -> Option<(usize, &'e [py::Expr])> {
+        let (name, args) = match e {
+            py::Expr::Name(n) => (n, &[][..]),
+            py::Expr::Call(c) if c.arguments.keywords.is_empty() => {
+                let py::Expr::Name(n) = &*c.func else {
+                    return None;
+                };
+                // The arguments of an exception arrive packed.
+                let [py::Expr::Tuple(packed)] = &c.arguments.args[..] else {
+                    return None;
+                };
+                (n, &packed.elts[..])
+            }
+            _ => return None,
+        };
+        let name = name.id.as_str();
+        let &k = self.module.class_index.get(name)?;
+        let plain = !self.locals.vars.contains_key(name)
+            && !args.iter().any(|a| matches!(a, py::Expr::Starred(_)))
+            && crate::classes::is_plain_exception(self.module, k);
+        plain.then_some((k, args))
+    }
+
+    /// Raise the plain exception `k` of `args` through a cold call, so a
+    /// function that raises stays as small as its other paths.
+    fn raise_plain(
+        &mut self,
+        k: usize,
+        args: &[py::Expr],
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Result<()> {
+        let mut values = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.expr(a)?;
+            values.push(if args.len() > 1 {
+                self.hold_ahead(v, span)
+            } else {
+                v
+            });
+        }
+        // Its raiser takes no text for no argument.
+        let class = self.module.classes[k].name.to_string();
+        if let [v] = &values[..]
+            && v.ty == Ty::Str
+            && !crate::classes::raises_silently(&class)
+        {
+            self.raise_named(&class, v.node.clone(), span, out);
+            return Ok(());
+        }
+        out.append(&mut self.hoisted);
+        out.push(if values.is_empty() {
+            crate::classes::raise_bare(k, span)
+        } else {
+            let list = self.list_of(values, Elem::Object, span);
+            let args = call("zb_box_tuple", vec![list], Ty::Object, span);
+            crate::classes::raise_plain(k, args, span)
+        });
+        self.may_raise_own = true;
+        self.raised = true;
+        self.escape_into(span, out);
+        Ok(())
+    }
+
     /// An instance of the exception class `k` holding the tuple `args`,
     /// boxed. `text` is for a class that takes one besides: what a
     /// library error said.
@@ -5551,6 +5617,9 @@ impl<'m> Lowerer<'m> {
                         out.push(self.set_pending(again, span));
                     }
                     Some(e) => {
+                        if let Some((k, args)) = self.plain_raise(e) {
+                            return self.raise_plain(k, args, span, out);
+                        }
                         // `raise E` with a bare class is `raise E()`.
                         let value = match &**e {
                             py::Expr::Name(n)
@@ -14533,6 +14602,24 @@ impl<'m> Lowerer<'m> {
                         node: call("zb_any_same", vec![v, missing], Ty::Bool, span),
                         ty: Ty::Bool,
                     });
+                }
+                // The library's readings of an exception's arguments.
+                "__args_text__" | "__key_text__" | "__args_repr__" | "__args_first__" => {
+                    let mut given = vec![self.expr_as(&args[0], Ty::Object)?];
+                    let (function, second, ty) = match name {
+                        "__args_text__" => ("zb_args_text", Ty::Object, Ty::Str),
+                        "__key_text__" => ("zb_key_text", Ty::Str, Ty::Str),
+                        "__args_repr__" => ("zb_args_repr", Ty::Object, Ty::Str),
+                        _ => ("zb_args_first", Ty::Object, Ty::Object),
+                    };
+                    if let Some(other) = args.get(1) {
+                        given.push(self.expr_as(other, second)?);
+                    }
+                    let v = Val {
+                        node: call(function, given, ty, span),
+                        ty,
+                    };
+                    return Ok(self.guard(v, span));
                 }
                 crate::protocol::RAW_SET => {
                     self.module.raw_named.set(true);

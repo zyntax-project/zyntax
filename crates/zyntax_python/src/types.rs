@@ -582,7 +582,9 @@ pub(crate) const PYTHON_BUILTINS: &[&str] = &[
 
 /// Whether `name` is one Python defines in every module, or a dunder.
 pub(crate) fn is_python_builtin(name: &str) -> bool {
-    (name.starts_with("__") && name.ends_with("__")) || PYTHON_BUILTINS.contains(&name)
+    static NAMES: std::sync::LazyLock<HashSet<&str>> =
+        std::sync::LazyLock::new(|| PYTHON_BUILTINS.iter().copied().collect());
+    (name.starts_with("__") && name.ends_with("__")) || NAMES.contains(name)
 }
 
 pub(crate) fn builtin_index(name: &str) -> Option<u8> {
@@ -10597,6 +10599,8 @@ impl Typer<'_> {
         match name {
             "print" => Ty::None,
             "__absent__" => Ty::Bool,
+            "__args_text__" | "__key_text__" | "__args_repr__" => Ty::Str,
+            "__args_first__" => Ty::Object,
             crate::widen::WIDENED => match arg(0) {
                 ty @ Ty::Class(_) => {
                     crate::records::demote_reached(self.module, ty);

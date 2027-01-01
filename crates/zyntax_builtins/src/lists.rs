@@ -3659,6 +3659,67 @@ fn shared(_policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(t.e()),
         ],
     ));
+    // What an exception shows of its arguments, a boxed tuple: nothing of
+    // none, one alone as itself, more as the tuple they are. A KeyError
+    // shows one alone by its repr, and its own text when it has one.
+    let given = local("given", string());
+    let (made, name) = (local("made", any()), local("name", string()));
+    let only = || call("zb_list_get_unchecked_any", vec![t.e(), int(0)], any());
+    let shown = |one: &str| {
+        vec![
+            t.decl(call("zb_unbox_tuple", vec![x.e()], anys.clone())),
+            when(eq(len(t.e()), int(0)), vec![ret(text(""))]),
+            when(
+                eq(len(t.e()), int(1)),
+                vec![ret(call(one, vec![only()], string()))],
+            ),
+            ret(call("zb_tuple_repr", vec![t.e()], string())),
+        ]
+    };
+    d.push(define_cold(
+        "zb_args_text",
+        &[&x],
+        string(),
+        shown("zb_any_str"),
+    ));
+    let mut of_key = vec![when(
+        ne(call("zb_str_len", vec![given.e()], i64()), int(0)),
+        vec![ret(given.e())],
+    )];
+    of_key.extend(shown("zb_any_repr"));
+    d.push(define_cold("zb_key_text", &[&x, &given], string(), of_key));
+    // The exception as the call that makes it: `E('a')`, `E('a', 1)`.
+    d.push(define_cold(
+        "zb_args_repr",
+        &[&made, &x],
+        string(),
+        vec![
+            name.decl(call("zb_any_type", vec![made.e()], string())),
+            t.decl(call("zb_unbox_tuple", vec![x.e()], anys.clone())),
+            when(
+                eq(len(t.e()), int(1)),
+                vec![ret(add(
+                    add(
+                        add(name.e(), text("(")),
+                        call("zb_any_repr", vec![only()], string()),
+                    ),
+                    text(")"),
+                ))],
+            ),
+            ret(add(name.e(), call("zb_tuple_repr", vec![t.e()], string()))),
+        ],
+    ));
+    // The first argument, None when there is none.
+    d.push(define(
+        "zb_args_first",
+        &[&x],
+        any(),
+        vec![
+            t.decl(call("zb_unbox_tuple", vec![x.e()], anys.clone())),
+            when(eq(len(t.e()), int(0)), vec![ret(null(any()))]),
+            ret(only()),
+        ],
+    ));
     d.push(define(
         "zb_tuple_repr",
         &[&t],

@@ -6,3 +6,4 @@ property 'x' of 'C' object has no setter
 property 'x' of 'C' object has no setter
 property 'x' of 'D' object has no setter
 property 'v' of 'I' object has no setter
+property 'x' of 'Args' object has no setter ("property 'x' of 'Args' object has no setter",)

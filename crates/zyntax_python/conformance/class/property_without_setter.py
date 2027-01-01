@@ -28,3 +28,15 @@ class I:
     def v(self): return 1
 try: I()
 except AttributeError as e: print(e)
+
+
+class Args:
+    @property
+    def x(self):
+        return 1
+
+
+try:
+    Args().x = 3
+except AttributeError as e:
+    print(e, e.args)

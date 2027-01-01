@@ -684,18 +684,163 @@ fn exception_args(lowerer: &mut Lowerer<'_>, items: Vec<Val>, span: Span) -> Nod
     call("zb_box_tuple", vec![list], Ty::Object, span)
 }
 
+/// The function [`plain_raiser`] makes.
+const RAISE_PLAIN: &str = "py$throw";
+/// The same of no arguments, which [`bare_raiser`] makes.
+const RAISE_BARE: &str = "py$throw$bare";
+/// The same of a text, which [`text_raiser`] makes.
+const RAISE_TEXT: &str = "py$throw$text";
+
+/// Whether an instance of `k` is one of `BaseException` but for its tag:
+/// the same fields, made by the same `__init__`.
+pub(crate) fn is_plain_exception(module: &Module, k: usize) -> bool {
+    let Some(&base) = module.class_index.get("BaseException") else {
+        return false;
+    };
+    module.class_range(base).contains(&k)
+        && module.classes[k].fields == module.classes[base].fields
+        && module.method_owner(k, "__init__") == Some(base)
+}
+
+/// Whether the raiser of `class` takes an empty text for no argument.
+pub(crate) fn raises_silently(class: &str) -> bool {
+    matches!(class, "AssertionError" | "StopIteration")
+}
+
+/// Raise the plain exception `k` of no arguments.
+pub(crate) fn raise_bare(k: usize, span: Span) -> TypedNode<TypedStatement> {
+    let class = int_lit(k as i64, span);
+    stmt(call(RAISE_BARE, vec![class], Ty::None, span), span)
+}
+
+/// Raise the plain exception `k` of the text `message`.
+fn raise_text(k: usize, message: Node, span: Span) -> TypedNode<TypedStatement> {
+    let class = int_lit(k as i64, span);
+    stmt(call(RAISE_TEXT, vec![class, message], Ty::None, span), span)
+}
+
+pub(crate) fn raise_plain(k: usize, args: Node, span: Span) -> TypedNode<TypedStatement> {
+    stmt(
+        call(
+            RAISE_PLAIN,
+            vec![int_lit(k as i64, span), args],
+            Ty::None,
+            span,
+        ),
+        span,
+    )
+}
+
+/// `py$throw(class, args)`: an exception of the plain class numbered
+/// `class`, pending. One body serves every such class.
+pub(crate) fn plain_raiser(module: &Module) -> TypedFunction {
+    let span = Span::new(0, 0);
+    let mut lowerer = scratch(module);
+    let base = module.class_index["BaseException"];
+    let ty = Ty::Class(base as u16);
+    let tag = var(intern("class"), Ty::Int, span);
+    let made = blank_instance(&mut lowerer, module, base, tag, span);
+    let instance = || var(intern("self$new"), ty, span);
+    let init = method_fn("BaseException", "__init__");
+    let args = var(intern("args"), Ty::Object, span);
+    let statements = vec![
+        let_("self$new", ty, made, span),
+        stmt(call(&init, vec![instance(), args], Ty::None, span), span),
+        stmt(
+            binary(
+                BinaryOp::Assign,
+                var(intern(lower::PENDING), Ty::Object, span),
+                lowerer.coerce(
+                    Val {
+                        node: instance(),
+                        ty,
+                    },
+                    Ty::Object,
+                ),
+                Ty::None,
+                span,
+            ),
+            span,
+        ),
+        TypedNode::new(TypedStatement::Return(None), Type::Unknown, span),
+    ];
+    let class = param("class", Ty::Int, span);
+    let args = param("args", Ty::Object, span);
+    raising(function(
+        RAISE_PLAIN,
+        vec![class, args],
+        Ty::None,
+        statements,
+        span,
+    ))
+}
+
+/// `py$throw$bare(class)`: [`plain_raiser`] of no arguments.
+pub(crate) fn bare_raiser(module: &Module) -> TypedFunction {
+    raiser_of(module, RAISE_BARE, None)
+}
+
+/// `py$throw$text(class, message)`: [`plain_raiser`] of one text.
+pub(crate) fn text_raiser(module: &Module) -> TypedFunction {
+    raiser_of(module, RAISE_TEXT, Some("message"))
+}
+
+fn raiser_of(module: &Module, name: &str, text: Option<&str>) -> TypedFunction {
+    let span = Span::new(0, 0);
+    let mut lowerer = scratch(module);
+    let given = text.map(|text| Val {
+        node: var(intern(text), Ty::Str, span),
+        ty: Ty::Str,
+    });
+    let args = exception_args(&mut lowerer, given.into_iter().collect(), span);
+    let class = var(intern("class"), Ty::Int, span);
+    let mut statements = std::mem::take(&mut lowerer.hoisted);
+    statements.push(stmt(
+        call(RAISE_PLAIN, vec![class, args], Ty::None, span),
+        span,
+    ));
+    statements.push(TypedNode::new(
+        TypedStatement::Return(None),
+        Type::Unknown,
+        span,
+    ));
+    let mut params = vec![param("class", Ty::Int, span)];
+    params.extend(text.map(|text| param(text, Ty::Str, span)));
+    raising(function(name, params, Ty::None, statements, span))
+}
+
+/// `f` marked as a path taken only to raise, which always does.
+fn raising(mut f: TypedFunction) -> TypedFunction {
+    for mark in ["cold", "sets_error_flag"] {
+        f.annotations.push(TypedAnnotation {
+            name: intern(mark),
+            args: Vec::new(),
+            span: f.body.as_ref().map_or(Span::new(0, 0), |b| b.span),
+        });
+    }
+    f.mark_generated();
+    f
+}
+
 /// `py$raise$Class(message)`: the instance built and left pending.
 /// Cold, so a raise is a call the caller neither inlines nor compiles
 /// ahead of its first use.
 fn raiser(module: &Module, class: &str, span: Span) -> TypedFunction {
     let mut lowerer = scratch(module);
     let k = module.class_index[class];
+    let plain = is_plain_exception(module, k);
     let message = Val {
         node: var(intern("message"), Ty::Str, span),
         ty: Ty::Str,
     };
-    let mut store = |items: Vec<Val>| {
-        let args = exception_args(&mut lowerer, items, span);
+    let mut store = |item: Option<Val>| {
+        if plain {
+            return match item {
+                Some(text) => raise_text(k, text.node, span),
+                None => raise_bare(k, span),
+            };
+        }
+        let args = exception_args(&mut lowerer, item.into_iter().collect(), span);
         let boxed = lowerer.new_exception(k, args, str_lit("", span), span);
         stmt(
             binary(
@@ -712,7 +857,7 @@ fn raiser(module: &Module, class: &str, span: Span) -> TypedFunction {
     let mut statements = Vec::new();
     // These are raised with nothing to say as well, which is no argument
     // rather than an empty one.
-    if matches!(class, "AssertionError" | "StopIteration") {
+    if raises_silently(class) {
         let silent = binary(
             BinaryOp::Eq,
             call("zb_str_len", vec![message.node.clone()], Ty::Int, span),
@@ -720,9 +865,9 @@ fn raiser(module: &Module, class: &str, span: Span) -> TypedFunction {
             Ty::Bool,
             span,
         );
-        statements.push(when(silent, vec![store(Vec::new()), leave()], span));
+        statements.push(when(silent, vec![store(None), leave()], span));
     }
-    statements.push(store(vec![message]));
+    statements.push(store(Some(message)));
     statements.push(leave());
     let mut f = function(
         &crate::types::raiser_name(class),
@@ -744,15 +889,19 @@ fn raiser(module: &Module, class: &str, span: Span) -> TypedFunction {
     f
 }
 
-/// `C$new(args)`: the struct with its tag and zeroed fields, then
-/// `__init__` when the class has one.
-fn constructor(module: &Module, k: usize, span: Span) -> TypedFunction {
+/// An instance of class `k`'s layout whose tag is `tag`, its fields zeroed.
+fn blank_instance(
+    lowerer: &mut Lowerer<'_>,
+    module: &Module,
+    k: usize,
+    tag: Node,
+    span: Span,
+) -> Node {
     let class = &module.classes[k];
-    let mut lowerer = scratch(module);
     let mut fields = Vec::new();
     for (name, ty) in &class.fields {
         let value = if name == "$class" {
-            int_lit(k as i64, span)
+            tag.clone()
         } else {
             match field_storage(*ty) {
                 Ty::Int => int_lit(0, span),
@@ -777,14 +926,22 @@ fn constructor(module: &Module, k: usize, span: Span) -> TypedFunction {
             value: Box::new(value),
         });
     }
-    let literal = node(
+    node(
         TypedExpression::Struct(TypedStructLiteral {
             name: intern(&class.name),
             fields,
         }),
         Ty::Class(k as u16),
         span,
-    );
+    )
+}
+
+/// `C$new(args)`: the struct with its tag and zeroed fields, then
+/// `__init__` when the class has one.
+fn constructor(module: &Module, k: usize, span: Span) -> TypedFunction {
+    let class = &module.classes[k];
+    let mut lowerer = scratch(module);
+    let literal = blank_instance(&mut lowerer, module, k, int_lit(k as i64, span), span);
     let mut statements = vec![let_("self$new", Ty::Class(k as u16), literal, span)];
     let mut params = Vec::new();
     if let Some((sig, fn_name)) = module.method_sig(k, "__init__") {
@@ -1221,6 +1378,77 @@ fn per_class(
                 BinaryOp::Eq,
                 var(intern("kind"), Ty::Int, span),
                 int_lit(zyntax_builtins::INSTANCE_KIND_BASE + c as i64, span),
+                Ty::Bool,
+                span,
+            ),
+            then,
+            span,
+        ));
+    }
+    statements
+}
+
+/// [`per_class`] for a text: neighbouring classes that share the first of
+/// `methods` any of them has are one test of the range of their kinds and
+/// one call of that method; `text` is what any other class shows.
+fn class_texts(
+    module: &Module,
+    x: Node,
+    methods: &[&str],
+    text: impl Fn(&mut Lowerer<'_>, Val) -> Node,
+    span: Span,
+) -> Vec<TypedNode<TypedStatement>> {
+    let shared = |c: usize| {
+        let method = methods.iter().find(|m| module.method_sig(c, m).is_some())?;
+        let (sig, name) = module.method_sig(c, method)?;
+        (sig.params.len() == 1).then(|| (module.method_owner(c, method), name, sig.ret))
+    };
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for c in 0..module.classes.len() {
+        match runs.last_mut() {
+            Some(run) if shared(c).is_some() && shared(c) == shared(run.start) => run.end = c + 1,
+            _ => runs.push(c..c + 1),
+        }
+    }
+    let alone = |c: usize| runs.iter().any(|run| run.start == c && run.len() == 1);
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        alone,
+        |lowerer, c, node| {
+            let ty = Ty::Class(c as u16);
+            vec![ret(text(lowerer, Val { node, ty }), span)]
+        },
+        span,
+    );
+    let mut lowerer = scratch(module);
+    let kind = |op: BinaryOp, c: usize| {
+        binary(
+            op,
+            var(intern("kind"), Ty::Int, span),
+            int_lit(zyntax_builtins::INSTANCE_KIND_BASE + c as i64, span),
+            Ty::Bool,
+            span,
+        )
+    };
+    for run in runs.iter().filter(|run| run.len() > 1) {
+        let (Some(owner), name, result) = shared(run.start).expect("shared") else {
+            unreachable!("a method has an owner");
+        };
+        let address = lower::addr_call("zb_unbox_instance_raw", vec![x.clone()], span);
+        let obj = cast(address, Ty::Class(owner as u16), span);
+        let made = Val {
+            node: call(name, vec![obj], result, span),
+            ty: result,
+        };
+        let shown = lowerer.coerce(made, Ty::Str);
+        let mut then = std::mem::take(&mut lowerer.hoisted);
+        then.push(ret(shown, span));
+        statements.push(when(
+            binary(
+                BinaryOp::And,
+                kind(BinaryOp::Ge, run.start),
+                kind(BinaryOp::Lt, run.end),
                 Ty::Bool,
                 span,
             ),
@@ -3048,17 +3276,11 @@ fn function_texts(module: &Module, x: &Node, span: Span) -> Vec<TypedNode<TypedS
 fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     let x = var(intern("x"), Ty::Object, span);
     // str(): `__str__`, `__repr__`, or `<C object>`.
-    let mut statements = per_class(
+    let mut statements = class_texts(
         module,
         x.clone(),
-        |_| true,
-        |lowerer, c, obj| {
-            let text = lowerer.str_of(Val {
-                node: obj,
-                ty: Ty::Class(c as u16),
-            });
-            vec![ret(text, span)]
-        },
+        &["__str__", "__repr__"],
+        |lowerer, v| lowerer.str_of(v),
         span,
     );
     statements.push(when(
@@ -3075,17 +3297,11 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         span,
     );
     // repr(): `__repr__`, or `<C object>`.
-    let mut statements = per_class(
+    let mut statements = class_texts(
         module,
         x.clone(),
-        |_| true,
-        |lowerer, c, obj| {
-            let text = lowerer.repr_of(Val {
-                node: obj,
-                ty: Ty::Class(c as u16),
-            });
-            vec![ret(text, span)]
-        },
+        &["__repr__"],
+        |lowerer, v| lowerer.repr_of(v),
         span,
     );
     statements.push(ret(str_lit("<object>", span), span));
@@ -5743,6 +5959,9 @@ fn raise_hook_body(module: &Module, span: Span) -> TypedFunction {
     let mut statements = Vec::new();
     let mut store = |class: &str, message: Node| -> Option<TypedNode<TypedStatement>> {
         let &k = module.class_index.get(class)?;
+        if is_plain_exception(module, k) {
+            return Some(raise_text(k, message, span));
+        }
         let message = Val {
             node: message,
             ty: Ty::Str,
