@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798797644,"nonce":"RYwSEWFwEnU2qFHWxLG+usPPMys=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798799789,"nonce":"eCiTzWTcnmyQxcKRH2HCTxLKVMQ=","message":"Fixed in cf34812a. The case passes on macOS in default, ZYPY_LLVM=1 and first-call modes.","files":null}]}
