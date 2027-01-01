@@ -1779,6 +1779,24 @@ impl<'m> Lowerer<'m> {
     }
 
     /// `return value`, or the `try` body's way of recording one.
+    /// The None a body returns when control reaches its end.
+    fn body_end(&mut self, body: &[py::Stmt], span: Span, out: &mut Vec<Stmt>) {
+        let ret = self.sig.ret;
+        if self.is_generator || ret == Ty::None || types::terminates(body) {
+            return;
+        }
+        let none = node(TypedExpression::Literal(TypedLiteral::Null), Ty::None, span);
+        let none = self.coerce(
+            Val {
+                node: none,
+                ty: Ty::None,
+            },
+            ret,
+        );
+        out.append(&mut self.hoisted);
+        self.emit_return(Some(none), span, out);
+    }
+
     fn emit_return(&mut self, value: Option<Node>, span: Span, out: &mut Vec<Stmt>) {
         if let Some(ctl) = self.try_ctls.last() {
             let flag = ctl.flag;
@@ -3057,6 +3075,7 @@ impl<'m> Lowerer<'m> {
         for s in &f.body {
             self.stmt(s, &mut statements)?;
         }
+        self.body_end(&f.body, span, &mut statements);
         // A generator is a fiber whose declared type is what it yields
         // and whose arguments arrive in its environment.
         let return_type = if self.is_generator {
@@ -20794,6 +20813,7 @@ impl<'m> Lowerer<'m> {
         for s in &f.body {
             child.stmt(s, &mut body)?;
         }
+        child.body_end(&f.body, span, &mut body);
         child.defaults_after_cells = captured.len();
         self.lift(&mut child, known.as_ref(), &lifted, &params, body, f)?;
         let cells = self.cells_of(&captured, span);
