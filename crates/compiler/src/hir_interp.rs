@@ -5714,7 +5714,7 @@ impl HirInterpreter {
                     if slots[i].is_null() {
                         let warm = visits[i] == OSR_REQUEST_VISITS
                             || (visits[i] == OSR_WARM_VISITS
-                                && crate::osr::compile_worker_present());
+                                && crate::osr::compile_worker_present(bead));
                         let enclosing = if by_loop(i, loops) {
                             None
                         } else {

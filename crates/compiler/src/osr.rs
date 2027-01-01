@@ -42,7 +42,7 @@
 //! `bead_id` as a constant in the probe call.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use beadie::Bead;
@@ -188,23 +188,34 @@ pub fn block_index_of(function: &HirFunction, block_id: HirId) -> Option<u64> {
 // Bead registry
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A bead as the registry holds it.
+pub struct RegisteredBead {
+    pub bead: Arc<Bead>,
+    /// The callbacks of the runtime the bead belongs to; `None` for a
+    /// bead whose owner answers nothing (an interpreter-only runtime's).
+    owner: Option<Arc<RuntimeCallbacks>>,
+}
+
 /// Global registry mapping a `bead_id` (a sequential id from
-/// [`next_bead_id`]) to its [`Arc<Bead>`]. Populated at module load by
-/// `TieredBackend::compile_module` and by the interp-JIT install path in
-/// `zyntax_embed`; read by [`osr_probe`].
+/// [`next_bead_id`]) to its [`Arc<Bead>`] and the runtime it belongs to.
+/// Populated at module load by `TieredBackend::compile_module` and by the
+/// interp-JIT install path in `zyntax_embed`; read by [`osr_probe`] and by
+/// every request that names a bead.
 ///
 /// Returning a `'static` reference to the inner `RwLock` keeps the call
 /// site short — `bead_registry().read()...`. The registry is initialized
 /// lazily on first access.
-pub fn bead_registry() -> &'static RwLock<HashMap<u64, Arc<Bead>>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<u64, Arc<Bead>>>> = OnceLock::new();
+pub fn bead_registry() -> &'static RwLock<HashMap<u64, RegisteredBead>> {
+    static REGISTRY: OnceLock<RwLock<HashMap<u64, RegisteredBead>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Register `bead` under `bead_id`. Re-registering under an existing id
-/// replaces the previous entry.
+/// Register `bead` under `bead_id`, for a runtime that answers no request
+/// (see [`RuntimeCallbacks::register_bead`] for one that does).
+/// Re-registering under an existing id replaces the previous entry.
 pub fn register_bead(bead_id: u64, bead: Arc<Bead>) {
-    bead_registry().write().unwrap().insert(bead_id, bead);
+    let registered = RegisteredBead { bead, owner: None };
+    bead_registry().write().unwrap().insert(bead_id, registered);
 }
 
 /// Drop a previously-registered bead. No-op if absent.
@@ -214,6 +225,145 @@ pub fn unregister_bead(bead_id: u64) {
         .write()
         .unwrap()
         .retain(|(b, _), _| *b != bead_id);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Runtime callbacks
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Compile the function behind a bead now and hand back its entry,
+/// publishing it wherever the stub was.
+type LazyCompiler = Arc<dyn Fn(u64) -> *const u8 + Send + Sync>;
+
+/// The body of the function behind a bead as every tier runs it,
+/// optimised now if it was not yet.
+type LazyOptimizer = Arc<dyn Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync>;
+
+/// Run the function behind a bead in an interpreter for a native caller,
+/// the arguments one word each, the result's word written to the third
+/// argument. False when it cannot, before anything ran.
+pub type LazyInterpreter = Arc<dyn Fn(u64, &[u64], *mut u8) -> bool + Send + Sync>;
+
+/// Answer a request: resume points for an interpreted frame, a top-tier
+/// compile for either.
+type PromotionRequester = Arc<dyn Fn(u64, Requester) -> bool + Send + Sync>;
+
+/// Run after the optimizing tier compiled a bead's body, from every path
+/// that installs one: the bead id and the body compiled.
+pub type OptimizingInstallHook = Arc<dyn Fn(u64, &Arc<HirFunction>) + Send + Sync>;
+
+#[derive(Default)]
+struct Callbacks {
+    lazy_compiler: Option<LazyCompiler>,
+    lazy_optimizer: Option<LazyOptimizer>,
+    lazy_interpreter: Option<LazyInterpreter>,
+    promotion_requester: Option<PromotionRequester>,
+    optimizing_install: Option<OptimizingInstallHook>,
+}
+
+/// How one runtime answers for its beads. A process may hold several
+/// runtimes, and generated code names a bead alone, so each bead is
+/// registered with the callbacks of the runtime that made it.
+///
+/// A callback runs, and is dropped, with no lock held: it may compile,
+/// register beads, or own the last handle of a backend. One replaced or
+/// removed while another thread runs it lives until that run returns.
+#[derive(Default)]
+pub struct RuntimeCallbacks {
+    callbacks: RwLock<Callbacks>,
+    compile_workers: AtomicBool,
+}
+
+impl RuntimeCallbacks {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Register `bead` under `bead_id` as this runtime's. Re-registering
+    /// under an existing id replaces the previous entry.
+    pub fn register_bead(self: &Arc<Self>, bead_id: u64, bead: Arc<Bead>) {
+        let registered = RegisteredBead {
+            bead,
+            owner: Some(Arc::clone(self)),
+        };
+        bead_registry().write().unwrap().insert(bead_id, registered);
+    }
+
+    fn replace<T>(&self, slot: impl FnOnce(&mut Callbacks) -> &mut Option<T>, new: Option<T>) {
+        let old = std::mem::replace(slot(&mut self.callbacks.write().unwrap()), new);
+        drop(old);
+    }
+
+    /// How a function left uncompiled is compiled on its first call.
+    pub fn set_lazy_compiler(&self, f: impl Fn(u64) -> *const u8 + Send + Sync + 'static) {
+        let f: LazyCompiler = Arc::new(f);
+        self.replace(|c| &mut c.lazy_compiler, Some(f));
+    }
+
+    /// How a lazy function's body is optimised ahead of its run.
+    pub fn set_lazy_optimizer(
+        &self,
+        f: impl Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync + 'static,
+    ) {
+        let f: LazyOptimizer = Arc::new(f);
+        self.replace(|c| &mut c.lazy_optimizer, Some(f));
+    }
+
+    /// How a stub's call runs before its function has code; `None` leaves
+    /// every such call to wait for a compile.
+    pub fn set_lazy_interpreter(&self, f: Option<LazyInterpreter>) {
+        self.replace(|c| &mut c.lazy_interpreter, f);
+    }
+
+    /// How a promotion request is fulfilled. The runtime owns the policy:
+    /// what to compile, and where the frame can go meanwhile.
+    pub fn set_promotion_requester(
+        &self,
+        f: impl Fn(u64, Requester) -> bool + Send + Sync + 'static,
+    ) {
+        let f: PromotionRequester = Arc::new(f);
+        self.replace(|c| &mut c.promotion_requester, Some(f));
+    }
+
+    /// What runs after the optimizing tier compiled a body.
+    pub fn set_optimizing_install_hook(&self, f: Option<OptimizingInstallHook>) {
+        self.replace(|c| &mut c.optimizing_install, f);
+    }
+
+    /// Say whether compile workers take this runtime's requests.
+    pub fn set_compile_workers_present(&self, present: bool) {
+        self.compile_workers.store(present, Ordering::Release);
+    }
+
+    /// Remove every callback and every bead registered with these, and
+    /// nothing of another runtime's. The beads' helper slots go with
+    /// [`drop_helper_slots`], once no compile can ask for one.
+    pub fn close(self: &Arc<Self>) {
+        self.set_compile_workers_present(false);
+        let callbacks = std::mem::take(&mut *self.callbacks.write().unwrap());
+        drop(callbacks);
+        bead_registry()
+            .write()
+            .unwrap()
+            .retain(|_, r| !r.owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, self)));
+    }
+}
+
+/// The callback `pick` takes from the runtime `bead_id` belongs to, for
+/// the caller to run once no lock is held.
+fn callback_of<T>(bead_id: u64, pick: impl FnOnce(&Callbacks) -> Option<T>) -> Option<T> {
+    let registry = bead_registry().read().unwrap();
+    let owner = registry.get(&bead_id)?.owner.as_ref()?;
+    let callbacks = owner.callbacks.read().unwrap();
+    pick(&callbacks)
+}
+
+/// Run what the runtime of `bead_id` does after the optimizing tier
+/// compiled `body`.
+pub fn optimizing_tier_installed(bead_id: u64, body: &Arc<HirFunction>) {
+    if let Some(hook) = callback_of(bead_id, |c| c.optimizing_install.clone()) {
+        hook(bead_id, body);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -262,7 +412,10 @@ pub extern "C" fn osr_probe(bead_id: u64, site: u64) -> *mut () {
     }
     let registry = bead_registry().read().unwrap();
     match registry.get(&bead_id) {
-        Some(bead) => bead.osr_entry(site).unwrap_or(std::ptr::null_mut()),
+        Some(registered) => registered
+            .bead
+            .osr_entry(site)
+            .unwrap_or(std::ptr::null_mut()),
         None => std::ptr::null_mut(),
     }
 }
@@ -2371,6 +2524,97 @@ mod tests {
         assert_ne!(a, c);
     }
 
+    /// Callbacks of a runtime whose one bead is `id`.
+    fn owned_bead(id: u64) -> Arc<RuntimeCallbacks> {
+        let callbacks = RuntimeCallbacks::new();
+        callbacks.register_bead(id, Bead::new(std::ptr::null_mut(), None));
+        callbacks
+    }
+
+    /// Each bead is answered by the callbacks it was registered with, and
+    /// closing one runtime's leaves another's as they were.
+    #[test]
+    fn each_bead_is_answered_by_its_own_runtime() {
+        let (a, b) = (next_bead_id(), next_bead_id());
+        let (first, second) = (owned_bead(a), owned_bead(b));
+        for (callbacks, own, entry) in [(&first, a, 16usize), (&second, b, 32)] {
+            callbacks.set_lazy_compiler(move |bead| {
+                assert_eq!(bead, own);
+                entry as *const u8
+            });
+            callbacks.set_lazy_interpreter(Some(Arc::new(move |bead, _, _| bead == own)));
+            callbacks.set_promotion_requester(move |bead, _| bead == own);
+        }
+        first.set_compile_workers_present(true);
+        assert!(compile_worker_present(a));
+        assert!(!compile_worker_present(b));
+        assert_eq!(try_lazy_compile(a) as usize, 16);
+        assert_eq!(try_lazy_compile(b) as usize, 32);
+        let asked = Requester::Compiled { site: NO_SITE };
+        assert!(run_promotion(a, asked) && run_promotion(b, asked));
+
+        second.close();
+        assert!(bead_registry().read().unwrap().get(&b).is_none());
+        assert!(try_lazy_compile(b).is_null());
+        assert!(!run_promotion(b, asked));
+        assert!(compile_worker_present(a));
+        assert_eq!(try_lazy_compile(a) as usize, 16);
+        assert!(run_promotion(a, asked));
+        first.close();
+    }
+
+    /// A bead with code is answered from the bead, which is all a stub of
+    /// one past the published table has.
+    #[test]
+    fn a_bead_past_the_published_table_is_answered_from_its_code() {
+        let id = u64::MAX - 46;
+        assert_eq!(published_entry_slot(id), None);
+        let callbacks = RuntimeCallbacks::new();
+        let bead = Bead::new(std::ptr::null_mut(), None);
+        callbacks.register_bead(id, Arc::clone(&bead));
+        callbacks.set_lazy_compiler(move |_| {
+            bead.eager_install(48 as *mut ());
+            48 as *const u8
+        });
+        assert_eq!(lazy_compile(id) as usize, 48);
+        callbacks.set_lazy_compiler(|_| panic!("the function has code"));
+        assert_eq!(lazy_compile(id) as usize, 48);
+        callbacks.close();
+    }
+
+    /// A callback runs with no lock held: it registers a bead, replaces
+    /// itself and closes another runtime's callbacks; and its own runtime
+    /// closes while it runs, without waiting for it.
+    #[test]
+    fn a_callback_outlives_its_removal() {
+        use std::sync::mpsc::channel;
+
+        let id = next_bead_id();
+        let callbacks = owned_bead(id);
+        let other = owned_bead(next_bead_id());
+        let (entered, is_running) = channel::<()>();
+        let (resume, resumed) = channel::<()>();
+        let resumed = std::sync::Mutex::new(resumed);
+        let weak = Arc::downgrade(&callbacks);
+        callbacks.set_lazy_compiler(move |_| {
+            other.close();
+            let own = weak.upgrade().unwrap();
+            own.register_bead(next_bead_id(), Bead::new(std::ptr::null_mut(), None));
+            own.set_lazy_compiler(|_| std::ptr::null());
+            entered.send(()).unwrap();
+            resumed.lock().unwrap().recv().unwrap();
+            64 as *const u8
+        });
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| try_lazy_compile(id) as usize);
+            is_running.recv().unwrap();
+            callbacks.close();
+            assert!(try_lazy_compile(id).is_null());
+            resume.send(()).unwrap();
+            assert_eq!(call.join().unwrap(), 64);
+        });
+    }
+
     #[test]
     fn rejected_promotion_can_be_requested_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2378,7 +2622,8 @@ mod tests {
         let id = u64::MAX - 43;
         let attempts = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&attempts);
-        set_promotion_requester(move |bead, _| {
+        let callbacks = owned_bead(id);
+        callbacks.set_promotion_requester(move |bead, _| {
             assert_eq!(bead, id);
             seen.fetch_add(1, Ordering::Relaxed) > 0
         });
@@ -2387,7 +2632,7 @@ mod tests {
         osr_request_promotion(id, NO_SITE);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         requested().write().unwrap().remove(&(id, NO_SITE));
-        set_promotion_requester(|_, _| false);
+        callbacks.close();
     }
 
     /// The entry count asks once whether or not a loop asked first.
@@ -2398,7 +2643,8 @@ mod tests {
         let id = u64::MAX - 45;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        set_promotion_requester(move |bead, from| {
+        let callbacks = owned_bead(id);
+        callbacks.set_promotion_requester(move |bead, from| {
             assert_eq!(bead, id);
             log.lock().unwrap().push(from);
             true
@@ -2418,7 +2664,7 @@ mod tests {
         requested.remove(&(id, 0));
         requested.remove(&(id, NO_SITE));
         drop(requested);
-        set_promotion_requester(|_, _| false);
+        callbacks.close();
     }
 
     /// Once a bead's compile is asked for, a compiled frame at a header
@@ -2431,7 +2677,8 @@ mod tests {
         let id = u64::MAX - 44;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        set_promotion_requester(move |bead, from| {
+        let callbacks = owned_bead(id);
+        callbacks.set_promotion_requester(move |bead, from| {
             assert_eq!(bead, id);
             log.lock().unwrap().push(from);
             true
@@ -2454,7 +2701,7 @@ mod tests {
         );
         assert_eq!(sites_asked(id), [first, second].into_iter().collect());
         requested().write().unwrap().remove(&(id, 0));
-        set_promotion_requester(|_, _| false);
+        callbacks.close();
     }
 
     #[test]
@@ -2521,13 +2768,22 @@ fn helper_slots() -> &'static RwLock<HashMap<(u64, u64), Box<AtomicU64>>> {
 }
 
 /// Address of the helper slot for `(bead_id, site_key)`, allocating it on
-/// first call. Stable for as long as the bead is registered.
+/// first call. Stable until the bead's slots are dropped.
 pub fn helper_slot_addr(bead_id: u64, site_key: u64) -> *const u8 {
     let mut slots = helper_slots().write().unwrap();
     let slot = slots
         .entry((bead_id, site_key))
         .or_insert_with(|| Box::new(AtomicU64::new(0)));
     (&**slot) as *const AtomicU64 as *const u8
+}
+
+/// Drop the helper slots of `beads`. Code that names one and a compile
+/// that may make one must both have stopped.
+pub fn drop_helper_slots(beads: &std::collections::HashSet<u64>) {
+    helper_slots()
+        .write()
+        .unwrap()
+        .retain(|(bead, _), _| !beads.contains(bead));
 }
 
 /// The calls made into a bead's baseline code, counted by that code at
@@ -2982,40 +3238,11 @@ pub fn is_llvm_helper(addr: usize) -> bool {
 /// arguments.
 pub const LAZY_COMPILE_SYMBOL: &str = "__zyntax_lazy_compile";
 
-/// Installed by the runtime: compile the function behind a bead now and
-/// hand back its entry, publishing it wherever the stub was.
-type LazyCompiler = Arc<dyn Fn(u64) -> *const u8 + Send + Sync>;
-
-fn lazy_compiler() -> &'static RwLock<Option<LazyCompiler>> {
-    static R: OnceLock<RwLock<Option<LazyCompiler>>> = OnceLock::new();
-    R.get_or_init(|| RwLock::new(None))
-}
-
-/// Register how a function left uncompiled is compiled on its first call.
-pub fn set_lazy_compiler(f: impl Fn(u64) -> *const u8 + Send + Sync + 'static) {
-    *lazy_compiler().write().unwrap() = Some(Arc::new(f));
-}
-
-/// Installed by the runtime: the body of the function behind a bead as
-/// every tier runs it, optimised now if it was not yet.
-type LazyOptimizer = Arc<dyn Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync>;
-
-fn lazy_optimizer() -> &'static RwLock<Option<LazyOptimizer>> {
-    static R: OnceLock<RwLock<Option<LazyOptimizer>>> = OnceLock::new();
-    R.get_or_init(|| RwLock::new(None))
-}
-
-/// Register how a lazy function's body is optimised ahead of its run.
-pub fn set_lazy_optimizer(f: impl Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync + 'static) {
-    *lazy_optimizer().write().unwrap() = Some(Arc::new(f));
-}
-
 /// The body every tier of the function behind `bead_id` runs, or
 /// `None` when the function is not one left for its call: the
 /// interpreter then runs the module's.
 pub fn lazy_optimized_body(bead_id: u64) -> Option<Arc<HirFunction>> {
-    let optimizer = lazy_optimizer().read().unwrap().clone();
-    optimizer.and_then(|f| f(bead_id))
+    callback_of(bead_id, |c| c.lazy_optimizer.clone()).and_then(|f| f(bead_id))
 }
 
 /// The entry each bead's stub calls once its function is compiled,
@@ -3052,26 +3279,24 @@ pub fn set_published_entry(bead_id: u64, entry: usize) {
 
 /// Called by a stub on the first call of the function it stands for.
 /// The runtime compiles the function and publishes its entry; the stub
-/// calls what comes back. With no compiler installed the process
-/// cannot continue, since the stub has nothing to call.
+/// calls what comes back. With no compiler to ask, its runtime gone or
+/// none installed, the process cannot continue, since the stub has
+/// nothing to call.
 ///
 /// # Safety
 /// Called from generated code with C ABI.
 #[unsafe(no_mangle)]
 pub extern "C" fn lazy_compile(bead_id: u64) -> *const u8 {
-    let entry = published_entry(bead_id);
-    if entry != 0 {
-        return entry as *const u8;
-    }
-    if lazy_compiler().read().unwrap().is_none() {
-        eprintln!(
-            "a function compiled on first call was called before the runtime could compile it (bead {bead_id})"
-        );
-        std::process::abort();
-    }
     let entry = try_lazy_compile(bead_id);
     if entry.is_null() {
-        eprintln!("a function compiled on first call could not be compiled (bead {bead_id})");
+        let why = if !bead_registry().read().unwrap().contains_key(&bead_id) {
+            "was called after its runtime stopped"
+        } else if callback_of(bead_id, |c| c.lazy_compiler.clone()).is_none() {
+            "was called before the runtime could compile it"
+        } else {
+            "could not be compiled"
+        };
+        eprintln!("a function compiled on first call {why} (bead {bead_id})");
         std::process::abort();
     }
     entry
@@ -3080,23 +3305,6 @@ pub extern "C" fn lazy_compile(bead_id: u64) -> *const u8 {
 /// Symbol a stub calls before its function has code, to run the call
 /// in the interpreter rather than wait for a compile.
 pub const LAZY_INTERPRET_SYMBOL: &str = "__zyntax_lazy_interpret";
-
-/// Installed by the runtime: run the function behind a bead in an
-/// interpreter for a native caller, the arguments one word each, the
-/// result's word written to the third argument. False when it cannot,
-/// before anything ran.
-pub type LazyInterpreter = Arc<dyn Fn(u64, &[u64], *mut u8) -> bool + Send + Sync>;
-
-fn lazy_interpreter() -> &'static RwLock<Option<LazyInterpreter>> {
-    static R: OnceLock<RwLock<Option<LazyInterpreter>>> = OnceLock::new();
-    R.get_or_init(|| RwLock::new(None))
-}
-
-/// Register how a stub's call runs before its function has code; `None`
-/// leaves every such call to wait for a compile.
-pub fn set_lazy_interpreter(f: Option<LazyInterpreter>) {
-    *lazy_interpreter().write().unwrap() = f;
-}
 
 /// The stack an interpreted call from native code needs left on the
 /// thread's own stack. A call on a fiber's stack waits for a compile.
@@ -3120,7 +3328,7 @@ pub extern "C" fn lazy_interpret(bead_id: u64, words: *const u64, count: u64, ou
         note_lazy_declined(bead_id, "not on the thread's own stack with room");
         return 0;
     }
-    let Some(interpret) = lazy_interpreter().read().unwrap().clone() else {
+    let Some(interpret) = callback_of(bead_id, |c| c.lazy_interpreter.clone()) else {
         note_lazy_declined(bead_id, "no interpreter serves native calls");
         return 0;
     };
@@ -3169,11 +3377,21 @@ pub fn try_lazy_compile(bead_id: u64) -> *const u8 {
     if entry != 0 {
         return entry as *const u8;
     }
-    let compiler = lazy_compiler().read().unwrap().clone();
-    match compiler {
-        Some(f) => f(bead_id),
-        None => std::ptr::null(),
-    }
+    let compiler = {
+        let registry = bead_registry().read().unwrap();
+        let Some(registered) = registry.get(&bead_id) else {
+            return std::ptr::null();
+        };
+        // What a bead past the published table is answered from.
+        if let Some(entry) = registered.bead.compiled() {
+            return entry as *const u8;
+        }
+        registered
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.callbacks.read().unwrap().lazy_compiler.clone())
+    };
+    compiler.map_or(std::ptr::null(), |f| f(bead_id))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3221,21 +3439,6 @@ impl Requester {
             | Requester::Resume { site } => site,
         }
     }
-}
-
-/// Installed by the runtime to answer a request: resume points for an
-/// interpreted frame, a top-tier compile for either.
-type PromotionRequester = Arc<dyn Fn(u64, Requester) -> bool + Send + Sync>;
-
-fn promotion_requester() -> &'static RwLock<Option<PromotionRequester>> {
-    static R: OnceLock<RwLock<Option<PromotionRequester>>> = OnceLock::new();
-    R.get_or_init(|| RwLock::new(None))
-}
-
-/// Register how a promotion request is fulfilled. The runtime owns the
-/// policy: what to compile, and where the frame can go meanwhile.
-pub fn set_promotion_requester(f: impl Fn(u64, Requester) -> bool + Send + Sync + 'static) {
-    *promotion_requester().write().unwrap() = Some(Arc::new(f));
 }
 
 /// Requests already made, so a function called repeatedly does not queue
@@ -3522,18 +3725,14 @@ pub fn osr_request_promotion_interpreted(bead_id: u64, site: u64) {
     request(bead_id, Requester::Interpreted { site });
 }
 
-/// Whether compile workers take requests.
-static COMPILE_WORKERS_PRESENT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Say whether compile workers take requests.
-pub fn set_compile_workers_present(present: bool) {
-    COMPILE_WORKERS_PRESENT.store(present, std::sync::atomic::Ordering::Release);
-}
-
-/// Whether there is a compile worker at all.
-pub fn compile_worker_present() -> bool {
-    COMPILE_WORKERS_PRESENT.load(std::sync::atomic::Ordering::Acquire)
+/// Whether a compile worker takes requests for `bead_id`.
+pub fn compile_worker_present(bead_id: u64) -> bool {
+    bead_registry()
+        .read()
+        .unwrap()
+        .get(&bead_id)
+        .and_then(|registered| registered.owner.as_ref())
+        .is_some_and(|owner| owner.compile_workers.load(Ordering::Acquire))
 }
 
 /// Interpreted frames that asked for resume points and are still
@@ -3574,12 +3773,11 @@ pub fn frame_waiting(bead_id: u64) -> bool {
         .is_some_and(|n| *n > 0)
 }
 
-/// Run the registered requester for `bead_id` now, on this thread: what
+/// Run the requester of `bead_id`'s runtime now, on this thread: what
 /// a worker does with a request another thread queued. Returns whether
 /// it was fulfilled.
 pub fn run_promotion(bead_id: u64, from: Requester) -> bool {
-    let requester = promotion_requester().read().unwrap().clone();
-    requester.is_some_and(|f| f(bead_id, from))
+    callback_of(bead_id, |c| c.promotion_requester.clone()).is_some_and(|f| f(bead_id, from))
 }
 
 fn request(bead_id: u64, from: Requester) {
@@ -3613,8 +3811,7 @@ fn request(bead_id: u64, from: Requester) {
     if osr_trace_enabled() {
         eprintln!("[osr] promotion requested for bead={bead_id} ({from:?})");
     }
-    let requester = promotion_requester().read().unwrap().clone();
-    let submitted = requester.is_some_and(|f| f(bead_id, from));
+    let submitted = run_promotion(bead_id, from);
     if !submitted && first {
         requested().write().unwrap().remove(&key);
     }
