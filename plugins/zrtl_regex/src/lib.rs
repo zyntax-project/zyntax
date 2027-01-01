@@ -16,7 +16,7 @@
 //! - `$Regex$replace_all` - Replace all matches
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use zrtl::{zrtl_plugin, StringPtr, ArrayPtr, string_new, string_as_str, array_new, array_push};
 use regex::Regex;
 
@@ -27,7 +27,7 @@ use regex::Regex;
 static REGEX_HANDLES: Mutex<Option<RegexHandleStore>> = Mutex::new(None);
 
 struct RegexHandleStore {
-    patterns: HashMap<u64, Regex>,
+    patterns: HashMap<u64, Arc<Regex>>,
     next_id: u64,
 }
 
@@ -42,19 +42,22 @@ impl RegexHandleStore {
     fn insert(&mut self, pattern: Regex) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.patterns.insert(id, pattern);
+        self.patterns.insert(id, Arc::new(pattern));
         id
     }
 
-    fn get(&self, id: u64) -> Option<&Regex> {
+    fn get(&self, id: u64) -> Option<&Arc<Regex>> {
         self.patterns.get(&id)
     }
 
-    fn remove(&mut self, id: u64) -> Option<Regex> {
+    fn remove(&mut self, id: u64) -> Option<Arc<Regex>> {
         self.patterns.remove(&id)
     }
 }
 
+/// Run `f` on the handles, under their lock. `f` makes no value of the
+/// program's: that can wait for a collection, and another thread waits here
+/// where a collection waits for it.
 fn with_store<F, R>(f: F) -> R
 where
     F: FnOnce(&mut RegexHandleStore) -> R,
@@ -64,6 +67,11 @@ where
         *guard = Some(RegexHandleStore::new());
     }
     f(guard.as_mut().unwrap())
+}
+
+/// The pattern of a handle, for use outside the lock.
+fn pattern(handle: u64) -> Option<Arc<Regex>> {
+    with_store(|store| store.get(handle).cloned())
 }
 
 // ============================================================================
@@ -155,17 +163,15 @@ pub extern "C" fn regex_find_match(handle: u64, text: StringPtr) -> StringPtr {
         None => return string_new(""),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                match re.find(text_str) {
-                    Some(m) => string_new(m.as_str()),
-                    None => string_new(""),
-                }
+    match pattern(handle) {
+        Some(re) => {
+            match re.find(text_str) {
+                Some(m) => string_new(m.as_str()),
+                None => string_new(""),
             }
-            None => string_new(""),
         }
-    })
+        None => string_new(""),
+    }
 }
 
 /// Find all matches, returns array of strings
@@ -176,20 +182,18 @@ pub extern "C" fn regex_find_all(handle: u64, text: StringPtr) -> ArrayPtr {
         None => return array_new::<StringPtr>(0),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                let matches: Vec<_> = re.find_iter(text_str).collect();
-                let arr = array_new::<StringPtr>(matches.len());
-                for m in matches {
-                    let s = string_new(m.as_str());
-                    unsafe { array_push(arr, s); }
-                }
-                arr
+    match pattern(handle) {
+        Some(re) => {
+            let matches: Vec<_> = re.find_iter(text_str).collect();
+            let arr = array_new::<StringPtr>(matches.len());
+            for m in matches {
+                let s = string_new(m.as_str());
+                unsafe { array_push(arr, s); }
             }
-            None => array_new::<StringPtr>(0),
+            arr
         }
-    })
+        None => array_new::<StringPtr>(0),
+    }
 }
 
 /// Count number of matches
@@ -200,12 +204,10 @@ pub extern "C" fn regex_count(handle: u64, text: StringPtr) -> i64 {
         None => return 0,
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => re.find_iter(text_str).count() as i64,
-            None => 0,
-        }
-    })
+    match pattern(handle) {
+        Some(re) => re.find_iter(text_str).count() as i64,
+        None => 0,
+    }
 }
 
 // ============================================================================
@@ -221,12 +223,10 @@ pub extern "C" fn regex_replace_first(handle: u64, text: StringPtr, replacement:
     };
     let repl_str = unsafe { string_as_str(replacement) }.unwrap_or("");
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => string_new(&re.replace(text_str, repl_str)),
-            None => string_new(text_str),
-        }
-    })
+    match pattern(handle) {
+        Some(re) => string_new(&re.replace(text_str, repl_str)),
+        None => string_new(text_str),
+    }
 }
 
 /// Replace all matches
@@ -238,12 +238,10 @@ pub extern "C" fn regex_replace_all_compiled(handle: u64, text: StringPtr, repla
     };
     let repl_str = unsafe { string_as_str(replacement) }.unwrap_or("");
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => string_new(&re.replace_all(text_str, repl_str)),
-            None => string_new(text_str),
-        }
-    })
+    match pattern(handle) {
+        Some(re) => string_new(&re.replace_all(text_str, repl_str)),
+        None => string_new(text_str),
+    }
 }
 
 // ============================================================================
@@ -258,22 +256,20 @@ pub extern "C" fn regex_capture(handle: u64, text: StringPtr, group: i32) -> Str
         None => return string_new(""),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                match re.captures(text_str) {
-                    Some(caps) => {
-                        match caps.get(group as usize) {
-                            Some(m) => string_new(m.as_str()),
-                            None => string_new(""),
-                        }
+    match pattern(handle) {
+        Some(re) => {
+            match re.captures(text_str) {
+                Some(caps) => {
+                    match caps.get(group as usize) {
+                        Some(m) => string_new(m.as_str()),
+                        None => string_new(""),
                     }
-                    None => string_new(""),
                 }
+                None => string_new(""),
             }
-            None => string_new(""),
         }
-    })
+        None => string_new(""),
+    }
 }
 
 /// Get all capture groups from first match as array
@@ -284,27 +280,25 @@ pub extern "C" fn regex_captures(handle: u64, text: StringPtr) -> ArrayPtr {
         None => return array_new::<StringPtr>(0),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                match re.captures(text_str) {
-                    Some(caps) => {
-                        let arr = array_new::<StringPtr>(caps.len());
-                        for i in 0..caps.len() {
-                            let s = match caps.get(i) {
-                                Some(m) => string_new(m.as_str()),
-                                None => string_new(""),
-                            };
-                            unsafe { array_push(arr, s); }
-                        }
-                        arr
+    match pattern(handle) {
+        Some(re) => {
+            match re.captures(text_str) {
+                Some(caps) => {
+                    let arr = array_new::<StringPtr>(caps.len());
+                    for i in 0..caps.len() {
+                        let s = match caps.get(i) {
+                            Some(m) => string_new(m.as_str()),
+                            None => string_new(""),
+                        };
+                        unsafe { array_push(arr, s); }
                     }
-                    None => array_new::<StringPtr>(0),
+                    arr
                 }
+                None => array_new::<StringPtr>(0),
             }
-            None => array_new::<StringPtr>(0),
         }
-    })
+        None => array_new::<StringPtr>(0),
+    }
 }
 
 // ============================================================================
@@ -319,20 +313,18 @@ pub extern "C" fn regex_split(handle: u64, text: StringPtr) -> ArrayPtr {
         None => return array_new::<StringPtr>(0),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                let parts: Vec<_> = re.split(text_str).collect();
-                let arr = array_new::<StringPtr>(parts.len());
-                for part in parts {
-                    let s = string_new(part);
-                    unsafe { array_push(arr, s); }
-                }
-                arr
+    match pattern(handle) {
+        Some(re) => {
+            let parts: Vec<_> = re.split(text_str).collect();
+            let arr = array_new::<StringPtr>(parts.len());
+            for part in parts {
+                let s = string_new(part);
+                unsafe { array_push(arr, s); }
             }
-            None => array_new::<StringPtr>(0),
+            arr
         }
-    })
+        None => array_new::<StringPtr>(0),
+    }
 }
 
 /// Split string by regex pattern with limit
@@ -343,20 +335,18 @@ pub extern "C" fn regex_splitn(handle: u64, text: StringPtr, limit: i32) -> Arra
         None => return array_new::<StringPtr>(0),
     };
 
-    with_store(|store| {
-        match store.get(handle) {
-            Some(re) => {
-                let parts: Vec<_> = re.splitn(text_str, limit as usize).collect();
-                let arr = array_new::<StringPtr>(parts.len());
-                for part in parts {
-                    let s = string_new(part);
-                    unsafe { array_push(arr, s); }
-                }
-                arr
+    match pattern(handle) {
+        Some(re) => {
+            let parts: Vec<_> = re.splitn(text_str, limit as usize).collect();
+            let arr = array_new::<StringPtr>(parts.len());
+            for part in parts {
+                let s = string_new(part);
+                unsafe { array_push(arr, s); }
             }
-            None => array_new::<StringPtr>(0),
+            arr
         }
-    })
+        None => array_new::<StringPtr>(0),
+    }
 }
 
 // ============================================================================

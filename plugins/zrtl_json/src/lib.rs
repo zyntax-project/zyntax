@@ -58,6 +58,9 @@ impl JsonHandleStore {
     }
 }
 
+/// Run `f` on the handles, under their lock. `f` makes no value of the
+/// program's: that can wait for a collection, and another thread waits here
+/// where a collection waits for it.
 fn with_store<F, R>(f: F) -> R
 where
     F: FnOnce(&mut JsonHandleStore) -> R,
@@ -101,28 +104,15 @@ pub extern "C" fn json_parse(s: StringPtr) -> u64 {
 /// Convert JSON value to string
 #[no_mangle]
 pub extern "C" fn json_stringify(handle: u64) -> StringPtr {
-    with_store(|store| {
-        match store.get(handle) {
-            Some(value) => string_new(&value.to_string()),
-            None => string_new("null"),
-        }
-    })
+    let text = with_store(|store| store.get(handle).map(Value::to_string));
+    string_new(text.as_deref().unwrap_or("null"))
 }
 
 /// Convert JSON value to pretty-printed string
 #[no_mangle]
 pub extern "C" fn json_stringify_pretty(handle: u64) -> StringPtr {
-    with_store(|store| {
-        match store.get(handle) {
-            Some(value) => {
-                match serde_json::to_string_pretty(value) {
-                    Ok(s) => string_new(&s),
-                    Err(_) => string_new("null"),
-                }
-            }
-            None => string_new("null"),
-        }
-    })
+    let text = with_store(|store| serde_json::to_string_pretty(store.get(handle)?).ok());
+    string_new(text.as_deref().unwrap_or("null"))
 }
 
 /// Free a JSON handle
@@ -229,12 +219,11 @@ pub extern "C" fn json_get_float(handle: u64) -> f64 {
 /// Get string value (returns empty string if not a string)
 #[no_mangle]
 pub extern "C" fn json_get_string(handle: u64) -> StringPtr {
-    with_store(|store| {
-        match store.get(handle) {
-            Some(Value::String(s)) => string_new(s),
-            _ => string_new(""),
-        }
-    })
+    let text = with_store(|store| match store.get(handle) {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    });
+    string_new(&text)
 }
 
 // ============================================================================
@@ -281,19 +270,16 @@ pub extern "C" fn json_has(handle: u64, key: StringPtr) -> i32 {
 /// Get all keys from object
 #[no_mangle]
 pub extern "C" fn json_keys(handle: u64) -> ArrayPtr {
-    with_store(|store| {
-        match store.get(handle) {
-            Some(Value::Object(obj)) => {
-                let arr = array_new::<StringPtr>(obj.len());
-                for key in obj.keys() {
-                    let key_ptr = string_new(key);
-                    unsafe { array_push(arr, key_ptr); }
-                }
-                arr
-            }
-            _ => array_new::<StringPtr>(0),
-        }
-    })
+    let keys: Vec<String> = with_store(|store| match store.get(handle) {
+        Some(Value::Object(obj)) => obj.keys().cloned().collect(),
+        _ => Vec::new(),
+    });
+    let arr = array_new::<StringPtr>(keys.len());
+    for key in &keys {
+        let key_ptr = string_new(key);
+        unsafe { array_push(arr, key_ptr); }
+    }
+    arr
 }
 
 /// Set value in object

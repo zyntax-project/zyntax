@@ -207,6 +207,22 @@ pub extern "C" fn xml_free(handle: u64) {
 // Navigation
 // ============================================================================
 
+/// What `f` makes of a document, under the documents' lock. `f` makes no
+/// value of the program's: that can wait for a collection, and another
+/// thread waits here where a collection waits for it.
+fn of_document<R>(doc_handle: u64, f: impl FnOnce(&XmlDocument) -> Option<R>) -> Option<R> {
+    get_documents().lock().ok()?.get(&doc_handle).and_then(f)
+}
+
+/// [`of_document`], for one of its elements.
+fn of_element<R>(
+    doc_handle: u64,
+    elem_handle: u64,
+    f: impl FnOnce(&XmlElement) -> Option<R>,
+) -> Option<R> {
+    of_document(doc_handle, |doc| doc.elements.get(&elem_handle).and_then(f))
+}
+
 /// Get root element handle
 #[no_mangle]
 pub extern "C" fn xml_root(doc_handle: u64) -> u64 {
@@ -221,27 +237,15 @@ pub extern "C" fn xml_root(doc_handle: u64) -> u64 {
 /// Get element tag name
 #[no_mangle]
 pub extern "C" fn xml_tag_name(doc_handle: u64, elem_handle: u64) -> StringPtr {
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            if let Some(elem) = doc.elements.get(&elem_handle) {
-                return string_new(&elem.tag);
-            }
-        }
-    }
-    string_new("")
+    let tag = of_element(doc_handle, elem_handle, |elem| Some(elem.tag.clone()));
+    string_new(&tag.unwrap_or_default())
 }
 
 /// Get element text content
 #[no_mangle]
 pub extern "C" fn xml_text(doc_handle: u64, elem_handle: u64) -> StringPtr {
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            if let Some(elem) = doc.elements.get(&elem_handle) {
-                return string_new(&elem.text);
-            }
-        }
-    }
-    string_new("")
+    let text = of_element(doc_handle, elem_handle, |elem| Some(elem.text.clone()));
+    string_new(&text.unwrap_or_default())
 }
 
 /// Get attribute value
@@ -252,16 +256,10 @@ pub extern "C" fn xml_attribute(doc_handle: u64, elem_handle: u64, name: StringP
         None => return string_new(""),
     };
 
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            if let Some(elem) = doc.elements.get(&elem_handle) {
-                if let Some(value) = elem.attributes.get(attr_name) {
-                    return string_new(value);
-                }
-            }
-        }
-    }
-    string_new("")
+    let value = of_element(doc_handle, elem_handle, |elem| {
+        elem.attributes.get(attr_name).cloned()
+    });
+    string_new(&value.unwrap_or_default())
 }
 
 /// Check if element has attribute
@@ -287,22 +285,19 @@ pub extern "C" fn xml_has_attribute(doc_handle: u64, elem_handle: u64, name: Str
 /// Get all attribute names as array of strings
 #[no_mangle]
 pub extern "C" fn xml_attributes(doc_handle: u64, elem_handle: u64) -> ArrayPtr {
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            if let Some(elem) = doc.elements.get(&elem_handle) {
-                let arr = array_new::<StringPtr>(elem.attributes.len());
-                if !arr.is_null() {
-                    unsafe {
-                        for key in elem.attributes.keys() {
-                            array_push(arr, string_new(key));
-                        }
-                    }
-                    return arr;
-                }
-            }
+    let names = of_element(doc_handle, elem_handle, |elem| {
+        Some(elem.attributes.keys().cloned().collect::<Vec<String>>())
+    });
+    let Some(names) = names else {
+        return std::ptr::null_mut();
+    };
+    let arr = array_new::<StringPtr>(names.len());
+    if !arr.is_null() {
+        for name in &names {
+            unsafe { array_push(arr, string_new(name)) };
         }
     }
-    std::ptr::null_mut()
+    arr
 }
 
 /// Get number of child elements
@@ -577,43 +572,27 @@ fn element_to_xml(doc: &XmlDocument, elem_handle: u64, writer: &mut Writer<Vec<u
 /// Convert document to XML string
 #[no_mangle]
 pub extern "C" fn xml_to_string(doc_handle: u64) -> StringPtr {
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            let mut writer = Writer::new(Vec::new());
+    written(doc_handle, Writer::new(Vec::new()))
+}
 
-            // XML declaration
-            let _ = writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)));
+/// The document through `writer`, or an empty string without one.
+fn written(doc_handle: u64, mut writer: Writer<Vec<u8>>) -> StringPtr {
+    let result = of_document(doc_handle, |doc| {
+        // XML declaration
+        let _ = writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)));
 
-            if let Some(root) = doc.root {
-                element_to_xml(doc, root, &mut writer);
-            }
-
-            let result = writer.into_inner();
-            return string_new(&String::from_utf8_lossy(&result));
+        if let Some(root) = doc.root {
+            element_to_xml(doc, root, &mut writer);
         }
-    }
-    string_new("")
+        Some(writer.into_inner())
+    });
+    string_new(&String::from_utf8_lossy(&result.unwrap_or_default()))
 }
 
 /// Convert document to pretty-printed XML string
 #[no_mangle]
 pub extern "C" fn xml_to_string_pretty(doc_handle: u64, indent: i32) -> StringPtr {
-    if let Ok(docs) = get_documents().lock() {
-        if let Some(doc) = docs.get(&doc_handle) {
-            let mut writer = Writer::new_with_indent(Vec::new(), b' ', indent as usize);
-
-            // XML declaration
-            let _ = writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)));
-
-            if let Some(root) = doc.root {
-                element_to_xml(doc, root, &mut writer);
-            }
-
-            let result = writer.into_inner();
-            return string_new(&String::from_utf8_lossy(&result));
-        }
-    }
-    string_new("")
+    written(doc_handle, Writer::new_with_indent(Vec::new(), b' ', indent as usize))
 }
 
 /// Save document to file

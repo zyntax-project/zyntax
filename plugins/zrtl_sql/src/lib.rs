@@ -372,6 +372,13 @@ pub extern "C" fn sql_row_count(result: i64) -> i64 {
     0
 }
 
+/// What `f` makes of a result set, under the results' lock. `f` makes no
+/// value of the program's: that can wait for a collection, and another
+/// thread waits here where a collection waits for it.
+fn of_result<R>(result: i64, f: impl FnOnce(&ResultSet) -> Option<R>) -> Option<R> {
+    RESULTS.lock().ok()?.get(&result).and_then(f)
+}
+
 /// Get number of columns in result set
 #[no_mangle]
 pub extern "C" fn sql_column_count(result: i64) -> i32 {
@@ -386,14 +393,8 @@ pub extern "C" fn sql_column_count(result: i64) -> i32 {
 /// Get column name by index
 #[no_mangle]
 pub extern "C" fn sql_column_name(result: i64, col: i32) -> StringPtr {
-    if let Ok(results) = RESULTS.lock() {
-        if let Some(rs) = results.get(&result) {
-            if let Some(name) = rs.columns.get(col as usize) {
-                return string_new(name);
-            }
-        }
-    }
-    string_new("")
+    let name = of_result(result, |rs| rs.columns.get(col as usize).cloned());
+    string_new(&name.unwrap_or_default())
 }
 
 /// Get integer value from current row
@@ -441,29 +442,18 @@ pub extern "C" fn sql_get_float(result: i64, col: i32) -> f64 {
 /// Get string value from current row
 #[no_mangle]
 pub extern "C" fn sql_get_string(result: i64, col: i32) -> StringPtr {
-    if let Ok(results) = RESULTS.lock() {
-        if let Some(rs) = results.get(&result) {
-            if rs.current_row > 0 && rs.current_row <= rs.rows.len() {
-                let row = &rs.rows[rs.current_row - 1];
-                if let Some(val) = row.get(col as usize) {
-                    return match val {
-                        Value::Text(s) => string_new(s),
-                        Value::Integer(i) => string_new(&i.to_string()),
-                        Value::Real(f) => string_new(&f.to_string()),
-                        Value::Null => string_new(""),
-                        Value::Blob(b) => {
-                            // Try to interpret as UTF-8
-                            match std::str::from_utf8(b) {
-                                Ok(s) => string_new(s),
-                                Err(_) => string_new(""),
-                            }
-                        }
-                    };
-                }
-            }
+    let text = of_result(result, |rs| {
+        let row = rs.rows.get(rs.current_row.checked_sub(1)?)?;
+        match row.get(col as usize)? {
+            Value::Text(s) => Some(s.clone()),
+            Value::Integer(i) => Some(i.to_string()),
+            Value::Real(f) => Some(f.to_string()),
+            Value::Null => None,
+            // Try to interpret as UTF-8
+            Value::Blob(b) => String::from_utf8(b.clone()).ok(),
         }
-    }
-    string_new("")
+    });
+    string_new(&text.unwrap_or_default())
 }
 
 /// Get blob value from current row as byte array
