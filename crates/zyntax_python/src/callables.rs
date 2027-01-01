@@ -1527,6 +1527,8 @@ impl Maker<'_> {
                 return None;
             }
             takes = (*w.parameters).clone();
+            // `w` checks its annotations, in the scope that has their names.
+            unannotate(&mut takes);
         }
         Some(takes)
     }
@@ -1589,6 +1591,19 @@ impl Maker<'_> {
                 value: Box::new(py::Expr::Call(run)),
             }),
         ])
+    }
+}
+
+fn unannotate(ps: &mut py::Parameters) {
+    let named = ps
+        .posonlyargs
+        .iter_mut()
+        .chain(ps.args.iter_mut())
+        .chain(ps.kwonlyargs.iter_mut())
+        .map(|p| &mut p.parameter);
+    let rest = ps.vararg.iter_mut().chain(ps.kwarg.iter_mut());
+    for p in named.chain(rest.map(|p| &mut **p)) {
+        p.annotation = None;
     }
 }
 
