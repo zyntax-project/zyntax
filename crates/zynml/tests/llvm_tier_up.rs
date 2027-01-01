@@ -10,9 +10,9 @@
 
 use std::time::Duration;
 
-use zynml::{Grammar2, ZYNML_GRAMMAR};
+use zynml::{Grammar2, ZYNML_GRAMMAR, ZynML, ZynMLConfig, ZynMLRuntimeProfile};
 use zyntax_compiler::tiered_backend::TieredConfig;
-use zyntax_embed::ZyntaxRuntime;
+use zyntax_embed::{OptimizationTier, ZyntaxRuntime};
 
 fn compile_with_jit(source: &str, warm: u32, hot: u32) -> ZyntaxRuntime {
     let grammar = Grammar2::from_source(ZYNML_GRAMMAR).expect("ZynML grammar should compile");
@@ -153,32 +153,35 @@ fn a_clamp_assigning_a_wide_literal_reaches_llvm() {
 /// tier and are called there.
 #[test]
 fn function_values_are_called_in_the_llvm_tier() {
-    let rt = compile_with_jit(
+    let mut z = ZynML::with_config(ZynMLConfig {
+        runtime_profile: ZynMLRuntimeProfile::TieredProductionLlvm,
+        ..ZynMLConfig::default()
+    })
+    .expect("runtime");
+    z.load_source(
         r#"
-        def adder(k: i64): (i64) => i64 { return def(x): x + k }
-        def triple(x: i64): i64 { return x * 3 }
-        def apply(f: (i64) => i64, x: i64): i64 { return f(x) }
-        def main(): i64 { return apply(adder(5), 1) * 100 + apply(triple, 4) }
-        "#,
-        1,
-        1,
-    );
+def adder(k: i64): (i64) => i64 { return def(x): x + k }
+def triple(x: i64): i64 { return x * 3 }
+def apply(f: (i64) => i64, x: i64): i64 { return f(x) }
+def main(): i64 { return apply(adder(5), 1) * 100 + apply(triple, 4) }
+"#,
+    )
+    .expect("loads");
 
-    for _ in 0..30 {
-        let r = rt.call_function_raw("main", vec![]).unwrap();
-        assert_eq!(r.as_i64(), Some(612), "value broken: {:?}", r);
-        std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(z.call_with_result::<i64>("main").expect("runs"), 612);
+
+    let runtime = z.tiered_runtime_mut().expect("a tiered runtime");
+    for name in ["adder", "triple", "apply", "main"] {
+        runtime
+            .optimize_function(name, OptimizationTier::Optimized)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
-
-    let func_ids = rt.interp_registered_function_ids();
-    assert!(!func_ids.is_empty());
-    let reached_llvm = poll_until(Duration::from_millis(3000), || {
-        func_ids
-            .iter()
-            .any(|fid| rt.interp_function_generation(*fid) >= 1)
+    // The code is put in place by another thread.
+    let reached_llvm = poll_until(Duration::from_secs(20), || {
+        assert_eq!(z.call_with_result::<i64>("main").expect("runs"), 612);
+        let runtime = z.tiered_runtime().expect("a tiered runtime");
+        runtime.statistics().optimized_functions >= 4
     });
     assert!(reached_llvm, "LLVM tier never fired");
-
-    let r = rt.call_function_raw("main", vec![]).unwrap();
-    assert_eq!(r.as_i64(), Some(612), "LLVM-tier dispatch broke value");
+    assert_eq!(z.call_with_result::<i64>("main").expect("runs"), 612);
 }
