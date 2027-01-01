@@ -3177,10 +3177,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                     )));
                 }
                 let address = self.function_address(*function)?;
-                let want = match closure_ty {
-                    HirType::Closure(_) => self.context.ptr_type(AddressSpace::default()).into(),
-                    ty => self.translate_type(ty)?,
-                };
+                let want = self.translate_type(closure_ty)?;
                 let value = self.reinterpret_int_ptr(address, want)?.unwrap_or(address);
                 self.value_map.insert(*result, value);
             }
@@ -3190,71 +3187,12 @@ impl<'ctx> LLVMBackend<'ctx> {
                 closure,
                 args,
             } => {
-                // Call a closure through its function pointer
-                // Closure layout: { fn_ptr: *(), captures... }
-
-                let i64_type = self.context.i64_type();
-                let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-
-                // Get closure pointer
-                let closure_ptr = self.get_value(*closure)?.into_pointer_value();
-
-                // Load function pointer from closure (at offset 0)
-                // Treat closure as array of i64
-                let closure_type = i64_type.array_type(1); // Just need first element
-                let fn_slot_ptr = unsafe {
-                    self.builder.build_in_bounds_gep(
-                        closure_type,
-                        closure_ptr,
-                        &[
-                            self.context.i32_type().const_zero(),
-                            self.context.i32_type().const_zero(),
-                        ],
-                        "fn_slot",
-                    )?
-                };
-                let fn_ptr_int = self
-                    .builder
-                    .build_load(i64_type, fn_slot_ptr, "fn_ptr_int")?;
-                let fn_ptr = self.builder.build_int_to_ptr(
-                    fn_ptr_int.into_int_value(),
-                    ptr_type,
-                    "fn_ptr",
-                )?;
-
-                // Build argument list: closure pointer (for environment) + actual args
-                let mut call_args: Vec<BasicMetadataValueEnum> = vec![closure_ptr.into()];
-                for arg_id in args {
-                    let arg_val = self.get_value(*arg_id)?;
-                    call_args.push(arg_val.into());
-                }
-
-                // Create function type for indirect call
-                // Signature: (closure_ptr, args...) -> result
-                let mut param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_type.into()];
-                for _ in args {
-                    param_types.push(ptr_type.into()); // Simplified: treat all args as pointers
-                }
-
-                // For now, assume i64 return type (simplified)
-                let fn_type = i64_type.fn_type(&param_types, false);
-
-                // Perform indirect call
-                let call_result = self.builder.build_indirect_call(
-                    fn_type,
-                    fn_ptr,
-                    &call_args,
-                    "closure_call",
-                )?;
-
-                // Store result if needed
-                if let Some(result_id) = result {
-                    let return_val = match call_result.try_as_basic_value() {
-                        ValueKind::Basic(val) => val,
-                        ValueKind::Instruction(_) => i64_type.const_zero().into(),
-                    };
-                    self.value_map.insert(*result_id, return_val);
-                }
+                // A function value is one word, which an indirect call
+                // enters; nothing lowers to a call of this form.
+                return Err(CompilerError::CodeGen(format!(
+                    "a closure call of {closure:?} with {} arguments (result {result:?}) was not lowered to an indirect call",
+                    args.len()
+                )));
             }
 
             // ========== Trait Objects ==========
@@ -6671,6 +6609,8 @@ impl<'ctx> LLVMBackend<'ctx> {
                 // Return function pointer type
                 fn_type.ptr_type(AddressSpace::default()).into()
             }
+            // A function value: one word, as every tier holds it.
+            Closure(_) => self.context.ptr_type(AddressSpace::default()).into(),
             Vector(elem_ty, count) => match (&**elem_ty, *count) {
                 (F32, 4) => self.context.f32_type().vec_type(4).into(),
                 (F64, 2) => self.context.f64_type().vec_type(2).into(),
@@ -6917,6 +6857,29 @@ mod tests {
 
         // Test bool
         assert!(backend.translate_type(&HirType::Bool).is_ok());
+    }
+
+    #[test]
+    fn a_function_value_is_one_word_wherever_it_is_held() {
+        let context = Context::create();
+        let backend = LLVMBackend::new(&context, "test");
+        let word = context.ptr_type(AddressSpace::default());
+        let function = HirType::Closure(Box::new(HirClosureType {
+            function_type: HirFunctionType {
+                params: vec![HirType::I64],
+                returns: vec![HirType::I64],
+                lifetime_params: vec![],
+                is_variadic: false,
+            },
+            captures: vec![],
+            call_mode: HirClosureCallMode::Fn,
+        }));
+        assert_eq!(backend.translate_type(&function).unwrap(), word.into());
+        let held = HirType::Array(std::sync::Arc::new(function), 2);
+        assert_eq!(
+            backend.translate_type(&held).unwrap(),
+            word.array_type(2).into()
+        );
     }
 
     #[test]

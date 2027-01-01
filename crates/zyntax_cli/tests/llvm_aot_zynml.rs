@@ -326,6 +326,27 @@ def main(): i64 {{
     assert_eq!(status, 0);
 }
 
+/// A lambda that reads a local of its function, passed to another one.
+#[test]
+fn a_lambda_reading_a_local_is_called() {
+    let source = format!(
+        "{PRINT_I64}
+def apply(f: (i64) => i64, x: i64): i64 {{
+    return f(x)
+}}
+
+def main(): i64 {{
+    let k: i64 = 7
+    print_i64(apply(def(x): x * k, 4))
+    return 0
+}}
+"
+    );
+    let (stdout, status) = build_and_run("capturing_lambda", &source);
+    assert_eq!(stdout, "28\n");
+    assert_eq!(status, 0);
+}
+
 /// The program every ZynML example starts from: the prelude and its
 /// `println`, which reaches the IO plugin.
 #[test]

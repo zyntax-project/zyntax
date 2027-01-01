@@ -11625,28 +11625,12 @@ impl CraneliftBackend {
                 closure,
                 args,
             } => {
-                // Call a closure (simplified implementation)
-                let closure_ptr = self.value_map[closure];
-                let ptr_ty = self.module.target_config().pointer_type();
-
-                // Load function pointer from closure
-                let func_ptr = builder.ins().load(ptr_ty, MemFlags::new(), closure_ptr, 0);
-
-                // Collect arguments (including captured environment)
-                let mut call_args = vec![closure_ptr]; // Pass closure as first arg
-                for arg_id in args {
-                    if let Some(&arg_val) = self.value_map.get(arg_id) {
-                        call_args.push(arg_val);
-                    }
-                }
-
-                // In a real implementation, we'd call through the function pointer
-                // For now, this is a placeholder that demonstrates the structure
-                if let Some(result_id) = result {
-                    // Create a dummy result for now (use i64 for pointer-sized values)
-                    let dummy_result = builder.ins().iconst(types::I64, 0);
-                    self.value_map.insert(*result_id, dummy_result);
-                }
+                // A function value is one word, which an indirect call
+                // enters; nothing lowers to a call of this form.
+                return Err(CompilerError::Backend(format!(
+                    "a closure call of {closure:?} with {} arguments (result {result:?}) was not lowered to an indirect call",
+                    args.len()
+                )));
             }
 
             // ----------------------------------------------------------------
