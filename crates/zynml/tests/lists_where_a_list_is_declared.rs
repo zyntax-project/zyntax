@@ -76,3 +76,46 @@ def main(): i64 {
 "#;
     returns(source, 564);
 }
+
+#[test]
+fn a_list_holds_lists() {
+    let source = r#"
+def main(): i64 {
+    let m = [[1, 2], [3, 4]]
+    let row = m[1]
+    return m[0][0] * 1000 + m[0][1] * 100 + row[0] * 10 + row[1]
+}
+"#;
+    returns(source, 1234);
+}
+
+#[test]
+fn a_declared_list_of_lists_grows_through_its_rows() {
+    let source = r#"
+def total(m: List<List<i64>>): i64 {
+    mut t: i64 = 0
+    for i in 0..m.len() { for j in 0..m[i].len() { t = t + m[i][j] } }
+    return t
+}
+def main(): i64 {
+    mut m: List<List<i64>> = [[1], [2, 3]]
+    let more: List<i64> = [10, 20]
+    m.push(more)
+    m[0].push(5)
+    return total(m) * 10 + m[0].len()
+}
+"#;
+    returns(source, 412);
+}
+
+#[test]
+fn a_field_holds_narrow_rows() {
+    let source = r#"
+struct Grid { rows: List<List<f32>> }
+def main(): i64 {
+    let g = Grid { rows: [[1.5, 2.5], [3.5]] }
+    return ((g.rows[0][1] + g.rows[1][0]) as i64) * 10 + g.rows.len()
+}
+"#;
+    returns(source, 62);
+}

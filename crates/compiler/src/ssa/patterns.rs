@@ -223,6 +223,10 @@ impl SsaBuilder {
                 format!("({})", parts.join(", "))
             }
             Type::Any | Type::Unknown => "an undetermined type".into(),
+            Type::Array { element_type, .. } => {
+                format!("list of {}", self.type_text(element_type))
+            }
+            Type::Function { .. } => "a function".into(),
             other => format!("{other:?}"),
         }
     }

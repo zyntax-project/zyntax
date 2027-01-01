@@ -2078,12 +2078,34 @@ impl SsaBuilder {
         match ty {
             Type::Array { size: None, .. } => true,
             Type::Optional(inner) => self.declares_list(inner),
-            Type::Named { id, .. } => self
-                .type_registry
-                .get_type_by_id(*id)
-                .and_then(|td| td.name.resolve_global())
-                .is_some_and(|n| n == "List"),
-            _ => false,
+            other => self.is_named_list(other),
+        }
+    }
+
+    fn is_named_list(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Named { id, .. } if self
+            .type_registry
+            .get_type_by_id(*id)
+            .and_then(|td| td.name.resolve_global())
+            .is_some_and(|n| n == "List"))
+    }
+
+    /// Whether a value of type `ty` is reached through a list header.
+    fn is_list_value(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Array { .. }) || self.is_named_list(ty)
+    }
+
+    /// `elem_layouts_agree`, seeing through lists held as elements.
+    fn element_types_agree(&self, declared: &Type, inferred: &Type) -> bool {
+        if !(self.is_list_value(declared) && self.is_list_value(inferred)) {
+            return elem_layouts_agree(declared, inferred);
+        }
+        match (
+            self.declared_element_type(declared),
+            self.declared_element_type(inferred),
+        ) {
+            (Some(declared), Some(inferred)) => self.element_types_agree(&declared, &inferred),
+            _ => true,
         }
     }
 
@@ -5664,10 +5686,14 @@ impl SsaBuilder {
                     }
                 }
 
-                if (is_list_shape_hir || is_list_shape_named)
-                    && matches!(&expr.ty, Type::Array { size: None, .. })
-                {
-                    elem_hir_ty = self.element_storage_type(&expr.ty);
+                if is_list_shape_hir || is_list_shape_named {
+                    let element = match &expr.ty {
+                        Type::Any | Type::Unknown => self.resolve_expr_type(expr),
+                        known => known.clone(),
+                    };
+                    if self.is_list_value(&element) {
+                        elem_hir_ty = self.element_storage_type(&element);
+                    }
                 }
 
                 let gep_base = if is_list_shape_hir || is_list_shape_named {
@@ -6169,7 +6195,9 @@ impl SsaBuilder {
                 // a mismatched one falls back to what the elements say
                 // rather than laying them out under the wrong layout.
                 let resolved_elem_ty = match self.expected_elem_ty.clone() {
-                    Some(expected) if elem_layouts_agree(&expected, &inferred_elem_ty) => expected,
+                    Some(expected) if self.element_types_agree(&expected, &inferred_elem_ty) => {
+                        expected
+                    }
                     _ => inferred_elem_ty,
                 };
                 let elem_ty = self.element_storage_type(&resolved_elem_ty);
@@ -6317,7 +6345,13 @@ impl SsaBuilder {
                         );
                         self.array_pool_placement = Some(slot_ptr);
                     }
-                    let elem_val = self.translate_operand(&mut block_id, elem_expr)?;
+                    let elem_val = if self.is_list_value(&resolved_elem_ty) {
+                        self.under_declared(Some(&resolved_elem_ty), |this| {
+                            this.translate_operand(&mut block_id, elem_expr)
+                        })?
+                    } else {
+                        self.translate_operand(&mut block_id, elem_expr)?
+                    };
                     // Clear immediately so it doesn't leak into nested
                     // struct literals inside subsequent elements.
                     self.array_pool_placement = None;
@@ -12713,7 +12747,9 @@ impl SsaBuilder {
     /// inner list shares its identity and sees it grow.
     pub fn element_storage_type(&self, ty: &Type) -> HirType {
         match ty {
-            Type::Array { size: None, .. } => HirType::Ptr(std::sync::Arc::new(list_header_type())),
+            list if self.is_list_value(list) => {
+                HirType::Ptr(std::sync::Arc::new(list_header_type()))
+            }
             other => self.convert_type(other),
         }
     }
