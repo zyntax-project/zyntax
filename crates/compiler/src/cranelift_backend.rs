@@ -3538,36 +3538,17 @@ impl CraneliftBackend {
                         }
                     }
                     HirInstruction::GetElementPtr { ty, .. } => {
-                        // Pre-compute sizes for all types in GEP chain
-                        // We need to walk through the type structure
+                        // Sizes and layouts of the type and of everything
+                        // inside it: an index can lead any number of levels
+                        // down.
                         if let Ok(size) = self.type_size(ty) {
                             size_cache.insert(ty.clone(), size);
                         }
-                        // Also cache sizes for nested types (Ptr, Array, Struct fields)
-                        match ty {
-                            HirType::Ptr(inner) => {
-                                if let Ok(size) = self.type_size(inner) {
-                                    size_cache.insert((**inner).clone(), size);
-                                }
-                            }
-                            HirType::Array(elem_ty, _) => {
-                                if let Ok(size) = self.type_size(elem_ty) {
-                                    size_cache.insert((**elem_ty).clone(), size);
-                                }
-                            }
-                            HirType::Struct(struct_ty) => {
-                                for field_ty in &struct_ty.fields {
-                                    if let Ok(size) = self.type_size(field_ty) {
-                                        size_cache.insert(field_ty.clone(), size);
-                                    }
-                                }
-                                // Pre-compute struct layout
-                                if let Ok(layout) = self.calculate_struct_layout(struct_ty) {
-                                    struct_layout_cache.insert(struct_ty.clone(), layout);
-                                }
-                            }
-                            _ => {}
-                        }
+                        self.cache_struct_layouts_recursive(
+                            ty,
+                            &mut struct_layout_cache,
+                            &mut size_cache,
+                        );
                     }
                     HirInstruction::VectorSplat { ty, .. }
                     | HirInstruction::VectorExtractLane { ty, .. }
@@ -7266,7 +7247,9 @@ impl CraneliftBackend {
                             }
 
                             let cast_val = match op {
-                                crate::hir::CastOp::Bitcast => val,
+                                crate::hir::CastOp::Bitcast => {
+                                    Self::reinterpret(&mut builder, target_ty, val)
+                                }
                                 crate::hir::CastOp::ZExt => builder.ins().uextend(target_ty, val),
                                 crate::hir::CastOp::SExt => builder.ins().sextend(target_ty, val),
                                 crate::hir::CastOp::Trunc => builder.ins().ireduce(target_ty, val),
@@ -9387,6 +9370,18 @@ impl CraneliftBackend {
         )
     }
 
+    /// The bits of a float as an integer, or of an integer as a float, of
+    /// the same width. Every other pair of types shares its registers.
+    fn reinterpret(builder: &mut FunctionBuilder, target: types::Type, val: Value) -> Value {
+        let from = builder.func.dfg.value_type(val);
+        let crosses = (from.is_float() && target.is_int()) || (from.is_int() && target.is_float());
+        if crosses && from.bits() == target.bits() {
+            builder.ins().bitcast(target, MemFlags::new(), val)
+        } else {
+            val
+        }
+    }
+
     /// A float converted to an integer without trapping: a value outside the type saturates to
     /// its nearest bound and NaN is zero, as the interpreter and the LLVM tier convert. The
     /// trapping forms made an out-of-range operand fatal, and made it unsafe to move a
@@ -11259,10 +11254,7 @@ impl CraneliftBackend {
                 }
 
                 let cast_val = match op {
-                    crate::hir::CastOp::Bitcast => {
-                        // Bitcast - just return the value for now
-                        val
-                    }
+                    crate::hir::CastOp::Bitcast => Self::reinterpret(builder, target_ty, val),
                     crate::hir::CastOp::ZExt => builder.ins().uextend(target_ty, val),
                     crate::hir::CastOp::SExt => builder.ins().sextend(target_ty, val),
                     crate::hir::CastOp::Trunc => builder.ins().ireduce(target_ty, val),
@@ -12782,6 +12774,9 @@ impl CraneliftBackend {
     ) {
         match ty {
             HirType::Ptr(inner) => {
+                if let Ok(size) = self.type_size(inner) {
+                    size_cache.insert(HirType::clone(inner), size);
+                }
                 self.cache_struct_layouts_recursive(inner, struct_layout_cache, size_cache);
             }
             HirType::Array(elem_ty, _) => {
