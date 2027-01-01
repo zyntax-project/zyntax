@@ -1413,9 +1413,10 @@ pub fn compile_function_with(
             &mut next_reg,
         );
         if let HirValueKind::Constant(c) = &val_def.kind {
-            if held(&val_def.ty) == Held::ByReference {
+            if held(&val_def.ty) == Held::ByReference && !matches!(c, HirConstant::Null(_)) {
                 // An aggregate constant gets storage of its own each
-                // time the function runs, as a stack slot would.
+                // time the function runs, as a stack slot would. A null
+                // one is the null address, as the native backends hold it.
                 let mut bytes = vec![0u8; size_of_hir_ty(&val_def.ty).max(8)];
                 write_constant(c, &val_def.ty, &mut bytes);
                 cf.entry_storage.push((r, bytes));

@@ -110,3 +110,31 @@ fn constants_precede_switch_targets_and_call_read_sets() {
         );
     }
 }
+
+/// A null of an aggregate type is the null address, as the native
+/// backends hold it: what a function handing it back returns.
+#[test]
+fn a_null_aggregate_is_the_null_address() {
+    let list = HirType::Struct(HirStructType {
+        name: Some(InternedString::new_global("List")),
+        fields: Box::new([HirType::I64, HirType::I64, HirType::I64]),
+        packed: false,
+    });
+    let mut module = HirModule::new(InternedString::new_global("nulls"));
+    let mut f = function("nothing");
+    f.signature.returns = vec![list.clone()];
+    let null = f.create_value(
+        list,
+        HirValueKind::Constant(HirConstant::Null(HirType::Ptr(std::sync::Arc::new(
+            HirType::U8,
+        )))),
+    );
+    f.blocks[&f.entry_block].terminator = HirTerminator::Return { values: vec![null] };
+    module.add_function(f);
+    assert_eq!(
+        HirInterpreter::new()
+            .call(&module, "nothing", vec![ZyntaxValue::Int(0)])
+            .unwrap(),
+        ZyntaxValue::Pointer(std::ptr::null_mut())
+    );
+}
