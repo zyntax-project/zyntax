@@ -1,7 +1,7 @@
 name: Trace start-up in both modes
 
-# Started by hand. Builds zylua or zypy once from the dispatched commit, then
-# each of six hosted machines runs the start-up probe (launch floor, empty
+# Started by hand. Builds zylua or zypy once from the dispatched commit, as
+# it ships, then each of six hosted machines runs the start-up probe (launch floor, empty
 # file, phase split and CPU time of every benchmark row) in the Cranelift
 # mode and in the LLVM mode, so both traces come from the same machine. The
 # first mode alternates between jobs to cancel drift inside a job. Each job
@@ -78,9 +78,9 @@ jobs:
             zylua) package=zyntax_lua ;;
             zypy) package=zyntax_python ;;
           esac
-          cargo build --release -p "$package" --features llvm-backend --bin "$SUITE"
+          cargo build --profile dist -p "$package" --features llvm-backend --bin "$SUITE"
           mkdir -p out
-          cp "target/release/$SUITE" "out/$SUITE"
+          cp "target/dist/$SUITE" "out/$SUITE"
           {
             echo "commit $(git rev-parse HEAD)"
             echo "subject $(git log -1 --format=%s)"

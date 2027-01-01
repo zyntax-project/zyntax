@@ -43,18 +43,19 @@ hot.
 ## Quick start
 
 ```bash
-cargo build --release --features llvm-backend --bin zypy --bin zylua --bin zynml --bin zyntax
+cargo build --profile dist --features llvm-backend --bin zypy --bin zylua --bin zynml --bin zyntax
 
-ZYPY_LLVM=1 ./target/release/zypy run program.py
-ZYLUA_LLVM=1 ./target/release/zylua program.lua
-./target/release/zynml run program.zynml
-./target/release/zyntax repl --grammar examples/zpeg_test/calc.zyn
+ZYPY_LLVM=1 ./target/dist/zypy run program.py
+ZYLUA_LLVM=1 ./target/dist/zylua program.lua
+./target/dist/zynml run program.zynml
+./target/dist/zyntax repl --grammar examples/zpeg_test/calc.zyn
 ```
 
 `ZYPY_LLVM` and `ZYLUA_LLVM` let hot code tier up to LLVM; without them the
 interpreter and Cranelift run it. The LLVM build needs LLVM 21 (see
 [Contributing](#contributing)); leave out `--features llvm-backend` for a build
-without it.
+without it. The `dist` profile is the one the benchmarks use; `--release` builds
+faster and starts a little slower.
 
 New to Zyn grammars: **[The Zyn Book](https://github.com/zyntax-project/zyntax/wiki)**.
 
