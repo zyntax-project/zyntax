@@ -46,7 +46,12 @@ fn any_bead_has_entry(site: u64) -> bool {
         .read()
         .unwrap()
         .values()
-        .any(|bead| bead.osr_entry(site).is_some_and(|p| !p.is_null()))
+        .any(|registered| {
+            registered
+                .bead
+                .osr_entry(site)
+                .is_some_and(|p| !p.is_null())
+        })
 }
 
 /// The loop exit can also be reached before the loop. A helper entered at

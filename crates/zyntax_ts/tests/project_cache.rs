@@ -4,7 +4,8 @@ use std::process::Command;
 use serde_json::Value;
 use zyntax_ts::{CacheStatus, ErrorKind, Options, ProjectError, Soundness, load_project_cached};
 
-// Tier callbacks are process-wide; in-process runtime fixtures run serially.
+// One cache preparation runs in a process at a time; in-process runtime
+// fixtures run serially.
 static RUNTIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn write(root: &Path, file: &str, source: &str) {

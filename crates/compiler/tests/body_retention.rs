@@ -221,7 +221,6 @@ fn call(entry: *const u8, n: i32) -> i32 {
     f(n)
 }
 
-/// One test: the lazy compiler a backend installs is the process's.
 #[test]
 fn bodies_go_once_nothing_can_ask_for_them() {
     opt_audit::enable();

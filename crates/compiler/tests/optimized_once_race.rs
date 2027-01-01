@@ -18,7 +18,6 @@ use zyntax_typed_ast::InternedString;
 
 const ASKERS: usize = 8;
 
-/// One test: the lazy optimizer a backend installs is the process's.
 #[test]
 fn racing_callers_share_one_run_of_the_pipeline() {
     opt_audit::enable();

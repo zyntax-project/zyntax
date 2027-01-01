@@ -5,9 +5,6 @@ use zyntax_compiler::hir::*;
 use zyntax_embed::{Snapshot, SnapshotBuilder};
 use zyntax_typed_ast::{InternedString, TypedProgram};
 
-// Tiered backends install process-wide lazy-compiler callbacks.
-static TIERED_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(feature = "allocation-audit")]
 #[global_allocator]
 static ALLOCATOR: zyntax_compiler::allocation_audit::CountingAllocator =
@@ -108,7 +105,6 @@ fn snapshot_preserves_uninstantiated_generic_bodies() {
 
 #[test]
 fn imported_generics_run_across_interpreter_native_and_mixed_tiers() {
-    let _runtime = TIERED_TEST.lock().unwrap();
     use zyntax_compiler::tiered_backend::{OptimizationTier, TieredConfig};
     use zyntax_embed::{TieredRuntime, ZyntaxValue};
     let snapshot = library();
@@ -252,7 +248,6 @@ fn caller(template: &HirFunction, name: &str, ty: HirType) -> HirFunction {
 
 #[test]
 fn snapshotted_arrays_specialize_with_native_strides_and_reuse() {
-    let _runtime = TIERED_TEST.lock().unwrap();
     let snapshot = library();
     let import = snapshot.module("library").unwrap().unwrap();
     let encoded = import.hir().unwrap();
@@ -462,7 +457,6 @@ fn library_concrete_instances_do_not_consume_templates_or_reuse_names() {
 #[test]
 #[ignore = "allocation profile; run alone with --ignored --test-threads=1"]
 fn unused_snapshot_template_stays_encoded() {
-    let _runtime = TIERED_TEST.lock().unwrap();
     use zyntax_compiler::allocation_audit::{self, Phase};
     use zyntax_compiler::tiered_backend::TieredConfig;
     use zyntax_embed::TieredRuntime;

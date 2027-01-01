@@ -551,3 +551,100 @@ pub fn flagged_counted_loop() -> (HirFunction, HirId) {
 
     (function, header_id)
 }
+
+/// `fn name(x: i32) -> i32 { x + n }`, left for its first call as a
+/// runtime leaves a program's functions.
+pub fn lazy_adder(name: &str, n: i32) -> HirFunction {
+    let signature = HirFunctionSignature {
+        params: vec![],
+        returns: vec![HirType::I32],
+        type_params: vec![],
+        const_params: vec![],
+        lifetime_params: vec![],
+        is_variadic: false,
+        is_async: false,
+        is_fiber: false,
+        effects: vec![],
+        is_pure: true,
+    };
+    let mut function = HirFunction::new(InternedString::new_global(name), signature);
+    let x = function.create_value(HirType::I32, HirValueKind::Parameter(0));
+    let n = function.create_value(HirType::I32, HirValueKind::Constant(HirConstant::I32(n)));
+    let sum = function.create_value(HirType::I32, HirValueKind::Instruction);
+    function.signature.params.push(HirParam {
+        id: x,
+        name: InternedString::new_global("x"),
+        ty: HirType::I32,
+        attributes: Default::default(),
+        ownership: Default::default(),
+    });
+    let entry = function.blocks.get_mut(&function.entry_block).unwrap();
+    entry.instructions.push(HirInstruction::Binary {
+        op: BinaryOp::Add,
+        result: sum,
+        ty: HirType::I32,
+        left: x,
+        right: n,
+    });
+    entry.terminator = HirTerminator::Return { values: vec![sum] };
+    function.attributes.optimized = true;
+    function.attributes.deferred = true;
+    function
+}
+
+/// A backend and the code pointers of its functions, taken before any is
+/// compiled, each with what it adds.
+pub struct Adders {
+    pub backend: zyntax_compiler::tiered_backend::TieredBackend,
+    pub entries: Vec<(extern "C" fn(i32) -> i32, i32)>,
+    pub ids: Vec<HirId>,
+}
+
+impl Adders {
+    pub fn new() -> Self {
+        let config = zyntax_compiler::tiered_backend::TieredConfig::default();
+        let backend = zyntax_compiler::tiered_backend::TieredBackend::new(config);
+        Adders {
+            backend: backend.expect("tiered backend"),
+            entries: Vec::new(),
+            ids: Vec::new(),
+        }
+    }
+
+    /// A backend with `count` functions, adding `first` and up.
+    pub fn loaded(first: i32, count: i32) -> Self {
+        let mut adders = Self::new();
+        adders.load(first, count);
+        adders
+    }
+
+    pub fn load(&mut self, first: i32, count: i32) {
+        let mut module = zyntax_compiler::hir::HirModule::new(InternedString::new_global("adders"));
+        let mut ids = Vec::new();
+        for n in first..first + count {
+            let function = lazy_adder(&format!("add_{n}"), n);
+            ids.push((function.id, n));
+            module.functions.insert(function.id, function);
+        }
+        let lazy = ids.iter().map(|(id, _)| *id).collect();
+        self.backend
+            .compile_module_lazily(module, None, lazy, Default::default(), false)
+            .expect("module compiles");
+        for (id, n) in ids {
+            let stub = self.backend.get_function_pointer(id).expect("a stub");
+            self.ids.push(id);
+            // SAFETY: the stub stands for an adder, `fn(i32) -> i32`.
+            self.entries.push((unsafe { std::mem::transmute(stub) }, n));
+        }
+    }
+
+    /// Call function `at` through the pointer taken before its compile.
+    pub fn check(&self, at: usize) {
+        let (call, n) = self.entries[at];
+        assert_eq!(call(1), n + 1);
+    }
+
+    pub fn check_all(&self) {
+        (0..self.entries.len()).for_each(|at| self.check(at));
+    }
+}

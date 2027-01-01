@@ -38,7 +38,7 @@
 use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 use std::ptr;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, RwLock, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -48,7 +48,7 @@ use crate::beadie_adapter::{ZyntaxCraneliftBackend, ZyntaxFunctionDef};
 use crate::bytecode::LazyModule;
 use crate::cranelift_backend::CraneliftBackend;
 use crate::hir::{HirFunction, HirId, HirModule};
-use crate::osr;
+use crate::osr::{self, RuntimeCallbacks};
 use crate::profiling::{ProfileConfig, ProfileData};
 use crate::{CompilerError, CompilerResult};
 
@@ -1527,6 +1527,9 @@ pub struct TieredBackend {
 
     /// Per-function entries keyed by HIR function id.
     functions: HashMap<HirId, FunctionEntry>,
+    /// How this backend answers for its beads. Replaced at shutdown, so
+    /// nothing that outlives it reaches what is compiled afterwards.
+    callbacks: Arc<RuntimeCallbacks>,
     /// Functions compiled on their first native call, through the stub
     /// in their cell; the interpreter reaches their baseline the same
     /// way, so one compile is made of each.
@@ -1720,6 +1723,7 @@ impl TieredBackend {
             #[cfg(feature = "llvm-backend")]
             llvm,
             functions: HashMap::default(),
+            callbacks: RuntimeCallbacks::new(),
             lazy: HashSet::default(),
             optimized_bodies: Arc::new(OptimizedBodies::default()),
             finished: HashSet::default(),
@@ -1953,7 +1957,8 @@ impl TieredBackend {
                 .get(func_id)
                 .copied()
                 .unwrap_or_else(osr::next_bead_id);
-            osr::register_bead(bead_id, Arc::clone(bound.bead()));
+            self.callbacks
+                .register_bead(bead_id, Arc::clone(bound.bead()));
 
             self.functions.insert(
                 *func_id,
@@ -2768,7 +2773,8 @@ impl TieredBackend {
             } = add;
             let bound = self.adapter.register(ptr::null_mut(), None);
             bound.bead().eager_install(entry_ptr as *mut ());
-            osr::register_bead(bead_id, Arc::clone(bound.bead()));
+            self.callbacks
+                .register_bead(bead_id, Arc::clone(bound.bead()));
             self.functions.insert(
                 new_id,
                 FunctionEntry {
@@ -3748,6 +3754,7 @@ impl TieredBackend {
     /// The loaded functions as the interpreter's bindings see them.
     fn binding_parts(&self) -> BindingParts {
         BindingParts {
+            callbacks: Arc::downgrade(&self.callbacks),
             view: Arc::clone(&self.binding_view),
             generation: self.binding_generation,
             cranelift: Arc::clone(&self.cranelift),
@@ -4141,7 +4148,7 @@ impl TieredBackend {
         let optimize_body: Arc<dyn Fn(u64) -> Option<Arc<HirFunction>> + Send + Sync> =
             Arc::new(optimize_body);
         // The interpreter asks for a body before its first run of it.
-        osr::set_lazy_optimizer({
+        self.callbacks.set_lazy_optimizer({
             let optimize_body = Arc::clone(&optimize_body);
             move |bead_id| optimize_body(bead_id)
         });
@@ -4585,7 +4592,7 @@ impl TieredBackend {
             let workers = compile_workers();
             let stop = Arc::clone(&self.warm_up_stop);
             let queue = Arc::new(CompileQueue::new(Arc::clone(&stop), workers));
-            osr::set_compile_workers_present(true);
+            self.callbacks.set_compile_workers_present(true);
             self.compile_queue = Some(Arc::clone(&queue));
             self.binding_generation += 1;
             *queue_cell.lock().unwrap() = Some(Arc::clone(&queue));
@@ -4672,7 +4679,7 @@ impl TieredBackend {
         // pointer taken before the entry was published reaches the
         // stub again: the entry is answered from the table then, with
         // no thread.
-        osr::set_lazy_compiler(move |bead_id| {
+        self.callbacks.set_lazy_compiler(move |bead_id| {
             let _busy = BaselineBusy::enter();
             if let Some(entry) = published_beads
                 .get(&bead_id)
@@ -5032,9 +5039,9 @@ impl TieredBackend {
                         *func_id,
                     );
                     spawn_late_resume_points(&llvm, bodies, module_arc, bead_id, sites, &late);
-                }) as OptimizingInstallHook
+                }) as osr::OptimizingInstallHook
             });
-            *optimizing_install_hook().write().unwrap() = hook;
+            self.callbacks.set_optimizing_install_hook(hook);
         }
 
         let optimized_bodies = Arc::clone(&self.optimized_bodies);
@@ -5048,7 +5055,7 @@ impl TieredBackend {
         // more. Made anew with the requester, which a reload reinstalls.
         let outcomes: Arc<Mutex<HashMap<(u64, usize), PromotionOutcome>>> =
             Arc::new(Mutex::new(HashMap::default()));
-        osr::set_promotion_requester(move |bead_id, from| {
+        self.callbacks.set_promotion_requester(move |bead_id, from| {
             let Some((func_id, bound, swapped, module_arc, lazy)) = by_bead.get(&bead_id) else {
                 if osr::osr_trace_enabled() {
                     eprintln!("[osr] request for unknown bead={bead_id}");
@@ -5688,13 +5695,9 @@ impl TieredBackend {
     /// Releases bead registrations on shutdown so a long-lived process
     /// reusing `TieredBackend` instances doesn't leak entries.
     pub fn shutdown(&mut self) {
-        // The global callbacks own backend and LLVM handles. Release them
-        // before the LLVM context; the adapter then joins promotion workers.
-        osr::set_promotion_requester(|_, _| false);
-        osr::set_lazy_compiler(|_| ptr::null());
-        osr::set_lazy_optimizer(|_| None);
-        osr::set_lazy_interpreter(None);
-        osr::set_compile_workers_present(false);
+        // The callbacks own backend and LLVM handles. Release them before
+        // the LLVM context; the adapter then joins promotion workers.
+        std::mem::take(&mut self.callbacks).close();
         #[cfg(feature = "llvm-backend")]
         if let Some(llvm) = &self.llvm {
             llvm.close();
@@ -5710,8 +5713,9 @@ impl TieredBackend {
         for entry in self.functions.values() {
             // Queued broker jobs are obsolete once the runtime stops.
             entry.bound.bead().invalidate();
-            osr::unregister_bead(entry.bead_id);
         }
+        // After the workers, whose compiles make slots.
+        osr::drop_helper_slots(&self.functions.values().map(|e| e.bead_id).collect());
         self.functions.clear();
         *self.binding_view.write().unwrap_or_else(|e| e.into_inner()) = BindingView::default();
     }
@@ -5929,18 +5933,6 @@ impl LateResumePoints {
             .filter(|site| self.claimed.insert((bead_id, *site)))
             .collect()
     }
-}
-
-/// Run after the optimizing tier compiled a bead's body, from every path
-/// that installs one: the bead id and the body compiled.
-#[cfg(feature = "llvm-backend")]
-type OptimizingInstallHook = Arc<dyn Fn(u64, &Arc<HirFunction>) + Send + Sync>;
-
-#[cfg(feature = "llvm-backend")]
-fn optimizing_install_hook() -> &'static RwLock<Option<OptimizingInstallHook>> {
-    static H: std::sync::OnceLock<RwLock<Option<OptimizingInstallHook>>> =
-        std::sync::OnceLock::new();
-    H.get_or_init(|| RwLock::new(None))
 }
 
 /// The regions of `bead_id` a late resume point can be made in: those
@@ -6545,6 +6537,9 @@ struct BindingView {
 /// callbacks reach, taken as they stand: every callback is made from
 /// it, as often as asked and on any thread.
 struct BindingParts {
+    /// The backend's callbacks, which own a binding while it serves
+    /// native calls.
+    callbacks: Weak<RuntimeCallbacks>,
     view: Arc<RwLock<BindingView>>,
     /// The backend's binding generation when these parts were taken.
     generation: u64,
@@ -6938,8 +6933,12 @@ impl InterpreterBinding {
     /// per call nested in another. `ZYNTAX_DISABLE_STUB_INTERPRETER=1`
     /// leaves such a call waiting for the compile; safe to run with.
     pub fn serve_native_calls(&self) {
+        // The backend stopped since the binding was taken.
+        let Some(callbacks) = self.parts.callbacks.upgrade() else {
+            return;
+        };
         if std::env::var_os("ZYNTAX_DISABLE_STUB_INTERPRETER").is_some() {
-            osr::set_lazy_interpreter(None);
+            callbacks.set_lazy_interpreter(None);
             return;
         }
         let generation = NATIVE_CALL_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6953,7 +6952,7 @@ impl InterpreterBinding {
         // their compile asked for.
         let eligible: Mutex<HashMap<u64, bool>> = Mutex::new(HashMap::default());
         let asked: Mutex<HashSet<u64>> = Mutex::new(HashSet::default());
-        osr::set_lazy_interpreter(Some(Arc::new(move |bead_id, words, out| {
+        callbacks.set_lazy_interpreter(Some(Arc::new(move |bead_id, words, out| {
             let Some((func_id, module)) = binding.function_of_bead(bead_id) else {
                 osr::note_lazy_declined(bead_id, "not a function of this binding");
                 return false;
@@ -6985,11 +6984,21 @@ impl InterpreterBinding {
                     queue.request_for_native_caller(bead_id);
                 }
             }
-            let idle = NATIVE_CALL_INTERPRETERS.with(|pool| {
+            let (idle, stale) = NATIVE_CALL_INTERPRETERS.with(|pool| {
                 let mut pool = pool.borrow_mut();
-                pool.retain(|(g, _)| *g == generation);
-                pool.pop().map(|(_, interp)| interp)
+                let own = &binding.parts.callbacks;
+                let stale: Vec<IdleInterpreter> = pool
+                    .extract_if(.., |idle| {
+                        idle.generation != generation
+                            && (idle.runtime.ptr_eq(own) || idle.runtime.strong_count() == 0)
+                    })
+                    .collect();
+                let at = pool.iter().rposition(|idle| idle.generation == generation);
+                (at.map(|at| pool.swap_remove(at).interp), stale)
             });
+            // Each may hold the last handle of its backend: dropped with
+            // the pool let go.
+            drop(stale);
             let mut interp = idle.unwrap_or_else(|| {
                 let started = web_time::Instant::now();
                 let mut interp = crate::hir_interp::HirInterpreter::new();
@@ -7004,7 +7013,13 @@ impl InterpreterBinding {
                 interp
             });
             let ran = interp.call_from_native(&module, func_id, words, out);
-            NATIVE_CALL_INTERPRETERS.with(|pool| pool.borrow_mut().push((generation, interp)));
+            NATIVE_CALL_INTERPRETERS.with(|pool| {
+                pool.borrow_mut().push(IdleInterpreter {
+                    runtime: Weak::clone(&binding.parts.callbacks),
+                    generation,
+                    interp,
+                })
+            });
             match ran {
                 Ok(true) => true,
                 Ok(false) => {
@@ -7026,14 +7041,23 @@ impl InterpreterBinding {
     }
 }
 
-/// Counts the bindings served to native calls: an interpreter bound
-/// from an earlier one is not used again.
+/// Counts the bindings served to native calls, over every backend: an
+/// interpreter bound from an earlier one of its backend is not used again.
 static NATIVE_CALL_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// An interpreter a native call ran in, kept for the next.
+struct IdleInterpreter {
+    /// The backend it was bound from; it goes once that stops.
+    runtime: Weak<RuntimeCallbacks>,
+    /// The generation of the binding it was bound from.
+    generation: u64,
+    interp: crate::hir_interp::HirInterpreter,
+}
+
 thread_local! {
-    /// The idle interpreters native calls on this thread ran in, each
-    /// with the generation of the binding it was bound from.
-    static NATIVE_CALL_INTERPRETERS: std::cell::RefCell<Vec<(u64, crate::hir_interp::HirInterpreter)>> =
+    /// The idle interpreters native calls on this thread ran in, those of
+    /// every backend whose code the thread runs.
+    static NATIVE_CALL_INTERPRETERS: std::cell::RefCell<Vec<IdleInterpreter>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -7128,10 +7152,7 @@ pub fn compile_at_tier(
                             }
                         }
                     }
-                    let hook = optimizing_install_hook().read().unwrap().clone();
-                    if let Some(hook) = hook {
-                        hook(bead_id, func_arc);
-                    }
+                    osr::optimizing_tier_installed(bead_id, func_arc);
                     publish_promoted_entry(cranelift, func_id, bead_id, p);
                     p
                 }

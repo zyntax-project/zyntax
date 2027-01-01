@@ -78,7 +78,6 @@ fn add_one() -> HirFunction {
     function
 }
 
-/// One test: the lazy compiler a backend installs is the process's.
 #[test]
 fn a_quick_baseline_never_reaches_the_call_cell() {
     let function = add_one();

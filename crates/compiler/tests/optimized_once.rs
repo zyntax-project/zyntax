@@ -44,8 +44,6 @@ fn llvm_compiles(id: HirId, n: usize) -> Vec<usize> {
     opt_audit::llvm_bodies(id)
 }
 
-/// One test: the lazy compiler and the requester a backend installs are
-/// the process's.
 #[test]
 fn every_tier_compiles_the_one_optimised_body() {
     opt_audit::enable();
