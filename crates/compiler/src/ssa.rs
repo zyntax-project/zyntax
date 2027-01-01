@@ -6912,6 +6912,10 @@ impl SsaBuilder {
                     // written without a return type.
                     if let Some(declared) = self.function_return_types.get(&mangled_name).cloned() {
                         self.convert_type(&declared)
+                    } else if let Some(stated) =
+                        self.implemented_return_type(&receiver_type, method_call.method)
+                    {
+                        self.convert_type(&stated)
                     } else {
                         // Check common return type suffixes for Tensor methods
                         // Methods like sum_f32, mean_f32 return f32
@@ -6937,50 +6941,8 @@ impl SsaBuilder {
                                 mangled_str
                             );
                             HirType::I64
-                        } else if let Type::Named { id, .. } = &receiver_type {
-                            // Fall back to looking up in trait implementations for named types
-                            let receiver_type_id = *id;
-                            // Also get the type name for matching extern impls
-                            let receiver_type_name = self
-                                .type_registry
-                                .get_type_by_id(receiver_type_id)
-                                .map(|td| td.name);
-                            let mut method_return_type = None;
-                            for (_trait_id, impls) in self.type_registry.iter_implementations() {
-                                for impl_def in impls {
-                                    let impl_matches = match &impl_def.for_type {
-                                        Type::Named {
-                                            id: impl_type_id, ..
-                                        } => *impl_type_id == receiver_type_id,
-                                        Type::Extern { name, .. } => {
-                                            // Extern type impls match by name
-                                            receiver_type_name.map_or(false, |n| n == *name)
-                                        }
-                                        Type::Unresolved(name) => {
-                                            receiver_type_name.map_or(false, |n| n == *name)
-                                        }
-                                        _ => false,
-                                    };
-                                    if impl_matches {
-                                        for method in &impl_def.methods {
-                                            if method.signature.name == method_call.method {
-                                                method_return_type =
-                                                    Some(method.signature.return_type.clone());
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if method_return_type.is_some() {
-                                        break;
-                                    }
-                                }
-                                if method_return_type.is_some() {
-                                    break;
-                                }
-                            }
-                            let typed_return_type = method_return_type
-                                .unwrap_or(Type::Primitive(zyntax_typed_ast::PrimitiveType::I64));
-                            self.convert_type(&typed_return_type)
+                        } else if matches!(receiver_type, Type::Named { .. }) {
+                            HirType::I64
                         } else {
                             // For extern types, assume opaque return (returns same type as receiver)
                             log::debug!(
@@ -7044,6 +7006,13 @@ impl SsaBuilder {
                          machine to resume. Drive the fiber from an async function instead \
                          (advance it there and await)"
                             .to_string(),
+                    ));
+                }
+
+                if !self.function.signature.is_async {
+                    return Err(patterns::refuse(
+                        expr.span,
+                        "await is only allowed inside an async function",
                     ));
                 }
 
@@ -9467,8 +9436,9 @@ impl SsaBuilder {
             }
             _ => {
                 return Err(crate::CompilerError::Analysis(format!(
-                    "Cannot call methods on non-nominal type: {:?}",
-                    receiver_type
+                    "{} has no method '{}'",
+                    self.type_text(receiver_type),
+                    method_name.resolve_global().unwrap_or_default()
                 )));
             }
         };
@@ -12143,19 +12113,56 @@ impl SsaBuilder {
         list
     }
 
+    /// The result type an impl of `receiver`'s type states for `method`.
+    fn implemented_return_type(&self, receiver: &Type, method: InternedString) -> Option<Type> {
+        let Type::Named { id, .. } = receiver else {
+            return None;
+        };
+        let name = self.type_registry.get_type_by_id(*id).map(|def| def.name);
+        self.type_registry
+            .iter_implementations()
+            .flat_map(|(_, impls)| impls)
+            .filter(|implementation| match &implementation.for_type {
+                Type::Named { id: of, .. } => of == id,
+                Type::Extern { name: of, .. } | Type::Unresolved(of) => name == Some(*of),
+                _ => false,
+            })
+            .flat_map(|implementation| &implementation.methods)
+            .find(|found| found.signature.name == method)
+            .map(|found| match &found.signature.return_type {
+                Type::SelfType => receiver.clone(),
+                stated => stated.clone(),
+            })
+    }
+
     pub(crate) fn emit_scalar_unary_intrinsic(
         &mut self,
         block_id: HirId,
         receiver_expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
         intrinsic: crate::hir::Intrinsic,
     ) -> CompilerResult<HirId> {
-        let operand = self.translate_expression(block_id, receiver_expr)?;
-        let ty = self
-            .function
-            .values
-            .get(&operand)
-            .map(|v| v.ty.clone())
-            .unwrap_or(HirType::F64);
+        let started = block_id;
+        let mut block_id = block_id;
+        let operand = self.translate_operand(&mut block_id, receiver_expr)?;
+        let ty = self.hir_type_of(operand);
+        if let Some((false, _, signed)) = Self::scalar_class(&ty) {
+            if intrinsic != crate::hir::Intrinsic::Fabs {
+                return Err(patterns::refuse(
+                    receiver_expr.span,
+                    "this method needs a floating point number; convert the integer first",
+                ));
+            }
+            if !signed {
+                self.settle(started, block_id);
+                return Ok(operand);
+            }
+            let zero = self.create_value(ty.clone(), HirValueKind::Constant(int_const_for(&ty, 0)));
+            let negated = self.emit_bin(block_id, crate::hir::BinaryOp::Sub, &ty, zero, operand);
+            let negative = self.emit_bin(block_id, crate::hir::BinaryOp::Lt, &ty, operand, zero);
+            let result = self.emit_select(block_id, negative, negated, operand, &ty);
+            self.settle(started, block_id);
+            return Ok(result);
+        }
         let result = self.create_value(ty, HirValueKind::Instruction);
         self.add_instruction(
             block_id,
@@ -12168,6 +12175,7 @@ impl SsaBuilder {
                 is_tail: false,
             },
         );
+        self.settle(started, block_id);
         Ok(result)
     }
 
@@ -13400,12 +13408,17 @@ impl SsaBuilder {
             }
         }
 
+        let mut returns: Option<Type> = None;
         let callee = if let Some((func_id, matched_name)) = matched_function {
             log::debug!(
                 "[SSA] Operator trait dispatch: using function '{}' for type {}",
                 matched_name,
                 type_name
             );
+            returns = self
+                .function_return_types
+                .get(&InternedString::new_global(&matched_name))
+                .cloned();
             crate::hir::HirCallable::Function(func_id)
         } else if type_name.starts_with('$') {
             // Extern-backed types dispatch to runtime symbols.
@@ -13432,11 +13445,17 @@ impl SsaBuilder {
         let left_val = self.translate_expression(block_id, left)?;
         let right_val = self.translate_expression(block_id, right)?;
 
-        // For binary operations, the result type should be the same as the operand type
-        // (e.g., Tensor + Tensor = Tensor). Use left operand's type instead of expression type.
-        let hir_result_type = self.convert_type(left_type);
+        // What the method says it returns. Where nothing says, the type of
+        // the left operand, which is what a runtime type's operators make.
+        let hir_result_type = match (&returns, result_type) {
+            (Some(returns), _) if !matches!(returns, Type::Any | Type::Unknown) => {
+                self.convert_type(returns)
+            }
+            (_, Type::Primitive(zyntax_typed_ast::PrimitiveType::Bool)) => HirType::Bool,
+            _ => self.convert_type(left_type),
+        };
         log::debug!(
-            "[SSA] Operator trait dispatch result type: {:?} (from left type: {:?})",
+            "[SSA] Operator trait dispatch result type: {:?} (left type: {:?})",
             hir_result_type,
             left_type
         );
@@ -14068,8 +14087,9 @@ impl SsaBuilder {
             }
             _ => {
                 return Err(crate::CompilerError::Analysis(format!(
-                    "Cannot access fields on non-struct type: {:?}",
-                    resolved_type
+                    "{} has no field '{}'",
+                    self.type_text(&resolved_type),
+                    field_name.resolve_global().unwrap_or_default()
                 )));
             }
         };
