@@ -18943,15 +18943,17 @@ impl<'m> Lowerer<'m> {
         }
         self.module.lifted.borrow_mut().push(function);
         let word = if variadic {
-            arity
+            zyntax_builtins::functions::VARIADIC_WORD
         } else {
             let most = arity as usize;
-            let word = zyntax_builtins::functions::arity_word(most - default_cells.len(), most);
+            zyntax_builtins::functions::arity_word(most - default_cells.len(), most)
+        };
+        let number = {
             let mut names = self.module.bound_names.borrow_mut();
             let next = names.len() as u16;
-            let number = *names.entry(method.to_string()).or_insert(next);
-            zyntax_builtins::functions::bound_word(word, number)
+            *names.entry(method.to_string()).or_insert(next)
         };
+        let word = zyntax_builtins::functions::bound_word(word, number);
         let word = zyntax_builtins::functions::numbered_word(word, code_number(self.module, &code));
         let cell = self.coerce(receiver, Ty::Object);
         let mut cells = vec![Val {

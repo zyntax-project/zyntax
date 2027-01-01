@@ -15,6 +15,8 @@ pub const MAX_CALL_ARITY: usize = 8;
 
 /// A record whose code takes the record and a boxed list of arguments.
 pub const VARIADIC_ARITY: i64 = -1;
+/// What is left of [`VARIADIC_ARITY`] in a word with more above it.
+pub const VARIADIC_WORD: i64 = 0xFFFF;
 
 /// The arity word of a record whose function takes `min` to `max`
 /// arguments: the code takes `max`, and a call passing fewer fills the
@@ -31,7 +33,7 @@ pub fn arity_word(min: usize, max: usize) -> i64 {
 
 /// The word of a method bound to the receiver its record holds first:
 /// `word`, with the program's number for the method above bit 32. Two
-/// such records are equal when their words and their receivers are the
+/// such records are equal when their methods and their receivers are the
 /// same.
 pub fn bound_word(word: i64, method: u16) -> i64 {
     word | ((i64::from(method) + 1) << 32)
@@ -42,14 +44,18 @@ pub fn bound_word(word: i64, method: u16) -> i64 {
 /// compiled again has a new one, and a record keeps the old.
 pub fn numbered_word(word: i64, code: u16) -> i64 {
     assert!(code <= 0x7FFF, "too many functions used as values");
-    let word = if word == VARIADIC_ARITY { 0xFFFF } else { word };
+    let word = if word == VARIADIC_ARITY {
+        VARIADIC_WORD
+    } else {
+        word
+    };
     word | (i64::from(code) << 48)
 }
 
 /// Whether the code of a record of this word takes a list of arguments:
 /// [`VARIADIC_ARITY`], or a numbered one.
 pub(crate) fn is_variadic(word: Expr) -> Expr {
-    eq(bitand(word, int(0xFFFF)), int(0xFFFF))
+    eq(bitand(word, int(0xFFFF)), int(VARIADIC_WORD))
 }
 
 /// The type of a function value's code: the record, then `arity`
@@ -201,10 +207,13 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let other = local("other", anys.clone());
     let word = local("word", i64());
     let word_of = |rec: &Local| call("zb_box_get_i64", vec![idx(rec.e(), int(1), any())], i64());
+    // The number of the method bound. The word also holds the number of the
+    // code, which differs between two reads of one method.
+    let method = |word: Expr| bitand(shr(word, int(32)), int(0xFFFF));
     let bound = || {
         and(
             ne(word.e(), int(VARIADIC_ARITY)),
-            ne(bitand(shr(word.e(), int(32)), int(0xFFFF)), int(0)),
+            ne(method(word.e()), int(0)),
         )
     };
     let address = |x: &Local| call("zb_unbox_instance_raw", vec![x.e()], i64());
@@ -219,7 +228,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             other.decl(held(&b)),
             word.decl(word_of(&rec)),
             when(
-                or(ne(word.e(), word_of(&other)), not(bound())),
+                or(not(bound()), ne(method(word.e()), method(word_of(&other)))),
                 vec![ret(bool(false))],
             ),
             ret(call(
@@ -238,7 +247,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             word.decl(word_of(&rec)),
             when(not(bound()), vec![ret(address(&a))]),
             b.decl(idx(rec.e(), int(2), any())),
-            ret(add(word.e(), address(&b))),
+            ret(add(method(word.e()), address(&b))),
         ],
     ));
 
