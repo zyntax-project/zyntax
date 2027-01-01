@@ -1,0 +1,25 @@
+TypeError '<' not supported between instances of 'int' and 'str'
+TypeError '<' not supported between instances of 'int' and 'str'
+TypeError cannot use 'list' as a set element (unhashable type: 'list')
+TypeError cannot use 'list' as a set element (unhashable type: 'list')
+TypeError cannot use 'list' as a set element (unhashable type: 'list')
+TypeError '>=' not supported between instances of 'int' and 'str'
+TypeError unsupported operand type(s) for +: 'int' and 'str'
+'<' not supported between instances of 'int' and 'str'
+'<' not supported between instances of 'int' and 'str'
+'<' not supported between instances of 'int' and 'str'
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+True
+TE cannot use 'list' as a set element (unhashable type: 'list')
+TE cannot use 'list' as a dict key (unhashable type: 'list')
+TE cannot use 'list' as a dict key (unhashable type: 'list')
+TE cannot use 'list' as a dict key (unhashable type: 'list')
+TE cannot use 'list' as a dict key (unhashable type: 'list')
+'<=' not supported between instances of 'int' and 'str'
+unsupported operand type(s) for +: 'int' and 'str'
+'<=' not supported between instances of 'int' and 'str'

@@ -9388,19 +9388,24 @@ impl<'m> Lowerer<'m> {
         if self.guards {
             v.node = self.hold_nested(v.node);
         }
-        let fallible = match &v.node.node {
-            TypedExpression::Call(c) => self.is_fallible_callee(&c.callee),
-            TypedExpression::Cast(c) => match &c.expr.node {
-                TypedExpression::Call(inner) => self.is_fallible_callee(&inner.callee),
-                _ => false,
-            },
-            _ => false,
-        };
+        let fallible = self.may_raise(&v.node);
         if fallible {
             let span = v.node.span;
             return self.guard(v, span);
         }
         v
+    }
+
+    /// Whether `n` is the result of a library call that can raise, or of
+    /// operators on one, not yet checked.
+    fn may_raise(&self, n: &Node) -> bool {
+        match &n.node {
+            TypedExpression::Call(c) => self.is_fallible_callee(&c.callee),
+            TypedExpression::Cast(c) => self.may_raise(&c.expr),
+            TypedExpression::Unary(u) => self.may_raise(&u.operand),
+            TypedExpression::Binary(b) => self.may_raise(&b.left) || self.may_raise(&b.right),
+            _ => false,
+        }
     }
 
     /// `e` with the library calls among its operands that can raise held
@@ -9526,6 +9531,12 @@ impl<'m> Lowerer<'m> {
             "get_any",
             "del_any",
             "remove_any",
+            "contains_any",
+            "get_default_any",
+            "pop_default_any",
+            "pop_any",
+            "issubset_any",
+            "issuperset_any",
             "eq_any",
             "hash",
             "min",
