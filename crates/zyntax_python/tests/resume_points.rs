@@ -167,6 +167,34 @@ fn a_loop_reading_a_two_way_callee_moves_to_the_optimizing_tier() {
     );
 }
 
+/// A nest in a function called once, whose optimised body is ready before
+/// the call, so the interpreter runs that body: its frame leaves into a
+/// region and moves from there to the optimizing tier, every time.
+#[cfg(feature = "llvm-backend")]
+#[test]
+fn a_frame_on_the_optimised_body_moves_to_the_optimizing_tier() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nest_called_once.py");
+    for _ in 0..4 {
+        let output = Command::new(env!("CARGO_BIN_EXE_zypy"))
+            .arg("run")
+            .arg(&script)
+            .env("ZYPY_LLVM", "1")
+            .env("ZYNTAX_OSR_TRACE", "1")
+            .output()
+            .expect("zypy starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stdout.trim(), "0.01676223103635206", "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.contains("FIRST TRANSFER") && l.ends_with("(llvm)")),
+            "the frame never moved into LLVM code:\n{stderr}"
+        );
+    }
+}
+
 /// The function returns the list its loop fills. The frame runs the loop
 /// natively, and the list is handed back as the address of its header;
 /// the call after runs the compiled body.

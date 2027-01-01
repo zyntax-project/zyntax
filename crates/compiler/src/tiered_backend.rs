@@ -5202,17 +5202,19 @@ impl TieredBackend {
                 // A loop-only site names the loop by its ordinal too.
                 let loop_only = osr::is_loop_site(site).then_some(site);
                 let ordinal = osr::site_ordinal(site);
-                // The frame runs the body its tag names: the one the
-                // interpreter made for the first runs, or the module's,
-                // when it started before any optimised body existed; else
-                // the tier body. The module's is through the pipeline
-                // already for a function that arrived optimised.
-                let untiered = interp_bodies
-                    .lock()
-                    .unwrap()
-                    .get(&func_id)
-                    .and_then(FrameBodies::interp)
-                    .filter(|f| osr::body_tag(f) == body_tag)
+                // The body the frame runs, which its tag names, and whether
+                // it is through the pipeline: the one the interpreter made
+                // for the first runs, or the module's, when it started
+                // before any optimised body existed, which is for a
+                // function that arrived optimised; else the tier body,
+                // which is made by now, and which the frame holds.
+                let named = |f: &Arc<HirFunction>| osr::body_tag(f) == body_tag;
+                let (interp, tier) = match interp_bodies.lock().unwrap().get(&func_id) {
+                    Some(bodies) => (bodies.interp(), bodies.tier_weak.upgrade()),
+                    None => (None, None),
+                };
+                let running = interp
+                    .filter(named)
                     .map(|f| (f, false))
                     .or_else(|| {
                         module_arc
@@ -5220,6 +5222,10 @@ impl TieredBackend {
                             .get(&func_id)
                             .filter(|f| osr::body_tag(f) == body_tag)
                             .map(|f| (Arc::new(f.clone()), finished_beads.contains(&bead_id)))
+                    })
+                    .or_else(|| {
+                        let tier = tier.filter(named).or_else(body_now)?;
+                        Some((tier, true))
                     });
                 // `ZYNTAX_DISABLE_OUTLINE=1` gives such a frame the
                 // baseline's resume point instead, to bisect; safe to
@@ -5227,11 +5233,12 @@ impl TieredBackend {
                 let outline = optimize_extra
                     .as_ref()
                     .filter(|_| std::env::var_os("ZYNTAX_DISABLE_OUTLINE").is_none());
-                match (untiered, outline) {
-                    // A frame on a body other than the tier body leaves
-                    // into the region optimised on its own: the body
-                    // itself need not be for this call. A loop another
-                    // request outlined already has its resume point.
+                match (running, outline) {
+                    // The frame leaves into the region compiled on its
+                    // own, which the tier above takes too: the body
+                    // itself need not be for this call, and its probes
+                    // need not cover this loop. A loop another request
+                    // outlined already has its resume point.
                     (Some((body, optimized)), Some(optimize)) => {
                         let made = loop_region(&loop_regions, bead_id, site);
                         let mut made = made.lock().unwrap();
@@ -5327,26 +5334,7 @@ impl TieredBackend {
                             ordinal,
                         );
                     }
-                    // A frame on neither runs the tier body, which is
-                    // made by now, and which the frame holds.
-                    (None, _) => {
-                        let held = interp_bodies
-                            .lock()
-                            .unwrap()
-                            .get(&func_id)
-                            .and_then(|b| b.tier_weak.upgrade())
-                            .filter(|f| osr::body_tag(f) == body_tag);
-                        if let Some(body) = held.or_else(body_now) {
-                            publish_baseline_resume_points(
-                                &cranelift,
-                                func_id,
-                                bead_id,
-                                &body,
-                                &module_arc,
-                                ordinal,
-                            );
-                        }
-                    }
+                    (None, _) => {}
                 }
             }
             // A compiled caller's request raised by the call count.
