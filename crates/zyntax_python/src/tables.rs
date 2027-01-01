@@ -1081,7 +1081,7 @@ impl Lowerer<'_> {
         let stored = set_stored(ty);
         match v.ty {
             Ty::Set(_) if same_store(v.ty, ty) => call(&set_fn("copy", ty), vec![v.node], ty, span),
-            Ty::Set(_) | Ty::Dict(_) if stored != Ty::Object => self.convert_items(v, ty, span),
+            Ty::Set(_) if stored != Ty::Object => self.convert_items(v, ty, span),
             _ => {
                 let listed = matches!(stored, Ty::Int | Ty::Float | Ty::Str | Ty::Object);
                 let items = match v.ty {
