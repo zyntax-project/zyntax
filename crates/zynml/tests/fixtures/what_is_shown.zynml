@@ -1,0 +1,37 @@
+import prelude
+
+type Id = i64
+enum Color { Red, Green }
+struct P { x: i64 }
+impl Eq<P> for P {
+    def eq(self, o: P): bool { self.x == o.x }
+    def ne(self, o: P): bool { self.x != o.x }
+}
+struct Named { n: i64 }
+impl Display for Named {
+    def to_string(self): String { f"<{self.n}>" }
+}
+
+def next(a: Id): Id { a + 1 }
+
+def pick(number: bool): Any {
+    if number { return 7 } else { return "text" }
+}
+
+def main() {
+    println(P { x: 1 } == P { x: 1 })
+    println(next(2))
+    let small: f32 = 1.5
+    println(small)
+    let n: i64 = 7
+    let text = f"v {n} {Color::Green}"
+    println(text)
+    let byte: u8 = 250
+    let wide: u64 = 18446744073709551615
+    println(f"{byte} {wide}")
+    println(Named { n: 4 })
+    let k: i64 = -4
+    println(k.abs())
+    println(pick(false))
+    println(pick(true))
+}

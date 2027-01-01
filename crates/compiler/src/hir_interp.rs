@@ -4166,6 +4166,9 @@ impl HirInterpreter {
                 unsafe {
                     let slot = block.add(32);
                     let bits = match &*arg {
+                        ZyntaxValue::Float(f) if *ty == HirType::F32 => {
+                            i64::from((*f as f32).to_bits())
+                        }
                         ZyntaxValue::Float(f) => f.to_bits() as i64,
                         ZyntaxValue::F32(f) => f.to_bits() as i64,
                         other => value_to_i64(other).unwrap_or(0),

@@ -1546,6 +1546,136 @@ pub fn box_runtime_symbol_infos() -> Vec<zyntax_compiler::zrtl::RuntimeSymbolInf
                 params: params1(ptr_tag()),
             },
         ),
+        (
+            "zyntax_box_str",
+            zyntax_compiler::zrtl::zyntax_box_str as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_ptr",
+            zyntax_compiler::zrtl::zyntax_box_ptr as *const u8,
+            ZrtlSymbolSig {
+                param_count: 2,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params2(ptr_tag(), i32_tag()),
+            },
+        ),
+        (
+            "zyntax_box_opaque",
+            zyntax_compiler::zrtl::zyntax_box_opaque as *const u8,
+            ZrtlSymbolSig {
+                param_count: 3,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params3(ptr_tag(), i32_tag(), i32_tag()),
+            },
+        ),
+        (
+            "zyntax_box_get_opaque",
+            zyntax_compiler::zrtl::zyntax_box_get_opaque as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_data",
+            zyntax_compiler::zrtl::zyntax_box_data as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_pointer",
+            zyntax_compiler::zrtl::zyntax_box_pointer as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: ptr_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_header_tag",
+            zyntax_compiler::zrtl::zyntax_box_header_tag as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: i32_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_payload_i64",
+            zyntax_compiler::zrtl::zyntax_box_payload_i64 as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: i64_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_payload_f64",
+            zyntax_compiler::zrtl::zyntax_box_payload_f64 as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: f64_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_payload_bool",
+            zyntax_compiler::zrtl::zyntax_box_payload_bool as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: i32_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_hash",
+            zyntax_compiler::zrtl::zyntax_box_hash as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: i64_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
+        (
+            "zyntax_box_set_hash",
+            zyntax_compiler::zrtl::zyntax_box_set_hash as *const u8,
+            ZrtlSymbolSig {
+                param_count: 2,
+                flags: no_flags,
+                return_type: void_tag(),
+                params: params2(ptr_tag(), i64_tag()),
+            },
+        ),
+        (
+            "zyntax_list_free",
+            zyntax_compiler::zrtl::zyntax_list_free as *const u8,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: no_flags,
+                return_type: void_tag(),
+                params: params1(ptr_tag()),
+            },
+        ),
     ];
     entries
         .iter()
@@ -1569,283 +1699,11 @@ pub fn box_runtime_symbol_infos() -> Vec<zyntax_compiler::zrtl::RuntimeSymbolInf
 /// `ZyntaxRuntime::with_config` and `with_symbols`.
 #[cfg(feature = "native")]
 pub fn register_box_runtime_symbols(runtime: &mut crate::runtime::ZyntaxRuntime) {
-    use zyntax_compiler::zrtl::{RuntimeSymbolInfo, ZrtlSigFlags, ZrtlSymbolSig};
-    let no_flags = ZrtlSigFlags::NONE;
-
-    // Collect each (name, ptr, sig) tuple so we can hand the same
-    // set to the BC interp via `register_zrtl_symbols` after wiring
-    // the backend. `register_function_typed` registers with the
-    // backend + plugin signature table; it does NOT mirror into the
-    // interp's FFI table, so the interp would otherwise miss them.
-    let mut infos: Vec<RuntimeSymbolInfo> = Vec::new();
-
-    // Box constructors: take a primitive, return a *mut DynamicBox
-    // (pointer-sized — `ptr_tag()` in the runtime FFI surface).
-    runtime.register_function_typed(
-        "zyntax_parallel_for",
-        zyntax_compiler::zrtl::zyntax_parallel_for as *const u8,
-        ZrtlSymbolSig {
-            param_count: 5,
-            flags: no_flags,
-            return_type: i64_tag(),
-            params: params5(i64_tag(), i64_tag(), i64_tag(), ptr_tag(), ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_i32",
-        zyntax_compiler::zrtl::zyntax_box_i32 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: ptr_tag(),
-            params: params1(i32_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_i64",
-        zyntax_compiler::zrtl::zyntax_box_i64 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: ptr_tag(),
-            params: params1(i64_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_f32",
-        zyntax_compiler::zrtl::zyntax_box_f32 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: ptr_tag(),
-            params: params1(f32_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_f64",
-        zyntax_compiler::zrtl::zyntax_box_f64 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: ptr_tag(),
-            params: params1(f64_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_bool",
-        zyntax_compiler::zrtl::zyntax_box_bool as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: ptr_tag(),
-            params: params1(i32_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_free",
-        zyntax_compiler::zrtl::zyntax_box_free as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: void_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-
-    // Box getters: take a *mut DynamicBox, return primitive.
-    runtime.register_function_typed(
-        "zyntax_box_get_i32",
-        zyntax_compiler::zrtl::zyntax_box_get_i32 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: i32_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_get_i64",
-        zyntax_compiler::zrtl::zyntax_box_get_i64 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: i64_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_get_f32",
-        zyntax_compiler::zrtl::zyntax_box_get_f32 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: f32_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_get_f64",
-        zyntax_compiler::zrtl::zyntax_box_get_f64 as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: f64_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_get_bool",
-        zyntax_compiler::zrtl::zyntax_box_get_bool as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: i32_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-    runtime.register_function_typed(
-        "zyntax_box_get_tag",
-        zyntax_compiler::zrtl::zyntax_box_get_tag as *const u8,
-        ZrtlSymbolSig {
-            param_count: 1,
-            flags: no_flags,
-            return_type: i32_tag(),
-            params: params1(ptr_tag()),
-        },
-    );
-
-    // Mirror to the BC interp's FFI table — `register_function_typed`
-    // only touches the backend + plugin-signature side. Without this
-    // the interp dispatch hits "unknown function 'zyntax_box_X'"
-    // the moment a hot path resolves through it.
-    let names_and_sigs: &[(&'static str, *const u8, ZrtlSymbolSig)] = &[
-        (
-            "zyntax_box_i32",
-            zyntax_compiler::zrtl::zyntax_box_i32 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: ptr_tag(),
-                params: params1(i32_tag()),
-            },
-        ),
-        (
-            "zyntax_box_i64",
-            zyntax_compiler::zrtl::zyntax_box_i64 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: ptr_tag(),
-                params: params1(i64_tag()),
-            },
-        ),
-        (
-            "zyntax_box_f32",
-            zyntax_compiler::zrtl::zyntax_box_f32 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: ptr_tag(),
-                params: params1(f32_tag()),
-            },
-        ),
-        (
-            "zyntax_box_f64",
-            zyntax_compiler::zrtl::zyntax_box_f64 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: ptr_tag(),
-                params: params1(f64_tag()),
-            },
-        ),
-        (
-            "zyntax_box_bool",
-            zyntax_compiler::zrtl::zyntax_box_bool as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: ptr_tag(),
-                params: params1(i32_tag()),
-            },
-        ),
-        (
-            "zyntax_box_free",
-            zyntax_compiler::zrtl::zyntax_box_free as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: void_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_i32",
-            zyntax_compiler::zrtl::zyntax_box_get_i32 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: i32_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_i64",
-            zyntax_compiler::zrtl::zyntax_box_get_i64 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: i64_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_f32",
-            zyntax_compiler::zrtl::zyntax_box_get_f32 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: f32_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_f64",
-            zyntax_compiler::zrtl::zyntax_box_get_f64 as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: f64_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_bool",
-            zyntax_compiler::zrtl::zyntax_box_get_bool as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: i32_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-        (
-            "zyntax_box_get_tag",
-            zyntax_compiler::zrtl::zyntax_box_get_tag as *const u8,
-            ZrtlSymbolSig {
-                param_count: 1,
-                flags: no_flags,
-                return_type: i32_tag(),
-                params: params1(ptr_tag()),
-            },
-        ),
-    ];
-    for (name, ptr, sig) in names_and_sigs {
-        infos.push(RuntimeSymbolInfo {
-            name,
-            ptr: *ptr,
-            sig: Some(*sig),
-        });
+    let infos = box_runtime_symbol_infos();
+    for info in &infos {
+        if let Some(sig) = info.sig {
+            runtime.register_function_typed(info.name, info.ptr, sig);
+        }
     }
     runtime.register_zrtl_symbols(&infos);
 }
