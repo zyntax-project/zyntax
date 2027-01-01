@@ -466,9 +466,43 @@ impl SsaBuilder {
         if !matches!(declared, Type::Result { .. } | Type::Optional(_)) {
             let value = self.coerce_for_transfer(block, value, expr, &declared);
             let value = self.meet_declared_number(block, value, expr, &declared)?;
+            let value = self.outlive_frame(block, value);
             return self.meet_declared_tuple(block, value, &declared, expr.span);
         }
         self.meet_declared_enum(block, value, expr, &declared)
+    }
+
+    /// A list is returned by the address of its header, so one put
+    /// together field by field in this function goes to the heap first.
+    fn outlive_frame(&mut self, block: HirId, value: HirId) -> HirId {
+        let ty = self.hir_type_of(value);
+        let built_here = matches!(ty, HirType::Struct(_))
+            && crate::ssa::is_list_header(&ty)
+            && self.function.blocks.values().any(|b| {
+                b.instructions.iter().any(
+                    |i| matches!(i, HirInstruction::InsertValue { result, .. } if *result == value),
+                )
+            });
+        if !built_here {
+            return value;
+        }
+        let bytes = self.i64_const(hir_ty_size(&ty) as i64);
+        let header = self.emit_intrinsic(
+            block,
+            crate::hir::Intrinsic::Malloc,
+            vec![bytes],
+            &HirType::Ptr(Arc::new(ty)),
+        );
+        self.add_instruction(
+            block,
+            HirInstruction::Store {
+                value,
+                ptr: header,
+                align: 8,
+                volatile: false,
+            },
+        );
+        header
     }
 
     /// Bring a tuple to the type declared for it, field by field, as an

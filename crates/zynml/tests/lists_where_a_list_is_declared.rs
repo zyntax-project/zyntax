@@ -58,3 +58,21 @@ def main(): i64 {
 "#;
     returns(source, 40);
 }
+
+#[test]
+fn a_new_list_outlives_the_function_that_made_it() {
+    let source = r#"
+import prelude
+struct P { x: i64, y: i64 }
+def main(): i64 {
+    mut a: List<i64> = List::new()
+    a.push(5)
+    a.push(6)
+    mut b: List<P> = List::new()
+    b.push(P { x: 1, y: 2 })
+    b.push(P { x: 3, y: 4 })
+    return a[0] * 100 + a[1] * 10 + b[1].y
+}
+"#;
+    returns(source, 564);
+}
