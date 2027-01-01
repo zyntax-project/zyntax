@@ -53,7 +53,9 @@ use thiserror::Error;
 // Re-export zyntax_embed types for convenience
 pub use zyntax_embed::{FromZyntax, LanguageGrammar, RuntimeEvent, TieredRuntime, ZyntaxRuntime};
 // Re-export Grammar2 for direct TypedAST parsing
+use zyntax_embed::ImageCode;
 pub use zyntax_embed::{Grammar2, Grammar2Error, Grammar2Result};
+pub use zyntax_embed::{ProgramImage, attached_program, default_output, write_executable};
 
 /// ZynML-specific errors
 #[derive(Error, Debug)]
@@ -425,6 +427,34 @@ impl ZynML {
             RuntimeEngine::Tiered(rt) => rt.load_module_file(path),
         }
         .with_context(|| format!("Failed to load file: {}", path.display()))
+    }
+
+    /// Compile a source file, entered through its `main`, into an image
+    /// that [`Self::load_image`] runs in another process. Needs a tiered
+    /// profile.
+    pub fn build_file(&mut self, path: &Path) -> Result<Vec<u8>> {
+        // A program finds no plugins directory where it runs.
+        anyhow::ensure!(
+            cfg!(feature = "static-plugins"),
+            "building a program needs a zynml with its plugins linked in"
+        );
+        *self.source_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        self.tiered()?
+            .program_image_of_file(path, "main", &[], ImageCode::Whole)
+            .with_context(|| format!("Failed to build file: {}", path.display()))
+    }
+
+    /// Load the program [`Self::build_file`] compiled, ready to call the
+    /// image's entry. Needs a tiered profile.
+    pub fn load_image(&mut self, image: &ProgramImage) -> Result<()> {
+        self.tiered()?
+            .load_program_image(image)
+            .context("Failed to load the compiled program")
+    }
+
+    fn tiered(&mut self) -> Result<&mut TieredRuntime> {
+        self.tiered_runtime_mut()
+            .context("a compiled program needs a tiered runtime profile")
     }
 
     /// Load and compile ZynML source code

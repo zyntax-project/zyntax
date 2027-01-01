@@ -8,6 +8,9 @@
 //! # Run a ZynML program
 //! zynml run script.ml
 //!
+//! # Write an executable that runs it
+//! zynml build script.ml -o script
+//!
 //! # Parse and show the AST
 //! zynml parse script.ml
 //!
@@ -91,6 +94,17 @@ enum Commands {
         profile: Profile,
     },
 
+    /// Write an executable that runs a ZynML program's main
+    Build {
+        /// Path to the .ml or .zynml file
+        file: PathBuf,
+
+        /// The executable to write; the file's name without its extension,
+        /// in the current directory, when not given
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     /// Parse a ZynML program and show the AST
     Parse {
         /// Path to the .ml or .zynml file
@@ -134,6 +148,11 @@ fn main() -> Result<()> {
     .format_timestamp(None)
     .init();
 
+    // An executable `build` wrote is its program, whatever its arguments.
+    if let Some(image) = zynml::attached_program()? {
+        return run_built(image);
+    }
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -162,6 +181,7 @@ fn main() -> Result<()> {
             all_plugins,
             profile,
         } => watch_program(&file, &plugins, all_plugins, profile),
+        Commands::Build { file, output } => build_program(&file, output),
         Commands::Parse { file, format } => parse_and_display(&file, &format),
         Commands::Repl { plugins, verbose } => run_repl(&plugins, verbose),
         Commands::Info => show_info(),
@@ -339,6 +359,34 @@ fn run_program(
     }
 
     Ok(())
+}
+
+/// The runtime built programs compile for and run on.
+fn built_program_config() -> ZynMLConfig {
+    ZynMLConfig {
+        runtime_profile: zynml::ZynMLRuntimeProfile::TieredProduction,
+        ..ZynMLConfig::default()
+    }
+}
+
+/// Write an executable that runs a program: this one, with the program
+/// compiled after it.
+fn build_program(file: &PathBuf, output: Option<PathBuf>) -> Result<()> {
+    let output = output
+        .or_else(|| zynml::default_output(file))
+        .context("name the executable to write with --output")?;
+    let image = ZynML::with_config(built_program_config())?.build_file(file)?;
+    zynml::write_executable(&image, &output)?;
+    Ok(())
+}
+
+/// Run the program [`build_program`] put in this executable.
+fn run_built(image: &'static [u8]) -> Result<()> {
+    // Before the runtime exists: reading the image claims its ids.
+    let image = zynml::ProgramImage::read(image)?;
+    let mut zynml = ZynML::with_config(built_program_config())?;
+    zynml.load_image(&image)?;
+    zynml.call(image.entry())
 }
 
 /// Parse a ZynML program and display the AST
@@ -585,6 +633,7 @@ fn show_info() -> Result<()> {
     println!();
     println!("Usage:");
     println!("  zynml run <file.ml>      Run a ZynML program");
+    println!("  zynml build <file.ml>    Write an executable that runs it");
     println!("  zynml parse <file.ml>    Show the AST");
     println!("  zynml check <file.ml>    Validate syntax");
     println!("  zynml repl               Interactive mode");
