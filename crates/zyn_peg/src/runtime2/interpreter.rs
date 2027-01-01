@@ -90,6 +90,52 @@ fn integer_literal_type(value: i128) -> Type {
     })
 }
 
+/// Whether `expr` is made of integer literals alone. Nothing in such an
+/// expression names a width, so a binding that declares none either
+/// takes the default one, `i64`, rather than a literal's provisional one.
+fn is_integer_constant(expr: &TypedNode<TypedExpression>) -> bool {
+    use zyntax_typed_ast::BinaryOp as Op;
+    match &expr.node {
+        TypedExpression::Literal(TypedLiteral::Integer(_)) => true,
+        TypedExpression::Unary(unary) => is_integer_constant(&unary.operand),
+        TypedExpression::Binary(binary) => {
+            matches!(
+                binary.op,
+                Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Rem
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+            ) && is_integer_constant(&binary.left)
+                && is_integer_constant(&binary.right)
+        }
+        _ => false,
+    }
+}
+
+/// An integer as source spells it: an optional sign, a `0x`, `0o` or `0b`
+/// radix, and `_` between digits.
+fn parse_integer_text(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (radix, digits) = match digits.get(..2) {
+        Some("0x") => (16, &digits[2..]),
+        Some("0o") => (8, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ => (10, digits),
+    };
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    let magnitude = i128::from(u64::from_str_radix(&digits, radix).ok()?);
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
 /// Whether the parsing machine runs, read once per process.
 ///
 /// `ZYNPEG_MACHINE=0` puts every parse back on the interpreter, which
@@ -742,8 +788,13 @@ impl<'g> GrammarInterpreter<'g> {
                     .get_field_as_bool("is_mutable", fields, state)
                     .unwrap_or(false);
 
-                // Use Type::Any when no type annotation is provided - let the compiler infer from initializer
-                let ty = type_annotation.unwrap_or(Type::Any);
+                // `Any` leaves the type to be inferred from the initializer.
+                let ty = type_annotation.unwrap_or_else(|| match &initializer {
+                    Some(value) if is_integer_constant(value) => {
+                        Type::Primitive(PrimitiveType::I64)
+                    }
+                    _ => Type::Any,
+                });
                 let mutability = if is_mutable {
                     Mutability::Mutable
                 } else {
@@ -2695,9 +2746,8 @@ impl<'g> GrammarInterpreter<'g> {
                     return Err("parse_int() requires exactly 1 argument".to_string());
                 }
                 let text = self.eval_expr_as_string(&args[0], state)?;
-                let value: i64 = text
-                    .parse()
-                    .map_err(|_| format!("cannot parse '{}' as integer", text))?;
+                let value = parse_integer_text(&text)
+                    .ok_or_else(|| format!("cannot parse '{}' as integer", text))?;
                 Ok(ParsedValue::Int(value))
             }
             "parse_float" => {

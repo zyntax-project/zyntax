@@ -430,6 +430,13 @@ pub enum Op {
         dst: Reg,
         src: Reg,
     },
+    /// Keep the low `bits` of an integer register, extended by its sign
+    /// or by zero.
+    IWrap {
+        reg: Reg,
+        bits: u8,
+        signed: bool,
+    },
 
     // ── float arithmetic ──
     FAdd {
@@ -2089,7 +2096,33 @@ fn lower_inst(
                     BinaryOp::FGe => Op::ICmpGe { dst, lhs, rhs },
                 }
             };
+            // Integer ops compute in 64 bits; a narrower result keeps
+            // the bits its type has.
+            let narrow = match ty {
+                HirType::I8 => Some((8, true)),
+                HirType::I16 => Some((16, true)),
+                HirType::I32 => Some((32, true)),
+                HirType::U8 => Some((8, false)),
+                HirType::U16 => Some((16, false)),
+                HirType::U32 => Some((32, false)),
+                _ => None,
+            };
+            let overflows = matches!(
+                op,
+                Op::IAdd { .. }
+                    | Op::ISub { .. }
+                    | Op::IMul { .. }
+                    | Op::IDiv { .. }
+                    | Op::IShl { .. }
+            );
             cf.code.push(op);
+            if let Some((bits, signed)) = narrow.filter(|_| overflows) {
+                cf.code.push(Op::IWrap {
+                    reg: dst,
+                    bits,
+                    signed,
+                });
+            }
         }
         HirInstruction::Unary {
             result,
@@ -4876,6 +4909,17 @@ impl HirInterpreter {
                     let v = ireg_i64(&regs[*src as usize])?;
                     let dst_ty = &cf.reg_types[*dst as usize];
                     regs[*dst as usize] = value_from_i64_as(dst_ty, v.wrapping_neg());
+                    pc += 1;
+                }
+                Op::IWrap { reg, bits, signed } => {
+                    let v = ireg_i64(&regs[*reg as usize])?;
+                    let unused = 64 - u32::from(*bits);
+                    let wrapped = if *signed {
+                        (v << unused) >> unused
+                    } else {
+                        ((v << unused) as u64 >> unused) as i64
+                    };
+                    regs[*reg as usize] = ZyntaxValue::Int(wrapped);
                     pc += 1;
                 }
                 Op::BNot { dst, src } => {

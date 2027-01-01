@@ -1703,6 +1703,9 @@ impl SsaBuilder {
                         if !matches!(declared, Type::Result { .. }) {
                             let at = self.continuation_block.unwrap_or(block_id);
                             value_id = self.coerce_for_transfer(at, value_id, expr, &declared);
+                            if !matches!(declared, Type::Any | Type::Unknown) {
+                                value_id = self.bind_at_declared_width(at, value_id, &declared);
+                            }
                         }
                     }
 
@@ -2689,7 +2692,7 @@ impl SsaBuilder {
                     } else {
                         let coerced =
                             self.coerce_for_transfer(write_block, value_id, value, &let_stmt.ty);
-                        self.narrow_float_to_declared(write_block, coerced, &let_stmt.ty)
+                        self.bind_at_declared_width(write_block, coerced, &let_stmt.ty)
                     };
 
                     // Record variable type (both HIR and TypedAST versions).
@@ -4344,7 +4347,11 @@ impl SsaBuilder {
                     return Ok(result);
                 }
 
-                let result_type = self.convert_type(&expr.ty);
+                let (left_val, right_val) =
+                    self.literal_at_operand_width(left, left_val, right, right_val);
+                let result_type = self
+                    .untyped_integer_result(expr, left, left_val, right_val)
+                    .unwrap_or_else(|| self.convert_type(&expr.ty));
 
                 // First-pass: pick the HIR op from the typed-AST operand
                 // type. Then double-check against the *actual* lowered
@@ -10008,53 +10015,108 @@ impl SsaBuilder {
         self.emit_coercion(block_id, value, &source, target_ty)
     }
 
-    /// Bind a float initializer at the width its annotation declares.
+    /// Bind a number at the width its slot declares.
     ///
-    /// `let x: f32 = 1.0 / y` computes in f64, because the literal is
-    /// f64 and the divide widens to meet it, but the binding's type is
-    /// recorded from the annotation. Nothing downstream reconciles the
-    /// two, so the variable claims F32 while holding an F64 value and
-    /// every later use disagrees with its own type. The declared type
-    /// wins here, the same way it does for a parameter or a return.
-    ///
-    /// Floats only: an integer annotation narrower than its
-    /// initializer is a separate question, and truncating one here
-    /// would change values that pass through today.
-    fn narrow_float_to_declared(
-        &mut self,
-        block_id: HirId,
-        value: HirId,
-        target_ty: &Type,
-    ) -> HirId {
+    /// An initializer computes at its own width: a literal at its
+    /// provisional one, an operation at the one its operands meet at.
+    /// The slot's type is recorded from the annotation, so the value is
+    /// brought to it here, as at a parameter or a return. An integer
+    /// constant is rebuilt at the declared width rather than cast.
+    fn bind_at_declared_width(&mut self, block_id: HirId, value: HirId, target_ty: &Type) -> HirId {
         let declared = self.convert_type(target_ty);
         let Some(actual) = self.function.values.get(&value).map(|v| v.ty.clone()) else {
             return value;
         };
-        let op = match (&actual, &declared) {
-            (HirType::F64, HirType::F32) => CastOp::FpTrunc,
-            (HirType::F32, HirType::F64) => CastOp::FpExt,
-            // An integer initializer under a float annotation is a
-            // float from the binding on, the same as at a parameter,
-            // and a float under an integer annotation is truncated.
-            (int, HirType::F32 | HirType::F64) if Self::int_type_width_and_sign(int).is_some() => {
-                return self.coerce_scalar_to(block_id, value, &declared);
-            }
-            (HirType::F32 | HirType::F64, int) if Self::int_type_width_and_sign(int).is_some() => {
-                return self.coerce_scalar_to(block_id, value, &declared);
-            }
-            _ => return value,
+        if actual == declared {
+            return value;
+        }
+        if matches!(Self::scalar_class(&declared), Some((false, width, _)) if width <= 64)
+            && let Some(constant) = self.const_integer_index(value)
+        {
+            let constant = self.translate_literal_with_type(
+                &zyntax_typed_ast::typed_ast::TypedLiteral::Integer(constant),
+                &declared,
+            );
+            return self.create_value(declared, HirValueKind::Constant(constant));
+        }
+        self.coerce_scalar_to(block_id, value, &declared)
+    }
+
+    /// An integer literal beside an operand no wider takes that operand's
+    /// type when it holds the value, so `a + 1` on a `u8` is an operation
+    /// on two of them.
+    fn literal_at_operand_width(
+        &mut self,
+        left: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
+        left_val: HirId,
+        right: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
+        right_val: HirId,
+    ) -> (HirId, HirId) {
+        let literal = |node: &zyntax_typed_ast::typed_ast::TypedExpression| {
+            matches!(
+                node,
+                zyntax_typed_ast::typed_ast::TypedExpression::Literal(
+                    zyntax_typed_ast::typed_ast::TypedLiteral::Integer(_)
+                )
+            )
         };
-        let result = self.create_value(declared.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Cast {
-                op,
-                result,
-                ty: declared,
-                operand: value,
-            },
+        let adapted = match (literal(&left.node), literal(&right.node)) {
+            (true, false) => self.constant_narrowed_to(left_val, right_val),
+            (false, true) => self.constant_narrowed_to(right_val, left_val),
+            _ => None,
+        };
+        match adapted {
+            Some(constant) if literal(&left.node) => (constant, right_val),
+            Some(constant) => (left_val, constant),
+            None => (left_val, right_val),
+        }
+    }
+
+    /// `constant` rebuilt at the type of `beside`, when that is another
+    /// integer no wider which holds its value.
+    fn constant_narrowed_to(&mut self, constant: HirId, beside: HirId) -> Option<HirId> {
+        let value = self.const_integer_index(constant)?;
+        let from = self.function.values.get(&constant)?.ty.clone();
+        let to = self.function.values.get(&beside)?.ty.clone();
+        let (from_width, _) = Self::int_type_width_and_sign(&from)?;
+        let (width, signed) = Self::int_type_width_and_sign(&to)?;
+        if width > from_width || to == from {
+            return None;
+        }
+        let magnitude = if signed { width - 1 } else { width };
+        let least = if signed { -(1i128 << magnitude) } else { 0 };
+        if value < least || value >= 1i128 << magnitude {
+            return None;
+        }
+        let constant = self.translate_literal_with_type(
+            &zyntax_typed_ast::typed_ast::TypedLiteral::Integer(value),
+            &to,
         );
-        result
+        Some(self.create_value(to, HirValueKind::Constant(constant)))
+    }
+
+    /// The type of integer arithmetic the frontend left untyped: that of
+    /// its operands, when they agree on one. A node that only took a
+    /// literal operand's provisional type counts as untyped.
+    fn untyped_integer_result(
+        &self,
+        expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
+        left: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
+        left_val: HirId,
+        right_val: HirId,
+    ) -> Option<HirType> {
+        let provisional = matches!(
+            left.node,
+            zyntax_typed_ast::typed_ast::TypedExpression::Literal(
+                zyntax_typed_ast::typed_ast::TypedLiteral::Integer(_)
+            )
+        ) && expr.ty == left.ty;
+        if !provisional && !matches!(expr.ty, Type::Any | Type::Unknown) {
+            return None;
+        }
+        let ty = &self.function.values.get(&left_val)?.ty;
+        Self::int_type_width_and_sign(ty)?;
+        (*ty == self.function.values.get(&right_val)?.ty).then(|| ty.clone())
     }
 
     /// Compare against a `null` literal by variant rather than by value.
@@ -11136,6 +11198,8 @@ impl SsaBuilder {
             HirType::U32 => (false, 32, false),
             HirType::U64 => (false, 64, false),
             HirType::U128 => (false, 128, false),
+            HirType::ISize => (false, crate::target_pointer_size() as u32 * 8, true),
+            HirType::USize => (false, crate::target_pointer_size() as u32 * 8, false),
             HirType::F32 => (true, 32, false),
             HirType::F64 => (true, 64, false),
             _ => return None,
@@ -14310,7 +14374,7 @@ impl SsaBuilder {
             // An assignment is the same declared boundary a binding is:
             // `t = -30.0` into an `f32` slot must narrow here, or the
             // join phi downstream sees two widths for one variable.
-            self.narrow_float_to_declared(block_id, coerced, &target_ty)
+            self.bind_at_declared_width(block_id, coerced, &target_ty)
         };
 
         // Now handle different assignment targets

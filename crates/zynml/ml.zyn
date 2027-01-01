@@ -2583,7 +2583,7 @@ pattern_constructor_unit = { name:identifier ~ "(" ~ ")" }
   }
 
 // Literal patterns
-pattern_literal = { pat:string_literal | pat:int_literal | pat:bool_literal }
+pattern_literal = { pat:string_literal | pat:radix_literal | pat:int_literal | pat:bool_literal }
   -> pat
 
 // Wildcard pattern: _
@@ -2996,6 +2996,7 @@ primary_expr = {
     list_comprehension |  // Must come before array_literal (both start with '[')
     array_literal |
     float_literal |
+    radix_literal |
     suffixed_literal |
     duration_literal |
     int_literal |
@@ -3255,13 +3256,24 @@ float_literal = @{
 }
   -> TypedExpression::FloatLiteral { value: parse_float(text()) }
 
+// Integer in another radix: 0xFF, 0o17, 0b1010_0001
+// Must come before suffixed_literal, which would read `0xFF` as 0 with a suffix
+radix_literal = @{
+    "-"? ~ (
+        "0x" ~ ASCII_HEX_DIGIT ~ ("_"? ~ ASCII_HEX_DIGIT)*
+      | "0o" ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)*
+      | "0b" ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)*
+    )
+}
+  -> TypedExpression::IntLiteral { value: parse_int(text()) }
+
 // Suffixed literal: 1000ms, 5s, 3ns (abstract type suffix)
 // Must come before int_literal to match first
 suffixed_literal = @{ "-"? ~ ASCII_DIGIT+ ~ ASCII_ALPHA+ }
   -> TypedExpression::SuffixedLiteral { text: text() }
 
-// Integer: 42, -10, 0
-int_literal = @{ "-"? ~ ASCII_DIGIT+ }
+// Integer: 42, -10, 0, 1_000_000
+int_literal = @{ "-"? ~ ASCII_DIGIT ~ ("_"? ~ ASCII_DIGIT)* }
   -> TypedExpression::IntLiteral { value: parse_int(text()) }
 
 // Duration: 1h, 5m, 30s, 500ms, 2d (deprecated - use abstract types)
