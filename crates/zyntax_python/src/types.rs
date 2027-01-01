@@ -2762,6 +2762,11 @@ fn infer_closure(module: &Module, k: u16, def: &ClosureDef, vars: &HashMap<Strin
                 none_params: None,
             }
             .expr(&l.body);
+            // A function typed to return a generator runs as one.
+            let ret = match ret {
+                Ty::Gen(_) => Ty::Object,
+                ret => ret,
+            };
             let mut inner = seeds;
             inner.extend(params);
             for (j, nested) in closures_directly_in_expr(module, &l.body) {
