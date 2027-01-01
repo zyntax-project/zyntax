@@ -82,15 +82,24 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
     ));
     d.push(define("zl_math_abs", &[x], any(), {
         let mut st = number_arg(x, "abs");
+        // An integer keeps its kind; a numeral is read as a float.
         st.push(when(
-            is_int_box(y.e()),
+            is_int_box(x.e()),
             vec![ret(if_expr(
-                lt(get_i64(y.e()), int(0)),
-                box_i64(sub(int(0), get_i64(y.e()))),
-                y.e(),
+                lt(get_i64(x.e()), int(0)),
+                box_i64(sub(int(0), get_i64(x.e()))),
+                x.e(),
             ))],
         ));
-        st.push(ret(box_f64(call("abs", vec![get_f64(y.e())], f64()))));
+        st.push(ret(box_f64(call(
+            "abs",
+            vec![if_expr(
+                is_int_box(y.e()),
+                cast(get_i64(y.e()), f64()),
+                get_f64(y.e()),
+            )],
+            f64(),
+        ))));
         st
     }));
     for (name, shared) in [
