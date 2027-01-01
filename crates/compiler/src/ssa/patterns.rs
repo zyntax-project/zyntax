@@ -45,6 +45,8 @@ struct HiddenVariable {
     value: HirId,
     hir_ty: HirType,
     ty: Option<Type>,
+    /// Whether it is a copy of a variable of the function around this one.
+    captured: bool,
 }
 
 /// A pattern resolved against the type of the value it is matched with.
@@ -990,6 +992,7 @@ impl SsaBuilder {
                 value,
                 hir_ty,
                 ty: self.var_typed_ast_types.get(&name).cloned(),
+                captured: self.captured.contains(&name),
             });
         }
         Ok(scope)
@@ -1014,6 +1017,9 @@ impl SsaBuilder {
                 Some(ty) => self.var_typed_ast_types.insert(hidden.name, ty.clone()),
                 None => self.var_typed_ast_types.remove(&hidden.name),
             };
+            if hidden.captured {
+                self.captured.insert(hidden.name);
+            }
         }
         self.ended_bindings.extend(scope.local.iter().copied());
     }
@@ -1439,6 +1445,7 @@ impl SsaBuilder {
 
     fn bind_name(&mut self, block: HirId, name: InternedString, value: HirId, ty: &Type) {
         self.ended_bindings.remove(&name);
+        self.captured.remove(&name);
         self.var_typed_ast_types.insert(name, ty.clone());
         let hir_ty = self.hir_type_of(value);
         self.define_local(name, block, value, hir_ty);

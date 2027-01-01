@@ -67,10 +67,11 @@ impl SsaBuilder {
 
     /// Whether `name` is bound in this function, here or on the way here.
     pub(super) fn is_local(&self, name: InternedString) -> bool {
-        self.stack_slots.contains_key(&name)
-            || self.var_types.contains_key(&name)
-            || self.let_names.contains(&name)
-            || self.variable_writes.values().any(|w| w.contains(&name))
+        !self.ended_bindings.contains(&name)
+            && (self.stack_slots.contains_key(&name)
+                || self.var_types.contains_key(&name)
+                || self.let_names.contains(&name)
+                || self.variable_writes.values().any(|w| w.contains(&name)))
     }
 
     /// Whether `name` is a local that holds a function, which a call of
@@ -731,6 +732,7 @@ impl SsaBuilder {
             return Ok(result);
         };
 
+        self.expected_ty = declared.as_ref().and_then(Self::enum_context);
         let value = self.translate_wanted(&mut at, expr, declared.as_ref())?;
         if expr.ty == Type::Never {
             return Ok(declared.unwrap_or_else(unit));
@@ -766,7 +768,7 @@ impl SsaBuilder {
             ));
         }
         self.check_function(value, &declared)?;
-        let value = self.coerce_for_transfer(at, value, expr, &declared);
+        let value = self.meet_declared_return(at, value, expr)?;
         let value = self.as_scalar(at, value, &result_ty, "the result of a nested function")?;
         self.end_lambda(at, vec![value]);
         Ok(declared)

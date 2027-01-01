@@ -6728,10 +6728,12 @@ impl SsaBuilder {
 
                 // Translate receiver and arguments. A static call's
                 // receiver is a type name, which has no value to pass.
+                let started = block_id;
+                let mut block_id = block_id;
                 let mut arg_vals = if is_static {
                     vec![]
                 } else {
-                    vec![self.translate_expression(block_id, &method_call.receiver)?]
+                    vec![self.translate_operand(&mut block_id, &method_call.receiver)?]
                 };
                 // As at a free call: a list literal is laid out as it is
                 // translated, so the parameter it is going into has to be
@@ -6739,6 +6741,9 @@ impl SsaBuilder {
                 // `self`, which the positional arguments do not.
                 let declared_method_params = self.function_param_types.get(&mangled_name).cloned();
                 let self_offset = usize::from(!is_static);
+                // The runtime reads what it is passed in its own way.
+                let compiled = self.function_symbols.contains_key(&mangled_name)
+                    && !self.extern_link_names.contains_key(&mangled_name);
                 for (i, arg) in method_call.positional_args.iter().enumerate() {
                     let saved_expected = self.expected_elem_ty.take();
                     let saved_growable = self.expected_growable;
@@ -6751,14 +6756,30 @@ impl SsaBuilder {
                     let declared = declared_method_params
                         .as_ref()
                         .and_then(|params| params.get(i + self_offset));
-                    self.expect_function(arg, declared);
-                    let arg_val = self.translate_expression(block_id, arg);
+                    self.expected_ty = declared.and_then(Self::enum_context);
+                    let arg_val = self.translate_wanted(&mut block_id, arg, declared);
                     self.expected_elem_ty = saved_expected;
                     self.expected_growable = saved_growable;
                     let arg_val = arg_val?;
-                    if let Some(declared) = declared {
-                        self.check_function(arg_val, declared)?;
-                    }
+                    let arg_val = match declared {
+                        Some(declared) => {
+                            self.check_function(arg_val, declared)?;
+                            match declared {
+                                Type::Primitive(_) if compiled => {
+                                    let value =
+                                        self.coerce_for_transfer(block_id, arg_val, arg, declared);
+                                    let want = self.convert_type(declared);
+                                    self.refuse_unfit_literal(arg, &want)?;
+                                    self.hold_at(block_id, value, &want)
+                                }
+                                Type::Optional(_) | Type::Result { .. } | Type::Tuple(_) => {
+                                    self.meet_declared_enum(block_id, arg_val, arg, declared)?
+                                }
+                                _ => arg_val,
+                            }
+                        }
+                        None => arg_val,
+                    };
                     arg_vals.push(arg_val);
                 }
 
@@ -6902,6 +6923,7 @@ impl SsaBuilder {
                 // Track argument uses
                 let result_or_void = result.unwrap_or_else(|| self.create_undef(HirType::Void));
                 for arg in &arg_vals {}
+                self.settle(started, block_id);
 
                 Ok(result_or_void)
             }
@@ -7160,11 +7182,12 @@ impl SsaBuilder {
                                 let mut at = current;
                                 let val = self.translate_operand(&mut at, init)?;
                                 self.settle(current, at);
+                                let val = self.meet_declared_enum(at, val, init, &let_stmt.ty)?;
                                 let val = self.meet_declared_number(at, val, init, &let_stmt.ty)?;
                                 self.check_function(val, &let_stmt.ty)?;
                                 self.captured.remove(&let_stmt.name);
                                 self.ended_bindings.remove(&let_stmt.name);
-                                self.write_variable(let_stmt.name, current, val);
+                                self.write_variable(let_stmt.name, at, val);
                                 let ty = match self.function_value_types.get(&val) {
                                     Some(function) => {
                                         self.var_typed_ast_types
@@ -7178,6 +7201,7 @@ impl SsaBuilder {
                         }
                         zyntax_typed_ast::typed_ast::TypedStatement::Return(ret_expr) => {
                             if let Some(ret) = ret_expr {
+                                self.expected_ty = expected.clone();
                                 let val = self.translate_expression(current, ret)?;
                                 last_val = val;
                             }
@@ -13839,14 +13863,6 @@ impl SsaBuilder {
                 None
             }
         }
-    }
-
-    /// Translate literal to constant (legacy - always uses default types)
-    fn translate_literal(
-        &self,
-        lit: &zyntax_typed_ast::typed_ast::TypedLiteral,
-    ) -> crate::hir::HirConstant {
-        self.translate_literal_with_type(lit, &HirType::I32)
     }
 
     /// Translate literal to constant with target type information
