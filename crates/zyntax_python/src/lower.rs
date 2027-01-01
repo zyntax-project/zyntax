@@ -1993,6 +1993,13 @@ impl<'m> Lowerer<'m> {
     fn escape_into(&mut self, span: Span, out: &mut Vec<Stmt>) {
         let how = self.escapes.last().copied().unwrap_or(Escape::Return);
         self.release_left_handlers(how == Escape::Return, span, out);
+        if self.is_generator && how == Escape::Return {
+            self.module.generators_raise.set(true);
+            out.push(expression_stmt(
+                call(crate::classes::LEAVE_GENERATOR, Vec::new(), Ty::None, span),
+                span,
+            ));
+        }
         let st = match how {
             Escape::Break => TypedStatement::Break(None),
             Escape::Return => TypedStatement::Return(self.placeholder(span).map(Box::new)),

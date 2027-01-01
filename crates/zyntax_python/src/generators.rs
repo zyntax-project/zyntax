@@ -63,11 +63,6 @@ class generator:
         self.state = 2
         try:
             item: Any = next(self.it, _GENERATOR_END)
-        except StopIteration as e:
-            self.state = 3
-            leaked: Any = RuntimeError("generator raised StopIteration")
-            leaked.__cause__ = e
-            raise leaked
         except BaseException:
             self.state = 3
             raise

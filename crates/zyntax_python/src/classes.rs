@@ -671,6 +671,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     for class in module.raisers.borrow().iter() {
         out.push(raiser(module, class, span));
     }
+    if module.generators_raise.get() {
+        out.push(generator_leaver(module, span));
+    }
     out.extend(hooks(module, span));
     for func in &mut out {
         func.mark_generated();
@@ -819,6 +822,66 @@ fn raising(mut f: TypedFunction) -> TypedFunction {
         });
     }
     f.mark_generated();
+    f
+}
+
+/// The function [`generator_leaver`] makes.
+pub(crate) const LEAVE_GENERATOR: &str = "py$leave$generator";
+
+/// `py$leave$generator()`: what an exception leaving a generator becomes.
+/// A StopIteration would read as its end, so it is the cause of a
+/// RuntimeError.
+fn generator_leaver(module: &Module, span: Span) -> TypedFunction {
+    let mut lowerer = scratch(module);
+    let pending = || var(intern(lower::PENDING), Ty::Object, span);
+    let ty = Ty::Class(module.class_index["BaseException"] as u16);
+    let text = Val {
+        node: str_lit("generator raised StopIteration", span),
+        ty: Ty::Str,
+    };
+    let args = exception_args(&mut lowerer, vec![text], span);
+    let k = module.class_index["RuntimeError"];
+    let error = lowerer.new_exception(k, args, str_lit("", span), span);
+    let mut then = std::mem::take(&mut lowerer.hoisted);
+    then.push(let_("error", Ty::Object, error, span));
+    let error = || var(intern("error"), Ty::Object, span);
+    let instance = cast(
+        lower::addr_call("zb_unbox_instance", vec![error()], span),
+        ty,
+        span,
+    );
+    for (place, value) in [
+        (
+            field(instance, "__cause__", Ty::Object, span),
+            var(intern("left"), Ty::Object, span),
+        ),
+        (pending(), error()),
+    ] {
+        then.push(stmt(
+            binary(BinaryOp::Assign, place, value, Ty::None, span),
+            span,
+        ));
+    }
+    let mut statements = vec![let_("left", Ty::Object, pending(), span)];
+    statements.extend(lowerer.take_exhausted(then, span));
+    statements.push(TypedNode::new(
+        TypedStatement::Return(None),
+        Type::Unknown,
+        span,
+    ));
+    let mut f = raising(function(
+        LEAVE_GENERATOR,
+        Vec::new(),
+        Ty::None,
+        statements,
+        span,
+    ));
+    // Entered with an exception pending.
+    f.annotations.push(TypedAnnotation {
+        name: intern("queries_error_flag"),
+        args: Vec::new(),
+        span,
+    });
     f
 }
 

@@ -1832,6 +1832,8 @@ pub(crate) struct Module {
     /// name known when it runs.
     pub(crate) raw_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) raw_named: std::cell::Cell<bool>,
+    /// Whether a generator may end by an exception.
+    pub(crate) generators_raise: std::cell::Cell<bool>,
     /// Whether instances are copied field by field.
     pub(crate) clones: std::cell::Cell<bool>,
     /// Attribute names `hasattr` asks of dynamic receivers.
