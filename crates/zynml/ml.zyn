@@ -3013,8 +3013,9 @@ suffix_index = { "[" ~ index:expr ~ "]" }
 // `cond ? then : else`: a `?` that is followed by `<expr> :` belongs to
 // a ternary, so `suffix_try` declines it and lets `ternary_with_branches`
 // (a wider rule) consume the whole `? then : else`. A bare `x?` (nothing,
-// or a non-`:` continuation, after the `?`) stays a Try.
-suffix_try = { "?" ~ !(null_coalesce_expr ~ ":") }
+// or a non-`:` continuation, after the `?`) stays a Try. The first `?` of
+// `??` belongs to `null_coalesce_binary`.
+suffix_try = { "?" ~ !"?" ~ !(null_coalesce_expr ~ ":") }
   -> SuffixTry { }
 
 // Slice suffix: [start:end] or [start:end:step] or [:end] or [::step] etc.
