@@ -53,10 +53,15 @@ pub(crate) fn bundled(module: &str) -> Option<&'static str> {
 /// code, each with the class and method that do. A reading starts with a
 /// class held where that method is kept, so the program is not read again
 /// to find it.
-pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 8] = {
+pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 17] = {
     const DICT: &str = "collections$_Dict";
     const DEQUE: &str = "collections$deque";
     const DECIMAL: &str = "decimal$Decimal";
+    const DELTA: &str = "datetime$timedelta";
+    const DATE: &str = "datetime$date";
+    const FRACTION: &str = "fractions$Fraction";
+    const PATH: &str = "pathlib$Path";
+    const CMP_KEY: &str = "__functools$_CmpKey";
     [
         (DICT, DICT, "__iter_all__"),
         ("collections$Counter", DICT, "__iter_all__"),
@@ -66,6 +71,15 @@ pub(crate) const LIBRARY_HOLDS: [(&str, &str, &str); 8] = {
         (DECIMAL, DECIMAL, "_coerce"),
         ("re$Match", "re$Pattern", "subn"),
         ("re$Match", "re$_ListIter", "__next__"),
+        (DELTA, DELTA, "__add__"),
+        (DATE, DATE, "__add__"),
+        ("datetime$datetime", DATE, "__add__"),
+        ("datetime$time", DATE, "__add__"),
+        (FRACTION, FRACTION, "__add__"),
+        (PATH, PATH, "__truediv__"),
+        (CMP_KEY, CMP_KEY, "__lt__"),
+        ("dict_keys", "dict_keys", "__iter__"),
+        ("dict_items", "dict_items", "__iter__"),
     ]
 };
 

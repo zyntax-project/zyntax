@@ -57,6 +57,7 @@ mod kind {
     pub(super) const TUPLE: u16 = 64;
     pub(super) const DICT: u16 = 128;
     pub(super) const SET: u16 = 256;
+    pub(super) const HAS_METHODS: u16 = STR | LIST | TUPLE | DICT | SET;
 }
 
 /// The kind a slot of type `ty` holds, where syntax may tell another.
@@ -218,15 +219,19 @@ pub(crate) fn rewrite(
             .into_iter()
             .filter(|(_, n)| {
                 // The annotation of a container names what it holds too.
-                let mut n = graph.find(*n);
+                let mut level = vec![graph.find(*n)];
                 for _ in 0..8 {
-                    if roots.contains(&n) {
+                    if level.iter().any(|n| roots.contains(n)) {
                         return true;
                     }
-                    match graph.elem.get(&n).copied() {
-                        Some(inner) => n = graph.find(inner),
-                        None => return false,
-                    }
+                    let inner: Vec<u32> = level
+                        .iter()
+                        .flat_map(|n| {
+                            let parts = graph.parts.get(n).into_iter().flatten();
+                            graph.elem.get(n).into_iter().chain(parts).copied()
+                        })
+                        .collect();
+                    level = inner.into_iter().map(|n| graph.find(n)).collect();
                 }
                 false
             })
@@ -315,7 +320,20 @@ struct Scope {
 
 struct Function {
     scope: usize,
+    /// The class a method is of.
+    class: Option<String>,
     params: Vec<String>,
+    result: u32,
+}
+
+/// A call of a method some class of the program has, bound once what the
+/// receiver stands for is known.
+struct MethodCall {
+    receiver: u32,
+    /// The methods it may reach and has not been bound to.
+    ids: Vec<usize>,
+    args: Vec<u32>,
+    named: Vec<(String, u32)>,
     result: u32,
 }
 
@@ -326,6 +344,12 @@ struct Graph<'a> {
     /// What the container a root stands for holds.
     elem: HashMap<u32, u32>,
     key: HashMap<u32, u32>,
+    /// What each place of a tuple holds, where the program takes it apart
+    /// by place alone. A root has these or `elem`, never both.
+    parts: HashMap<u32, Vec<u32>>,
+    /// The roots whose `parts` are those read so far, of a tuple that may
+    /// have more.
+    open: HashSet<u32>,
     names: HashMap<(usize, String), u32>,
     fields: HashMap<String, u32>,
     scopes: Vec<Scope>,
@@ -341,9 +365,15 @@ struct Graph<'a> {
     hit: Vec<(Place, u32)>,
     /// The kinds of value each root may stand for, as far as syntax says.
     kinds: HashMap<u32, u16>,
+    /// The classes of the instances each root may stand for.
+    instances: HashMap<u32, Vec<String>>,
+    calls: Vec<MethodCall>,
     /// The annotations, with what each describes.
     typed: Vec<(usize, u32)>,
 }
+
+/// The places of a tuple told apart when read by number.
+const PLACES: usize = 32;
 
 /// Methods that give a new list, and builtins that make a container.
 const MAKES: [&str; 11] = [
@@ -359,7 +389,7 @@ const MAKES: [&str; 11] = [
     "difference",
     "symmetric_difference",
 ];
-const MAKERS: [&str; 5] = ["list", "sorted", "dict", "set", "frozenset"];
+const MAKERS: [&str; 4] = ["list", "sorted", "set", "frozenset"];
 
 impl<'a> Graph<'a> {
     fn read(
@@ -373,6 +403,8 @@ impl<'a> Graph<'a> {
             parent: Vec::new(),
             elem: HashMap::default(),
             key: HashMap::default(),
+            parts: HashMap::default(),
+            open: HashSet::default(),
             names: HashMap::default(),
             fields: HashMap::default(),
             scopes: vec![Scope::default()],
@@ -384,6 +416,8 @@ impl<'a> Graph<'a> {
             sites: Vec::new(),
             hit: Vec::new(),
             kinds: HashMap::default(),
+            instances: HashMap::default(),
+            calls: Vec::new(),
             typed: Vec::new(),
         };
         graph.declare(body, 0);
@@ -391,6 +425,7 @@ impl<'a> Graph<'a> {
             graph.file = file_of(i);
             graph.stmt(s, 0, None);
         }
+        graph.bind_calls();
         graph
     }
 
@@ -427,6 +462,43 @@ impl<'a> Graph<'a> {
             if let Some(k) = self.kinds.remove(&b) {
                 *self.kinds.entry(a).or_default() |= k;
             }
+            if let Some(classes) = self.instances.remove(&b) {
+                let all = self.instances.entry(a).or_default();
+                all.extend(classes);
+                all.sort();
+                all.dedup();
+            }
+            let open = (self.open.remove(&a), self.open.remove(&b));
+            match (self.parts.remove(&a), self.parts.remove(&b)) {
+                (Some(x), Some(y))
+                    if x.len() == y.len()
+                        || open.0 && x.len() < y.len()
+                        || open.1 && y.len() < x.len() =>
+                {
+                    todo.extend(x.iter().copied().zip(y.iter().copied()));
+                    self.parts.insert(a, if x.len() < y.len() { y } else { x });
+                    if open == (true, true) {
+                        self.open.insert(a);
+                    }
+                }
+                (Some(x), None) | (None, Some(x))
+                    if !self.elem.contains_key(&a) && !self.elem.contains_key(&b) =>
+                {
+                    self.parts.insert(a, x);
+                    if open.0 || open.1 {
+                        self.open.insert(a);
+                    }
+                }
+                (None, None) => {}
+                (x, y) => {
+                    let mut all = x.into_iter().chain(y).flatten();
+                    let known = [&a, &b].into_iter().find_map(|n| self.elem.get(n).copied());
+                    if let Some(first) = known.or_else(|| all.next()) {
+                        todo.extend(all.map(|part| (first, part)));
+                        self.elem.entry(a).or_insert(first);
+                    }
+                }
+            }
             for held in [&mut self.elem, &mut self.key] {
                 match (held.get(&a).copied(), held.remove(&b)) {
                     (Some(x), Some(y)) => todo.push((x, y)),
@@ -446,7 +518,56 @@ impl<'a> Graph<'a> {
         }
         let e = self.fresh();
         self.elem.insert(n, e);
+        self.open.remove(&n);
+        for part in self.parts.remove(&n).unwrap_or_default() {
+            self.join(e, part);
+        }
         e
+    }
+
+    /// What place `at` of `of` in `n` holds.
+    fn part(&mut self, n: u32, at: usize, of: usize) -> u32 {
+        let n = self.find(n);
+        let len = self.parts.get(&n).map(Vec::len);
+        let fits = len.is_none_or(|l| l == of || l < of && self.open.contains(&n));
+        if self.elem.contains_key(&n) || !fits {
+            return self.holds(n);
+        }
+        self.open.remove(&n);
+        self.grow(n, of);
+        self.parts[&n][at]
+    }
+
+    /// What is at the place `at` of `n`, read by its number alone.
+    fn numbered(&mut self, n: u32, at: usize) -> u32 {
+        let n = self.find(n);
+        let len = self.parts.get(&n).map(Vec::len);
+        let fits = len.is_none_or(|l| at < l || self.open.contains(&n));
+        if self.elem.contains_key(&n) || !fits || at >= PLACES {
+            return self.holds(n);
+        }
+        if len.is_none_or(|l| l <= at) {
+            self.open.insert(n);
+            self.grow(n, at + 1);
+        }
+        self.parts[&n][at]
+    }
+
+    /// Give the root `n` places up to `of`.
+    fn grow(&mut self, n: u32, of: usize) {
+        let mut parts = self.parts.remove(&n).unwrap_or_default();
+        while parts.len() < of {
+            parts.push(self.fresh());
+        }
+        self.parts.insert(n, parts);
+    }
+
+    /// Put the key and value pairs `row` stands for in the dict `n`.
+    fn pairs(&mut self, n: u32, row: u32) {
+        let (k, v) = (self.part(row, 0, 2), self.part(row, 1, 2));
+        let (keyed, held) = (self.keyed(n), self.holds(n));
+        self.join(keyed, k);
+        self.join(held, v);
     }
 
     /// What the keys of the dict `n` stands for are.
@@ -495,6 +616,7 @@ impl<'a> Graph<'a> {
                     for m in &c.body {
                         if let py::Stmt::FunctionDef(f) = m {
                             let id = self.function(f, scope);
+                            self.functions[id].class = Some(c.name.to_string());
                             self.by_name
                                 .insert((scope, format!("{}.{}", c.name, f.name)), id);
                             self.methods.entry(f.name.to_string()).or_default().push(id);
@@ -523,6 +645,7 @@ impl<'a> Graph<'a> {
         let id = self.functions.len();
         self.functions.push(Function {
             scope,
+            class: None,
             params,
             result,
         });
@@ -730,6 +853,13 @@ impl<'a> Graph<'a> {
         match target {
             py::Expr::Tuple(py::ExprTuple { elts, .. })
             | py::Expr::List(py::ExprList { elts, .. }) => {
+                if !elts.iter().any(py::Expr::is_starred_expr) {
+                    for (at, t) in elts.iter().enumerate() {
+                        let item = self.part(v, at, elts.len());
+                        self.target(t, item, scope, function);
+                    }
+                    return;
+                }
                 let item = self.holds(v);
                 for t in elts {
                     if let py::Expr::Starred(s) = t {
@@ -813,6 +943,14 @@ impl<'a> Graph<'a> {
                     _ => kind::TUPLE,
                 };
                 self.kinds.insert(n, kind);
+                if matches!(e, py::Expr::Tuple(_)) && !elts.iter().any(py::Expr::is_starred_expr) {
+                    for (at, item) in elts.iter().enumerate() {
+                        let v = self.expr(item, scope, function);
+                        let held = self.part(n, at, elts.len());
+                        self.join(held, v);
+                    }
+                    return n;
+                }
                 for item in elts {
                     let v = self.expr(item, scope, function);
                     let held = self.holds(n);
@@ -890,6 +1028,22 @@ impl<'a> Graph<'a> {
             py::Expr::BinOp(b) => {
                 let l = self.expr(&b.left, scope, function);
                 let r = self.expr(&b.right, scope, function);
+                let number = |e: &py::Expr| matches!(e, py::Expr::NumberLiteral(_));
+                let repeats = b.op == py::Operator::Mult;
+                // What a number is added to or taken from is one too.
+                if !repeats && (number(&b.left) || number(&b.right)) {
+                    return if b.op == py::Operator::Div {
+                        self.of_kind(kind::FLOAT)
+                    } else {
+                        self.fresh()
+                    };
+                }
+                let sides = match (&*b.left, &*b.right) {
+                    // The other side says how often.
+                    (py::Expr::List(_), _) if repeats => vec![l],
+                    (_, py::Expr::List(_)) if repeats => vec![r],
+                    _ => vec![l, r],
+                };
                 let n = match b.op {
                     py::Operator::Add
                     | py::Operator::Mult
@@ -900,7 +1054,7 @@ impl<'a> Graph<'a> {
                     py::Operator::Div => return self.of_kind(kind::FLOAT),
                     _ => return self.fresh(),
                 };
-                for side in [l, r] {
+                for side in sides {
                     let (x, y) = (self.holds(n), self.holds(side));
                     self.join(x, y);
                 }
@@ -920,6 +1074,12 @@ impl<'a> Graph<'a> {
                 let at = self.expr(&s.slice, scope, function);
                 let keyed = self.keyed(base);
                 self.join(keyed, at);
+                if let py::Expr::NumberLiteral(at) = &*s.slice
+                    && let py::Number::Int(at) = &at.value
+                    && let Some(at) = at.as_usize()
+                {
+                    return self.numbered(base, at);
+                }
                 self.holds(base)
             }
             py::Expr::If(i) => {
@@ -1037,6 +1197,97 @@ impl<'a> Graph<'a> {
         None
     }
 
+    /// `class` and every class it derives from.
+    fn line(&self, class: &str) -> HashSet<String> {
+        let mut all: HashSet<String> = HashSet::default();
+        let mut todo = vec![class.to_string()];
+        while let Some(c) = todo.pop() {
+            if let Some(bases) = self.classes.get(&c)
+                && !all.contains(&c)
+            {
+                todo.extend(bases.iter().cloned());
+            }
+            all.insert(c);
+        }
+        all
+    }
+
+    /// The classes an instance whose method is of `class` may have its
+    /// methods from: those of every class that derives from it.
+    fn family(&self, class: &str) -> HashSet<String> {
+        let mut family = self.line(class);
+        for c in self.classes.keys() {
+            let of = self.line(c);
+            if of.contains(class) {
+                family.extend(of);
+            }
+        }
+        family
+    }
+
+    /// Bind the calls of methods, those whose receiver is known first:
+    /// each may say what the receiver of another is. What is left is
+    /// bound to every method of the name.
+    fn bind_calls(&mut self) {
+        let mut calls = std::mem::take(&mut self.calls);
+        let mut unknown = false;
+        loop {
+            let mut bound = false;
+            for call in &mut calls {
+                let receiver = self.find(call.receiver);
+                let kinds = self.kinds.get(&receiver).copied().unwrap_or(0);
+                let builtin = kinds & kind::HAS_METHODS != 0;
+                let ids = match self.instances.get(&receiver) {
+                    Some(classes) => {
+                        let classes: HashSet<String> =
+                            classes.iter().flat_map(|c| self.line(c)).collect();
+                        let functions = &self.functions;
+                        let of = |id: &usize| functions[*id].class.as_ref();
+                        call.ids
+                            .extract_if(.., |id| of(id).is_some_and(|c| classes.contains(c)))
+                            .collect()
+                    }
+                    None if builtin || !unknown => Vec::new(),
+                    None => std::mem::take(&mut call.ids),
+                };
+                for id in ids {
+                    let out = self.enter(id, 1, &call.args, &call.named);
+                    self.join(call.result, out);
+                    bound = true;
+                }
+            }
+            if !bound {
+                if unknown {
+                    return;
+                }
+                unknown = true;
+            }
+        }
+    }
+
+    /// The methods called `name` that `receiver` may have: those of its own
+    /// family for the `self` of a method, else those of any class.
+    fn methods_of(&self, receiver: &py::Expr, name: &str, function: Option<usize>) -> Vec<usize> {
+        let Some(ids) = self.methods.get(name) else {
+            return Vec::new();
+        };
+        let within = function.map(|f| &self.functions[f]);
+        if let Some(within) = within
+            && let Some(class) = &within.class
+            && let py::Expr::Name(n) = receiver
+            && within.params.first().is_some_and(|p| p == n.id.as_str())
+        {
+            let family = self.family(class);
+            let of = |id: &usize| self.functions[*id].class.as_ref();
+            return ids
+                .iter()
+                .copied()
+                .filter(|id| of(id).is_some_and(|c| family.contains(c)))
+                .collect();
+        }
+        ids.clone()
+    }
+
     fn call(
         &mut self,
         e: &py::Expr,
@@ -1078,7 +1329,9 @@ impl<'a> Graph<'a> {
                     if let Some(id) = self.method_of(name, "__init__") {
                         self.enter(id, 1, &args, &named);
                     }
-                    return self.fresh();
+                    let n = self.fresh();
+                    self.instances.insert(n, vec![name.to_string()]);
+                    return n;
                 }
                 match name {
                     // The copy holds what the argument of the call does.
@@ -1093,8 +1346,39 @@ impl<'a> Graph<'a> {
                         }
                         n
                     }
+                    "dict" => {
+                        let n = self.site(e);
+                        self.kinds.insert(n, kind::DICT);
+                        for a in &args {
+                            // Another dict, or pairs.
+                            let of = self.find(*a);
+                            let whole = self.kinds.get(&of).is_some_and(|k| k & kind::DICT != 0);
+                            if let Some(k) = self.key.get(&of).copied()
+                                && whole
+                            {
+                                let (x, y) = (self.keyed(n), self.holds(n));
+                                let held = self.holds(*a);
+                                self.join(x, k);
+                                self.join(y, held);
+                            } else {
+                                let row = self.holds(*a);
+                                self.pairs(n, row);
+                            }
+                        }
+                        for (_, v) in &named {
+                            let held = self.holds(n);
+                            self.join(held, *v);
+                        }
+                        n
+                    }
                     _ if MAKERS.contains(&name) => {
                         let n = self.site(e);
+                        let kind = if name.ends_with("set") {
+                            kind::SET
+                        } else {
+                            kind::LIST
+                        };
+                        self.kinds.insert(n, kind);
                         for a in &args {
                             let (x, y) = (self.holds(n), self.holds(*a));
                             self.join(x, y);
@@ -1110,11 +1394,22 @@ impl<'a> Graph<'a> {
                         n
                     }
                     // Pairs of what each holds.
-                    "zip" | "enumerate" => {
+                    "zip" => {
                         let n = self.fresh();
                         let row = self.holds(n);
-                        for a in &args {
-                            let (x, y) = (self.holds(row), self.holds(*a));
+                        for (at, a) in args.iter().enumerate() {
+                            let (x, y) = (self.part(row, at, args.len()), self.holds(*a));
+                            self.join(x, y);
+                        }
+                        n
+                    }
+                    "enumerate" => {
+                        let n = self.fresh();
+                        let row = self.holds(n);
+                        if let Some(a) = args.first() {
+                            let (count, index) = (self.of_kind(kind::INT), self.part(row, 0, 2));
+                            self.join(index, count);
+                            let (x, y) = (self.part(row, 1, 2), self.holds(*a));
                             self.join(x, y);
                         }
                         n
@@ -1141,14 +1436,18 @@ impl<'a> Graph<'a> {
             py::Expr::Attribute(a) => {
                 let r = receiver.expect("read above");
                 let method = a.attr.as_str();
-                if let Some(ids) = self.methods.get(method).cloned() {
+                let ids = self.methods_of(&a.value, method, function);
+                if !ids.is_empty() {
                     let result = self.fresh();
-                    for id in ids {
-                        let out = self.enter(id, 1, &args, &named);
-                        self.join(result, out);
-                    }
                     // The receiver may still be a builtin container.
                     self.builtin_method(r, method, &args, result);
+                    self.calls.push(MethodCall {
+                        receiver: r,
+                        ids,
+                        args,
+                        named,
+                        result,
+                    });
                     return result;
                 }
                 let n = if MAKES.contains(&method) {
@@ -1197,8 +1496,10 @@ impl<'a> Graph<'a> {
             }
             ("items", _) => {
                 let row = self.holds(result);
-                let (x, y) = (self.holds(row), self.holds(r));
-                self.join(x, y);
+                let (k, v) = (self.part(row, 0, 2), self.part(row, 1, 2));
+                let (x, y) = (self.keyed(r), self.holds(r));
+                self.join(k, x);
+                self.join(v, y);
             }
             _ => {}
         }

@@ -705,14 +705,14 @@ class Pattern:
                     ok = False
             elif op == CLASS:
                 if pos < n:
-                    entry = prog.classes[xs[pc]]
+                    ranges = prog.classes[xs[pc]]
                     c = codes[pos]
-                    hit = _class_has(entry[1], c)
+                    hit = _class_has(ranges[1], c)
                     if not hit and self.icase:
                         low = ord(chr(c).lower())
                         up = ord(chr(c).upper())
-                        hit = _class_has(entry[1], low) or _class_has(entry[1], up)
-                    if hit != entry[0]:
+                        hit = _class_has(ranges[1], low) or _class_has(ranges[1], up)
+                    if hit != ranges[0]:
                         pos += 1
                         pc += 1
                     else:

@@ -5812,7 +5812,9 @@ impl<'m> Lowerer<'m> {
             let item = value.ty.element().unwrap_or(Ty::Object);
             crate::widen::note_write(&a.target, e.ty(), item);
         }
-        if a.op == py::Operator::Add && held.ty == Ty::Object {
+        // A number extends no container.
+        let number = matches!(value.ty, Ty::Int | Ty::Float | Ty::Bool);
+        if a.op == py::Operator::Add && held.ty == Ty::Object && !number {
             crate::widen::note_dynamic(&a.target);
         }
         let combined = self.combine_in_place(a.op, held, value, &a.value, span)?;

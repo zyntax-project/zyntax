@@ -825,7 +825,7 @@ fn parse_program_once(
         .iter()
         .filter(|(_, class, method)| {
             let module = class.split('$').next().unwrap_or(class);
-            libraries.contains(module)
+            (module == *class || libraries.contains(module))
                 && inferred
                     .class_index
                     .get(*class)
