@@ -32,7 +32,25 @@ use std::cell::{Cell, RefCell};
 const BUILTIN_BASES: &[&str] = &["list", "dict", "set", "object"];
 
 /// `origins` names each statement's module, and grows with `body`.
+/// The generator of what an instance that has items and no iterator of
+/// its own gives: each item by position, to the first IndexError. It asks
+/// through the instance's box, so its use says nothing of what the class's
+/// `__getitem__` is given.
+pub(crate) const BY_POSITION: &str = "__by_position";
+
+const BY_POSITION_SOURCE: &str = "def __by_position(x: Any):
+    at = 0
+    while True:
+        try:
+            item = x[at]
+        except IndexError:
+            return
+        yield item
+        at += 1
+";
+
 pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) {
+    let mut by_position = false;
     // Classes with no base but `object`, for `super().__init__()`.
     let mut rootless: HashSet<String> = HashSet::default();
     // Builtin aliases: `class C(list): pass`.
@@ -218,21 +236,11 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             kept.iter()
                 .any(|m| matches!(m, py::Stmt::FunctionDef(f) if f.name.as_str() == name))
         };
-        // A class with items and no `__iter__` iterates by position, from
-        // 0 to the first IndexError. Another base may say otherwise.
         // The bundled libraries' classes write out how they iterate.
-        let bundled = origin
-            .as_deref()
-            .is_some_and(|m| crate::modules::bundled(m).is_some());
-        if defines("__getitem__") && !defines("__iter__") && builtin_base.is_some() && !bundled {
-            let source = "def __iter__(self):\n    at = 0\n    while True:\n        try:\n            item = self[at]\n        except IndexError:\n            return\n        yield item\n        at += 1\n";
-            kept.extend(
-                ruff_python_parser::parse_module(source)
-                    .expect("the method parses")
-                    .into_syntax()
-                    .body,
-            );
-        }
+        by_position |= defines("__getitem__")
+            && origin
+                .as_deref()
+                .is_none_or(|m| crate::modules::bundled(m).is_none());
         // A class that defines `__iter__` or `__next__` gets the method
         // that lists what it iterates, which the library calls to
         // read all of an instance it holds boxed.
@@ -259,6 +267,21 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             }
         }
         c.body = kept.into_iter().collect();
+    }
+    if by_position {
+        let made = ruff_python_parser::parse_module(BY_POSITION_SOURCE)
+            .expect("the generator parses")
+            .into_syntax()
+            .body;
+        let at = origins
+            .iter()
+            .position(|o| o.as_deref() != Some(crate::PRELUDE))
+            .unwrap_or(origins.len());
+        origins.splice(
+            at..at,
+            made.iter().map(|_| Some(crate::PRELUDE.to_string())),
+        );
+        body.splice(at..at, made);
     }
     // The decorator and `field` were consumed: the import of them is
     // no module the program needs.

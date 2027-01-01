@@ -60,3 +60,10 @@ False
 iter
 next 1
 True True True
+0
+10
+20
+30
+[0, 10, 20] True
+0 10
+[0, 1, 4] ['o', 'w', 'n']

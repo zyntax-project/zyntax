@@ -4402,9 +4402,53 @@ fn dynamic_next(module: &Module, default: bool, span: Span) -> TypedFunction {
     )
 }
 
+/// The arms of the classes that iterate by position, having items and
+/// neither `__iter__` nor `__next__`: `read` is given the generator
+/// [`crate::sugar::BY_POSITION`] makes of the instance, and its type.
+fn by_position(
+    module: &Module,
+    x: &Node,
+    span: Span,
+    read: impl Fn(&mut Lowerer<'_>, Node, u16) -> Node,
+) -> Vec<TypedNode<TypedStatement>> {
+    let Some(sig) = module.funcs.get(crate::sugar::BY_POSITION) else {
+        return Vec::new();
+    };
+    let Ty::Gen(k) = sig.ret else {
+        return Vec::new();
+    };
+    let bundled = |c: usize| {
+        let of = module.classes[c].module.as_ref();
+        of.is_some_and(|m| crate::modules::bundled(m.as_str()).is_some())
+    };
+    per_class(
+        module,
+        x.clone(),
+        |c| {
+            module
+                .method_sig(c, "__getitem__")
+                .is_some_and(|(sig, _)| sig.params.len() == 2)
+                && !bundled(c)
+                && ["__iter__", "__next__"]
+                    .iter()
+                    .all(|m| module.method_sig(c, m).is_none())
+        },
+        |lowerer, _, _| {
+            let of = vec![x.clone()];
+            let items =
+                lowerer.start_generator(crate::sugar::BY_POSITION, sig, of, Vec::new(), span);
+            let read = read(lowerer, items.node, k);
+            let mut then = std::mem::take(&mut lowerer.hoisted);
+            then.push(ret(read, span));
+            then
+        },
+        span,
+    )
+}
+
 /// `zb_hook_instance_items(x)`: the values an instance iterates as, from
 /// the `__iter_all__` its class has when it defines `__iter__` or
-/// `__next__`; any other instance is not iterable.
+/// `__next__`, or by position; any other instance is not iterable.
 fn instance_items_hook(module: &Module, span: Span) -> TypedFunction {
     let x = var(intern("x"), Ty::Object, span);
     let objects = Ty::List(Elem::Object);
@@ -4421,6 +4465,9 @@ fn instance_items_hook(module: &Module, span: Span) -> TypedFunction {
         },
         span,
     );
+    statements.extend(by_position(module, &x, span, |lowerer, items, k| {
+        lowerer.generator_to_list(items, k, span)
+    }));
     statements.push(type_error_stmt(x.clone(), " object is not iterable", span));
     let mut lowerer = scratch(module);
     let none = lowerer.list_of(Vec::new(), Elem::Object, span);
@@ -4436,7 +4483,8 @@ fn instance_items_hook(module: &Module, span: Span) -> TypedFunction {
 }
 
 /// `zb_hook_instance_iter(x)`: what iterating an instance reads from: what
-/// its `__iter__` returns, or itself when the class has only `__next__`.
+/// its `__iter__` returns, itself when the class has only `__next__`, or a
+/// generator of its items by position.
 fn instance_iter_hook(module: &Module, span: Span) -> TypedFunction {
     let x = var(intern("x"), Ty::Object, span);
     let plain = |c: usize, method: &str| {
@@ -4470,6 +4518,10 @@ fn instance_iter_hook(module: &Module, span: Span) -> TypedFunction {
         },
         span,
     );
+    statements.extend(by_position(module, &x, span, |lowerer, node, k| {
+        let ty = Ty::Gen(k);
+        lowerer.coerce(Val { node, ty }, Ty::Object)
+    }));
     statements.push(type_error_stmt(x.clone(), " object is not iterable", span));
     statements.push(ret(x, span));
     function(

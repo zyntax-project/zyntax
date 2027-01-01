@@ -16865,7 +16865,7 @@ impl<'m> Lowerer<'m> {
 
     /// A paused fiber for `code`, its environment holding the cells
     /// and the arguments (already coerced to the parameter types).
-    fn start_generator(
+    pub(crate) fn start_generator(
         &mut self,
         code: &str,
         sig: &Sig,

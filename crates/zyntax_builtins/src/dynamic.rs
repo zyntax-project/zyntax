@@ -2926,7 +2926,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     //
     // `zb_iter_source(x)`: what iterating `x` reads from, which for an
     // instance its class says.
-    d.push(define(
+    d.push(define_cold(
         "zb_iter_source",
         &[&x],
         any(),
@@ -2974,7 +2974,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(is_text_file(x.e())),
         ],
     ));
-    d.push(define(
+    d.push(define_cold(
         "zb_iter_items",
         &[&x],
         anys.clone(),
@@ -3004,7 +3004,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
     let line = local("line", string());
-    d.push(define(
+    d.push(define_cold(
         "zb_iter_refill",
         &[&x, &into],
         boolean(),

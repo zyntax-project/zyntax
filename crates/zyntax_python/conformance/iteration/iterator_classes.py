@@ -56,3 +56,21 @@ def t(v):
 print(any(x > 2 for x in map(t, [1, 2, 3, 4])))
 print(all(x < 2 for x in Count(5)))
 print(any([0, 1]), all([]), any(Count(2)))
+class Endless:
+    def __getitem__(self, i):
+        return i * 10
+for x in Endless():
+    if x > 30: break
+    print(x)
+def first(it, n):
+    out = []
+    for x in it:
+        out.append(x)
+        if len(out) == n: return out
+print(first(Endless(), 3), 50 in Endless())
+e = iter(Endless())
+print(next(e), next(e))
+class Derived(Seq): pass
+class Own(Seq):
+    def __iter__(self): return iter("own")
+print(list(Derived()), list(Own()))

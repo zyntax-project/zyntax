@@ -603,9 +603,9 @@ pub fn define(name: &str, params: &[&Local], ret_ty: Type, body: Vec<Stmt>) -> D
     define_with(name, params, ret_ty, body, Vec::new())
 }
 
-/// A function that runs on an error path and nowhere else: marked cold,
-/// so a caller keeps it as a call rather than copying it into its own
-/// body.
+/// A function that runs on an error path, or once at the edge of a loop:
+/// marked cold, so a caller keeps it as a call rather than copying it into
+/// its own body.
 pub fn define_cold(name: &str, params: &[&Local], ret_ty: Type, body: Vec<Stmt>) -> Decl {
     define_with(
         name,

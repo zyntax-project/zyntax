@@ -1752,6 +1752,8 @@ fn reachable_functions(body: &[py::Stmt], items: &[types::Item<'_>]) -> HashSet<
         .map(|i| (i.name.as_str(), i))
         .collect();
     let mut pending: Vec<String> = reads_of(body).into_iter().collect();
+    // The library's hooks call it.
+    pending.push(sugar::BY_POSITION.to_string());
     for item in items.iter().filter(|i| i.class.is_some()) {
         pending.extend(reads_of(&item.def.body));
         for p in item.def.parameters.iter_non_variadic_params() {
