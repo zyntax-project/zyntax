@@ -15,6 +15,7 @@ use zyntax_typed_ast::typed_ast::{
 };
 use zyntax_typed_ast::{
     ConstValue, InternedString, NullabilityKind, ParamInfo, PrimitiveType, Type, TypeId, TypeKind,
+    TypeRegistry, VariantFields,
 };
 
 /// What is known of a value.
@@ -137,6 +138,9 @@ fn arithmetic(left: &Known, right: &Known) -> Known {
 /// The parameters of a call, or fields of a literal, and what is given for
 /// each: a pattern by its position or its name.
 type Patterns = [(InternedString, Type)];
+
+/// What a variant carries, each part with the name it has, if any.
+type Payload = Vec<(Option<InternedString>, Type)>;
 
 fn integer() -> Type {
     Type::Primitive(PrimitiveType::I64)
@@ -791,6 +795,8 @@ impl Instantiate {
             | TypedPattern::Range { .. }
             | TypedPattern::Constant(_)
             | TypedPattern::Regex { .. } => {}
+            // A variant without a payload is spelled as a name.
+            TypedPattern::Identifier { name, .. } if self.payload_of(ty, *name).is_some() => {}
             TypedPattern::Identifier { name, .. } => b.bind(*name, Known::of(ty.clone())),
             TypedPattern::Rest { name, .. } => {
                 if let Some(name) = name {
@@ -817,34 +823,51 @@ impl Instantiate {
                 {
                     *name = def.name;
                 }
+                let payload = self.payload_of(ty, *name);
                 for field in fields {
-                    let part = self.field_type(ty, field.name);
+                    let part = match &payload {
+                        Some(parts) => parts
+                            .iter()
+                            .find(|(name, _)| *name == Some(field.name))
+                            .map_or(Type::Unknown, |(_, ty)| ty.clone()),
+                        None => self.field_type(ty, field.name),
+                    };
                     self.pattern(b, &mut field.pattern, &part)?;
                 }
             }
             TypedPattern::Enum {
                 variant, fields, ..
             } => {
-                let part = self.payload_of(ty, *variant);
-                for field in fields {
-                    self.pattern(b, field, &part)?;
+                let parts = self.payload_of(ty, *variant).unwrap_or_default();
+                for (at, field) in fields.iter_mut().enumerate() {
+                    self.pattern(b, field, parts.get(at).map_or(&anything, |(_, ty)| ty))?;
                 }
             }
             TypedPattern::Path { path, args } => {
-                let part = path
+                let parts = path
                     .last()
-                    .map_or(Type::Unknown, |variant| self.payload_of(ty, *variant));
-                for arg in args.iter_mut().flatten() {
-                    self.pattern(b, arg, &part)?;
+                    .and_then(|variant| self.payload_of(ty, *variant))
+                    .unwrap_or_default();
+                for (at, arg) in args.iter_mut().flatten().enumerate() {
+                    self.pattern(b, arg, parts.get(at).map_or(&anything, |(_, ty)| ty))?;
                 }
             }
             TypedPattern::Constructor {
                 constructor,
                 pattern,
             } => {
-                let part = match self.bare_name(constructor) {
-                    Some(variant) => self.payload_of(ty, variant),
-                    None => Type::Unknown,
+                let mut parts: Vec<Type> = self
+                    .bare_name(constructor)
+                    .and_then(|variant| self.payload_of(ty, variant))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, ty)| ty)
+                    .collect();
+                // One pattern stands for the whole payload.
+                let part = match parts.len() {
+                    0 => Type::Unknown,
+                    1 => parts.remove(0),
+                    _ => Type::Tuple(parts),
                 };
                 self.pattern(b, pattern, &part)?;
             }
@@ -1160,11 +1183,10 @@ impl Instantiate {
                 let known = self.expr(b, inner, want)?;
                 Known::of(known.ty)
             }
-            TypedExpression::Try(inner) => match self.expr(b, inner, &anything)?.ty {
-                Type::Optional(ty) => Known::of(*ty),
-                Type::Result { ok_type, .. } => Known::of(*ok_type),
-                _ => Known::unknown(),
-            },
+            TypedExpression::Try(inner) => {
+                let whole = self.expr(b, inner, &anything)?.ty;
+                self.kept_by(&whole).map_or_else(Known::unknown, Known::of)
+            }
             TypedExpression::Reference(r) => {
                 let known = self.expr(b, &mut r.expr, &anything)?;
                 if is_unknown(&known.ty) {
@@ -1210,9 +1232,15 @@ impl Instantiate {
                     ty => Known::of(ty),
                 }
             }
-            TypedExpression::ImportModifier(_) | TypedExpression::Path(_) => {
-                Known::of(self.sure(&e.ty))
-            }
+            TypedExpression::Path(path) => match path.segments.as_slice() {
+                [owner, variant] => self
+                    .registry
+                    .get_type_by_name(*owner)
+                    .and_then(|def| self.variant_of(def.id, *variant, want))
+                    .map_or_else(|| Known::of(self.sure(&e.ty)), |(ty, _)| Known::of(ty)),
+                _ => Known::of(self.sure(&e.ty)),
+            },
+            TypedExpression::ImportModifier(_) => Known::of(self.sure(&e.ty)),
             TypedExpression::Compute(c) => {
                 self.exprs(b, &mut c.args)?;
                 let closed = std::mem::replace(&mut b.closed, false);
@@ -1249,12 +1277,16 @@ impl Instantiate {
         );
         let hint = match op {
             BinaryOp::And | BinaryOp::Or => boolean(),
-            BinaryOp::Assign => Type::Unknown,
+            BinaryOp::Assign | BinaryOp::Orelse | BinaryOp::Catch => Type::Unknown,
             _ if compares => Type::Unknown,
             _ => want.clone(),
         };
         let left = self.expr(b, &mut binary.left, &hint)?;
-        let hint = if left.weak { hint } else { left.ty.clone() };
+        let hint = match op {
+            BinaryOp::Orelse | BinaryOp::Catch => self.kept_by(&left.ty).unwrap_or(Type::Unknown),
+            _ if left.weak => hint,
+            _ => left.ty.clone(),
+        };
         let right = self.expr(b, &mut binary.right, &hint)?;
         if op == BinaryOp::Assign {
             if b.own {
@@ -1267,10 +1299,11 @@ impl Instantiate {
             return Ok(Known::of(boolean()));
         }
         if matches!(op, BinaryOp::Orelse | BinaryOp::Catch) {
-            return Ok(match left.ty {
-                Type::Optional(ty) => Known::of(*ty),
-                Type::Result { ok_type, .. } => Known::of(*ok_type),
-                _ => Known::unknown(),
+            // A default that may itself be absent leaves the result so.
+            return Ok(match self.kept_by(&left.ty) {
+                Some(_) if self.kept_by(&right.ty).is_some() => Known::of(left.ty),
+                Some(kept) => Known::of(kept),
+                None => Known::unknown(),
             });
         }
         Ok(Known::of(match (&left.ty, &right.ty) {
@@ -1323,15 +1356,88 @@ impl Instantiate {
         }
     }
 
-    /// What a variant of a type the compiler knows carries.
-    fn payload_of(&self, ty: &Type, variant: InternedString) -> Type {
-        let held = match (ty, variant.as_str()) {
-            (Type::Result { ok_type, .. }, Some("Ok")) => Some(self.sure(ok_type)),
-            (Type::Result { err_type, .. }, Some("Err")) => Some(self.sure(err_type)),
-            (_, Some("Some")) => self.held_by(ty),
+    /// What an optional or a result holds when nothing went wrong.
+    fn kept_by(&self, ty: &Type) -> Option<Type> {
+        self.held_by(ty)
+            .or_else(|| self.outcomes_of(ty).map(|(ok, _)| ok))
+    }
+
+    /// The two types of a result, however it is spelled.
+    fn outcomes_of(&self, ty: &Type) -> Option<(Type, Type)> {
+        match ty {
+            Type::Result { ok_type, err_type } => Some((self.sure(ok_type), self.sure(err_type))),
+            Type::Named { id, type_args, .. } => {
+                let def = self.registry.get_type_by_id(*id)?;
+                match type_args.as_slice() {
+                    [ok, err] if def.name.as_str() == Some("Result") => {
+                        Some((self.sure(ok), self.sure(err)))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
-        };
-        held.unwrap_or(Type::Unknown)
+        }
+    }
+
+    /// The payload of a variant of `ty`, each part with its name. `None`
+    /// when `ty` is not known to have that variant.
+    fn payload_of(&self, ty: &Type, variant: InternedString) -> Option<Payload> {
+        let one = |ty: Type| vec![(None, ty)];
+        if let Type::Named { id, type_args, .. } = ty
+            && let Some(def) = self.registry.get_type_by_id(self.declared(*id))
+            && let TypeKind::Enum { variants } = &def.kind
+        {
+            let found = variants.iter().find(|v| v.name == variant)?;
+            let with = |ty: &Type| {
+                self.sure(&TypeRegistry::substitute_type_params(
+                    ty,
+                    &def.type_params,
+                    type_args,
+                ))
+            };
+            return Some(match &found.fields {
+                VariantFields::Unit => Vec::new(),
+                VariantFields::Tuple(types) => types.iter().map(|ty| (None, with(ty))).collect(),
+                VariantFields::Named(fields) => {
+                    fields.iter().map(|f| (Some(f.name), with(&f.ty))).collect()
+                }
+            });
+        }
+        let name = variant.as_str()?;
+        if let Some((ok, err)) = self.outcomes_of(ty) {
+            return match name {
+                "Ok" => Some(one(ok)),
+                "Err" => Some(one(err)),
+                _ => None,
+            };
+        }
+        let held = self.held_by(ty)?;
+        match name {
+            "Some" => Some(one(held)),
+            "None" => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    /// The type of a value built as a variant of the enum `id` where a
+    /// `want` goes, and the variant's payload. `None` when `id` is no enum
+    /// with that variant.
+    fn variant_of(
+        &self,
+        id: TypeId,
+        variant: InternedString,
+        want: &Type,
+    ) -> Option<(Type, Payload)> {
+        let def = self.registry.get_type_by_id(id)?;
+        if !matches!(def.kind, TypeKind::Enum { .. }) {
+            return None;
+        }
+        let wanted = matches!(want, Type::Named { id: wanted, .. }
+            if self.declared(*wanted) == self.declared(id));
+        let ty = if wanted { want.clone() } else { named(id) };
+        let payload = self.payload_of(&ty, variant)?;
+        let settled = wanted || def.type_params.is_empty();
+        Some((if settled { ty } else { Type::Unknown }, payload))
     }
 
     /// The type of a field of a value of type `ty`.
@@ -1651,6 +1757,13 @@ impl Instantiate {
                 let method = InternedString::new_global(method);
                 return self.static_call(b, call, ty, method, want, span);
             }
+            if let ([value], Some("Ok" | "Err")) =
+                (call.positional_args.as_mut_slice(), name.as_str())
+                && let Some([(_, held)]) = self.payload_of(want, name).as_deref()
+            {
+                self.expr(b, value, held)?;
+                return Ok((Known::of(want.clone()), None));
+            }
             let some = name.as_str() == Some("Some") && call.positional_args.len() == 1;
             if !some {
                 self.arguments(b, None, &[], given(call))?;
@@ -1853,6 +1966,15 @@ impl Instantiate {
                 call.type_args = type_args;
             }
             return Ok((Known::of(known.clone()), copied.then_some(known)));
+        }
+        if let Some((ty, payload)) = on.and_then(|id| self.variant_of(id, method, want)) {
+            let unnamed = InternedString::new_global("");
+            let parts: Vec<_> = payload
+                .into_iter()
+                .map(|(name, ty)| (name.unwrap_or(unnamed), ty))
+                .collect();
+            self.arguments(b, None, &parts, given(call))?;
+            return Ok((Known::of(ty), None));
         }
         let sig = self.loose_method(ty, method);
         let params = sig

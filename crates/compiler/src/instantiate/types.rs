@@ -376,7 +376,7 @@ impl Instantiate {
 
     /// The declaration behind an id a use was given before the
     /// declaration was read.
-    fn declared(&self, id: TypeId) -> TypeId {
+    pub(super) fn declared(&self, id: TypeId) -> TypeId {
         let Some(def) = self.registry.get_type_by_id(id) else {
             return id;
         };
