@@ -1291,22 +1291,25 @@ fn function_attribute(
     attr: &str,
     x: Node,
     span: Span,
-) -> TypedNode<TypedStatement> {
+) -> Option<TypedNode<TypedStatement>> {
     let held = var(intern("held"), Ty::Object, span);
-    let mut then = vec![
-        let_(
-            "held",
-            Ty::Object,
-            call(
-                "zb_func_attr",
-                vec![x.clone(), str_lit(attr, span)],
+    let set = module.sets_on_functions(attr).then(|| {
+        [
+            let_(
+                "held",
                 Ty::Object,
+                call(
+                    "zb_func_attr",
+                    vec![x.clone(), str_lit(attr, span)],
+                    Ty::Object,
+                    span,
+                ),
                 span,
             ),
-            span,
-        ),
-        when(is_given(held.clone(), span), vec![ret(held, span)], span),
-    ];
+            when(is_given(held.clone(), span), vec![ret(held, span)], span),
+        ]
+    });
+    let mut then: Vec<_> = set.into_iter().flatten().collect();
     let own = match attr {
         "__name__" | "__qualname__" => Some(0),
         "__doc__" => Some(3),
@@ -1335,7 +1338,7 @@ fn function_attribute(
             span,
         ));
     }
-    when(is_function(x, span), then, span)
+    (!then.is_empty()).then(|| when(is_function(x, span), then, span))
 }
 
 /// The statements that hand a store of `v` as `name` to the
@@ -2267,7 +2270,7 @@ fn getattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
         span,
     );
     statements.extend(builtin_attribute_arms(module, attr, x.clone(), span));
-    statements.push(function_attribute(module, attr, x.clone(), span));
+    statements.extend(function_attribute(module, attr, x.clone(), span));
     statements.push(when(
         is_foreign(x.clone(), span),
         vec![ret(
@@ -2326,6 +2329,8 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
     ));
     let on_function = if matches!(attr, "__name__" | "__qualname__" | "__doc__" | "__call__") {
         truth(true)
+    } else if !module.sets_on_functions(attr) {
+        truth(false)
     } else {
         is_given(
             call(
@@ -2574,7 +2579,7 @@ fn dynamic_call(module: &Module, method: &str, arity: usize, span: Span) -> Type
     let args: Vec<Node> = (0..arity)
         .map(|i| var(intern(&format!("a{i}")), Ty::Object, span))
         .collect();
-    if arity <= zyntax_builtins::functions::MAX_CALL_ARITY {
+    if arity <= zyntax_builtins::functions::MAX_CALL_ARITY && module.sets_on_functions(method) {
         // A function the program set on a function.
         let held = var(intern("held"), Ty::Object, span);
         let mut passed = vec![held.clone()];

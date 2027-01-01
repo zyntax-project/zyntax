@@ -2818,6 +2818,16 @@ pub(crate) enum ClosureDef {
 }
 
 impl Module {
+    /// Whether the program may have set `attr` on a function: what it
+    /// writes through a dynamic value, or by a name known when it runs.
+    pub(crate) fn sets_on_functions(&self, attr: &str) -> bool {
+        self.named_attrs.get()
+            || self.raw_named.get()
+            || !self.hosts.is_empty()
+            || self.attr_writes.borrow().contains(attr)
+            || self.raw_writes.borrow().contains(attr)
+    }
+
     pub(crate) fn host_module(&self, name: &str) -> Option<u16> {
         self.hosts
             .iter()
