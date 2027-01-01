@@ -513,6 +513,20 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
             ],
         ));
     }
+    // A comparator is looked at only when there is something to compare.
+    let check_comparator = |count: Expr| {
+        when(
+            and(
+                gt(count, int(1)),
+                not(or(is_nil(comp.e()), is_func(comp.e()))),
+            ),
+            vec![lua_error(concat(vec![
+                text("bad argument #2 to 'sort' (function expected, got "),
+                arg_type_name(comp.e()),
+                text(")"),
+            ]))],
+        )
+    };
     d.push(define(
         "zl_table_sort",
         &[tb, &comp],
@@ -525,6 +539,7 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
                     // A flat array under the default order sorts as it is.
                     when(is_nil(comp.e()), flat_sorts),
                     arr.decl(call("zl_arr_own", vec![tb.e()], t.anys())),
+                    check_comparator(len(arr.e())),
                     expr(call(
                         "zl_sort_range",
                         vec![
@@ -546,6 +561,7 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
                 ge(n.e(), int(i32::MAX as i64)),
                 vec![lua_error(text("bad argument #1 to 'sort' (array too big)"))],
             ),
+            check_comparator(n.e()),
             out.decl(list(vec![], anys.clone())),
             k.decl(int(1)),
             while_(

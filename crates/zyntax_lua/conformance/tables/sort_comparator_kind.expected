@@ -1,0 +1,10 @@
+false	bad argument #2 to 'sort' (function expected, got number)
+false	bad argument #2 to 'sort' (function expected, got string)
+false	bad argument #2 to 'sort' (function expected, got table)
+false	bad argument #2 to 'sort' (function expected, got table)
+false	bad argument #2 to 'sort' (function expected, got boolean)
+true	2
+true	1
+true	0
+false	bad argument #2 to 'sort' (function expected, got number)
+true	1
