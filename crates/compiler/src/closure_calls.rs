@@ -7,6 +7,12 @@
 //! address and whose rest holds the captured values. That code takes the
 //! environment's address ahead of its declared arguments.
 //!
+//! A result that is bytes and not a word has no place of its own: code
+//! that is only known by its address cannot be told apart from code that
+//! takes none. So the code address of such a function is that of its
+//! [`storing_entry`], which takes the address the result is written to
+//! ahead of the declared arguments and gives nothing back.
+//!
 //! SSA construction writes every call through a function value as an
 //! indirect call. [`resolve_calls`] gives each what its value needs. A
 //! value made in the calling function is called directly; any other goes
@@ -88,6 +94,37 @@ pub(crate) fn resolve_calls(
             known.entry(value).or_insert(MadeValue {
                 code,
                 environment: None,
+            });
+        }
+    }
+
+    let mut entries: IdHashMap<HirId, HirId> = IdHashMap::default();
+    for block in func.blocks.values_mut() {
+        for inst in &mut block.instructions {
+            let (ty, code) = match inst {
+                HirInstruction::Call {
+                    result: Some(result),
+                    callee: HirCallable::FuncRef(code),
+                    ..
+                } => (func.values.get(result).map(|v| v.ty.clone()), code),
+                HirInstruction::CreateClosure {
+                    closure_ty,
+                    function,
+                    ..
+                } => (Some(closure_ty.clone()), function),
+                _ => continue,
+            };
+            let Some(HirType::Function(shape)) = ty else {
+                continue;
+            };
+            let Some(returned) = stored_result(&shape) else {
+                continue;
+            };
+            *code = *entries.entry(*code).or_insert_with_key(|code| {
+                let entry = storing_entry(*code, None, &shape.params, returned);
+                let id = entry.id;
+                added.push(entry);
+                id
             });
         }
     }
@@ -189,26 +226,31 @@ fn drop_unread_words(func: &mut HirFunction, made: &IdHashMap<HirId, MadeValue>)
     }
 }
 
-/// `call(f, args...)`: the function whose code `f` names, called with
-/// `args`, and with its environment ahead of them when it has one.
-fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> HirFunction {
-    let id = HirId::new();
-    let value_type = HirType::Function(Box::new(shape.clone()));
-    let param = |index: usize, ty: HirType| HirParam {
-        id: HirId::new(),
-        name: InternedString::new_global(&format!("a{index}")),
-        ty,
-        attributes: ParamAttributes::default(),
-        ownership: ParamOwnership::default(),
-    };
-    let params: Vec<HirParam> = std::iter::once(value_type.clone())
-        .chain(shape.params.iter().cloned())
-        .enumerate()
-        .map(|(i, ty)| param(i, ty))
-        .collect();
-    let signature = HirFunctionSignature {
-        params,
-        returns: shape.returns.clone(),
+/// The result of a function of `shape` when the caller has to hold it.
+fn stored_result(shape: &HirFunctionType) -> Option<&HirType> {
+    shape
+        .returns
+        .first()
+        .filter(|ty| crate::abi::returns_through_destination(ty))
+}
+
+fn signature_of(
+    params: impl Iterator<Item = HirType>,
+    returns: Vec<HirType>,
+    type_params: &[HirTypeParam],
+) -> HirFunctionSignature {
+    HirFunctionSignature {
+        params: params
+            .enumerate()
+            .map(|(index, ty)| HirParam {
+                id: HirId::new(),
+                name: InternedString::new_global(&format!("a{index}")),
+                ty,
+                attributes: ParamAttributes::default(),
+                ownership: ParamOwnership::default(),
+            })
+            .collect(),
+        returns,
         type_params: type_params.to_vec(),
         const_params: vec![],
         lifetime_params: vec![],
@@ -217,14 +259,17 @@ fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> Hi
         is_fiber: false,
         effects: vec![],
         is_pure: false,
-    };
-    let name = InternedString::new_global(&format!("__call_value_{}", id.as_u32()));
+    }
+}
+
+/// A function of `signature` with the values of its parameters.
+fn function_named(prefix: &str, signature: HirFunctionSignature) -> (HirFunction, Vec<HirId>) {
+    let id = HirId::new();
+    let name = InternedString::new_global(&format!("{prefix}{}", id.as_u32()));
     let mut func = HirFunction::new(name, signature);
     func.id = id;
     func.calling_convention = CallingConvention::C;
-    func.attributes.inline = InlineHint::Hint;
-
-    let given: Vec<HirId> = func
+    let given = func
         .signature
         .params
         .clone()
@@ -232,6 +277,54 @@ fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> Hi
         .enumerate()
         .map(|(i, p)| func.create_value(p.ty, HirValueKind::Parameter(i as u32)))
         .collect();
+    (func, given)
+}
+
+/// What stands for `code` where only an address is held:
+/// `entry(environment?, storage, args...)` calls `code` with the rest and
+/// writes its result to `storage`.
+pub(crate) fn storing_entry(
+    code: HirId,
+    environment: Option<HirType>,
+    params: &[HirType],
+    returned: &HirType,
+) -> HirFunction {
+    let at = usize::from(environment.is_some());
+    let types = environment
+        .into_iter()
+        .chain([HirType::Ptr(Arc::new(returned.clone()))])
+        .chain(params.iter().cloned());
+    let (mut func, mut given) = function_named("__store_result_", signature_of(types, vec![], &[]));
+    let storage = given.remove(at);
+    let result = func.create_value(returned.clone(), HirValueKind::Instruction);
+    let entry = func.entry_block;
+    let block = &mut func.blocks[&entry];
+    block.add_instruction(HirInstruction::Call {
+        result: Some(result),
+        callee: HirCallable::Function(code),
+        args: given,
+        type_args: vec![],
+        const_args: vec![],
+        is_tail: false,
+    });
+    block.add_instruction(HirInstruction::Store {
+        value: result,
+        ptr: storage,
+        align: crate::value_layout::align_of_hir_ty(returned).max(1) as u32,
+        volatile: false,
+    });
+    block.set_terminator(HirTerminator::Return { values: vec![] });
+    func
+}
+
+/// `call(f, args...)`: the function whose code `f` names, called with
+/// `args`, and with its environment ahead of them when it has one.
+fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> HirFunction {
+    let value_type = HirType::Function(Box::new(shape.clone()));
+    let types = std::iter::once(value_type).chain(shape.params.iter().cloned());
+    let signature = signature_of(types, shape.returns.clone(), type_params);
+    let (mut func, given) = function_named("__call_value_", signature);
+    func.attributes.inline = InlineHint::Hint;
     let (value, args) = (given[0], &given[1..]);
     let entry = func.entry_block;
     let plain = func.create_block();
@@ -248,7 +341,22 @@ fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> Hi
         false_target: with_environment,
     });
 
-    call_and_return(&mut func, plain, value, args.to_vec());
+    // The code takes what its entry declares; see [`storing_entry`].
+    let stored = stored_result(shape).cloned();
+    let mut code_shape = shape.clone();
+    if let Some(returned) = &stored {
+        code_shape.returns.clear();
+        code_shape
+            .params
+            .insert(0, HirType::Ptr(Arc::new(returned.clone())));
+    }
+    let code = if stored.is_some() {
+        let ty = HirType::Function(Box::new(code_shape.clone()));
+        cast(&mut func, plain, CastOp::IntToPtr, word, ty)
+    } else {
+        value
+    };
+    call_and_return(&mut func, plain, code, None, args.to_vec());
 
     let mask = constant(&mut func, environment_bit().wrapping_sub(1));
     let address = binary(
@@ -274,7 +382,7 @@ fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> Hi
         align: crate::target_pointer_size() as u32,
         volatile: false,
     });
-    let mut taking_environment = shape.clone();
+    let mut taking_environment = code_shape;
     taking_environment.params.insert(0, environment_type());
     let code = cast(
         &mut func,
@@ -283,10 +391,13 @@ fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> Hi
         code,
         HirType::Function(Box::new(taking_environment)),
     );
-    let args = std::iter::once(environment)
-        .chain(args.iter().copied())
-        .collect();
-    call_and_return(&mut func, with_environment, code, args);
+    call_and_return(
+        &mut func,
+        with_environment,
+        code,
+        Some(environment),
+        args.to_vec(),
+    );
     func.rebuild_cfg_edges();
     func
 }
@@ -330,18 +441,58 @@ fn binary(
 }
 
 /// Call the code at `target` and return what it gives.
-fn call_and_return(func: &mut HirFunction, block: HirId, target: HirId, args: Vec<HirId>) {
-    let returns = func.signature.returns.first().cloned();
-    let result = returns.map(|ty| func.create_value(ty, HirValueKind::Instruction));
+fn call_and_return(
+    func: &mut HirFunction,
+    block: HirId,
+    target: HirId,
+    environment: Option<HirId>,
+    mut args: Vec<HirId>,
+) {
+    let returned = func.signature.returns.first().cloned();
+    let align = returned
+        .as_ref()
+        .map_or(1, |ty| crate::value_layout::align_of_hir_ty(ty).max(1)) as u32;
+    let storage = returned
+        .as_ref()
+        .filter(|ty| crate::abi::returns_through_destination(ty))
+        .map(|ty| {
+            let pointer = HirType::Ptr(Arc::new(ty.clone()));
+            let storage = func.create_value(pointer, HirValueKind::Instruction);
+            func.blocks[&block].add_instruction(HirInstruction::Alloca {
+                result: storage,
+                ty: ty.clone(),
+                count: None,
+                align,
+            });
+            storage
+        });
+    if let Some(storage) = storage {
+        args.insert(0, storage);
+    }
+    if let Some(environment) = environment {
+        args.insert(0, environment);
+    }
+    let result = returned
+        .clone()
+        .map(|ty| func.create_value(ty, HirValueKind::Instruction));
     let block = &mut func.blocks[&block];
     block.add_instruction(HirInstruction::Call {
-        result,
+        result: result.filter(|_| storage.is_none()),
         callee: HirCallable::Indirect(target),
         args,
         type_args: vec![],
         const_args: vec![],
         is_tail: false,
     });
+    if let (Some(ptr), Some(result), Some(ty)) = (storage, result, returned) {
+        block.add_instruction(HirInstruction::Load {
+            result,
+            ty,
+            ptr,
+            align,
+            volatile: false,
+        });
+    }
     block.set_terminator(HirTerminator::Return {
         values: result.into_iter().collect(),
     });
@@ -378,7 +529,7 @@ mod tests {
         let target = func.create_value(target_type, HirValueKind::Instruction);
         let arg = constant(&mut func, 1);
         let entry = func.entry_block;
-        call_and_return(&mut func, entry, target, vec![arg]);
+        call_and_return(&mut func, entry, target, None, vec![arg]);
         (func, target)
     }
 
@@ -448,5 +599,44 @@ mod tests {
         );
         assert!(matches!(only_call(&func).0, HirCallable::Indirect(id) if *id == target));
         assert!(added.is_empty());
+    }
+
+    /// Code known by its address alone writes an aggregate where the
+    /// call says, and both ends of the call agree on it.
+    #[test]
+    fn an_aggregate_result_goes_through_storage_of_the_calling_function() {
+        let pair = HirType::Struct(crate::hir::HirStructType {
+            name: None,
+            fields: vec![HirType::I64, HirType::I64].into(),
+            packed: false,
+        });
+        let shape = HirFunctionType {
+            params: vec![HirType::I64],
+            returns: vec![pair.clone()],
+            lifetime_params: vec![],
+            is_variadic: false,
+        };
+        let code = HirId::new();
+        let entry = storing_entry(code, Some(environment_type()), &shape.params, &pair);
+        assert!(entry.signature.returns.is_empty());
+        assert_eq!(entry.signature.params.len(), 3);
+        let (callee, args) = only_call(&entry);
+        assert!(matches!(callee, HirCallable::Function(id) if *id == code));
+        assert_eq!(args.len(), 2, "the environment and the argument");
+
+        let caller = calling_function(&shape, &[]);
+        let calls: Vec<usize> = caller
+            .blocks
+            .values()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|inst| match inst {
+                HirInstruction::Call {
+                    result: None, args, ..
+                } => Some(args.len()),
+                HirInstruction::Call { .. } => panic!("the result is read from storage"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [2, 3]);
     }
 }

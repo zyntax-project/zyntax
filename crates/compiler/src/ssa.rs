@@ -541,6 +541,9 @@ pub struct SsaBuilder {
     /// Whether a function value may carry an environment; see
     /// [`Self::with_function_environments`].
     function_environments: bool,
+    /// Whether the signature's result is filled in after the body is
+    /// lowered, as a lambda's is, and says nothing about a return yet.
+    result_follows_body: bool,
     /// The function type of the place the lambda translated next goes to.
     expected_fn_ty: Option<Type>,
     /// The function values made in this function that calls of them reach
@@ -1048,6 +1051,7 @@ impl SsaBuilder {
             nested_with_scopes: Vec::new(),
             enclosing_loop: None,
             function_environments: false,
+            result_follows_body: false,
             expected_fn_ty: None,
             made_functions: IdHashMap::default(),
             function_value_types: IdHashMap::default(),
@@ -1121,6 +1125,7 @@ impl SsaBuilder {
             nested_with_scopes: Vec::new(),
             enclosing_loop: None,
             function_environments: false,
+            result_follows_body: false,
             expected_fn_ty: None,
             made_functions: IdHashMap::default(),
             function_value_types: IdHashMap::default(),
@@ -1853,7 +1858,8 @@ impl SsaBuilder {
                     // The HirFunction signature is the source of truth — it was set by
                     // convert_function_signature which already detects `return <expr>`
                     // in functions with no type annotation.
-                    let is_void_return = self.function.signature.returns.is_empty();
+                    let is_void_return =
+                        self.function.signature.returns.is_empty() && !self.result_follows_body;
 
                     // Check if the expression set a continuation block (for control flow expressions)
                     if let Some(continuation) = self.continuation_block.take() {

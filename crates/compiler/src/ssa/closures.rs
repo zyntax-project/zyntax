@@ -287,6 +287,17 @@ impl SsaBuilder {
             _ => None,
         };
         match outside {
+            Some(symbol)
+                if args.iter().any(|v| {
+                    matches!(self.value_type(*v), Some(HirType::Function(f))
+                        if f.returns.first().is_some_and(crate::abi::returns_through_destination))
+                }) =>
+            {
+                Err(refused(format!(
+                    "a function whose result is a structure or an optional is passed to \
+                     '{symbol}', which cannot receive one from a function it is given"
+                )))
+            }
             Some(symbol) if args.iter().any(has_environment) => Err(refused(format!(
                 "a function that reads locals of the function it is written in is passed to \
                  '{symbol}', which takes a plain function; pass what it reads as arguments"
@@ -436,6 +447,7 @@ impl SsaBuilder {
         let mut function = HirFunction::new(name, signature);
         function.id = id;
         let mut inner = self.nested(function);
+        inner.result_follows_body = true;
 
         // The locals of this function the body names. Constants are
         // copied; the rest get a value the environment supplies.
@@ -650,7 +662,25 @@ impl SsaBuilder {
             vec![size],
             &closure_calls::environment_type(),
         );
-        let address = self.emit_function_address(block, code.id, HirType::USize);
+        let entry = match code.signature.returns.first() {
+            Some(returned) if crate::abi::returns_through_destination(returned) => {
+                let params: Vec<HirType> = code.signature.params[1..]
+                    .iter()
+                    .map(|p| p.ty.clone())
+                    .collect();
+                let entry = closure_calls::storing_entry(
+                    code.id,
+                    Some(closure_calls::environment_type()),
+                    &params,
+                    returned,
+                );
+                let id = entry.id;
+                self.closure_functions.push(entry);
+                id
+            }
+            _ => code.id,
+        };
+        let address = self.emit_function_address(block, entry, HirType::USize);
         self.emit_store(block, pointer, address);
         for (outer, _, ty, offset) in fields {
             let bytes = self.i64_const(offset as i64);
