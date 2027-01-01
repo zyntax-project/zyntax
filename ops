@@ -1,0 +1,1 @@
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":1,"timestamp":1798809632,"nonce":"V7Ce03sMXwvRtJnxTB0b6i/M7es=","title":"ZynML: assignment to a field of an element and to a nested index does not parse","message":"`xs[i].f = v` and `m[i][j] = v` give a parse error. Reading both works.","files":null}]}
