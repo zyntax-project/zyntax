@@ -1,5 +1,4 @@
-//! Operations whose result the interpreter, Cranelift code and WebAssembly
-//! have to agree on.
+//! Operations whose result every tier has to agree on.
 
 mod wasm_support;
 
@@ -10,9 +9,12 @@ use zyntax_compiler::hir_interp::{HirInterpreter, value_to_i64};
 /// Run the last of `functions`, which takes nothing and returns an `i64`, on
 /// every tier.
 fn check(functions: Vec<HirFunction>, expected: i64) {
-    interpreted(&module(functions.clone()), expected);
     let entry = functions.last().expect("an entry").id;
-    let module = module(functions);
+    check_module(module(functions), entry, expected);
+}
+
+fn check_module(module: HirModule, entry: HirId, expected: i64) {
+    interpreted(&module, expected);
     #[cfg(feature = "cranelift-backend")]
     {
         use zyntax_compiler::cranelift_backend::CraneliftBackend;
@@ -24,6 +26,8 @@ fn check(functions: Vec<HirFunction>, expected: i64) {
         let code: extern "C" fn() -> i64 = unsafe { std::mem::transmute(code) };
         assert_eq!(code(), expected, "Cranelift");
     }
+    #[cfg(feature = "llvm-backend")]
+    assert_eq!(llvm(&module, entry), expected, "LLVM");
     #[cfg(feature = "wasm-jit")]
     {
         use zyntax_compiler::wasm_backend::WasmProgram;
@@ -34,6 +38,19 @@ fn check(functions: Vec<HirFunction>, expected: i64) {
         }
     }
     let _ = (entry, module);
+}
+
+#[cfg(feature = "llvm-backend")]
+fn llvm(module: &HirModule, entry: HirId) -> i64 {
+    let context = inkwell::context::Context::create();
+    let mut backend =
+        zyntax_compiler::llvm_jit_backend::LLVMJitBackend::new(&context).expect("a backend");
+    backend.set_use_mcjit(true);
+    backend.compile_module(module).expect("compile");
+    let code = backend.get_function_pointer(entry).expect("compiled");
+    // SAFETY: the entry takes nothing and returns an `i64`.
+    let code: extern "C" fn() -> i64 = unsafe { std::mem::transmute(code) };
+    code()
 }
 
 fn interpreted(module: &HirModule, expected: i64) {
@@ -110,19 +127,77 @@ fn a_shift_counts_modulo_the_width_of_its_type() {
         (BinaryOp::Shr, HirType::U16, C::U16(64), C::U16(17), 32),
         (BinaryOp::Shl, HirType::I8, C::I8(1), C::I8(15), -128),
     ] {
-        let mut b = main_function();
-        let value = b.constant(ty.clone(), value);
-        let amount = b.constant(ty.clone(), amount);
-        let signed = ty != HirType::U16;
-        let shifted = b.bin(op, ty, value, amount);
-        let widen = if signed { CastOp::SExt } else { CastOp::ZExt };
-        let shifted = b.cast(widen, HirType::I64, shifted);
-        b.ret(shifted);
-        let f = b.finish();
-        let mut folded = f.clone();
-        zyntax_compiler::const_fold::fold_function(&mut folded);
-        check(vec![f], expected);
-        check(vec![folded], expected);
+        on_arguments(op, ty, value, amount, expected);
+    }
+}
+
+/// Check `op` on two arguments of a call, which no tier can fold, and on
+/// two constants, folded and not.
+fn on_arguments(op: BinaryOp, ty: HirType, left: HirConstant, right: HirConstant, expected: i64) {
+    let signed = matches!(ty, HirType::I8 | HirType::I16 | HirType::I32 | HirType::I64);
+    let widen = if signed { CastOp::SExt } else { CastOp::ZExt };
+    let apply = |b: &mut Fun, left: HirId, right: HirId| {
+        let result = b.bin(op, ty.clone(), left, right);
+        let result = match ty {
+            HirType::I64 => result,
+            _ => b.cast(widen, HirType::I64, result),
+        };
+        b.ret(result);
+    };
+    let mut callee = Fun::new("callee", &[ty.clone(), ty.clone()], HirType::I64);
+    let (l, r) = (callee.param(0), callee.param(1));
+    apply(&mut callee, l, r);
+    let mut caller = main_function();
+    let l = caller.constant(ty.clone(), left.clone());
+    let r = caller.constant(ty.clone(), right.clone());
+    let result = caller.call(HirType::I64, HirCallable::Function(callee.id()), &[l, r]);
+    caller.ret(result);
+    check(vec![callee.finish(), caller.finish()], expected);
+
+    let mut b = main_function();
+    let (l, r) = (b.constant(ty.clone(), left), b.constant(ty.clone(), right));
+    apply(&mut b, l, r);
+    let plain = b.finish();
+    let mut folded = plain.clone();
+    zyntax_compiler::const_fold::fold_function(&mut folded);
+    check(vec![plain], expected);
+    check(vec![folded], expected);
+}
+
+/// The type says whether a division and a shift to the right read the sign.
+#[test]
+fn an_unsigned_type_divides_and_shifts_unsigned() {
+    use HirConstant as C;
+    use HirType::{I32, U8, U16, U32, U64};
+    for (op, ty, left, right, expected) in [
+        (
+            BinaryOp::Shr,
+            U32,
+            C::U32(0x8000_0000),
+            C::U32(4),
+            0x0800_0000,
+        ),
+        (
+            BinaryOp::Shr,
+            I32,
+            C::I32(i32::MIN),
+            C::I32(4),
+            -0x0800_0000,
+        ),
+        (BinaryOp::Shr, U64, C::U64(u64::MAX), C::U64(63), 1),
+        (
+            BinaryOp::Div,
+            U32,
+            C::U32(0xffff_fffe),
+            C::U32(2),
+            0x7fff_ffff,
+        ),
+        (BinaryOp::Div, I32, C::I32(-2), C::I32(2), -1),
+        (BinaryOp::Div, U8, C::U8(200), C::U8(7), 28),
+        (BinaryOp::Rem, U16, C::U16(65_535), C::U16(10), 5),
+        (BinaryOp::Rem, U64, C::U64(u64::MAX), C::U64(10), 5),
+    ] {
+        on_arguments(op, ty, left, right, expected);
     }
 }
 
@@ -210,10 +285,16 @@ fn switched(value: i8) -> i64 {
     b.incoming(result, seven, other);
     b.at(join);
     b.ret(result);
+    let main = b.id();
+    let module = module(vec![b.finish()]);
     let got = HirInterpreter::new()
-        .call(&module(vec![b.finish()]), "main", vec![])
+        .call(&module, "main", vec![])
         .expect("interpret");
-    value_to_i64(&got).expect("an integer")
+    let got = value_to_i64(&got).expect("an integer");
+    #[cfg(feature = "llvm-backend")]
+    assert_eq!(llvm(&module, main), got, "LLVM");
+    let _ = main;
+    got
 }
 
 #[test]

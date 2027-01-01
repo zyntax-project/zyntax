@@ -157,6 +157,15 @@ jobs:
         run: |
           RUST_MIN_STACK=134217728 cargo test -p zynml ${{ matrix.cargo_features }} --test e2e_tests runtime::test_runtime_profile_tiered_development -- --nocapture
 
+      - name: Compare LLVM with the other tiers (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        env:
+          # Without node the random programs do not run.
+          ZYNTAX_REQUIRE_WASM_ENGINE: "1"
+        run: >-
+          cargo test -p zyntax_compiler --features llvm-backend,wasm-jit
+          --test tier_agreement --test wasm_random_programs
+
       # The build falls back to shared libraries and unpacked relocations
       # when an archive or linker support is missing, so a fallback passes
       # every other check. The launch cost depends on neither being loaded.

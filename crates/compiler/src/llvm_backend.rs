@@ -56,6 +56,32 @@ enum NativeTarget<'ctx> {
     Function(FunctionValue<'ctx>, u32, bool),
 }
 
+/// How many entries the `at`th incoming of `phi` needs. LLVM wants one for
+/// every edge into the phi's block, and a switch can have several from one
+/// block, which the phi itself names once.
+fn edges_for(phi: &HirPhi, at: usize, from: BasicBlock<'_>, to: BasicBlock<'_>) -> usize {
+    use inkwell::llvm_sys::core::{
+        LLVMGetBasicBlockTerminator, LLVMGetNumSuccessors, LLVMGetSuccessor,
+    };
+    let pred = phi.incoming[at].1;
+    let named = |entries: &[(HirId, HirId)]| entries.iter().filter(|(_, p)| *p == pred).count();
+    if named(&phi.incoming[..at]) > 0 {
+        return 1;
+    }
+    // SAFETY: both blocks belong to a live function, and a successor is read
+    // within the count its terminator reports.
+    let edges = unsafe {
+        let end = LLVMGetBasicBlockTerminator(from.as_mut_ptr());
+        if end.is_null() {
+            return 1;
+        }
+        (0..LLVMGetNumSuccessors(end))
+            .filter(|i| LLVMGetSuccessor(end, *i) == to.as_mut_ptr())
+            .count()
+    };
+    (edges + 1).saturating_sub(named(&phi.incoming)).max(1)
+}
+
 // Helper macro to convert inkwell errors to CompilerError
 macro_rules! llvm_try {
     ($expr:expr) => {
@@ -963,7 +989,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                 );
                 if let Some(phi_value) = self.phi_map.get(&phi.result) {
                     // Iterate phi incoming in original order (preserved by data structure)
-                    for (value_id, pred_block_id) in &phi.incoming {
+                    for (at, (value_id, pred_block_id)) in phi.incoming.iter().enumerate() {
                         log::debug!(
                             "[LLVM]   incoming: value={:?} from block={:?}",
                             value_id,
@@ -983,7 +1009,10 @@ impl<'ctx> LLVMBackend<'ctx> {
                             phi_value.as_basic_value().get_type(),
                             *incoming_block,
                         )?;
-                        phi_value.add_incoming(&[(&incoming_value, *incoming_block)]);
+                        let target = self.block_map[block_id];
+                        for _ in 0..edges_for(phi, at, *incoming_block, target) {
+                            phi_value.add_incoming(&[(&incoming_value, *incoming_block)]);
+                        }
                     }
                 }
             }
@@ -1408,7 +1437,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                     continue;
                 };
                 let is_header = *block_id == layout.header;
-                for (value_id, pred_block_id) in &phi.incoming {
+                for (at, (value_id, pred_block_id)) in phi.incoming.iter().enumerate() {
                     if !in_loop.contains(pred_block_id) {
                         continue;
                     }
@@ -1423,7 +1452,10 @@ impl<'ctx> LLVMBackend<'ctx> {
                         phi_value.as_basic_value().get_type(),
                         *incoming_block,
                     )?;
-                    phi_value.add_incoming(&[(&incoming_value, *incoming_block)]);
+                    let target = self.block_map[block_id];
+                    for _ in 0..edges_for(phi, at, *incoming_block, target) {
+                        phi_value.add_incoming(&[(&incoming_value, *incoming_block)]);
+                    }
                 }
                 if is_header {
                     if let Some((_, seed)) = phi_seeds.iter().find(|(id, _)| *id == phi.result) {
@@ -2294,7 +2326,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                         )?
                         .into()
                 } else {
-                    self.compile_binary_op(*op, left_val, right_val)?
+                    self.compile_binary_op(*op, ty, left_val, right_val)?
                 };
                 self.value_map.insert(*result, result_val);
             }
@@ -2460,21 +2492,63 @@ impl<'ctx> LLVMBackend<'ctx> {
                 };
                 let llvm_ty = self.translate_type(elem_hir)?;
 
-                // Convert all index HIR values to LLVM values
-                let index_values: Vec<_> = indices
-                    .iter()
-                    .map(|idx| self.get_value(*idx).map(|v| v.into_int_value()))
-                    .collect::<CompilerResult<Vec<_>>>()?;
-
-                // Use GEP to compute the address
-                let gep_result = unsafe {
-                    self.builder.build_gep(
-                        llvm_ty,
-                        ptr_val.into_pointer_value(),
-                        &index_values,
-                        "gep",
-                    )?
-                };
+                // An index steps over whole elements of the type it meets.
+                // LLVM's first index steps over the pointee, so a walk that
+                // starts inside an aggregate begins with a zero.
+                let i32_type = self.context.i32_type();
+                let zero = i32_type.const_zero();
+                let aggregate =
+                    |ty: &HirType| matches!(ty, HirType::Struct(_) | HirType::Array(..));
+                let mut address = ptr_val.into_pointer_value();
+                let mut base = llvm_ty;
+                let mut path = Vec::with_capacity(indices.len() + 1);
+                let mut current = elem_hir.clone();
+                if !matches!(ty, HirType::Ptr(_)) && aggregate(&current) {
+                    path.push(zero);
+                }
+                for index in indices {
+                    let value = self.get_value(*index)?.into_int_value();
+                    if path.is_empty() {
+                        path.push(value);
+                        continue;
+                    }
+                    let next = match &current {
+                        HirType::Struct(st) => {
+                            let field = value
+                                .get_zero_extended_constant()
+                                .filter(|field| (*field as usize) < st.fields.len())
+                                .ok_or_else(|| {
+                                    CompilerError::CodeGen(
+                                        "the index of a struct field is a constant in range"
+                                            .to_string(),
+                                    )
+                                })?;
+                            path.push(i32_type.const_int(field, false));
+                            st.fields[field as usize].clone()
+                        }
+                        HirType::Array(elem, _) => {
+                            path.push(value);
+                            elem.as_ref().clone()
+                        }
+                        // Further steps from a scalar are over its own type.
+                        scalar => {
+                            let step = match scalar {
+                                HirType::Ptr(inner) => inner.as_ref().clone(),
+                                other => other.clone(),
+                            };
+                            // SAFETY: the indices stay inside the object, as
+                            // the program's own address does.
+                            address =
+                                unsafe { self.builder.build_gep(base, address, &path, "gep")? };
+                            base = self.translate_type(&step)?;
+                            path = vec![value];
+                            step
+                        }
+                    };
+                    current = next;
+                }
+                // SAFETY: as above.
+                let gep_result = unsafe { self.builder.build_gep(base, address, &path, "gep")? };
                 self.value_map.insert(*result, gep_result.into());
             }
 
@@ -4175,13 +4249,29 @@ impl<'ctx> LLVMBackend<'ctx> {
             .into())
     }
 
+    /// The amount of a shift of `value`, counted modulo its width as every
+    /// other tier counts it; a larger one is poison to LLVM.
+    fn shift_amount(
+        &self,
+        value: inkwell::values::IntValue<'ctx>,
+        amount: inkwell::values::IntValue<'ctx>,
+    ) -> CompilerResult<inkwell::values::IntValue<'ctx>> {
+        let most = u64::from(value.get_type().get_bit_width()) - 1;
+        let most = amount.get_type().const_int(most, false);
+        Ok(self.builder.build_and(amount, most, "shift_amount")?)
+    }
+
+    /// `op` on values of type `ty`, whose sign decides how a division and a
+    /// shift to the right read them.
     fn compile_binary_op(
         &mut self,
         op: BinaryOp,
+        ty: &HirType,
         left: BasicValueEnum<'ctx>,
         right: BasicValueEnum<'ctx>,
     ) -> CompilerResult<BasicValueEnum<'ctx>> {
         use BinaryOp::*;
+        let signed = ty.is_signed();
 
         // Float op with a mixed or narrower operand: coerce both to one float
         // type so `into_float_value()` never sees an int and the IR is valid.
@@ -4238,9 +4328,13 @@ impl<'ctx> LLVMBackend<'ctx> {
             }
             Div => {
                 if left.is_int_value() {
-                    self.builder
-                        .build_int_signed_div(left.into_int_value(), right.into_int_value(), "div")?
-                        .into()
+                    let (left, right) = (left.into_int_value(), right.into_int_value());
+                    if signed {
+                        self.builder.build_int_signed_div(left, right, "div")?
+                    } else {
+                        self.builder.build_int_unsigned_div(left, right, "udiv")?
+                    }
+                    .into()
                 } else {
                     self.builder
                         .build_float_div(left.into_float_value(), right.into_float_value(), "fdiv")?
@@ -4249,9 +4343,13 @@ impl<'ctx> LLVMBackend<'ctx> {
             }
             Rem => {
                 if left.is_int_value() {
-                    self.builder
-                        .build_int_signed_rem(left.into_int_value(), right.into_int_value(), "rem")?
-                        .into()
+                    let (left, right) = (left.into_int_value(), right.into_int_value());
+                    if signed {
+                        self.builder.build_int_signed_rem(left, right, "rem")?
+                    } else {
+                        self.builder.build_int_unsigned_rem(left, right, "urem")?
+                    }
+                    .into()
                 } else {
                     self.builder
                         .build_float_rem(left.into_float_value(), right.into_float_value(), "frem")?
@@ -4272,18 +4370,16 @@ impl<'ctx> LLVMBackend<'ctx> {
                 .builder
                 .build_xor(left.into_int_value(), right.into_int_value(), "xor")?
                 .into(),
-            Shl => self
-                .builder
-                .build_left_shift(left.into_int_value(), right.into_int_value(), "shl")?
-                .into(),
+            Shl => {
+                let (left, right) = (left.into_int_value(), right.into_int_value());
+                let amount = self.shift_amount(left, right)?;
+                self.builder.build_left_shift(left, amount, "shl")?.into()
+            }
             Shr => {
+                let (left, right) = (left.into_int_value(), right.into_int_value());
+                let amount = self.shift_amount(left, right)?;
                 self.builder
-                    .build_right_shift(
-                        left.into_int_value(),
-                        right.into_int_value(),
-                        true, // arithmetic shift (sign-extend)
-                        "shr",
-                    )?
+                    .build_right_shift(left, amount, signed, "shr")?
                     .into()
             }
 
@@ -5213,6 +5309,13 @@ impl<'ctx> LLVMBackend<'ctx> {
                     .map(|arg_id| self.get_value(*arg_id))
                     .collect::<CompilerResult<Vec<_>>>()?;
 
+                let own = func_ptr
+                    .get_name()
+                    .to_str()
+                    .ok()
+                    .and_then(|name| self.module.get_function(name))
+                    .filter(|f| f.as_global_value().as_pointer_value() == func_ptr);
+
                 // Defensive: coerce each arg to match the callee's declared
                 // param type. Generic trait-method stubs sometimes pass an
                 // `i64 0` placeholder where the function pointer expects a
@@ -5237,6 +5340,22 @@ impl<'ctx> LLVMBackend<'ctx> {
                                 .builder
                                 .build_ptr_to_int(raw.into_pointer_value(), it, "icall_arg_p2i")?
                                 .into(),
+                            // A phi holds an aggregate as its address, and a
+                            // function of this module can take the value. What
+                            // another tier's function takes is not known here.
+                            (
+                                BasicTypeEnum::StructType(_) | BasicTypeEnum::ArrayType(_),
+                                BasicTypeEnum::PointerType(_),
+                            ) if own
+                                .and_then(|f| f.get_nth_param(i as u32))
+                                .is_some_and(|param| param.get_type() == et) =>
+                            {
+                                self.builder.build_load(
+                                    et,
+                                    raw.into_pointer_value(),
+                                    "icall_arg_read",
+                                )?
+                            }
                             _ => *raw,
                         },
                         _ => *raw,

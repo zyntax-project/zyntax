@@ -2085,6 +2085,32 @@ pub enum HirType {
     },
 }
 
+/// How the native backends read a value of the type, or of each lane.
+#[cfg(any(feature = "cranelift-backend", feature = "llvm-backend"))]
+impl HirType {
+    #[cfg(feature = "cranelift-backend")]
+    pub(crate) fn is_float(&self) -> bool {
+        match self {
+            HirType::F32 | HirType::F64 => true,
+            HirType::Vector(elem_ty, _) => elem_ty.is_float(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_signed(&self) -> bool {
+        match self {
+            HirType::I8
+            | HirType::I16
+            | HirType::I32
+            | HirType::I64
+            | HirType::I128
+            | HirType::ISize => true,
+            HirType::Vector(elem_ty, _) => elem_ty.is_signed(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HirStructType {
     pub name: Option<InternedString>,

@@ -1,5 +1,5 @@
 //! Random call graphs, run as WebAssembly, in the interpreter and as
-//! Cranelift code, which have to give the same result.
+//! native code of each backend, which have to give the same result.
 //!
 //! A program is a few functions over integers of every width, floats, nested
 //! structs and arrays, and pointers. Its blocks branch forward at random and
@@ -979,9 +979,13 @@ fn interpreted(module: &HirModule, seed: u64, row: &[i64; 3]) -> i64 {
     value_to_i64(&value).expect("an integer")
 }
 
-#[cfg(feature = "cranelift-backend")]
-fn native(seeds: &[u64]) -> Vec<Option<[i64; 3]>> {
-    use zyntax_compiler::cranelift_backend::CraneliftBackend;
+/// The results of the portable programs of `seeds` as native code. `compile`
+/// takes their module and the entry of each.
+#[cfg(any(feature = "cranelift-backend", feature = "llvm-backend"))]
+fn native(
+    seeds: &[u64],
+    compile: impl FnOnce(&HirModule, &[Option<HirId>], &mut dyn FnMut(usize, *const u8)),
+) -> Vec<Option<[i64; 3]>> {
     let programs: Vec<Option<Vec<HirFunction>>> = seeds
         .iter()
         .map(|seed| portable(*seed).then(|| program(*seed, true)))
@@ -990,19 +994,45 @@ fn native(seeds: &[u64]) -> Vec<Option<[i64; 3]>> {
         .iter()
         .map(|p| Some(p.as_ref()?.last()?.id))
         .collect();
-    let mut backend = CraneliftBackend::new().expect("a backend");
     let module = module(programs.into_iter().flatten().flatten().collect());
-    backend.compile_module(&module).expect("compile");
-    backend.finalize_definitions().expect("finalize");
-    entries
-        .into_iter()
-        .map(|entry| {
-            let code = backend.get_function_ptr(entry?).expect("compiled");
-            // SAFETY: the entry takes three `i64`s and returns one.
-            let code: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(code) };
-            Some(ROWS.map(|[a, b, c]| code(a, b, c)))
-        })
-        .collect()
+    let mut results = vec![None; seeds.len()];
+    compile(&module, &entries, &mut |i, code| {
+        // SAFETY: the entry takes three `i64`s and returns one.
+        let code: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(code) };
+        results[i] = Some(ROWS.map(|[a, b, c]| code(a, b, c)));
+    });
+    results
+}
+
+#[cfg(feature = "cranelift-backend")]
+fn cranelift(seeds: &[u64]) -> Vec<Option<[i64; 3]>> {
+    use zyntax_compiler::cranelift_backend::CraneliftBackend;
+    native(seeds, |module, entries, run| {
+        let mut backend = CraneliftBackend::new().expect("a backend");
+        backend.compile_module(module).expect("compile");
+        backend.finalize_definitions().expect("finalize");
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(entry) = entry {
+                run(i, backend.get_function_ptr(*entry).expect("compiled"));
+            }
+        }
+    })
+}
+
+#[cfg(feature = "llvm-backend")]
+fn llvm(seeds: &[u64]) -> Vec<Option<[i64; 3]>> {
+    use zyntax_compiler::llvm_jit_backend::LLVMJitBackend;
+    native(seeds, |module, entries, run| {
+        let context = inkwell::context::Context::create();
+        let mut backend = LLVMJitBackend::new(&context).expect("a backend");
+        backend.set_use_mcjit(true);
+        backend.compile_module(module).expect("compile");
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(entry) = entry {
+                run(i, backend.get_function_pointer(*entry).expect("compiled"));
+            }
+        }
+    })
 }
 
 /// What differs between the runs of the programs `seeds`.
@@ -1023,8 +1053,12 @@ fn differences(seeds: &[u64]) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    #[cfg(feature = "cranelift-backend")]
-    let native = native(seeds);
+    let tiers: Vec<(&str, Vec<Option<[i64; 3]>>)> = vec![
+        #[cfg(feature = "cranelift-backend")]
+        ("Cranelift", cranelift(seeds)),
+        #[cfg(feature = "llvm-backend")]
+        ("LLVM", llvm(seeds)),
+    ];
     for (i, seed) in seeds.iter().enumerate() {
         for (j, row) in ROWS.iter().enumerate() {
             let expected = interpreted(&module, *seed, row);
@@ -1034,14 +1068,15 @@ fn differences(seeds: &[u64]) -> Vec<String> {
                     "program {seed} on {row:?}: module {got:?}, interpreter {expected}"
                 ));
             }
-            #[cfg(feature = "cranelift-backend")]
-            if let Some(native) = native[i]
-                && native[j] != expected
-            {
-                out.push(format!(
-                    "program {seed} on {row:?}: native {}, interpreter {expected}",
-                    native[j]
-                ));
+            for (tier, results) in &tiers {
+                if let Some(results) = results[i]
+                    && results[j] != expected
+                {
+                    out.push(format!(
+                        "program {seed} on {row:?}: {tier} {}, interpreter {expected}",
+                        results[j]
+                    ));
+                }
             }
         }
     }

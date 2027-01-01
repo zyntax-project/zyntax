@@ -7250,6 +7250,13 @@ impl CraneliftBackend {
                                 crate::hir::CastOp::Bitcast => {
                                     Self::reinterpret(&mut builder, target_ty, val)
                                 }
+                                crate::hir::CastOp::ZExt
+                                | crate::hir::CastOp::SExt
+                                | crate::hir::CastOp::Trunc
+                                    if operand_clif_ty == target_ty =>
+                                {
+                                    val
+                                }
                                 crate::hir::CastOp::ZExt => builder.ins().uextend(target_ty, val),
                                 crate::hir::CastOp::SExt => builder.ins().sextend(target_ty, val),
                                 crate::hir::CastOp::Trunc => builder.ins().ireduce(target_ty, val),
@@ -11255,6 +11262,13 @@ impl CraneliftBackend {
 
                 let cast_val = match op {
                     crate::hir::CastOp::Bitcast => Self::reinterpret(builder, target_ty, val),
+                    crate::hir::CastOp::ZExt
+                    | crate::hir::CastOp::SExt
+                    | crate::hir::CastOp::Trunc
+                        if operand_clif_ty == target_ty =>
+                    {
+                        val
+                    }
                     crate::hir::CastOp::ZExt => builder.ins().uextend(target_ty, val),
                     crate::hir::CastOp::SExt => builder.ins().sextend(target_ty, val),
                     crate::hir::CastOp::Trunc => builder.ins().ireduce(target_ty, val),
@@ -12928,26 +12942,6 @@ impl CraneliftBackend {
             })
         } else {
             Err(CompilerError::Backend("Expected closure type".into()))
-        }
-    }
-}
-
-impl HirType {
-    #[allow(dead_code)]
-    fn is_float(&self) -> bool {
-        match self {
-            HirType::F32 | HirType::F64 => true,
-            HirType::Vector(elem_ty, _) => elem_ty.is_float(),
-            _ => false,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn is_signed(&self) -> bool {
-        match self {
-            HirType::I8 | HirType::I16 | HirType::I32 | HirType::I64 | HirType::I128 => true,
-            HirType::Vector(elem_ty, _) => elem_ty.is_signed(),
-            _ => false,
         }
     }
 }
