@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1795533252,"nonce":"gLJ0Hi2KGsxNGYRN2LBmG91DZtY=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798791303,"nonce":"sE5dRt35+y+rm6XG3w9rILJhuPc=","message":"print(file=sys.stderr), sys.stdout and a redirected stream work. Commits: 8642478e.","files":null}]}
