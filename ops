@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798808315,"nonce":"EaYU4Nka3+fJAqr29aYCSkHZPEg=","message":"Fixed in b3d5f58f08b63fc138394e3618b4b02b7e585f7c: a chain stops at the first false comparison and evaluates each operand once. Case compare/chain_short_circuits.","files":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1798808315,"nonce":"LKuRlQrpCG8ad/pwPgVXCIecpTY=","status":2}]}
