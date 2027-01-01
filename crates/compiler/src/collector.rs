@@ -2230,6 +2230,17 @@ pub(crate) fn spill_callee_saved(regs: &mut [usize; 12]) {
             options(nostack, preserves_flags)
         );
     }
+    // Two more are callee-saved there.
+    #[cfg(all(target_arch = "x86_64", windows))]
+    // SAFETY: the next two words of the local array are written.
+    unsafe {
+        std::arch::asm!(
+            "mov [{p} + 48], rdi",
+            "mov [{p} + 56], rsi",
+            p = in(reg) regs.as_mut_ptr(),
+            options(nostack, preserves_flags)
+        );
+    }
 }
 
 /// A collection whose deepest live stack word is at `sp`.

@@ -102,6 +102,8 @@ thread_local! {
     static MINE: RefCell<Option<Mine>> = const { RefCell::new(None) };
     /// Depth of the calling thread's [`blocking`] regions.
     static NATIVE: Cell<u32> = const { Cell::new(0) };
+    /// The calling thread joined the world for its blocking region alone.
+    static VISITOR: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A thread claimed the heap.
@@ -837,6 +839,15 @@ impl Heap {
         }
     }
 
+    /// Whether the calling thread has joined this heap's world.
+    fn is_registered(&self) -> bool {
+        MINE.with(|m| {
+            m.borrow()
+                .as_ref()
+                .is_some_and(|me| Arc::ptr_eq(&me.world, &self.world))
+        })
+    }
+
     /// The calling thread's id in this heap's world; it joins on first
     /// use.
     fn register(&self) -> u64 {
@@ -974,13 +985,16 @@ impl Heap {
         r
     }
 
-    /// Count this thread as stopped, its roots published from `sp` up.
+    /// Count this thread as stopped, its roots published from `sp` up. One
+    /// that has not joined the world does so for the region alone: it may
+    /// run no program code, and would then answer no stop after it.
     fn native_enter(&self, sp: usize) {
         let depth = NATIVE.with(|n| n.get());
         NATIVE.with(|n| n.set(depth + 1));
         if depth > 0 {
             return;
         }
+        VISITOR.with(|v| v.set(!self.is_registered()));
         let me = self.register();
         let Some((windows, held)) = self.own_roots(sp) else {
             FOREIGN.store(true, Relaxed);
@@ -1000,6 +1014,10 @@ impl Heap {
         }
         NATIVE.with(|n| n.set(depth - 1));
         if depth > 1 {
+            return;
+        }
+        if VISITOR.with(|v| v.replace(false)) {
+            self.leave_thread();
             return;
         }
         let me = self.register();
@@ -1681,6 +1699,27 @@ unsafe extern "C" fn thread_leave(cx: *mut c_void) {
     }
 }
 
+unsafe extern "C" fn thread_block(cx: *mut c_void, stack_low: *const u8) {
+    // SAFETY: as in `alloc`.
+    let h = unsafe { &*(cx as *const Heap) };
+    if h.threads {
+        h.native_enter(stack_low as usize);
+    }
+}
+
+unsafe extern "C" fn thread_unblock(cx: *mut c_void) {
+    // SAFETY: as in `alloc`.
+    let h = unsafe { &*(cx as *const Heap) };
+    if h.threads {
+        h.native_leave();
+    }
+}
+
+unsafe extern "C" fn thread_safepoint(cx: *mut c_void) {
+    // SAFETY: as in `alloc`.
+    unsafe { &*(cx as *const Heap) }.safepoint();
+}
+
 /// Reserve the heap and make it the process's. `None` when the address
 /// space is not available or one is already installed.
 pub fn table() -> Option<HostHeap> {
@@ -1701,6 +1740,9 @@ pub fn table() -> Option<HostHeap> {
         thread_enter,
         thread_leave,
         type_header: None,
+        thread_block: Some(thread_block),
+        thread_unblock: Some(thread_unblock),
+        thread_safepoint: Some(thread_safepoint),
     })
 }
 

@@ -146,6 +146,9 @@ fn table() -> HostHeap {
         thread_enter,
         thread_leave,
         type_header: Some(type_header),
+        thread_block: None,
+        thread_unblock: None,
+        thread_safepoint: None,
     }
 }
 

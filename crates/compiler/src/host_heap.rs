@@ -8,14 +8,15 @@
 //! (which stays off), and every thread the runtime starts announces itself
 //! before it runs program code. Without a table nothing changes.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// The table layout this runtime reads. A host fills [`HostHeap::version`]
 /// with it, or with an earlier version, whose table ends before the
 /// slots later versions append.
-pub const HOST_HEAP_VERSION: u32 = 2;
+pub const HOST_HEAP_VERSION: u32 = 3;
 
 /// How a field of a [`HostTypeInfo`] is read.
 #[repr(u32)]
@@ -96,6 +97,35 @@ pub type SpanReader =
 /// the runtime writes memory before it reads it. `realloc` keeps the
 /// contents. `free` and `realloc` are only passed blocks `owns` answers
 /// for, and `free` of a block the host already reclaimed does nothing.
+///
+/// # Waits
+///
+/// The host's collector waits for each thread between `thread_enter` and
+/// `thread_leave` to stop. `thread_block` and `thread_unblock` bracket a
+/// wait, such as a sleep, a join or a read: the thread counts as stopped
+/// for all of it. The runtime gives both or neither, and keeps this to it:
+///
+/// - It calls them on the thread that waits, in pairs, for the outermost
+///   of nested regions alone, and calls `thread_unblock` too when a panic
+///   ends the region. On a thread the host does not count, both do nothing.
+/// - Inside the region the thread calls no slot of the table and neither
+///   reads nor writes an object of the heap. It switches no fiber and
+///   yields no task.
+/// - Every word from `stack_low` up to the stack's top stays as it is until
+///   `thread_unblock` returns, and is read by each collection meanwhile.
+///   The callee-saved registers are among those words. What lies below
+///   belongs to the wait and holds no root.
+/// - A `stack_low` outside the stack `thread_enter` named is on a fiber's.
+///   The runtime registers that stack as a root, with every fiber that is
+///   running or suspended, and the host reads the thread's own stack whole,
+///   as far as it is mapped.
+/// - Either slot may wait for a collection. So may `thread_enter` and
+///   `thread_leave`. The runtime calls them while it holds no lock that
+///   another counted thread waits for outside a region.
+///
+/// `thread_block` wakes a collector that waits for the thread.
+/// `thread_unblock` does not return while the world is stopping or stopped,
+/// and the thread counts as stopped until it does.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HostHeap {
@@ -130,10 +160,23 @@ pub struct HostHeap {
     /// with, asked once per type and layout; null leaves it 0.
     pub type_header:
         Option<unsafe extern "C" fn(cx: *mut c_void, info: *const HostTypeInfo) -> *const c_void>,
+    /// Version 3. The calling thread is about to wait, with what it holds
+    /// at `stack_low` and above. See [Waits](HostHeap#waits).
+    pub thread_block: Option<unsafe extern "C" fn(cx: *mut c_void, stack_low: *const u8)>,
+    /// Version 3. The wait is over: the calling thread runs program code
+    /// again once this returns.
+    pub thread_unblock: Option<unsafe extern "C" fn(cx: *mut c_void)>,
+    /// Version 3, and optional beside the two above. The calling thread can
+    /// stop here, as in `alloc`, for a collection that waits for it. Called
+    /// from loops that poll, so it returns at once when none does. Without
+    /// it the runtime makes an empty region.
+    pub thread_safepoint: Option<unsafe extern "C" fn(cx: *mut c_void)>,
 }
 
 /// The size of a version-1 table, which ends before `type_header`.
 const V1_SIZE: u32 = std::mem::offset_of!(HostHeap, type_header) as u32;
+/// The size of a version-2 table, which ends before `thread_block`.
+const V2_SIZE: u32 = std::mem::offset_of!(HostHeap, thread_block) as u32;
 
 struct Installed(HostHeap);
 
@@ -151,8 +194,14 @@ pub enum InstallError {
     AlreadyInstalled,
     /// The table is of a layout this runtime does not read.
     Version { found: u32, expected: u32 },
-    /// The table is shorter than this version's layout.
-    TooShort { found: u32, expected: u32 },
+    /// The table is shorter than the layout of the version it names.
+    TooShort {
+        version: u32,
+        found: u32,
+        expected: u32,
+    },
+    /// One of `thread_block` and `thread_unblock` came without the other.
+    Unpaired,
 }
 
 impl std::fmt::Display for InstallError {
@@ -161,11 +210,19 @@ impl std::fmt::Display for InstallError {
             InstallError::AlreadyInstalled => write!(f, "a host heap is already installed"),
             InstallError::Version { found, expected } => write!(
                 f,
-                "the host heap table is version {found}; this runtime reads version {expected}"
+                "the host heap table is version {found}; this runtime reads versions 1 to {expected}"
             ),
-            InstallError::TooShort { found, expected } => write!(
+            InstallError::TooShort {
+                version,
+                found,
+                expected,
+            } => write!(
                 f,
-                "the host heap table is {found} bytes; version {HOST_HEAP_VERSION} needs {expected}"
+                "the host heap table is {found} bytes; version {version} needs {expected}"
+            ),
+            InstallError::Unpaired => write!(
+                f,
+                "the host heap table has one of thread_block and thread_unblock; it needs both or neither"
             ),
         }
     }
@@ -184,6 +241,7 @@ pub unsafe fn install(table: *const HostHeap) -> Result<(), InstallError> {
     let (version, size) = unsafe { ((*table).version, (*table).size) };
     let expected = match version {
         1 => V1_SIZE,
+        2 => V2_SIZE,
         HOST_HEAP_VERSION => std::mem::size_of::<HostHeap>() as u32,
         found => {
             return Err(InstallError::Version {
@@ -194,6 +252,7 @@ pub unsafe fn install(table: *const HostHeap) -> Result<(), InstallError> {
     };
     if size < expected {
         return Err(InstallError::TooShort {
+            version,
             found: size,
             expected,
         });
@@ -209,6 +268,9 @@ pub unsafe fn install(table: *const HostHeap) -> Result<(), InstallError> {
         )
     };
     let copy = unsafe { copy.assume_init() };
+    if copy.thread_block.is_some() != copy.thread_unblock.is_some() {
+        return Err(InstallError::Unpaired);
+    }
     if HOST.set(Installed(copy)).is_err() {
         return Err(InstallError::AlreadyInstalled);
     }
@@ -443,39 +505,112 @@ pub fn unhold(address: *const u8) {
     }
 }
 
-/// Run `f` as a blocking region of the program's heap: a collection on
-/// another thread does not wait for this one until `f` returns, and `f`
-/// touches no heap object. Where there is no such heap, `f` just runs.
-pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(unix)]
-    {
-        crate::immix_heap::blocking(f)
-    }
-    #[cfg(not(unix))]
-    {
-        f()
+thread_local! {
+    /// How many [`blocking`] regions the calling thread is in.
+    static REGIONS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The calling thread's place in one more region, which ends when this
+/// drops, so on a panic too.
+struct Region {
+    /// The outermost region's `thread_unblock`.
+    unblock: Option<(&'static HostHeap, unsafe extern "C" fn(*mut c_void))>,
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        REGIONS.with(|n| n.set(n.get() - 1));
+        if let Some((h, unblock)) = self.unblock {
+            unsafe { unblock(h.context) };
+        }
     }
 }
 
-/// Whether a collector counts a thread in [`blocking`] as running: a
-/// host's does, as its table has no slot for the wait. An idle thread then
-/// leaves the heap instead ([`ThreadGuard::idle`]).
+/// Run `f` as a blocking region of the program's heap: a collection on
+/// another thread does not wait for this one until `f` returns. `f` waits;
+/// it touches no heap object, allocates nothing there, and registers and
+/// forgets no root. What the caller holds is read meanwhile, and a heap
+/// pointer that only `f`'s own frames hold is not. Where there is no such
+/// heap, or its table has no slots for a wait, `f` just runs.
+///
+/// The region's end can wait for a collection, so the caller holds no lock
+/// that another thread waits for outside a region. [`lock`] is such a wait.
+#[inline]
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match installed() {
+        Some(h) => match (h.thread_block, h.thread_unblock) {
+            (Some(block), Some(unblock)) => region(h, block, unblock, f),
+            _ => f(),
+        },
+        None => f(),
+    }
+}
+
+#[inline(never)]
+fn region<R>(
+    h: &'static HostHeap,
+    block: unsafe extern "C" fn(*mut c_void, *const u8),
+    unblock: unsafe extern "C" fn(*mut c_void),
+    f: impl FnOnce() -> R,
+) -> R {
+    // A pointer the caller keeps in a register alone lies in this frame
+    // until the host counts the thread as running again.
+    let mut regs = [0usize; 12];
+    let outermost = REGIONS.with(|n| n.replace(n.get() + 1)) == 0;
+    let region = Region {
+        unblock: outermost.then_some((h, unblock)),
+    };
+    if outermost {
+        crate::collector::spill_callee_saved(&mut regs);
+        unsafe { block(h.context, regs.as_ptr().cast()) };
+    }
+    let result = f();
+    drop(region);
+    std::hint::black_box(&regs);
+    result
+}
+
+/// Lock `mutex`, waiting for it in a [`blocking`] region: for a lock that
+/// both program code and a thread that can be stopped take. The wait gives
+/// the lock up inside the region, whose end can wait for a collection, and
+/// takes it again outside.
+pub fn lock<T>(mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
+    if !knows_waits() {
+        return mutex.lock();
+    }
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => blocking(|| drop(mutex.lock())),
+        }
+    }
+}
+
+/// Whether the installed heap counts a thread in [`blocking`] as stopped.
+fn knows_waits() -> bool {
+    installed().is_some_and(|h| h.thread_block.is_some())
+}
+
+/// Whether a collector counts a thread in [`blocking`] as running, its
+/// table having no slots for a wait. An idle thread then leaves the heap
+/// instead ([`ThreadGuard::idle`]).
 pub(crate) fn blocking_counts_as_running() -> bool {
-    // This crate's own heap does know a waiting thread.
-    #[cfg(unix)]
-    {
-        is_installed() && !crate::immix_heap::active()
-    }
-    #[cfg(not(unix))]
-    {
-        is_installed()
-    }
+    is_installed() && !knows_waits()
 }
 
 /// Stop here while a collection on another thread waits for this one.
+#[inline]
 pub fn safepoint() {
-    #[cfg(unix)]
-    crate::immix_heap::safepoint();
+    let Some(h) = installed() else {
+        return;
+    };
+    match h.thread_safepoint {
+        // A thread in a region counts as stopped already.
+        Some(poll) if REGIONS.with(|n| n.get()) == 0 => unsafe { poll(h.context) },
+        Some(_) => {}
+        None => blocking(|| ()),
+    }
 }
 
 /// Count the calling thread among those a collection reads. A thread
@@ -605,6 +740,9 @@ pub mod reference {
             thread_enter,
             thread_leave,
             type_header: None,
+            thread_block: None,
+            thread_unblock: None,
+            thread_safepoint: None,
         }
     }
 }
