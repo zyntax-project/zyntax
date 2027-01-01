@@ -658,23 +658,25 @@ pub enum Op {
     },
 
     // ── aggregates (held as the address of their storage) ──
-    /// `dst` = the field of the aggregate at `src` named by the index
-    /// path `indices_pool[idx]`; `ty` is the aggregate's type.
+    /// `dst` = the field of type `ty` at `offset` in the aggregate at
+    /// `src`.
     ExtractValue {
         dst: Reg,
         src: Reg,
-        idx: u32,
+        offset: u32,
         ty: u32,
     },
-    /// Write `val` into the aggregate at `agg`; `dst` is its address.
-    /// In place where `slot` is `u32::MAX`, else into a copy in that
-    /// block of the frame (see [`crate::aggregate_storage`]).
+    /// Write `val` as the field of type `ty` at `offset` in the aggregate
+    /// at `agg`; `dst` is its address. In place where `slot` is
+    /// `u32::MAX`, else into a copy of its `size` bytes in that block of
+    /// the frame (see [`crate::aggregate_storage`]).
     InsertValue {
         dst: Reg,
         agg: Reg,
         val: Reg,
-        idx: u32,
+        offset: u32,
         ty: u32,
+        size: u32,
         slot: u32,
     },
     /// Move the aggregate the phi register `reg` names into the phi's own
@@ -895,8 +897,6 @@ pub struct CompiledFunction {
     pub args_pool: Vec<Vec<Reg>>,
     /// Each entry is a switch table: list of `(case_i64, target_pc)`.
     pub switch_pool: Vec<Vec<(i64, Pc)>>,
-    /// Each entry is the index path for `ExtractValue` / `InsertValue`.
-    pub indices_pool: Vec<Vec<u32>>,
     /// Per call site, the registers the collector reads while the call
     /// runs, one bit each: those live across it, and the constants.
     pub read_sets: Vec<Vec<u64>>,
@@ -2260,11 +2260,22 @@ fn lower_inst(
         } => {
             let dst = reg(*result)?;
             let src = reg(*aggregate)?;
-            let idx = cf.indices_pool.len() as u32;
-            cf.indices_pool.push(indices.clone());
-            let agg_ty = cf.reg_types[src as usize].clone();
-            let ty = type_idx(cf, &agg_ty);
-            cf.code.push(Op::ExtractValue { dst, src, idx, ty });
+            let agg_ty = &cf.reg_types[src as usize];
+            let op = match held(agg_ty) {
+                // The struct is its field.
+                Held::Flattened | Held::Scalar => Op::Move { dst, src },
+                Held::ByReference => {
+                    let (offset, leaf) = field_path(agg_ty, indices);
+                    let ty = type_idx(cf, &leaf);
+                    Op::ExtractValue {
+                        dst,
+                        src,
+                        offset: offset as u32,
+                        ty,
+                    }
+                }
+            };
+            cf.code.push(op);
         }
         HirInstruction::GetElementPtr {
             result,
@@ -2325,18 +2336,25 @@ fn lower_inst(
             let dst = reg(*result)?;
             let agg = reg(*aggregate)?;
             let val = reg(*value)?;
-            let idx = cf.indices_pool.len() as u32;
-            cf.indices_pool.push(indices.clone());
-            let agg_ty = cf.reg_types[agg as usize].clone();
-            let ty = type_idx(cf, &agg_ty);
-            cf.code.push(Op::InsertValue {
-                dst,
-                agg,
-                val,
-                idx,
-                ty,
-                slot: slot_of.get(result).copied().unwrap_or(u32::MAX),
-            });
+            let agg_ty = &cf.reg_types[agg as usize];
+            let op = match held(agg_ty) {
+                Held::Flattened | Held::Scalar => Op::Move { dst, src: val },
+                Held::ByReference => {
+                    let size = size_of_hir_ty(agg_ty) as u32;
+                    let (offset, leaf) = field_path(agg_ty, indices);
+                    let ty = type_idx(cf, &leaf);
+                    Op::InsertValue {
+                        dst,
+                        agg,
+                        val,
+                        offset: offset as u32,
+                        ty,
+                        size,
+                        slot: slot_of.get(result).copied().unwrap_or(u32::MAX),
+                    }
+                }
+            };
+            cf.code.push(op);
         }
         HirInstruction::Call {
             result,
@@ -5339,53 +5357,46 @@ impl HirInterpreter {
                     unsafe { write_typed(p, &v, target) };
                     pc += 1;
                 }
-                Op::ExtractValue { dst, src, idx, ty } => {
-                    let indices = &cf.indices_pool[*idx as usize];
-                    let agg_ty = &cf.type_pool[*ty as usize];
-                    regs[*dst as usize] = match held(agg_ty) {
-                        // The struct is its field.
-                        Held::Flattened | Held::Scalar => regs[*src as usize].clone(),
-                        Held::ByReference => {
-                            let base = ptr_of(&regs[*src as usize])?;
-                            let (offset, leaf) = field_path(agg_ty, indices);
-                            // SAFETY: `base` holds a value of `agg_ty`.
-                            unsafe { read_typed(base.add(offset), &leaf) }
-                        }
-                    };
+                Op::ExtractValue {
+                    dst,
+                    src,
+                    offset,
+                    ty,
+                } => {
+                    let base = ptr_of(&regs[*src as usize])?;
+                    let leaf = &cf.type_pool[*ty as usize];
+                    // SAFETY: `base` holds an aggregate with a `leaf` at
+                    // `offset`.
+                    regs[*dst as usize] = unsafe { read_typed(base.add(*offset as usize), leaf) };
                     pc += 1;
                 }
                 Op::InsertValue {
                     dst,
                     agg,
                     val,
-                    idx,
+                    offset,
                     ty,
+                    size,
                     slot,
                 } => {
-                    let indices = &cf.indices_pool[*idx as usize];
-                    let agg_ty = &cf.type_pool[*ty as usize];
-                    regs[*dst as usize] = match held(agg_ty) {
-                        Held::Flattened | Held::Scalar => regs[*val as usize].clone(),
-                        Held::ByReference => {
-                            let mut base = ptr_of(&regs[*agg as usize])?;
-                            if let Some(own) = blocks.get_mut(*slot as usize) {
-                                let size = size_of_hir_ty(agg_ty);
-                                if own.is_null() {
-                                    *own = self.frame_alloc(scratch, size.max(8));
-                                    if own.is_null() {
-                                        return Err(InterpError::OutOfMemory);
-                                    }
-                                }
-                                // SAFETY: both hold `size` bytes.
-                                unsafe { core::ptr::copy(base, *own, size) };
-                                base = *own;
+                    let mut base = ptr_of(&regs[*agg as usize])?;
+                    if let Some(own) = blocks.get_mut(*slot as usize) {
+                        let size = *size as usize;
+                        if own.is_null() {
+                            *own = self.frame_alloc(scratch, size.max(8));
+                            if own.is_null() {
+                                return Err(InterpError::OutOfMemory);
                             }
-                            let (offset, leaf) = field_path(agg_ty, indices);
-                            // SAFETY: `base` holds a value of `agg_ty`.
-                            unsafe { write_typed(base.add(offset), &regs[*val as usize], &leaf) };
-                            ZyntaxValue::Pointer(base)
                         }
-                    };
+                        // SAFETY: both hold `size` bytes.
+                        unsafe { core::ptr::copy(base, *own, size) };
+                        base = *own;
+                    }
+                    let leaf = &cf.type_pool[*ty as usize];
+                    // SAFETY: `base` holds an aggregate with a `leaf` at
+                    // `offset`.
+                    unsafe { write_typed(base.add(*offset as usize), &regs[*val as usize], leaf) };
+                    regs[*dst as usize] = ZyntaxValue::Pointer(base);
                     pc += 1;
                 }
                 Op::OwnPhi { reg, size, slot } => {
@@ -7481,6 +7492,66 @@ mod tests {
         assert_eq!(
             interp.call(&module, "f", vec![]).unwrap(),
             ZyntaxValue::Int(7)
+        );
+    }
+
+    /// `s = (undef with .1.1 = 7); return s.1.1` over `{i8, {i64, i32}}`:
+    /// the ops hold where the field lies and its type.
+    #[test]
+    fn bc_field_ops_hold_their_offset() {
+        let of = |fields: Vec<HirType>| {
+            HirType::Struct(crate::hir::HirStructType {
+                name: None,
+                fields: fields.into(),
+                packed: false,
+            })
+        };
+        let ty = of(vec![HirType::I8, of(vec![HirType::I64, HirType::I32])]);
+        let mut func = mk_fn("f", vec![], vec![HirType::I32]);
+        let seven = add_value(
+            &mut func,
+            HirType::I32,
+            HirValueKind::Constant(HirConstant::I32(7)),
+        );
+        let undef = add_value(&mut func, ty.clone(), HirValueKind::Undef);
+        let built = add_value(&mut func, ty.clone(), HirValueKind::Instruction);
+        let read = add_value(&mut func, HirType::I32, HirValueKind::Instruction);
+        let entry_id = func.entry_block;
+        let entry = func.blocks.get_mut(&entry_id).unwrap();
+        entry.instructions.push(HirInstruction::InsertValue {
+            result: built,
+            ty,
+            aggregate: undef,
+            value: seven,
+            indices: vec![1, 1],
+        });
+        entry.instructions.push(HirInstruction::ExtractValue {
+            result: read,
+            ty: HirType::I32,
+            aggregate: built,
+            indices: vec![1, 1],
+        });
+        entry.terminator = HirTerminator::Return { values: vec![read] };
+
+        let mut module = HirModule::new(InternedString::new_global("test"));
+        let cf = compile_function(&module, &mut Memory::new(), &func).unwrap();
+        let fields: Vec<(u32, &HirType)> = cf
+            .code
+            .iter()
+            .filter_map(|op| match op {
+                Op::InsertValue { offset, ty, .. } | Op::ExtractValue { offset, ty, .. } => {
+                    Some((*offset, &cf.type_pool[*ty as usize]))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fields, [(16, &HirType::I32), (16, &HirType::I32)]);
+
+        module.functions.insert(func.id, func);
+        let mut interp = HirInterpreter::new();
+        assert_eq!(
+            interp.call(&module, "f", vec![]).unwrap(),
+            ZyntaxValue::I32(7)
         );
     }
 
