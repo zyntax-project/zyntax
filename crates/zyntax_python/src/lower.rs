@@ -7766,8 +7766,7 @@ impl<'m> Lowerer<'m> {
             }
             let v = self.boxed_num(v);
             let node = match (v.ty, want) {
-                (Ty::Object, Ty::Float) => call("zb_any_float", vec![v.node], Ty::Float, span),
-                (Ty::Object, Ty::Int) => call("zb_any_int", vec![v.node], Ty::Int, span),
+                (Ty::Object, Ty::Float) => call("zb_any_real", vec![v.node], Ty::Float, span),
                 // A sequence of dynamic values: a string's characters,
                 // a typed list boxed.
                 (t, Ty::List(Elem::Object)) if t != Ty::List(Elem::Object) => {
@@ -9528,6 +9527,21 @@ impl<'m> Lowerer<'m> {
                 }
             }
             py::UnaryOp::UAdd | py::UnaryOp::USub | py::UnaryOp::Invert => {
+                // Only a number computes in place; any other value goes
+                // to the operator of dynamic ones, which raises.
+                let computes = match operand.ty {
+                    Ty::Int | Ty::Bool | Ty::Unknown | Ty::Class(_) => true,
+                    Ty::Float => u.op != py::UnaryOp::Invert,
+                    _ => false,
+                };
+                let operand = if computes {
+                    operand
+                } else {
+                    Val {
+                        node: self.coerce(operand, Ty::Object),
+                        ty: Ty::Object,
+                    }
+                };
                 let op = match u.op {
                     py::UnaryOp::USub => UnaryOp::Minus,
                     py::UnaryOp::Invert => UnaryOp::BitNot,
@@ -13165,7 +13179,10 @@ impl<'m> Lowerer<'m> {
                                 }
                             }
                         }
-                        _ => call("zb_any_int", vec![v.node], Ty::Int, span),
+                        _ => {
+                            let v = self.coerce(v, Ty::Object);
+                            call("zb_any_int", vec![v], Ty::Int, span)
+                        }
                     };
                     return Ok(Val { node, ty: Ty::Int });
                 }
@@ -13197,7 +13214,10 @@ impl<'m> Lowerer<'m> {
                                 }
                             }
                         }
-                        _ => call("zb_any_float", vec![v.node], Ty::Float, span),
+                        _ => {
+                            let v = self.coerce(v, Ty::Object);
+                            call("zb_any_float", vec![v], Ty::Float, span)
+                        }
                     };
                     return Ok(Val {
                         node,

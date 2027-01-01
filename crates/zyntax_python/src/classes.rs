@@ -1192,16 +1192,21 @@ fn is_foreign(x: Node, span: Span) -> Node {
 
 /// `raise TypeError("'<type>'" + what)`.
 fn type_error_stmt(x: Node, what: &str, span: Span) -> TypedNode<TypedStatement> {
+    raise_type_error(x, "'", &format!("'{what}"), span)
+}
+
+/// The TypeError that says `before`, the name of the type of `x`, `after`.
+fn raise_type_error(x: Node, before: &str, after: &str, span: Span) -> TypedNode<TypedStatement> {
     let message = binary(
         BinaryOp::Add,
         binary(
             BinaryOp::Add,
-            str_lit("'", span),
+            str_lit(before, span),
             call("zb_any_type", vec![x], Ty::Str, span),
             Ty::Str,
             span,
         ),
-        str_lit(&format!("'{what}"), span),
+        str_lit(after, span),
         Ty::Str,
         span,
     );
@@ -2114,21 +2119,48 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         statements,
         span,
     );
-    // Unary `-`, `+` and `~`: the class's dunder, by code.
+    // Unary `-`, `+` and `~`, and the conversions: the class's dunder, by
+    // code, or the TypeError of a class without it, whose name goes
+    // between the two texts.
     let code = var(intern("code"), Ty::Int, span);
     let mut statements = Vec::new();
-    for (value, method) in [
-        (0, "__neg__"),
-        (1, "__pos__"),
-        (2, "__invert__"),
-        (3, "__int__"),
-        (4, "__float__"),
-    ] {
-        let arms = per_class(
+    let unary: [(&[&str], &str, &str); 8] = [
+        (&["__neg__"], "bad operand type for unary -: '", "'"),
+        (&["__pos__"], "bad operand type for unary +: '", "'"),
+        (&["__invert__"], "bad operand type for unary ~: '", "'"),
+        (
+            &["__int__", "__index__"],
+            "int() argument must be a string, a bytes-like object or a real number, not '",
+            "'",
+        ),
+        (
+            &["__float__", "__index__"],
+            "float() argument must be a string or a real number, not '",
+            "'",
+        ),
+        (&["__abs__"], "bad operand type for abs(): '", "'"),
+        (&["__round__"], "type ", " doesn't define __round__ method"),
+        (
+            &["__index__"],
+            "indices must be integers or slices, not ",
+            "",
+        ),
+    ];
+    for (value, (methods, before, after)) in unary.into_iter().enumerate() {
+        // The first of the methods the class has that needs no argument.
+        let answering = |c: usize| {
+            methods.iter().copied().find(|m| {
+                module
+                    .method_sig(c, m)
+                    .is_some_and(|(sig, _)| sig.params.len() == 1)
+            })
+        };
+        let mut arms = per_class(
             module,
             x.clone(),
-            |c| module.method_sig(c, method).is_some(),
+            |c| answering(c).is_some(),
             |lowerer, c, obj| {
+                let method = answering(c).expect("picked");
                 let result = lowerer
                     .invoke(c, method, obj, vec![], span)
                     .expect("picked");
@@ -2137,11 +2169,20 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             },
             span,
         );
+        arms.push(raise_type_error(x.clone(), before, after, span));
+        arms.push(ret(
+            node(
+                TypedExpression::Literal(TypedLiteral::Null),
+                Ty::Object,
+                span,
+            ),
+            span,
+        ));
         statements.push(when(
             binary(
                 BinaryOp::Eq,
                 code.clone(),
-                int_lit(value, span),
+                int_lit(value as i64, span),
                 Ty::Bool,
                 span,
             ),
@@ -2149,7 +2190,6 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             span,
         ));
     }
-    statements.push(type_error_stmt(x.clone(), " has no unary operator", span));
     statements.push(ret(
         node(
             TypedExpression::Literal(TypedLiteral::Null),

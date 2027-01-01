@@ -95,7 +95,7 @@ fn is_integral(cat: &Local) -> Expr {
     or(is(cat, BOOL), is_int(cat))
 }
 /// Whether a custom-category box holds an instance of a frontend class.
-fn is_instance(x: Expr) -> Expr {
+pub(crate) fn is_instance(x: Expr) -> Expr {
     and(
         ge(kind(x.clone()), int(INSTANCE_KIND_BASE)),
         lt(kind(x), int(crate::lists::SHAPE_KIND_BASE)),
@@ -309,6 +309,9 @@ pub(crate) fn default_instance_hooks(policy: &Policy) -> Vec<Decl> {
     ]
 }
 
+fn repr_of(x: Expr) -> Expr {
+    call("zb_any_repr", vec![x], string())
+}
 fn quoted(x: Expr) -> Expr {
     add(add(text("'"), x), text("'"))
 }
@@ -621,6 +624,28 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ],
         ));
     }
+    // What `%x` and `%o` format: an integer, `code` naming the conversion
+    // in the TypeError of anything else.
+    let conversion = local("conversion", string());
+    d.push(define(
+        "zb_any_pct_integer",
+        &[&x, &conversion],
+        i64(),
+        vec![
+            cat.decl(category(x.e())),
+            when(
+                not(is_integral(&cat)),
+                vec![type_error(add(
+                    add(
+                        conversion.e(),
+                        text(" format: an integer is required, not "),
+                    ),
+                    type_name(x.e()),
+                ))],
+            ),
+            ret(number_i64(x.e(), cat.e())),
+        ],
+    ));
     // What `%d` formats: an int or a bool as it is, a float truncated,
     // anything else the TypeError.
     d.push(define(
@@ -1800,7 +1825,36 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             when(
                 is(&cat, STR),
-                vec![ret(call("zb_str_parse_int", vec![get_str(x.e())], i64()))],
+                vec![ret(call("zb_int_of_str", vec![get_str(x.e())], i64()))],
+            ),
+            when(
+                is(&cat, BYTES),
+                vec![
+                    when(
+                        eq(
+                            call("zb_str_is_int_literal", vec![get_str(x.e())], i64()),
+                            int(0),
+                        ),
+                        vec![fatal(
+                            "ValueError",
+                            add(
+                                text("invalid literal for int() with base 10: "),
+                                repr_of(x.e()),
+                            ),
+                        )],
+                    ),
+                    ret(call("zb_str_parse_int", vec![get_str(x.e())], i64())),
+                ],
+            ),
+            when(
+                not(is_number(cat.e())),
+                vec![type_error(add(
+                    text(
+                        "int() argument must be a string, a bytes-like object \
+                         or a real number, not ",
+                    ),
+                    quoted(type_name(x.e())),
+                ))],
             ),
             ret(number_i64(x.e(), cat.e())),
         ],
@@ -1813,17 +1867,96 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cat.decl(category(x.e())),
             when(
                 is(&cat, STR),
-                vec![ret(call("zb_str_parse_float", vec![get_str(x.e())], f64()))],
+                vec![ret(call("zb_float_of_str", vec![get_str(x.e())], f64()))],
             ),
             when(
                 and(is(&cat, CUSTOM), is_instance(x.e())),
+                vec![ret(call("zb_any_real", vec![x.e()], f64()))],
+            ),
+            when(
+                is(&cat, BYTES),
+                vec![
+                    when(
+                        and(
+                            eq(
+                                call("zb_str_is_float_literal", vec![get_str(x.e())], i64()),
+                                int(0),
+                            ),
+                            eq(
+                                call("zb_str_is_int_literal", vec![get_str(x.e())], i64()),
+                                int(0),
+                            ),
+                        ),
+                        vec![fatal(
+                            "ValueError",
+                            add(text("could not convert string to float: "), repr_of(x.e())),
+                        )],
+                    ),
+                    ret(call("zb_str_parse_float", vec![get_str(x.e())], f64())),
+                ],
+            ),
+            when(
+                not(is_number(cat.e())),
+                vec![type_error(add(
+                    text("float() argument must be a string or a real number, not "),
+                    quoted(type_name(x.e())),
+                ))],
+            ),
+            ret(number_f64(x.e(), cat.e())),
+        ],
+    ));
+    // The number a function of real numbers is given: an instance
+    // answers through its class.
+    d.push(define(
+        "zb_any_real",
+        &[&x],
+        f64(),
+        vec![
+            when(
+                and(eq(category(x.e()), int(CUSTOM)), is_instance(x.e())),
                 vec![ret(call(
                     "zb_any_as_f64",
                     vec![call("zb_hook_instance_unary", vec![int(4), x.e()], any())],
                     f64(),
                 ))],
             ),
-            ret(number_f64(x.e(), cat.e())),
+            ret(call("zb_any_as_f64", vec![x.e()], f64())),
+        ],
+    ));
+    // The position `i` names in the sequence `x`.
+    let at = local("i", any());
+    let held = local("held", i64());
+    d.push(define(
+        "zb_any_index",
+        &[&at, &x],
+        i64(),
+        vec![
+            cat.decl(category(at.e())),
+            when(is_integral(&cat), vec![ret(number_i64(at.e(), cat.e()))]),
+            when(
+                and(is(&cat, CUSTOM), is_instance(at.e())),
+                vec![ret(call(
+                    "zb_any_as_i64",
+                    vec![call("zb_hook_instance_unary", vec![int(7), at.e()], any())],
+                    i64(),
+                ))],
+            ),
+            held.decl(category(x.e())),
+            when(
+                is(&held, STR),
+                vec![type_error(add(
+                    text("string indices must be integers, not "),
+                    quoted(type_name(at.e())),
+                ))],
+            ),
+            type_error(add(
+                add(
+                    if_expr(is(&held, BYTES), text("byte"), type_name(x.e())),
+                    text(" indices must be integers or slices, not "),
+                ),
+                type_name(at.e()),
+            )),
+            ret(int(0)),
         ],
     ));
     d.push(define(
@@ -1858,21 +1991,29 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(box_i64(sub(int(0), number_i64(x.e(), cat.e())))),
         ],
     ));
-    let same = kept("x", any());
     d.push(define(
         "zb_any_pos",
-        &[&same],
+        &[&x],
         any(),
         vec![
+            cat.decl(category(x.e())),
+            when(is(&cat, FLOAT), vec![ret(box_f64(get_f64(x.e())))]),
             when(
-                and(eq(category(same.e()), int(CUSTOM)), is_instance(same.e())),
+                and(is(&cat, CUSTOM), is_instance(x.e())),
                 vec![ret(call(
                     "zb_hook_instance_unary",
-                    vec![int(1), same.e()],
+                    vec![int(1), x.e()],
                     any(),
                 ))],
             ),
-            ret(same.e()),
+            when(
+                not(is_number(cat.e())),
+                vec![type_error(add(
+                    text("bad operand type for unary +: "),
+                    quoted(type_name(x.e())),
+                ))],
+            ),
+            ret(box_i64(number_i64(x.e(), cat.e()))),
         ],
     ));
     let f = local("f", f64());
@@ -1891,6 +2032,21 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(box_f64(f.e())),
                 ],
             ),
+            when(
+                and(is(&cat, CUSTOM), is_instance(x.e())),
+                vec![ret(call(
+                    "zb_hook_instance_unary",
+                    vec![int(5), x.e()],
+                    any(),
+                ))],
+            ),
+            when(
+                not(is_number(cat.e())),
+                vec![type_error(add(
+                    text("bad operand type for abs(): "),
+                    quoted(type_name(x.e())),
+                ))],
+            ),
             n.decl(number_i64(x.e(), cat.e())),
             when(lt(n.e(), int(0)), vec![n.set(sub(int(0), n.e()))]),
             ret(box_i64(n.e())),
@@ -1901,15 +2057,23 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         &[&x],
         any(),
         vec![
+            cat.decl(category(x.e())),
             when(
-                and(eq(category(x.e()), int(CUSTOM)), is_instance(x.e())),
+                and(is(&cat, CUSTOM), is_instance(x.e())),
                 vec![ret(call(
                     "zb_hook_instance_unary",
                     vec![int(2), x.e()],
                     any(),
                 ))],
             ),
-            ret(box_i64(sub(int(-1), number_i64(x.e(), category(x.e()))))),
+            when(
+                not(is_integral(&cat)),
+                vec![type_error(add(
+                    text("bad operand type for unary ~: "),
+                    quoted(type_name(x.e())),
+                ))],
+            ),
+            ret(box_i64(sub(int(-1), number_i64(x.e(), cat.e())))),
         ],
     ));
 
@@ -2681,11 +2845,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     ]);
     d.push(define("zb_seq_len_any", &[&x], i64(), len_arms));
     let i = local("i", any());
-    let index = |i: Expr| call("zb_any_int", vec![i], i64());
+    let index = |i: Expr, x: Expr| call("zb_any_index", vec![i, x], i64());
     let list_get = |k: Kind, x: Expr, i: Expr| {
         call(
             &format!("zb_list_get_{}", k.suffix()),
-            vec![unbox(k, x), index(i)],
+            vec![unbox(k, x.clone()), index(i, x)],
             k.ty(),
         )
     };
@@ -2771,7 +2935,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 is(&cat, STR),
                 vec![ret(box_str(call(
                     "zb_str_get",
-                    vec![get_str(x.e()), index(i.e())],
+                    vec![get_str(x.e()), index(i.e(), x.e())],
                     string(),
                 )))],
             ),
@@ -2779,7 +2943,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 is(&cat, BYTES),
                 vec![ret(box_i64(call(
                     "zb_bytes_index",
-                    vec![get_str(x.e()), index(i.e())],
+                    vec![get_str(x.e()), index(i.e(), x.e())],
                     i64(),
                 )))],
             ),
@@ -2839,13 +3003,13 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 is_shaped(x.e()),
                 vec![ret(call(
                     "zb_hook_shaped_get",
-                    vec![x.e(), index(i.e())],
+                    vec![x.e(), index(i.e(), x.e())],
                     any(),
                 ))],
             ),
             ret(call(
                 "zb_list_get_any",
-                vec![iter(x.e()), index(i.e())],
+                vec![iter(x.e()), index(i.e(), x.e())],
                 any(),
             )),
         ],
@@ -2993,7 +3157,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let list_set = |k: Kind, x: Expr, i: Expr, v: Expr| {
         expr(call(
             &format!("zb_list_set_{}", k.suffix()),
-            vec![unbox(k, x), index(i), v],
+            vec![unbox(k, x.clone()), index(i, x), v],
             unit(),
         ))
     };
@@ -3087,7 +3251,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![
                     expr(call(
                         "zb_hook_shaped_set",
-                        vec![x.e(), index(i.e()), v.e()],
+                        vec![x.e(), index(i.e(), x.e()), v.e()],
                         unit(),
                     )),
                     ret_void(),
@@ -3114,7 +3278,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             expr(call(
                 "zb_list_set_any",
-                vec![unbox(Kind::Any, x.e()), index(i.e()), v.e()],
+                vec![unbox(Kind::Any, x.e()), index(i.e(), x.e()), v.e()],
                 unit(),
             )),
             ret_void(),
@@ -3274,7 +3438,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             expr(call(
                 "zb_list_pop_any",
-                vec![unbox(Kind::Any, x.e()), index(i.e())],
+                vec![unbox(Kind::Any, x.e()), index(i.e(), x.e())],
                 any(),
             )),
             ret_void(),
@@ -3835,24 +3999,37 @@ fn rounding() -> Vec<Decl> {
     )));
     d.push(define("zb_round_digits", &[&x, &digits], f64(), body));
     let v = local("x", any());
+    let cat = local("cat", i64());
+    let no_round = |v: Expr| {
+        type_error(add(
+            add(text("type "), type_name(v)),
+            text(" doesn't define __round__ method"),
+        ))
+    };
     d.push(define(
         "zb_any_round",
         &[&v],
         any(),
         vec![
+            cat.decl(category(v.e())),
             when(
-                eq(call("zb_any_category", vec![v.e()], i64()), int(FLOAT)),
+                is(&cat, FLOAT),
+                vec![ret(box_i64(call(
+                    "zb_round_half_even",
+                    vec![get_f64(v.e())],
+                    i64(),
+                )))],
+            ),
+            when(
+                and(is(&cat, CUSTOM), is_instance(v.e())),
                 vec![ret(call(
-                    "zb_box_i64",
-                    vec![call(
-                        "zb_round_half_even",
-                        vec![call("zb_box_get_f64", vec![v.e()], f64())],
-                        i64(),
-                    )],
+                    "zb_hook_instance_unary",
+                    vec![int(6), v.e()],
                     any(),
                 ))],
             ),
-            ret(v.e()),
+            when(not(is_integral(&cat)), vec![no_round(v.e())]),
+            ret(box_i64(number_i64(v.e(), cat.e()))),
         ],
     ));
     // With digits: a float stays a float; an int rounds only when the
@@ -3863,34 +4040,28 @@ fn rounding() -> Vec<Decl> {
         &[&v, &digits],
         any(),
         vec![
+            cat.decl(category(v.e())),
             when(
-                eq(call("zb_any_category", vec![v.e()], i64()), int(FLOAT)),
-                vec![ret(call(
-                    "zb_box_f64",
-                    vec![call(
-                        "zb_round_digits",
-                        vec![call("zb_box_get_f64", vec![v.e()], f64()), digits.e()],
-                        f64(),
-                    )],
-                    any(),
-                ))],
+                is(&cat, FLOAT),
+                vec![ret(box_f64(call(
+                    "zb_round_digits",
+                    vec![get_f64(v.e()), digits.e()],
+                    f64(),
+                )))],
             ),
-            when(ge(digits.e(), int(0)), vec![ret(v.e())]),
-            ret(call(
-                "zb_box_i64",
-                vec![cast(
-                    call(
-                        "zb_round_digits",
-                        vec![
-                            cast(call("zb_any_int", vec![v.e()], i64()), f64()),
-                            digits.e(),
-                        ],
-                        f64(),
-                    ),
-                    i64(),
-                )],
-                any(),
-            )),
+            when(not(is_integral(&cat)), vec![no_round(v.e())]),
+            when(
+                ge(digits.e(), int(0)),
+                vec![ret(box_i64(number_i64(v.e(), cat.e())))],
+            ),
+            ret(box_i64(cast(
+                call(
+                    "zb_round_digits",
+                    vec![number_f64(v.e(), cat.e()), digits.e()],
+                    f64(),
+                ),
+                i64(),
+            ))),
         ],
     ));
     d

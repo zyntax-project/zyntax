@@ -1032,7 +1032,15 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
         ));
         s
     };
-    let int_of_arg = || call("zb_any_int", vec![arg.e()], i64());
+    let int_of_arg = || {
+        call(
+            "zb_any_as_i64",
+            vec![call("zb_any_pct_int", vec![arg.e()], any())],
+            i64(),
+        )
+    };
+    let integer_arg =
+        |conversion: &str| call("zb_any_pct_integer", vec![arg.e(), text(conversion)], i64());
     d.push(define(
         "zb_bytes_format",
         &[&fmt, &args],
@@ -1094,7 +1102,11 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                                         eq(c.e(), int(99)),
                                         {
                                             let mut s = next_arg();
-                                            s.push(v.decl(int_of_arg()));
+                                            s.push(v.decl(call(
+                                                "zb_any_as_i64",
+                                                vec![arg.e()],
+                                                i64(),
+                                            )));
                                             s.push(when(
                                                 or(lt(v.e(), int(0)), gt(v.e(), int(255))),
                                                 vec![fatal(
@@ -1111,7 +1123,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                                                 let mut s = next_arg();
                                                 s.extend(padded(vec![piece.set(call(
                                                     "zb_str_of_int_radix",
-                                                    vec![int_of_arg(), int32(16)],
+                                                    vec![integer_arg("%x"), int32(16)],
                                                     string(),
                                                 ))]));
                                                 s
@@ -1122,7 +1134,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                                                     let mut s = next_arg();
                                                     s.extend(padded(vec![piece.set(call(
                                                         "zb_str_of_int_radix",
-                                                        vec![int_of_arg(), int32(8)],
+                                                        vec![integer_arg("%o"), int32(8)],
                                                         string(),
                                                     ))]));
                                                     s

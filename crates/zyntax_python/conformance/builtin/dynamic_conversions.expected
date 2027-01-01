@@ -1,0 +1,298 @@
+3
+2
+1
+12
+ValueError invalid literal for int() with base 10: '2.5'
+ValueError invalid literal for int() with base 10: 'x'
+ValueError invalid literal for int() with base 10: ''
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'NoneType'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'list'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'tuple'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'dict'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'set'
+7
+ValueError invalid literal for int() with base 10: b'x'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'Plain'
+9
+1
+3.0
+2.5
+1.0
+12.0
+2.5
+ValueError could not convert string to float: 'x'
+ValueError could not convert string to float: ''
+TypeError float() argument must be a string or a real number, not 'NoneType'
+TypeError float() argument must be a string or a real number, not 'list'
+TypeError float() argument must be a string or a real number, not 'tuple'
+TypeError float() argument must be a string or a real number, not 'dict'
+TypeError float() argument must be a string or a real number, not 'set'
+7.0
+ValueError could not convert string to float: b'x'
+TypeError float() argument must be a string or a real number, not 'Plain'
+2.5
+1.0
+3
+2.5
+1
+TypeError bad operand type for abs(): 'str'
+TypeError bad operand type for abs(): 'str'
+TypeError bad operand type for abs(): 'str'
+TypeError bad operand type for abs(): 'str'
+TypeError bad operand type for abs(): 'NoneType'
+TypeError bad operand type for abs(): 'list'
+TypeError bad operand type for abs(): 'tuple'
+TypeError bad operand type for abs(): 'dict'
+TypeError bad operand type for abs(): 'set'
+TypeError bad operand type for abs(): 'bytes'
+TypeError bad operand type for abs(): 'bytes'
+TypeError bad operand type for abs(): 'Plain'
+abs
+TypeError bad operand type for abs(): 'Index'
+3
+2
+1
+TypeError type str doesn't define __round__ method
+TypeError type str doesn't define __round__ method
+TypeError type str doesn't define __round__ method
+TypeError type str doesn't define __round__ method
+TypeError type NoneType doesn't define __round__ method
+TypeError type list doesn't define __round__ method
+TypeError type tuple doesn't define __round__ method
+TypeError type dict doesn't define __round__ method
+TypeError type set doesn't define __round__ method
+TypeError type bytes doesn't define __round__ method
+TypeError type bytes doesn't define __round__ method
+TypeError type Plain doesn't define __round__ method
+round
+TypeError type Index doesn't define __round__ method
+-4
+TypeError bad operand type for unary ~: 'float'
+-2
+TypeError bad operand type for unary ~: 'str'
+TypeError bad operand type for unary ~: 'str'
+TypeError bad operand type for unary ~: 'str'
+TypeError bad operand type for unary ~: 'str'
+TypeError bad operand type for unary ~: 'NoneType'
+TypeError bad operand type for unary ~: 'list'
+TypeError bad operand type for unary ~: 'tuple'
+TypeError bad operand type for unary ~: 'dict'
+TypeError bad operand type for unary ~: 'set'
+TypeError bad operand type for unary ~: 'bytes'
+TypeError bad operand type for unary ~: 'bytes'
+TypeError bad operand type for unary ~: 'Plain'
+TypeError bad operand type for unary ~: 'Numeric'
+TypeError bad operand type for unary ~: 'Index'
+-3
+-2.5
+-1
+TypeError bad operand type for unary -: 'str'
+TypeError bad operand type for unary -: 'str'
+TypeError bad operand type for unary -: 'str'
+TypeError bad operand type for unary -: 'str'
+TypeError bad operand type for unary -: 'NoneType'
+TypeError bad operand type for unary -: 'list'
+TypeError bad operand type for unary -: 'tuple'
+TypeError bad operand type for unary -: 'dict'
+TypeError bad operand type for unary -: 'set'
+TypeError bad operand type for unary -: 'bytes'
+TypeError bad operand type for unary -: 'bytes'
+TypeError bad operand type for unary -: 'Plain'
+TypeError bad operand type for unary -: 'Numeric'
+TypeError bad operand type for unary -: 'Index'
+3
+2.5
+1
+TypeError bad operand type for unary +: 'str'
+TypeError bad operand type for unary +: 'str'
+TypeError bad operand type for unary +: 'str'
+TypeError bad operand type for unary +: 'str'
+TypeError bad operand type for unary +: 'NoneType'
+TypeError bad operand type for unary +: 'list'
+TypeError bad operand type for unary +: 'tuple'
+TypeError bad operand type for unary +: 'dict'
+TypeError bad operand type for unary +: 'set'
+TypeError bad operand type for unary +: 'bytes'
+TypeError bad operand type for unary +: 'bytes'
+TypeError bad operand type for unary +: 'Plain'
+TypeError bad operand type for unary +: 'Numeric'
+TypeError bad operand type for unary +: 'Index'
+3
+    3
+3
+3.0
+ValueError Unknown format code 's' for object of type 'int'
+3
+3
+3
+3
+3.00
+2.5
+  2.5
+ValueError Unknown format code 'd' for object of type 'float'
+2.5
+ValueError Unknown format code 's' for object of type 'float'
+2.5
+ValueError Unknown format code 'x' for object of type 'float'
+2
+TypeError %x format: an integer is required, not float
+2.50
+1
+    1
+1
+1.0
+ValueError Unknown format code 's' for object of type 'bool'
+True
+1
+1
+1
+1.00
+TypeError type str doesn't define __round__ method
+  12 
+ValueError Unknown format code 'd' for object of type 'str'
+ValueError Unknown format code 'f' for object of type 'str'
+ 12 
+ 12 
+ValueError Unknown format code 'x' for object of type 'str'
+TypeError %d format: a real number is required, not str
+TypeError %x format: an integer is required, not str
+TypeError must be real number, not str
+TypeError type str doesn't define __round__ method
+  2.5
+ValueError Unknown format code 'd' for object of type 'str'
+ValueError Unknown format code 'f' for object of type 'str'
+2.5
+2.5
+ValueError Unknown format code 'x' for object of type 'str'
+TypeError %d format: a real number is required, not str
+TypeError %x format: an integer is required, not str
+TypeError must be real number, not str
+TypeError type str doesn't define __round__ method
+    x
+ValueError Unknown format code 'd' for object of type 'str'
+ValueError Unknown format code 'f' for object of type 'str'
+x
+x
+ValueError Unknown format code 'x' for object of type 'str'
+TypeError %d format: a real number is required, not str
+TypeError %x format: an integer is required, not str
+TypeError must be real number, not str
+TypeError type str doesn't define __round__ method
+     
+ValueError Unknown format code 'd' for object of type 'str'
+ValueError Unknown format code 'f' for object of type 'str'
+
+
+ValueError Unknown format code 'x' for object of type 'str'
+TypeError %d format: a real number is required, not str
+TypeError %x format: an integer is required, not str
+TypeError must be real number, not str
+TypeError type NoneType doesn't define __round__ method
+TypeError unsupported format string passed to NoneType.__format__
+TypeError unsupported format string passed to NoneType.__format__
+TypeError unsupported format string passed to NoneType.__format__
+TypeError unsupported format string passed to NoneType.__format__
+None
+TypeError unsupported format string passed to NoneType.__format__
+TypeError %d format: a real number is required, not NoneType
+TypeError %x format: an integer is required, not NoneType
+TypeError must be real number, not NoneType
+TypeError type list doesn't define __round__ method
+TypeError unsupported format string passed to list.__format__
+TypeError unsupported format string passed to list.__format__
+TypeError unsupported format string passed to list.__format__
+TypeError unsupported format string passed to list.__format__
+[1]
+TypeError unsupported format string passed to list.__format__
+TypeError %d format: a real number is required, not list
+TypeError %x format: an integer is required, not list
+TypeError must be real number, not list
+TypeError type tuple doesn't define __round__ method
+TypeError unsupported format string passed to tuple.__format__
+TypeError unsupported format string passed to tuple.__format__
+TypeError unsupported format string passed to tuple.__format__
+TypeError unsupported format string passed to tuple.__format__
+(1,)
+TypeError unsupported format string passed to tuple.__format__
+TypeError type dict doesn't define __round__ method
+TypeError unsupported format string passed to dict.__format__
+TypeError unsupported format string passed to dict.__format__
+TypeError unsupported format string passed to dict.__format__
+TypeError unsupported format string passed to dict.__format__
+{1: 2}
+TypeError unsupported format string passed to dict.__format__
+TypeError %d format: a real number is required, not dict
+TypeError %x format: an integer is required, not dict
+TypeError must be real number, not dict
+TypeError type set doesn't define __round__ method
+TypeError unsupported format string passed to set.__format__
+TypeError unsupported format string passed to set.__format__
+TypeError unsupported format string passed to set.__format__
+TypeError unsupported format string passed to set.__format__
+{1}
+TypeError unsupported format string passed to set.__format__
+TypeError %d format: a real number is required, not set
+TypeError %x format: an integer is required, not set
+TypeError must be real number, not set
+TypeError type bytes doesn't define __round__ method
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+b'7'
+TypeError unsupported format string passed to bytes.__format__
+TypeError %d format: a real number is required, not bytes
+TypeError %x format: an integer is required, not bytes
+TypeError must be real number, not bytes
+TypeError type bytes doesn't define __round__ method
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+TypeError unsupported format string passed to bytes.__format__
+b'x'
+TypeError unsupported format string passed to bytes.__format__
+TypeError %d format: a real number is required, not bytes
+TypeError %x format: an integer is required, not bytes
+TypeError must be real number, not bytes
+a
+a
+TypeError list indices must be integers or slices, not float
+TypeError list indices must be integers or slices, not str
+TypeError list indices must be integers or slices, not NoneType
+b
+b
+TypeError string indices must be integers, not 'float'
+TypeError string indices must be integers, not 'str'
+TypeError string indices must be integers, not 'NoneType'
+2.5
+2.5
+TypeError tuple indices must be integers or slices, not float
+TypeError tuple indices must be integers or slices, not str
+TypeError tuple indices must be integers or slices, not NoneType
+98
+98
+TypeError byte indices must be integers or slices, not float
+TypeError byte indices must be integers or slices, not str
+TypeError byte indices must be integers or slices, not NoneType
+TypeError bad operand type for unary ~: 'str'
+TypeError bad operand type for unary -: 'str'
+TypeError bad operand type for unary +: 'list'
+TypeError bad operand type for unary ~: 'float'
+TypeError bad operand type for unary ~: 'dict'
+TypeError bad operand type for abs(): 'str'
+TypeError type list doesn't define __round__ method
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'list'
+TypeError float() argument must be a string or a real number, not 'dict'
+TypeError int() argument must be a string, a bytes-like object or a real number, not 'NoneType'
+1
+1
+ValueError Unknown format code 'd' for object of type 'str'
+TypeError unsupported format string passed to list.__format__
+ValueError Unknown format code 'd' for object of type 'float'
+    1
+TypeError unsupported format string passed to NoneType.__format__
+TypeError %d format: a real number is required, not str
+TypeError %x format: an integer is required, not float
+TypeError must be real number, not str
+TypeError %o format: an integer is required, not list
+1 x

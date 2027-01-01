@@ -265,6 +265,22 @@ pub(crate) fn declarations() -> Vec<Decl> {
         }
         e
     };
+    // The presentation type is not one of the value's.
+    let unknown_code = || {
+        fatal(
+            "ValueError",
+            add(
+                add(
+                    add(
+                        text("Unknown format code '"),
+                        call("zb_str_of_code", vec![cast(ty.e(), i32())], string()),
+                    ),
+                    text("' for object of type '"),
+                ),
+                add(call("zb_any_type", vec![x.e()], string()), text("'")),
+            ),
+        )
+    };
     d.push(define(
         "zb_any_fmt",
         &[
@@ -276,6 +292,7 @@ pub(crate) fn declarations() -> Vec<Decl> {
             when(
                 and(ge(cat.e(), int(1)), le(cat.e(), int(3))),
                 vec![
+                    when(is_ty(&ty, 's'), vec![unknown_code()]),
                     when(
                         float_ty(),
                         vec![ret(call(
@@ -290,21 +307,6 @@ pub(crate) fn declarations() -> Vec<Decl> {
                                 grouping.e(),
                                 precision.e(),
                                 ty.e(),
-                            ],
-                            string(),
-                        ))],
-                    ),
-                    // A bool with no presentation type prints its name.
-                    when(
-                        and(eq(cat.e(), int(1)), eq(ty.e(), int(0))),
-                        vec![ret(call(
-                            "zb_fmt_str",
-                            vec![
-                                call("zb_any_str", vec![x.e()], string()),
-                                fill.e(),
-                                align.e(),
-                                width.e(),
-                                precision.e(),
                             ],
                             string(),
                         ))],
@@ -328,21 +330,51 @@ pub(crate) fn declarations() -> Vec<Decl> {
             ),
             when(
                 eq(cat.e(), int(4)),
-                vec![ret(call(
-                    "zb_fmt_float",
-                    vec![
-                        call("zb_box_get_f64", vec![x.e()], f64()),
-                        fill.e(),
-                        align.e(),
-                        sign.e(),
-                        zero.e(),
-                        width.e(),
-                        grouping.e(),
-                        precision.e(),
-                        ty.e(),
-                    ],
-                    string(),
-                ))],
+                vec![
+                    when(
+                        not(or(float_ty(), or(eq(ty.e(), int(0)), is_ty(&ty, 'n')))),
+                        vec![unknown_code()],
+                    ),
+                    ret(call(
+                        "zb_fmt_float",
+                        vec![
+                            call("zb_box_get_f64", vec![x.e()], f64()),
+                            fill.e(),
+                            align.e(),
+                            sign.e(),
+                            zero.e(),
+                            width.e(),
+                            grouping.e(),
+                            precision.e(),
+                            ty.e(),
+                        ],
+                        string(),
+                    )),
+                ],
+            ),
+            // An instance formats as its text.
+            if_(
+                eq(cat.e(), int(5)),
+                vec![when(
+                    not(or(eq(ty.e(), int(0)), is_ty(&ty, 's'))),
+                    vec![unknown_code()],
+                )],
+                vec![when(
+                    not(and(
+                        eq(cat.e(), int(255)),
+                        crate::dynamic::is_instance(x.e()),
+                    )),
+                    vec![fatal(
+                        "TypeError",
+                        add(
+                            add(
+                                text("unsupported format string passed to "),
+                                call("zb_any_type", vec![x.e()], string()),
+                            ),
+                            text(".__format__"),
+                        ),
+                    )],
+                )],
             ),
             ret(call(
                 "zb_fmt_str",

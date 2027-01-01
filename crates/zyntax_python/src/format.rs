@@ -33,6 +33,18 @@ pub(crate) struct Spec {
 }
 
 impl Spec {
+    /// Whether the spec asks for nothing.
+    fn is_empty(&self) -> bool {
+        self.align == 0
+            && self.sign == 0
+            && !self.alt
+            && !self.zero
+            && self.width < 0
+            && self.grouping == 0
+            && self.precision < 0
+            && self.ty == 0
+    }
+
     /// Whether the spec asks for a float presentation.
     fn wants_float(&self) -> bool {
         matches!(
@@ -841,32 +853,53 @@ impl Lowerer<'_> {
                         node: crate::lower::cast(value.node, Ty::Int, span),
                         ty: Ty::Int,
                     },
+                    Ty::Int | Ty::Bool => value,
                     // A float found at run time truncates as a typed one.
-                    Ty::Object => {
-                        let node = crate::lower::call(
-                            "zb_any_pct_int",
-                            vec![value.node],
-                            Ty::Object,
-                            span,
-                        );
+                    _ => {
+                        let boxed = self.coerce(value, Ty::Object);
+                        let node =
+                            crate::lower::call("zb_any_pct_int", vec![boxed], Ty::Object, span);
                         self.checked(Val {
                             node,
                             ty: Ty::Object,
                         })
                     }
-                    _ => value,
                 }
             }
             'x' | 'X' | 'o' => {
                 spec.ty = conversion as i64;
-                value
+                match value.ty {
+                    Ty::Int | Ty::Bool => value,
+                    _ => {
+                        let boxed = self.coerce(value, Ty::Object);
+                        let name = crate::lower::str_lit(&format!("%{conversion}"), span);
+                        self.checked(Val {
+                            node: crate::lower::call(
+                                "zb_any_pct_integer",
+                                vec![boxed, name],
+                                Ty::Int,
+                                span,
+                            ),
+                            ty: Ty::Int,
+                        })
+                    }
+                }
             }
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                 spec.ty = conversion as i64;
                 if spec.precision < 0 {
                     spec.precision = 6;
                 }
-                value
+                match value.ty {
+                    Ty::Int | Ty::Bool | Ty::Float => value,
+                    _ => {
+                        let boxed = self.coerce(value, Ty::Object);
+                        self.checked(Val {
+                            node: crate::lower::call("zb_any_real", vec![boxed], Ty::Float, span),
+                            ty: Ty::Float,
+                        })
+                    }
+                }
             }
             other => {
                 return Err(Error::unsupported_span(
@@ -917,6 +950,26 @@ impl Lowerer<'_> {
         };
         let common =
             |spec: &Spec| vec![lit_str(&spec.fill), lit_int(spec.align), lit_int(spec.sign)];
+        if spec.is_empty() && nested.width.is_none() && nested.precision.is_none() {
+            return self.str_of(value);
+        }
+        // A presentation type the value's own type does not have, or a
+        // type that takes no spec, is for the dynamic formatter to raise.
+        let known = match value.ty {
+            Ty::Int | Ty::Bool => spec.ty_char() != Some('s'),
+            Ty::Float => spec.wants_float() || matches!(spec.ty_char(), None | Some('n')),
+            Ty::Str => matches!(spec.ty_char(), None | Some('s')),
+            Ty::Object | Ty::Unknown => true,
+            _ => false,
+        };
+        let value = if known {
+            value
+        } else {
+            Val {
+                node: self.coerce(value, Ty::Object),
+                ty: Ty::Object,
+            }
+        };
         match value.ty {
             Ty::Int | Ty::Bool if spec.wants_float() => {
                 let v = self.coerce(value, Ty::Float);
@@ -930,18 +983,6 @@ impl Lowerer<'_> {
                     lit_int(spec.ty),
                 ]);
                 crate::lower::call("zb_fmt_float", args, Ty::Str, span)
-            }
-            Ty::Bool if spec.ty == 0 => {
-                let text = self.str_of(value);
-                self.format_with(
-                    Val {
-                        node: text,
-                        ty: Ty::Str,
-                    },
-                    spec,
-                    nested,
-                    span,
-                )
             }
             Ty::Int | Ty::Bool => {
                 let v = self.coerce(value, Ty::Int);
@@ -979,7 +1020,11 @@ impl Lowerer<'_> {
                     precision(),
                     lit_int(spec.ty),
                 ]);
-                crate::lower::call("zb_any_fmt", args, Ty::Str, span)
+                self.checked(Val {
+                    node: crate::lower::call("zb_any_fmt", args, Ty::Str, span),
+                    ty: Ty::Str,
+                })
+                .node
             }
             _ => {
                 let text = self.str_of(value);
