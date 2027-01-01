@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798808252,"nonce":"j+rBb5E7gwBSlvrP6Oi6DqlFaZc=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820999,"nonce":"PzAfWZBt0fVloCFIYI5HcQ2R+vI=","message":"Fixed by bcd62a1ada1ec5cb54567d1af9f85cb2944f2b05 (\"Lua: ...metamethod stores...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
