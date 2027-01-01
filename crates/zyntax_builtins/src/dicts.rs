@@ -29,6 +29,7 @@
 //! dynamic keys and values with no suffix, and a frontend generates the
 //! typed shapes its program uses.
 
+use crate::Policy;
 use crate::build::*;
 use crate::lists::Field;
 use crate::{DICT_TAG, SET_TAG, TUPLE_TAG, list_of};
@@ -141,7 +142,7 @@ fn at(xs: Expr, i: Expr) -> Expr {
 /// What a table hashes a dynamic key by, and the TypeError it raises
 /// for one that cannot hash: the key's own type and the table's kind
 /// around what `hash` says of it.
-fn key_hashes() -> Vec<Decl> {
+fn key_hashes(policy: &Policy) -> Vec<Decl> {
     let k = borrowed("k", any());
     let set = local("set", boolean());
     let cat = local("cat", i64());
@@ -196,20 +197,24 @@ fn key_hashes() -> Vec<Decl> {
             "zb_key_hash",
             &[&k, &set],
             i64(),
-            vec![
-                cat.decl(call("zb_any_category", vec![k.e()], i64())),
-                when(plain, vec![ret(any_hash())]),
-                known.set(bool(false)),
-                h.decl(any_hash()),
-                when(
-                    call("zb_hook_pending", vec![], boolean()),
-                    vec![
-                        expr(call("zb_refuse_key", vec![k.e(), set.e()], unit())),
-                        ret(int(0)),
-                    ],
-                ),
-                ret(h.e()),
-            ],
+            if policy.container_equality {
+                vec![
+                    cat.decl(call("zb_any_category", vec![k.e()], i64())),
+                    when(plain, vec![ret(any_hash())]),
+                    known.set(bool(false)),
+                    h.decl(any_hash()),
+                    when(
+                        call("zb_hook_pending", vec![], boolean()),
+                        vec![
+                            expr(call("zb_refuse_key", vec![k.e(), set.e()], unit())),
+                            ret(int(0)),
+                        ],
+                    ),
+                    ret(h.e()),
+                ]
+            } else {
+                vec![ret(any_hash())]
+            },
         ),
         // A key no entry can be equal to: absent, once known to hash.
         define(
@@ -324,10 +329,10 @@ fn key_errors(list_type: TypeId) -> Vec<Decl> {
     ]
 }
 
-pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
+pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let mut d = shared(list_type);
     d.extend(key_errors(list_type));
-    d.extend(key_hashes());
+    d.extend(key_hashes(policy));
     d.extend(dict_declarations(
         list_type,
         "",

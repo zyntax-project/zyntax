@@ -64,6 +64,18 @@ pub struct Policy {
     /// (`True == 1`, one dict key), or is its own kind of value that
     /// equals a boolean only, as in Lua.
     pub bool_is_number: bool,
+    /// Whether a function value may be a method bound to its receiver,
+    /// equal to another of one word and one receiver. When not, a
+    /// function is equal to itself only.
+    pub bound_methods: bool,
+    /// Whether containers find an item by rules of their own: an
+    /// instance and a NaN are equal to themselves, keys that are
+    /// instances compare only when their hashes agree, and the error of a
+    /// key that cannot hash names what the table is. When not, items
+    /// hash and compare as values do.
+    pub container_equality: bool,
+    /// Whether iterating an open text file reads its lines.
+    pub files_iterate: bool,
 }
 
 /// The names of the dynamic value kinds, as a language spells them.
@@ -286,7 +298,7 @@ pub fn library(policy: &Policy) -> Library {
     declarations.extend(dynamic::declarations(policy, list_type));
     declarations.extend(lists::declarations(policy, list_type));
     declarations.extend(functions::declarations(list_type));
-    declarations.extend(dicts::declarations(list_type));
+    declarations.extend(dicts::declarations(policy, list_type));
     declarations.extend(iteration::declarations(list_type));
     declarations.extend(math::declarations());
     declarations.extend(random::declarations(list_type));
@@ -509,6 +521,9 @@ mod tests {
             instance_hooks: false,
             exceptions: false,
             bool_is_number: true,
+            bound_methods: true,
+            container_equality: true,
+            files_iterate: true,
             type_names: TypeNames {
                 none: "NoneType",
                 bool: "bool",
@@ -546,7 +561,11 @@ mod tests {
 
     #[test]
     fn every_call_is_typed_as_its_callee_returns() {
-        for (instance_hooks, exceptions) in [(false, false), (true, true)] {
+        for (instance_hooks, exceptions, own_rules) in [
+            (false, false, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
             let lib = library(&Policy {
                 true_text: "True",
                 false_text: "False",
@@ -556,6 +575,9 @@ mod tests {
                 instance_hooks,
                 exceptions,
                 bool_is_number: true,
+                bound_methods: own_rules,
+                container_equality: own_rules,
+                files_iterate: own_rules,
                 type_names: TypeNames {
                     none: "NoneType",
                     bool: "bool",
@@ -588,6 +610,9 @@ mod tests {
             instance_hooks: true,
             exceptions: true,
             bool_is_number: true,
+            bound_methods: true,
+            container_equality: true,
+            files_iterate: true,
             type_names: TypeNames {
                 none: "NoneType",
                 bool: "bool",
@@ -629,5 +654,74 @@ mod tests {
         assert!(lib.nothrow.is_disjoint(&lib.fallible));
         assert!(!lib.nothrow.iter().any(|n| is_hook(n)));
         assert!(marks("zb_float_repr").iter().any(|m| m == "nothrow"));
+    }
+
+    /// A language without bound methods, container rules and iterable
+    /// files carries none of their code for hashing, comparing and
+    /// iterating a value.
+    #[test]
+    fn a_policy_leaves_out_what_its_language_lacks() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let reached = |own_rules: bool| {
+            let lib = library(&Policy {
+                true_text: "true",
+                false_text: "false",
+                none_text: "nil",
+                single_quotes: false,
+                float_fraction: true,
+                instance_hooks: true,
+                exceptions: true,
+                bool_is_number: false,
+                bound_methods: own_rules,
+                container_equality: own_rules,
+                files_iterate: own_rules,
+                type_names: TypeNames {
+                    none: "nil",
+                    bool: "boolean",
+                    int: "number",
+                    float: "number",
+                    str: "string",
+                    bytes: "bytes",
+                    list: "table",
+                    tuple: "table",
+                    dict: "table",
+                    set: "table",
+                    frozenset: "table",
+                    function: "function",
+                    object: "object",
+                },
+            });
+            let mut callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for d in &lib.declarations {
+                if let zyntax_typed_ast::typed_ast::TypedDeclaration::Function(f) = &d.node {
+                    let mut names = BTreeSet::new();
+                    for stmt in f.body.iter().flat_map(|b| &b.statements) {
+                        build::callees_of_stmt(stmt, &mut names);
+                    }
+                    callees.insert(f.name.resolve_global().unwrap_or_default(), names);
+                }
+            }
+            let mut seen = BTreeSet::new();
+            let mut left: Vec<String> = ["zb_any_eq", "zb_any_iter", "zb_dict_find"]
+                .map(String::from)
+                .to_vec();
+            while let Some(name) = left.pop() {
+                if let Some(more) = callees.get(&name) {
+                    left.extend(more.iter().filter(|n| !seen.contains(*n)).cloned());
+                }
+                seen.insert(name);
+            }
+            seen
+        };
+        let (with, without) = (reached(true), reached(false));
+        for name in [
+            "zb_any_same",
+            "zb_refuse_key",
+            "zb_file_read",
+            "zb_func_hash",
+        ] {
+            assert!(with.contains(name), "{name} is not reached");
+            assert!(!without.contains(name), "{name} is reached");
+        }
     }
 }

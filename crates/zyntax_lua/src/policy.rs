@@ -16,6 +16,11 @@ pub const POLICY: zyntax_builtins::Policy = zyntax_builtins::Policy {
     exceptions: true,
     // `false ~= 0` and `true ~= 1`: a boolean is a key of its own.
     bool_is_number: false,
+    // `o.f` is the function `o` holds, and a file's lines are read by
+    // `f:lines()`.
+    bound_methods: false,
+    container_equality: false,
+    files_iterate: false,
     type_names: zyntax_builtins::TypeNames {
         none: "nil",
         bool: "boolean",

@@ -82,7 +82,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             &[&status],
             unit(),
             vec![
-                expr(call("zb_flush", vec![], unit())),
+                expr(call("zb_flush_stdout", vec![], i32())),
                 expr(call("zb_exit_now", vec![status.e()], unit())),
                 ret_void(),
             ],

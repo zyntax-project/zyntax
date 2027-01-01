@@ -1173,7 +1173,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         ),
                         vec![ret(and(
                             eq(kind(a.e()), kind(b.e())),
-                            call("zb_func_eq", vec![a.e(), b.e()], boolean()),
+                            if policy.bound_methods {
+                                call("zb_func_eq", vec![a.e(), b.e()], boolean())
+                            } else {
+                                eq(
+                                    call("zb_unbox_instance_raw", vec![a.e()], i64()),
+                                    call("zb_unbox_instance_raw", vec![b.e()], i64()),
+                                )
+                            },
                         ))],
                     ),
                     when(
@@ -1245,30 +1252,34 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         "zb_any_elem_eq",
         &[&a, &b],
         boolean(),
-        vec![
-            when(
-                and(
-                    is_instance(a.e()),
+        if policy.container_equality {
+            vec![
+                when(
                     and(
-                        eq(kind(a.e()), kind(b.e())),
-                        eq(cast(raw_any(a.e()), usize()), cast(raw_any(b.e()), usize())),
+                        is_instance(a.e()),
+                        and(
+                            eq(kind(a.e()), kind(b.e())),
+                            eq(cast(raw_any(a.e()), usize()), cast(raw_any(b.e()), usize())),
+                        ),
                     ),
+                    vec![ret(bool(true))],
                 ),
-                vec![ret(bool(true))],
-            ),
-            when(
-                call("zb_any_eq", vec![a.e(), b.e()], boolean()),
-                vec![ret(bool(true))],
-            ),
-            when(
-                and(
-                    eq(category(a.e()), int(FLOAT)),
-                    eq(category(b.e()), int(FLOAT)),
+                when(
+                    call("zb_any_eq", vec![a.e(), b.e()], boolean()),
+                    vec![ret(bool(true))],
                 ),
-                vec![ret(and(is_nan(a.e()), is_nan(b.e())))],
-            ),
-            ret(bool(false)),
-        ],
+                when(
+                    and(
+                        eq(category(a.e()), int(FLOAT)),
+                        eq(category(b.e()), int(FLOAT)),
+                    ),
+                    vec![ret(and(is_nan(a.e()), is_nan(b.e())))],
+                ),
+                ret(bool(false)),
+            ]
+        } else {
+            vec![ret(call("zb_any_eq", vec![a.e(), b.e()], boolean()))]
+        },
     ));
     // Whether a stored key is the key looked up. An instance compares
     // through a method of its class, which is asked only about a key
@@ -1279,18 +1290,22 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         "zb_key_same",
         &[&a, &b],
         boolean(),
-        vec![
-            ca.decl(category(a.e())),
-            cb.decl(category(b.e())),
-            when(
-                and(
-                    or(instance(&ca, &a), instance(&cb, &b)),
-                    ne(hashed(&a), hashed(&b)),
+        if policy.container_equality {
+            vec![
+                ca.decl(category(a.e())),
+                cb.decl(category(b.e())),
+                when(
+                    and(
+                        or(instance(&ca, &a), instance(&cb, &b)),
+                        ne(hashed(&a), hashed(&b)),
+                    ),
+                    vec![ret(bool(false))],
                 ),
-                vec![ret(bool(false))],
-            ),
-            ret(call("zb_any_elem_eq", vec![a.e(), b.e()], boolean())),
-        ],
+                ret(call("zb_any_elem_eq", vec![a.e(), b.e()], boolean())),
+            ]
+        } else {
+            vec![ret(call("zb_any_eq", vec![a.e(), b.e()], boolean()))]
+        },
     ));
     // The kind a sort key is compared as when every key shares it: 1
     // for an int, 2 for a float, 3 for a string, 0 for anything else.
@@ -1433,7 +1448,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             when(
                 eq(kind(x.e()), int(FUNC_TAG >> 8)),
-                vec![ret(call("zb_func_hash", vec![x.e()], i64()))],
+                vec![ret(if policy.bound_methods {
+                    call("zb_func_hash", vec![x.e()], i64())
+                } else {
+                    call("zb_unbox_instance_raw", vec![x.e()], i64())
+                })],
             ),
             // A frozenset hashes by its contents; a set is not told
             // apart from one.
@@ -2851,22 +2870,26 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             // An open text file's items are the lines left in it.
             when(
-                and(
-                    eq(tag(x.e()), int(FILE_TAG)),
-                    call("zb_file_is_text", vec![x.e()], boolean()),
-                ),
-                vec![ret(to_any(
-                    Kind::Str,
-                    call(
-                        "zb_str_splitlines_keep",
-                        vec![call(
-                            "zb_file_read",
-                            vec![call("zb_unbox_list_raw_any", vec![x.e()], anys.clone())],
-                            string(),
-                        )],
-                        list_of(list_type, string()),
-                    ),
-                ))],
+                eq(tag(x.e()), int(FILE_TAG)),
+                if policy.files_iterate {
+                    vec![when(
+                        call("zb_file_is_text", vec![x.e()], boolean()),
+                        vec![ret(to_any(
+                            Kind::Str,
+                            call(
+                                "zb_str_splitlines_keep",
+                                vec![call(
+                                    "zb_file_read",
+                                    vec![call("zb_unbox_list_raw_any", vec![x.e()], anys.clone())],
+                                    string(),
+                                )],
+                                list_of(list_type, string()),
+                            ),
+                        ))],
+                    )]
+                } else {
+                    vec![]
+                },
             ),
             when(
                 or(

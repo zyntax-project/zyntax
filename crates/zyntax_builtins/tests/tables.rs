@@ -22,6 +22,9 @@ fn policy() -> Policy {
         instance_hooks: false,
         exceptions: false,
         bool_is_number: true,
+        bound_methods: true,
+        container_equality: true,
+        files_iterate: true,
         type_names: TypeNames {
             none: "NoneType",
             bool: "bool",
