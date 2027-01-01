@@ -541,7 +541,7 @@ fn property_accessor(f: &py::StmtFunctionDef) -> Option<(String, bool)> {
     }
 }
 
-fn is_static_or_class_method(f: &py::StmtFunctionDef) -> bool {
+pub(crate) fn is_static_or_class_method(f: &py::StmtFunctionDef) -> bool {
     f.decorator_list.len() == 1
         && (decorated_with(f, "classmethod") || decorated_with(f, "staticmethod"))
 }
@@ -627,9 +627,9 @@ fn name_expr(id: &str, range: ruff_text_size::TextRange) -> py::Expr {
 }
 
 /// `cls` in a classmethod's body is the class.
-struct ClsRenamer {
-    cls: String,
-    class: String,
+pub(crate) struct ClsRenamer {
+    pub(crate) cls: String,
+    pub(crate) class: String,
 }
 
 impl Transformer for ClsRenamer {

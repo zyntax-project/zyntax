@@ -47,6 +47,7 @@ mod host_bytes;
 mod host_numbers;
 mod host_os;
 mod infer_deps;
+mod inherited;
 mod kwargs;
 mod lazy;
 mod lower;
@@ -704,6 +705,7 @@ fn parse_program_once(
     // A call through another name of a class binds its arguments as one of
     // the class does.
     aliases::rewrite(&mut statements);
+    inherited::rewrite(&mut statements)?;
     callables::rewrite(&mut statements, &mut origins, late)?;
     varargs::rewrite(&mut statements)?;
     spreads::rewrite(&mut statements, &mut origins);

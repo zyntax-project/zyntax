@@ -132,3 +132,20 @@ fn a_slice_of_an_instance_is_named() {
         render("class S:\n    def __getitem__(self, k):\n        return k\nprint(S()[1:2])\n");
     assert!(shown.contains("slicing an instance of `S`"), "got: {shown}");
 }
+
+#[test]
+fn a_class_method_that_cannot_be_given_the_subclass_is_refused() {
+    let shown = render(
+        "class B:\n    @classmethod\n    def make(cls, x): return (lambda: cls(x))()\n    \
+         def __init__(self, x): self.x = x\nclass D(B): pass\nprint(D.make(1).x)\n",
+    );
+    assert!(shown.contains("the class method `make` of `B`"), "{shown}");
+    assert!(shown.contains("called through `D`"), "{shown}");
+}
+
+#[test]
+fn a_static_method_with_packed_arguments_is_refused_as_a_value() {
+    let shown = render("class B:\n    @staticmethod\n    def s(*xs): return xs\nv = B.s\n");
+    assert!(shown.contains("takes *args"), "{shown}");
+    assert!(shown.contains("used as a value"), "{shown}");
+}

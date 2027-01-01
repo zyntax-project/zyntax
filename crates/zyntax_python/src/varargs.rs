@@ -335,6 +335,14 @@ impl<'a> Visitor<'a> for Collect<'_> {
                         py::Stmt::FunctionDef(f) => {
                             let v = self.note(f, true);
                             entry.methods.insert(f.name.to_string(), v.clone());
+                            if v.is_some() && crate::callables::is_static(f) {
+                                // The function a read of it as a value names.
+                                self.tables
+                                    .functions
+                                    .entry(format!("{}${}", c.name, f.name))
+                                    .or_default()
+                                    .push(v.clone());
+                            }
                             self.tables
                                 .methods
                                 .entry(f.name.to_string())

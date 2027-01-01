@@ -1,0 +1,9 @@
+Shape ('shape', 1)
+Shape ('shape', 8)
+Square ('square', 1)
+Square ('square', 8)
+Big ('big', 100)
+Big ('big', 8)
+8 4
+('square', 2)
+2

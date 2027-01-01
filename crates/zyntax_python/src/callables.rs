@@ -710,7 +710,8 @@ impl Constructor {
     }
 }
 
-fn is_static(f: &py::StmtFunctionDef) -> bool {
+/// Whether `f` is a static or class method.
+pub(crate) fn is_static(f: &py::StmtFunctionDef) -> bool {
     f.decorator_list.iter().any(|d| {
         matches!(&d.expression, py::Expr::Name(n)
             if matches!(n.id.as_str(), "staticmethod" | "classmethod"))
@@ -2340,9 +2341,7 @@ impl Transformer for Uses<'_> {
                         let method = matches!(&*c.func, py::Expr::Attribute(a)
                             if matches!(&*a.value, py::Expr::Name(n)
                                 if self.classes.contains(n.id.as_str())
-                                    && self.statics
-                                        .function(n.id.as_str(), a.attr.as_str())
-                                        .is_none()));
+                                    && !self.is_shadowed(n.id.as_str())));
                         if !method && !matches!(&*c.func, py::Expr::Name(_)) {
                             self.visit_expr(&mut c.func);
                         }
