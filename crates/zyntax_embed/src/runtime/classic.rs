@@ -611,7 +611,13 @@ impl ZyntaxRuntime {
             interp.call_function(name, args.to_vec())
         };
         match interp_result {
-            Ok(v) => Ok(v),
+            // An integer reads the same whichever tier made it.
+            Ok(v) => Ok(match (signature.ret, v.type_category()) {
+                (NativeType::I32 | NativeType::I64, crate::TypeCategory::Int) => {
+                    crate::convert::widened(v)
+                }
+                _ => v,
+            }),
             Err(
                 zyntax_compiler::hir_interp::InterpError::UnsupportedInstruction(_)
                 | zyntax_compiler::hir_interp::InterpError::UnknownFunction(_),

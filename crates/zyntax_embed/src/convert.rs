@@ -86,9 +86,24 @@ pub trait TryIntoZyntax {
 // Primitive Type Implementations
 // ============================================================================
 
+/// A number as the widest variant of its kind, which a program's function
+/// gives for some of its results and the exact width for others.
+pub(crate) fn widened(value: ZyntaxValue) -> ZyntaxValue {
+    match value {
+        ZyntaxValue::I8(v) => ZyntaxValue::Int(v.into()),
+        ZyntaxValue::I16(v) => ZyntaxValue::Int(v.into()),
+        ZyntaxValue::I32(v) => ZyntaxValue::Int(v.into()),
+        ZyntaxValue::U8(v) => ZyntaxValue::UInt(v.into()),
+        ZyntaxValue::U16(v) => ZyntaxValue::UInt(v.into()),
+        ZyntaxValue::U32(v) => ZyntaxValue::UInt(v.into()),
+        ZyntaxValue::F32(v) => ZyntaxValue::Float(v.into()),
+        other => other,
+    }
+}
+
 impl FromZyntax for i8 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
                     Ok(v as i8)
@@ -96,9 +111,9 @@ impl FromZyntax for i8 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Int,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -112,7 +127,7 @@ impl IntoZyntax for i8 {
 
 impl FromZyntax for i16 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= i16::MIN as i64 && v <= i16::MAX as i64 {
                     Ok(v as i16)
@@ -120,9 +135,9 @@ impl FromZyntax for i16 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Int,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -136,7 +151,7 @@ impl IntoZyntax for i16 {
 
 impl FromZyntax for i32 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
                     Ok(v as i32)
@@ -144,9 +159,9 @@ impl FromZyntax for i32 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Int,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -160,11 +175,11 @@ impl IntoZyntax for i32 {
 
 impl FromZyntax for i64 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => Ok(v),
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Int,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -178,7 +193,7 @@ impl IntoZyntax for i64 {
 
 impl FromZyntax for u8 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= 0 && v <= u8::MAX as i64 {
                     Ok(v as u8)
@@ -193,9 +208,9 @@ impl FromZyntax for u8 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::UInt,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -209,7 +224,7 @@ impl IntoZyntax for u8 {
 
 impl FromZyntax for u16 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= 0 && v <= u16::MAX as i64 {
                     Ok(v as u16)
@@ -224,9 +239,9 @@ impl FromZyntax for u16 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::UInt,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -240,7 +255,7 @@ impl IntoZyntax for u16 {
 
 impl FromZyntax for u32 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= 0 && v <= u32::MAX as i64 {
                     Ok(v as u32)
@@ -255,9 +270,9 @@ impl FromZyntax for u32 {
                     Err(ConversionError::IntegerOverflow { value: v as i128 })
                 }
             }
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::UInt,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -271,7 +286,7 @@ impl IntoZyntax for u32 {
 
 impl FromZyntax for u64 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Int(v) => {
                 if v >= 0 {
                     Ok(v as u64)
@@ -280,9 +295,9 @@ impl FromZyntax for u64 {
                 }
             }
             ZyntaxValue::UInt(v) => Ok(v),
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::UInt,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -296,12 +311,12 @@ impl IntoZyntax for u64 {
 
 impl FromZyntax for f32 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Float(v) => Ok(v as f32),
             ZyntaxValue::Int(v) => Ok(v as f32),
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Float,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
@@ -315,12 +330,12 @@ impl IntoZyntax for f32 {
 
 impl FromZyntax for f64 {
     fn from_zyntax(value: ZyntaxValue) -> ConversionResult<Self> {
-        match value {
+        match widened(value) {
             ZyntaxValue::Float(v) => Ok(v),
             ZyntaxValue::Int(v) => Ok(v as f64),
-            _ => Err(ConversionError::type_mismatch(
+            other => Err(ConversionError::type_mismatch(
                 TypeCategory::Float,
-                value.type_category(),
+                other.type_category(),
             )),
         }
     }
