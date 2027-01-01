@@ -32,7 +32,7 @@ use zyntax_typed_ast::{
     InternedString, Mutability, PrimitiveType, Type, TypedNode, TypedProgram, Visibility,
 };
 
-use crate::library::stdlib::{Builtin, Param, Ret};
+use crate::library::stdlib::{BUILTINS, Builtin, Param, Ret, SHARED_METAS, SharedMeta};
 use crate::library::values::*;
 use crate::library::{self, Types};
 use crate::scope::{Binding, CHUNK, FuncId, Scopes, VarId};
@@ -90,7 +90,8 @@ mod variables;
 use blocks::until_end;
 use builders::*;
 use context::*;
-pub(crate) use loaded::{error_text_program, loaded_program, loaded_types};
+use loaded::shared_meta_entries;
+pub(crate) use loaded::{error_text_program, loaded_program, loaded_types, shared_meta_program};
 use modules::*;
 use order::*;
 pub(crate) use program::program;

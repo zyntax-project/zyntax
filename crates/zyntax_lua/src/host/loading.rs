@@ -111,6 +111,19 @@ pub(super) extern "C" fn host_load_wraps() -> bool {
     LOAD_WRAPS.with(|w| w.replace(false))
 }
 
+/// A metatable values share, by its place in
+/// [`crate::library::stdlib::SHARED_METAS`], or null with the message
+/// held for `$Lua$load_error`.
+pub(super) extern "C" fn host_shared_meta(which: i64) -> *const DynamicBox {
+    match crate::shared_meta(which as usize) {
+        Ok(meta) => meta,
+        Err(message) => {
+            LOAD_ERROR.with(|e| *e.borrow_mut() = message);
+            std::ptr::null()
+        }
+    }
+}
+
 /// `string.dump(f, strip)` of the function with key `key`, or null when
 /// no chunk of the program defines it.
 pub(super) extern "C" fn host_dump(key: i64, strip: bool) -> StringPtr {

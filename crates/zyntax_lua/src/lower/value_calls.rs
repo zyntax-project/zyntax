@@ -273,6 +273,9 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 return Ok(self.prefixed(pre, multi, span));
             }
         }
+        if !matches!(obj.ty, Ty::Table | Ty::Shape(_)) {
+            refer_shared_metas(&name);
+        }
         let callee = self.index_read(obj.clone(), key, desc, span);
         let multi = self.value_call(callee, Some(obj), mc.args(), method, span)?;
         Ok(self.prefixed(pre, multi, span))

@@ -172,7 +172,7 @@ const LOAD_CHUNKS_FROM: i64 = 1 << 20;
 // ─── the plugin ─────────────────────────────────────────────────────
 
 static INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"lua_host".as_ptr());
-static SYMBOLS: [zrtl::ZrtlSymbol; 106] = [
+static SYMBOLS: [zrtl::ZrtlSymbol; 107] = [
     zrtl::ZrtlSymbol::new(c"$Lua$cpath".as_ptr(), host_cpath as *const u8),
     zrtl::ZrtlSymbol::new(c"$Lua$argc".as_ptr(), host_argc as *const u8),
     zrtl::ZrtlSymbol::new(c"$Lua$argv".as_ptr(), host_argv as *const u8),
@@ -262,6 +262,7 @@ static SYMBOLS: [zrtl::ZrtlSymbol; 106] = [
     zrtl::ZrtlSymbol::new(c"$Lua$load".as_ptr(), host_load as *const u8),
     zrtl::ZrtlSymbol::new(c"$Lua$load_error".as_ptr(), host_load_error as *const u8),
     zrtl::ZrtlSymbol::new(c"$Lua$load_wraps".as_ptr(), host_load_wraps as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Lua$shared_meta".as_ptr(), host_shared_meta as *const u8),
     zrtl::ZrtlSymbol::new(c"$Lua$dump".as_ptr(), host_dump as *const u8),
     zrtl::ZrtlSymbol::new(
         c"$Lua$report_pending".as_ptr(),

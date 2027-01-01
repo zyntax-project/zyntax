@@ -82,12 +82,30 @@ impl NamedReferences {
     }
 }
 
-pub(super) fn var(name: InternedString, ty: Type, span: Span) -> Node {
+/// Note that the chunk being lowered refers to `name`.
+fn refer(name: InternedString) {
     NAMED.with(|named| {
         if let Some(named) = named.borrow_mut().as_mut() {
             named.insert(name);
         }
     });
+}
+
+/// Note the metatables a call of the method `name` on a value of no
+/// known type may look it up through.
+pub(super) fn refer_shared_metas(name: &str) {
+    for meta in SHARED_METAS {
+        if BUILTINS
+            .iter()
+            .any(|b| b.lib == meta.methods && b.name == name)
+        {
+            refer(intern(meta.make));
+        }
+    }
+}
+
+pub(super) fn var(name: InternedString, ty: Type, span: Span) -> Node {
+    refer(name);
     node(TypedExpression::Variable(name), ty, span)
 }
 

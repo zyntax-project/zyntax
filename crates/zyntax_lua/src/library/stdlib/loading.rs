@@ -35,29 +35,38 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
             any(),
         ))
     };
+    // `SHARED_METAS[which]` made, or null with the message for
+    // `zl_load_error`.
+    d.push(extern_fn(
+        "zl_shared_meta",
+        &[("which", i64())],
+        any(),
+        Some("$Lua$shared_meta"),
+    ));
+    d.push(define(
+        SHARED_METAS[STRING_META].make,
+        &[],
+        any(),
+        vec![
+            tb.decl(call("zl_table_new", vec![], table.clone())),
+            expr(call(
+                "zl_rawset_str",
+                vec![
+                    tb.e(),
+                    text("__index"),
+                    call(&lib_table_fn("string"), vec![], any()),
+                ],
+                unit(),
+            )),
+            assign_global("zl_string_meta", box_table(tb.e())),
+            ret(cached("zl_string_meta")),
+        ],
+    ));
     d.push(define(
         "zl_string_metatable",
         &[],
         any(),
-        vec![
-            when(
-                is_nil(cached("zl_string_meta")),
-                vec![
-                    tb.decl(call("zl_table_new", vec![], table.clone())),
-                    expr(call(
-                        "zl_rawset_str",
-                        vec![
-                            tb.e(),
-                            text("__index"),
-                            call(&lib_table_fn("string"), vec![], any()),
-                        ],
-                        unit(),
-                    )),
-                    assign_global("zl_string_meta", box_table(tb.e())),
-                ],
-            ),
-            ret(cached("zl_string_meta")),
-        ],
+        shared_metatable(STRING_META, cached("zl_string_meta")),
     ));
     let is_func = |x: Expr| {
         and(

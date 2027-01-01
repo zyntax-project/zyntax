@@ -122,6 +122,49 @@ pub const LIBS: &[&str] = &[
 /// metamethods.
 pub const HIDDEN_LIBS: &[&str] = &["file", "filemeta"];
 
+/// A metatable every value of one type shares. Making it makes its
+/// methods' table, and so reaches all of a library: the library asks the
+/// host for it instead of calling what makes it, and only a program that
+/// may use it carries that library.
+pub struct SharedMeta {
+    /// The library function that makes it and keeps it in its global.
+    pub make: &'static str,
+    /// The program's function entering `make`, where a program has one;
+    /// else the host compiles one into the running program.
+    pub entry: &'static str,
+    /// The library whose functions are the type's methods.
+    pub methods: &'static str,
+    /// The library a program naming it as a table may reach values of
+    /// the type through.
+    pub library: &'static str,
+}
+
+pub const STRING_META: usize = 0;
+pub const SHARED_METAS: &[SharedMeta] = &[SharedMeta {
+    make: "zl_string_meta_make",
+    entry: "lua$string_meta",
+    methods: "string",
+    library: "string",
+}];
+
+/// The body of a function giving the metatable `SHARED_METAS[which]`:
+/// what its global holds, or what the host makes.
+pub(super) fn shared_metatable(which: usize, held: Expr) -> Vec<Stmt> {
+    let made = kept("made", any());
+    vec![
+        when(not(is_nil(held.clone())), vec![ret(held)]),
+        made.decl(call("zl_shared_meta", vec![int(which as i64)], any())),
+        when(
+            is_nil(made.e()),
+            vec![
+                lua_error(call("zl_load_error", vec![], string())),
+                ret(nil()),
+            ],
+        ),
+        ret(made.e()),
+    ]
+}
+
 /// A builtin's number, the slot its one record as a value lives in.
 pub fn builtin_index(b: &Builtin) -> usize {
     BUILTINS
