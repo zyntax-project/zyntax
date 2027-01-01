@@ -6480,11 +6480,13 @@ impl<'m> Lowerer<'m> {
                         node: self.iterable(value, span),
                         ty: Ty::List(Elem::Object),
                     },
-                    Ty::Dict(_) | Ty::Gen(_) | Ty::Class(_) | Ty::Classes(_) => Val {
+                    Ty::List(_) | Ty::Object => value,
+                    // What iterating it yields, or the error that it
+                    // has nothing to yield.
+                    _ => Val {
                         node: self.coerce(value, Ty::Object),
                         ty: Ty::Object,
                     },
-                    _ => value,
                 };
                 // Resolve a dynamic iterable once before reading its fields.
                 let dynamic = value.ty == Ty::Object;
