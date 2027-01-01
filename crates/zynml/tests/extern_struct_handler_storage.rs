@@ -351,6 +351,10 @@ fn extern_struct_methods_resolve_from_plain_fns_and_handlers_alike() {
     let concrete_decl = r#"
 extern struct SignalCell
 
+extern def host_signal_cell_new(): SignalCell
+extern def host_signal_cell_get(c: SignalCell): i64
+extern def host_signal_cell_set(c: SignalCell, v: i64)
+
 impl SignalCell {
     def init(): SignalCell { extern host_signal_cell_new() }
     def get(self): i64 { extern host_signal_cell_get(self) }
@@ -359,6 +363,10 @@ impl SignalCell {
 "#;
     let generic_decl = r#"
 extern struct SignalCell<T>
+
+extern def host_signal_cell_new(): SignalCell<i64>
+extern def host_signal_cell_get(c: SignalCell<i64>): i64
+extern def host_signal_cell_set(c: SignalCell<i64>, v: i64)
 
 impl<T> SignalCell<T> {
     def init(): SignalCell<T> { extern host_signal_cell_new() }

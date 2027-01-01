@@ -28,16 +28,41 @@ fn dot_static_call_compiles_via_runtime() {
     let program = grammar
         .parse_with_filename(
             r#"
+            struct Counter { n: i64 }
+            impl Counter {
+                def starting(n: i64): Counter { return Counter { n: n } }
+            }
             def main(): i64 {
-                let _a = Tensor.arange(1.0, 5.0, 1.0)
-                return 0
+                let c = Counter.starting(41)
+                return c.n + 1
             }
             "#,
             "<dot_static_call>",
         )
         .expect("parse");
     rt.compile_typed_program(program)
-        .expect("compile should succeed — dot-static rewrite makes `Tensor.arange` reachable");
+        .expect("the dot-static rewrite makes `Counter.starting` reachable");
+    let got = rt
+        .call_function_raw("main", vec![])
+        .expect("main should run");
+    assert_eq!(zyntax_compiler::hir_interp::value_to_i64(&got), Some(42));
+}
+
+#[test]
+fn dot_static_call_of_nothing_is_refused() {
+    let mut rt = ZyntaxRuntime::new().expect("rt");
+    let grammar = Grammar2::from_source(ZYNML_GRAMMAR).expect("grammar");
+    let program = grammar
+        .parse_with_filename(
+            "def main(): i64 {\n    let _a = Tensor.arange(1.0, 5.0, 1.0)\n    return 0\n}\n",
+            "<dot_static_undeclared>",
+        )
+        .expect("parse");
+    let error = rt
+        .compile_typed_program(program)
+        .expect_err("nothing declares `Tensor`")
+        .to_string();
+    assert!(error.contains("'Tensor::arange'"), "{error}");
 }
 
 #[test]

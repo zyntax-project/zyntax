@@ -4243,6 +4243,10 @@ impl SsaBuilder {
                             node.node = TypedExpression::Call(direct);
                             return self.translate_expression(block_id, &node);
                         }
+                        return Err(crate::CompilerError::Lowering(format!(
+                            "Call to undefined function '{type_name}::{member}' (at {}..{})",
+                            expr.span.start, expr.span.end
+                        )));
                     }
                 }
 

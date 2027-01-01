@@ -1326,6 +1326,14 @@ impl PhaseTimer {
     }
 }
 
+/// A function's name as it is held and as a program spells it: a
+/// method's `Type$method` is `Type::method` in a message.
+fn spellings(name: InternedString) -> impl Iterator<Item = String> {
+    name.resolve_global()
+        .into_iter()
+        .flat_map(|held| [held.clone(), held.replace('$', "::")])
+}
+
 impl AstLowering for LoweringContext {
     fn lower_program(&mut self, program: &mut TypedProgram) -> CompilerResult<HirModule> {
         self.ssa_globals = None;
@@ -3165,6 +3173,7 @@ impl LoweringContext {
                         self.drop_function(func.name, e.to_string());
                     }
                 } else if let Err(e) = self.lower_function(func) {
+                    let e = self.calls_dropped(e);
                     // Two error classes from lower_function:
                     //
                     //   * `CompilerError::Analysis(...)` — the body
@@ -3537,6 +3546,23 @@ impl LoweringContext {
         }
     }
 
+    /// A call of a function that was left out is undefined only for that
+    /// reason, so it leaves its caller out as well and does not end the
+    /// build; what reaches either is refused with the first cause.
+    fn calls_dropped(&self, error: crate::CompilerError) -> crate::CompilerError {
+        match error {
+            crate::CompilerError::Lowering(why)
+                if self.dropped_for.values().any(|(name, _)| {
+                    spellings(*name)
+                        .any(|name| why.contains(&format!("undefined function '{name}'")))
+                }) =>
+            {
+                crate::CompilerError::Analysis(why)
+            }
+            other => other,
+        }
+    }
+
     /// Refuse a program that gets to a function whose body could not be
     /// built, starting from its entry points and initializers.
     ///
@@ -3580,7 +3606,7 @@ impl LoweringContext {
                 let (name, why) = self.first_cause(*name, why);
                 return Err(crate::CompilerError::Analysis(format!(
                     "'{}' cannot be built: {why}",
-                    name.as_str().unwrap_or("?")
+                    spellings(name).last().unwrap_or_else(|| "?".to_string())
                 )));
             }
             let Some(function) = self.module.functions.get(&id) else {
@@ -3610,9 +3636,7 @@ impl LoweringContext {
         let mut seen = std::collections::HashSet::from([name]);
         while let Some((next, next_why)) = self.dropped_for.values().find(|(other, _)| {
             !seen.contains(other)
-                && other
-                    .as_str()
-                    .is_some_and(|other| why.contains(&format!("'{other}'")))
+                && spellings(*other).any(|other| why.contains(&format!("'{other}'")))
         }) {
             seen.insert(*next);
             (name, why) = (*next, next_why.as_str());
