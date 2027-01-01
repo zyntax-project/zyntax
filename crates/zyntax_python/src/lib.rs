@@ -66,6 +66,7 @@ mod spreads;
 mod stdlib;
 mod sugar;
 mod types;
+mod typing;
 mod unbound;
 mod unpack;
 mod varargs;
@@ -614,6 +615,7 @@ fn parse_program_once(
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
     let big = bigint::requested(source);
+    typing::rewrite(&mut main, false);
     redirect::rewrite(&mut main, big);
     if big {
         main.insert(0, bigint::import());
@@ -1648,7 +1650,7 @@ fn collect_imports(body: &[py::Stmt]) -> Result<(Imports, FromNames)> {
                         }
                         // typing's names are annotations, not values;
                         // __future__'s are the language as it is.
-                        if module == "typing" {
+                        if matches!(module, "typing" | "typing_extensions") {
                             if !stdlib::is_typing_name(name) {
                                 return Err(Error::unsupported(format!("`typing.{name}`"), &alias));
                             }

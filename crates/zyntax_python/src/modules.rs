@@ -407,6 +407,7 @@ impl Linker<'_> {
         self.in_progress.push(module.to_string());
         let mut body: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
         if (self.resolve)(module).is_some() {
+            crate::typing::rewrite(&mut body, true);
             crate::redirect::rewrite(&mut body, self.big_ints);
         }
         // What goes wrong inside the module is reported against it.
