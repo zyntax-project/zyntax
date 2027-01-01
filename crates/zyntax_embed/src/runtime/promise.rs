@@ -619,34 +619,9 @@ impl ZyntaxPromise {
             })),
         };
 
-        let target = new_promise.state.clone();
-
-        // Spawn a thread to wait for completion and run the callback
-        std::thread::spawn(move || {
-            let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
-            loop {
-                let source_state = lock(&source).unwrap().state.clone();
-                match source_state {
-                    PromiseState::Ready(value) => {
-                        // The callback runs program code.
-                        zyntax_compiler::host_heap::attach();
-                        let result = f(value);
-                        lock(&target).unwrap().state = PromiseState::Ready(result);
-                        break;
-                    }
-                    PromiseState::Failed(err) => {
-                        lock(&target).unwrap().state = PromiseState::Failed(err);
-                        break;
-                    }
-                    PromiseState::Cancelled => {
-                        lock(&target).unwrap().state = PromiseState::Cancelled;
-                        break;
-                    }
-                    PromiseState::Pending => {
-                        std::thread::yield_now();
-                    }
-                }
-            }
+        when_settled(source, new_promise.state.clone(), |settled| match settled {
+            PromiseState::Ready(value) => PromiseState::Ready(f(value)),
+            other => other,
         });
 
         new_promise
@@ -676,39 +651,45 @@ impl ZyntaxPromise {
             })),
         };
 
-        let target = new_promise.state.clone();
-
-        std::thread::spawn(move || {
-            let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
-            loop {
-                let source_state = lock(&source).unwrap().state.clone();
-                match source_state {
-                    PromiseState::Ready(value) => {
-                        lock(&target).unwrap().state = PromiseState::Ready(value);
-                        break;
-                    }
-                    PromiseState::Failed(err) => {
-                        zyntax_compiler::host_heap::attach();
-                        let result = f(err);
-                        lock(&target).unwrap().state = PromiseState::Ready(result);
-                        break;
-                    }
-                    PromiseState::Cancelled => {
-                        // For catch, treat cancellation as an error to recover from
-                        zyntax_compiler::host_heap::attach();
-                        let result = f("Promise was cancelled".to_string());
-                        lock(&target).unwrap().state = PromiseState::Ready(result);
-                        break;
-                    }
-                    PromiseState::Pending => {
-                        std::thread::yield_now();
-                    }
-                }
-            }
+        when_settled(source, new_promise.state.clone(), |settled| match settled {
+            PromiseState::Failed(err) => PromiseState::Ready(f(err)),
+            // For catch, treat cancellation as an error to recover from
+            PromiseState::Cancelled => PromiseState::Ready(f("Promise was cancelled".to_string())),
+            other => other,
         });
 
         new_promise
     }
+}
+
+/// Run `f`, which runs program code, on the state `source` settles in, on a
+/// thread of its own, and give `target` the state it makes of it. The
+/// thread polls until then, holds nothing, and stays out of the heap.
+fn when_settled(
+    source: Arc<Mutex<PromiseInner>>,
+    target: Arc<Mutex<PromiseInner>>,
+    f: impl FnOnce(PromiseState) -> PromiseState + Send + 'static,
+) {
+    /// Not inlined, so that all it holds lies below the top of the stack
+    /// the thread gave.
+    #[inline(never)]
+    fn settle(
+        source: Arc<Mutex<PromiseInner>>,
+        target: Arc<Mutex<PromiseInner>>,
+        f: impl FnOnce(PromiseState) -> PromiseState,
+    ) {
+        let settled = lock(&source).unwrap().state.clone();
+        let state = f(settled);
+        lock(&target).unwrap().state = state;
+    }
+    std::thread::spawn(move || {
+        while matches!(source.lock().unwrap().state, PromiseState::Pending) {
+            std::thread::yield_now();
+        }
+        let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
+        zyntax_compiler::host_heap::attach();
+        settle(source, target, f);
+    });
 }
 
 impl Clone for ZyntaxPromise {

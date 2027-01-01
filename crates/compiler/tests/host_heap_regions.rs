@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use stopping_host::{calls, chain, collect, garbage, intact, program, reclaimed, turn, until};
+use stopping_host::{
+    calls, chain, collect, entered, garbage, intact, program, reclaimed, turn, until,
+};
 use zyntax_compiler::host_heap;
 
 /// Two threads' progress past each other.
@@ -186,4 +188,57 @@ fn a_wait_for_a_lock_does_not_hold_up_a_collection() {
         stopping_host::collect_beside(thread);
     }
     assert_eq!(*LOCK.lock().unwrap(), 2001);
+}
+
+/// A thread that attaches itself is read from then on, and leaves as it
+/// ends.
+#[test]
+fn an_attached_thread_is_read_until_it_ends() {
+    let _turn = turn();
+    let before = calls();
+    let (waits, go) = (Gate::default(), Gate::default());
+    let thread = std::thread::Builder::new()
+        .name("attached".into())
+        .spawn({
+            let (waits, go) = (waits.clone(), go.clone());
+            move || {
+                host_heap::attach();
+                host_heap::attach();
+                let held = chain(50, 5);
+                black_box(&held);
+                host_heap::blocking(|| {
+                    waits.open();
+                    go.pass();
+                });
+                intact(held, 50, 5)
+            }
+        })
+        .unwrap();
+    until("the wait", || waits.is_open());
+    assert_eq!(entered(), ["attached"]);
+    for _ in 0..3 {
+        collect().expect("the attached thread waits");
+    }
+    go.open();
+    assert!(thread.join().unwrap(), "the attached thread's list");
+    until("the thread's end", || entered().is_empty());
+    assert_eq!(calls().enter - before.enter, 1);
+    assert_eq!(calls().leave - before.leave, 1);
+}
+
+/// A guard's thread attaches as well, and enters once.
+#[test]
+fn a_guarded_thread_enters_once() {
+    let _turn = turn();
+    let before = calls();
+    std::thread::spawn(|| {
+        let _heap = host_heap::ThreadGuard::enter();
+        host_heap::attach();
+        chain(5, 1);
+    })
+    .join()
+    .unwrap();
+    until("the thread's end", || entered().is_empty());
+    assert_eq!(calls().enter - before.enter, 1);
+    assert_eq!(calls().leave - before.leave, 1);
 }

@@ -8,7 +8,7 @@
 //! (which stays off), and every thread the runtime starts announces itself
 //! before it runs program code. Without a table nothing changes.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -369,6 +369,14 @@ pub(crate) fn remove_root(h: &HostHeap, start: *const u8) {
 /// thread later holds. Holds that address, 0 while not announced.
 pub struct ThreadGuard(usize);
 
+thread_local! {
+    /// The calling thread is in the host's heap, by a guard.
+    static ENTERED: Cell<bool> = const { Cell::new(false) };
+    /// The guard of a thread that came by [`attach`], which leaves as the
+    /// thread ends.
+    static ATTACHED: RefCell<Option<ThreadGuard>> = const { RefCell::new(None) };
+}
+
 impl ThreadGuard {
     /// Inlined, so the stack top lies in the caller's frame, above every
     /// frame the caller then calls.
@@ -386,6 +394,7 @@ impl ThreadGuard {
             return ThreadGuard(0);
         };
         unsafe { (h.thread_enter)(h.context, top as *const u8) };
+        ENTERED.with(|e| e.set(true));
         ThreadGuard(top)
     }
 
@@ -394,6 +403,7 @@ impl ThreadGuard {
         if top != 0
             && let Some(h) = installed()
         {
+            ENTERED.with(|e| e.set(false));
             unsafe { (h.thread_leave)(h.context) };
         }
         top
@@ -664,11 +674,26 @@ pub fn reads_fibers_itself() -> bool {
     }
 }
 
-/// Count the calling thread among those a collection reads. A thread
-/// that runs program code calls it before it takes a pointer.
+/// Count the calling thread among those a collection reads, until it ends.
+/// A thread the runtime or a plugin started, and the host did not enter
+/// itself, calls it before it takes a pointer of the program's.
 pub fn attach() {
     #[cfg(unix)]
-    crate::immix_heap::attach();
+    if crate::immix_heap::active() {
+        return crate::immix_heap::attach();
+    }
+    if !is_installed() || ENTERED.with(Cell::get) {
+        return;
+    }
+    // The stack above this frame may hold pointers already, so its end is
+    // the top; the last words of it are the system's.
+    let top = crate::collector::host_stack_top().saturating_sub(16);
+    if top != 0 {
+        // Made once the thread is in: values of a thread are dropped latest
+        // first, so this one goes before what the host made for the thread.
+        let guard = ThreadGuard::enter_below(top);
+        ATTACHED.with(|a| *a.borrow_mut() = Some(guard));
+    }
 }
 
 /// How many holds are outstanding (diagnostics and tests).
