@@ -112,11 +112,11 @@ pub type SpanReader =
 /// - Inside the region the thread calls no slot of the table and neither
 ///   reads nor writes an object of the heap. It switches no fiber and
 ///   yields no task.
-/// - The thread changes no word from `stack_low` up to the stack's top until
-///   `thread_unblock` returns, and each collection meanwhile reads them: a
-///   band another thread runs may write there. The callee-saved registers
-///   are among those words. What lies below belongs to the wait and holds
-///   no root.
+/// - What the thread holds stays in the words from `stack_low` up to the
+///   stack's top until `thread_unblock` returns, the callee-saved registers
+///   among them. Each collection meanwhile reads them anew: the wait stores
+///   its result there, and a band another thread runs may store a pointer.
+///   What lies below belongs to the wait and holds no root.
 /// - A `stack_low` outside the stack `thread_enter` named is on a fiber's.
 ///   The runtime registers that stack as a root, with every fiber that is
 ///   running or suspended, and the host reads the thread's own stack whole,
@@ -124,6 +124,8 @@ pub type SpanReader =
 /// - Either slot may wait for a collection. So may `thread_enter` and
 ///   `thread_leave`. The runtime calls them while it holds no lock that
 ///   another counted thread waits for outside a region.
+/// - A thread can leave, and make a last pair after that, while its thread
+///   locals are dropped.
 ///
 /// `thread_block` wakes a collector that waits for the thread.
 /// `thread_unblock` does not return while the world is stopping or stopped,
