@@ -74,6 +74,7 @@ use crate::hir::{
     HirTerminator, HirType, HirValueKind, UnaryOp,
 };
 use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
+use crate::value_range::{Exact, overflow_test};
 
 /// Read-only context threaded through the dominator walk: what's needed
 /// to value-number pure calls and affine integer expressions.
@@ -417,6 +418,8 @@ enum VnKey {
     /// offset)` normalisation so `f((n-1)-2)` and `f((n-2)-1)` share a
     /// key.
     Call(HirId, Vec<(HirId, i128)>, Vec<HirType>, Vec<HirConstant>),
+    /// Overflow test key: the operation and its two operands.
+    Overflows(Exact, HirId, HirId),
 }
 
 /// Build the VN key for `inst` after chasing operand substitutions
@@ -428,6 +431,13 @@ fn vn_key_for(
     ctx: &CseCtx,
     substitutions: &HashMap<HirId, HirId>,
 ) -> Option<(HirId, VnKey)> {
+    if let Some((result, op, l, r)) = overflow_test(inst) {
+        let (mut l, mut r) = (canonical(l, substitutions), canonical(r, substitutions));
+        if op != Exact::Sub && r < l {
+            std::mem::swap(&mut l, &mut r);
+        }
+        return Some((result, VnKey::Overflows(op, l, r)));
+    }
     match inst {
         HirInstruction::Binary {
             op,

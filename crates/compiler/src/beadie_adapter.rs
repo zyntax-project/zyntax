@@ -263,6 +263,7 @@ impl ZyntaxCraneliftBackend {
         };
         dump(&outlined.function, "outlined");
         dump(&outlined.adapter, "adapter");
+        crate::overflow_fold::run_region(&def.function, &mut outlined.function);
         outlined.function = optimize(outlined.function);
         dump(&outlined.function, "outlined-opt");
         // Translation and installation under the lock, the compiles

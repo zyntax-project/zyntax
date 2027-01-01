@@ -96,6 +96,7 @@ pub mod object_header; // The word a reference object carries ahead of its field
 #[doc(hidden)]
 pub mod opt_audit; // Per-function counts of optimiser runs, for tests
 pub mod optimization;
+pub mod overflow_fold; // Overflow tests decided by the ranges of their operands
 pub mod parallel_dispatch; // A loop with independent iterations becomes a band dispatch
 pub mod parallel_safe; // Which counted loops have independent iterations
 pub mod partial_escape; // Materialize immutable temporaries at consuming escapes
@@ -121,6 +122,7 @@ pub mod trait_lowering; // Trait/interface lowering to HIR
 pub mod typed_cfg; // New: TypedAST-aware CFG builder
 pub mod value; // Unified runtime value type (used by interp + embed)
 pub mod value_layout;
+mod value_range; // The ints a value can be
 pub mod vtable_registry; // Vtable management and caching // Async runtime (executor, task, waker)
 
 #[cfg(feature = "cranelift-backend")]
@@ -2046,6 +2048,25 @@ pub fn mark_optimized(module: &mut HirModule) {
     }
 }
 
+/// Folds the branches on conditions a pass made constant, and what that
+/// leaves with one value or one way in.
+fn fold_what_is_decided(module: &mut HirModule, stats: &mut InterpOptStats) {
+    for _ in 0..2 {
+        let cf = const_fold::fold_module(module);
+        stats.const_fold.folded += cf.folded;
+        let bf = branch_fold::run_module(module);
+        stats.branch_fold.folded += bf.folded;
+        let cs = cse::eliminate_module(module);
+        stats.cse.eliminated += cs.eliminated;
+        stats.cse.rewrites += cs.rewrites;
+        let ppf = phi_prune::run_module(module);
+        stats.phi_prune.removed += ppf.removed;
+        let cs_cfg = cfg_simplify::run_module(module);
+        stats.cfg_simplify.merged += cs_cfg.merged;
+        stats.cfg_simplify.threaded += cs_cfg.threaded;
+    }
+}
+
 /// `ZYNTAX_CHECK_HIR_USES=1`: after each pass, every operand of every
 /// function being optimised must have a definition (a parameter, a
 /// constant, a phi or an instruction result) on every way to where it is
@@ -2459,6 +2480,15 @@ fn run_interp_safe_opts_with(
     checkpoint!("exit_merge");
     check_hir_uses(module, "exit_merge");
 
+    // Before the loops are versioned, which then sees only the tests that
+    // need it, and a counted loop whose step has a known sign as one.
+    at = web_time::Instant::now();
+    if overflow_fold::run_module(module) > 0 {
+        fold_what_is_decided(module, &mut stats);
+    }
+    checkpoint!("overflow_fold");
+    check_hir_uses(module, "overflow_fold");
+
     // Once the sweep has hoisted what leaves the loops: a bound read
     // before the loop is what the copy's checks are decided against.
     // Then one cleaning round, which folds the copies' decided branches
@@ -2470,20 +2500,7 @@ fn run_interp_safe_opts_with(
     checkpoint!("bounds_version");
     check_hir_uses(module, "bounds_version");
     if bv.versioned > 0 {
-        for _ in 0..2 {
-            let cf = const_fold::fold_module(module);
-            stats.const_fold.folded += cf.folded;
-            let bf = branch_fold::run_module(module);
-            stats.branch_fold.folded += bf.folded;
-            let cs = cse::eliminate_module(module);
-            stats.cse.eliminated += cs.eliminated;
-            stats.cse.rewrites += cs.rewrites;
-            let ppf = phi_prune::run_module(module);
-            stats.phi_prune.removed += ppf.removed;
-            let cs_cfg = cfg_simplify::run_module(module);
-            stats.cfg_simplify.merged += cs_cfg.merged;
-            stats.cfg_simplify.threaded += cs_cfg.threaded;
-        }
+        fold_what_is_decided(module, &mut stats);
         checkpoint!("bounds_version cleanup");
         check_hir_uses(module, "bounds_version cleanup");
     }

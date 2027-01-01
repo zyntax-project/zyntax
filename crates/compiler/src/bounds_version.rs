@@ -26,13 +26,22 @@
 //! it hoisted the load, and a loop that may resize its list keeps the
 //! load inside and is not versioned here.
 //!
-//! Only innermost loops with one way in are versioned, and only when the
-//! copy decides at least one index against a bound: a sign check alone
-//! does not pay for a second copy of the loop. The version test ends
-//! the preheader in a branch between two loop headers, which a second
-//! run takes as a loop it does not version. Values the loop defines and
-//! code after it reads meet in a phi at the exit block that dominates
-//! the read; a loop whose exits cannot carry them is left.
+//! A loop whose body tests its int arithmetic for overflow is versioned on
+//! the size of the ints it takes from outside as well, counted or not:
+//! where each lies within a few dozen bits, the sums and products of a
+//! round cannot leave 64, and the copy tests none that
+//! [`crate::overflow_fold`] shows this of. One compare asks it of all of
+//! them. Both kinds of test choose between the same two loops.
+//!
+//! Only loops with one way in are versioned, and only when the copy
+//! decides half of the overflow tests or at least one index against a
+//! bound: less does not pay for a second copy of the loop. A loop around
+//! others is versioned where that leaves its copy no overflow test at all,
+//! so that one version test serves every entry to the loops inside; on its
+//! counter alone, an innermost loop is. The version test ends the
+//! preheader in a branch between two loop headers, which a second run
+//! takes as a loop it does not version. Values the loop defines and
+//! code after it reads meet in a phi where the two loops' ways out do.
 
 use crate::analysis::{DominatorTree, LoopForest, NaturalLoop};
 use crate::hir::{
@@ -97,13 +106,15 @@ pub fn run_function(func: &mut HirFunction) -> BoundsVersionStats {
         rebuild_cfg_edges(func);
         let dt = DominatorTree::of(func);
         let lf = LoopForest::detect(func, &dt);
+        // From the outside in.
         let next = lf
             .loops()
             .iter()
-            .find(|lp| !tried.contains(&lp.header) && innermost(lp, &lf));
+            .filter(|lp| !tried.contains(&lp.header))
+            .max_by_key(|lp| lp.body.len());
         let Some(lp) = next else { break };
         tried.insert(lp.header);
-        let plan = match recognise(func, &dt, lp) {
+        let plan = match recognise(func, &dt, &lf, lp) {
             Ok(plan) => plan,
             Err(why) => {
                 if trace() {
@@ -118,16 +129,20 @@ pub fn run_function(func: &mut HirFunction) -> BoundsVersionStats {
         };
         if trace() {
             eprintln!(
-                "[bounds_version] {}: loop {:?} versioned, {} compares decided",
+                "[bounds_version] {}: loop {:?} versioned, {} compares decided, {} ints asked to lie within 2^{}",
                 func.name.resolve_global().unwrap_or_default(),
                 lp.header,
-                plan.folds.len()
+                plan.folds.len(),
+                plan.small.len(),
+                plan.magnitude
             );
         }
         stats.versioned += 1;
         stats.folded += plan.folds.len();
+        // The loops inside this one are a slow way from here on.
+        tried.extend(&lp.body);
         let lp = lp.clone();
-        apply(func, &lp, plan, &mut tried);
+        tried.insert(apply(func, &lp, plan));
     }
     if stats.versioned == 0 {
         for (id, preds, succs) in edges {
@@ -156,23 +171,37 @@ struct Fact {
     len: Option<HirId>,
 }
 
+/// What the version test asks of a counted loop's indices.
+struct Bounds {
+    start: HirId,
+    limit: HirId,
+    step: i64,
+    facts: Vec<Fact>,
+}
+
 struct Plan {
     preheader: HirId,
     /// The preheader ends in a conditional branch; the loop's edge gets
     /// a block of its own for the version test.
     split: bool,
-    start: HirId,
-    limit: HirId,
-    step: i64,
-    facts: Vec<Fact>,
-    /// Compare results in the loop and the constant each is in the copy.
+    bounds: Option<Bounds>,
+    /// Ints that must lie from `-2^magnitude` to `2^magnitude - 1`.
+    small: Vec<HirId>,
+    magnitude: u32,
+    /// Ints that must be past zero.
+    positive: Vec<HirId>,
+    /// Conditions and the constant each is in the copy.
     folds: HashMap<HirId, bool>,
-    /// Loop values read after the loop, by the exit block that dominates
-    /// the read.
-    merges: Vec<(HirId, HirId)>,
+    /// Loop values read after the loop.
+    read_after: Vec<HirId>,
 }
 
-fn recognise(func: &HirFunction, dt: &DominatorTree, lp: &NaturalLoop) -> Result<Plan, String> {
+fn recognise(
+    func: &HirFunction,
+    dt: &DominatorTree,
+    lf: &LoopForest,
+    lp: &NaturalLoop,
+) -> Result<Plan, String> {
     let body = &lp.body;
     let header = func.blocks.get(&lp.header).ok_or("no header")?;
 
@@ -244,21 +273,92 @@ fn recognise(func: &HirFunction, dt: &DominatorTree, lp: &NaturalLoop) -> Result
         }
     }
 
-    let mut defined_in: HashMap<HirId, HirId> = HashMap::default();
-    let mut defs: HashMap<HirId, &HirInstruction> = HashMap::default();
+    let mut defined_in: HashSet<HirId> = HashSet::default();
     for b in body {
         let block = &func.blocks[b];
+        defined_in.extend(block.phis.iter().map(|p| p.result));
+        defined_in.extend(block.instructions.iter().filter_map(|i| i.result_id()));
+    }
+    let inner = innermost(lp, lf);
+    let tests = crate::overflow_fold::decided_in(func, dt, lf, lp);
+    if !inner && !tests.as_ref().is_some_and(|t| t.all) {
+        return Err("a loop around others keeps a test".to_string());
+    }
+    let counted = if inner {
+        bounds_of(func, lp, preheader, &defined_in)
+    } else {
+        Err("a loop around others".to_string())
+    };
+    let (bounds, mut folds) = match (counted, &tests) {
+        (Ok((bounds, folds)), _) => (Some(bounds), folds),
+        (Err(_), Some(t)) if !t.small.is_empty() || !t.positive.is_empty() => {
+            if !t.most {
+                return Err("its copy keeps most tests".to_string());
+            }
+            (None, HashMap::default())
+        }
+        (Err(why), _) => return Err(why),
+    };
+    let (small, magnitude, positive) = match tests {
+        Some(t) => {
+            folds.extend(t.tests.iter().map(|t| (*t, false)));
+            folds.extend(t.ways);
+            (t.small, t.magnitude, t.positive)
+        }
+        None => (Vec::new(), 0, Vec::new()),
+    };
+
+    let mut read_after: Vec<HirId> = Vec::new();
+    let mut read = |v: HirId| {
+        if defined_in.contains(&v) && !read_after.contains(&v) {
+            read_after.push(v);
+        }
+    };
+    for (bid, block) in &func.blocks {
+        // A block nothing reaches may read what it likes; it runs never.
+        if body.contains(bid) || dt.rpo_position(*bid).is_none() {
+            continue;
+        }
         for p in &block.phis {
-            defined_in.insert(p.result, *b);
+            p.incoming
+                .iter()
+                .filter(|(_, from)| !body.contains(from) && dt.rpo_position(*from).is_some())
+                .for_each(|(v, _)| read(*v));
         }
         for inst in &block.instructions {
-            if let Some(r) = inst.result_id() {
-                defined_in.insert(r, *b);
-                defs.insert(r, inst);
-            }
+            inst.for_each_operand(&mut read);
         }
+        block.terminator.for_each_operand(&mut read);
     }
-    let invariant = |v: HirId| !defined_in.contains_key(&v);
+
+    Ok(Plan {
+        preheader,
+        split,
+        bounds,
+        small,
+        magnitude,
+        positive,
+        folds,
+        read_after,
+    })
+}
+
+/// The compares of `lp`'s counter a copy decides, and what it decides them
+/// on.
+fn bounds_of(
+    func: &HirFunction,
+    lp: &NaturalLoop,
+    preheader: HirId,
+    defined_in: &HashSet<HirId>,
+) -> Result<(Bounds, HashMap<HirId, bool>), String> {
+    let body = &lp.body;
+    let header = func.blocks.get(&lp.header).ok_or("no header")?;
+    let defs: HashMap<HirId, &HirInstruction> = body
+        .iter()
+        .flat_map(|b| &func.blocks[b].instructions)
+        .filter_map(|inst| Some((inst.result_id()?, inst)))
+        .collect();
+    let invariant = |v: HirId| !defined_in.contains(&v);
     // Casts ahead of the loop, where LICM leaves an invariant one.
     let outside_casts: HashMap<HirId, &HirInstruction> = func
         .blocks
@@ -576,59 +676,15 @@ fn recognise(func: &HirFunction, dt: &DominatorTree, lp: &NaturalLoop) -> Result
     if facts.iter().all(|f| f.len.is_none()) {
         return Err("no bound decided, only signs".to_string());
     }
-
-    // Reads of loop values after the loop, each through the exit that
-    // dominates it and that only the loop enters.
-    let exit_for = |at: HirId| -> Option<HirId> {
-        lp.exits.iter().copied().find(|e| {
-            dt.dominates(*e, at) && func.blocks[e].predecessors.iter().all(|p| body.contains(p))
-        })
-    };
-    let mut merges: Vec<(HirId, HirId)> = Vec::new();
-    let mut need = |at: HirId, v: HirId| -> Result<(), String> {
-        let e = exit_for(at).ok_or("a value it defines is read past an exit it cannot merge")?;
-        if !merges.contains(&(e, v)) {
-            merges.push((e, v));
-        }
-        Ok(())
-    };
-    for (bid, block) in &func.blocks {
-        // A block nothing reaches may read what it likes; it runs never.
-        if body.contains(bid) || dt.rpo_position(*bid).is_none() {
-            continue;
-        }
-        for p in &block.phis {
-            for (v, from) in &p.incoming {
-                if defined_in.contains_key(v)
-                    && !body.contains(from)
-                    && dt.rpo_position(*from).is_some()
-                {
-                    need(*from, *v)?;
-                }
-            }
-        }
-        let mut reads = Vec::new();
-        for inst in &block.instructions {
-            inst.for_each_operand(|v| reads.push(v));
-        }
-        block.terminator.for_each_operand(|v| reads.push(v));
-        for v in reads {
-            if defined_in.contains_key(&v) {
-                need(*bid, v)?;
-            }
-        }
-    }
-
-    Ok(Plan {
-        preheader,
-        split,
-        start,
-        limit,
-        step,
-        facts,
+    Ok((
+        Bounds {
+            start,
+            limit,
+            step,
+            facts,
+        },
         folds,
-        merges,
-    })
+    ))
 }
 
 /// Instructions whose copy is the same computation.
@@ -662,7 +718,8 @@ fn new_value(func: &mut HirFunction, ty: HirType, kind: HirValueKind) -> HirId {
     id
 }
 
-fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut HashSet<HirId>) {
+/// Gives `lp` the copy `plan` describes. Returns the copy's header.
+fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan) -> HirId {
     if plan.split {
         let edge = HirId::new();
         let mut block = HirBlock::new(edge);
@@ -715,6 +772,13 @@ fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut H
             };
             let id = new_value(func, ty, kind);
             value_map.insert(r, id);
+        }
+    }
+    // A decided condition from ahead of the loop is a constant here alone.
+    for (r, truth) in &plan.folds {
+        if !value_map.contains_key(r) {
+            let kind = HirValueKind::Constant(HirConstant::Bool(*truth));
+            value_map.insert(*r, new_value(func, HirType::Bool, kind));
         }
     }
     let map_block = |b: HirId| block_map.get(&b).copied().unwrap_or(b);
@@ -787,8 +851,7 @@ fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut H
         edges.contains(&(from, to)).then_some(from)
     };
 
-    // Exits gain the copy's edges; a loop value read after the loop is
-    // the phi of both at the exit that dominates the read.
+    // Exits gain the copy's edges.
     let exits: Vec<HirId> = lp.exits.iter().copied().collect();
     for e in &exits {
         let Some(block) = func.blocks.get_mut(e) else {
@@ -804,56 +867,6 @@ fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut H
             p.incoming.extend(extra);
         }
     }
-    let dt = DominatorTree::of(func);
-    for (e, v) in &plan.merges {
-        let ty = func
-            .values
-            .get(v)
-            .map(|x| x.ty.clone())
-            .unwrap_or(HirType::I64);
-        let merged = new_value(func, ty.clone(), HirValueKind::Instruction);
-        let mut preds: Vec<HirId> = func.blocks[e].predecessors.clone();
-        preds.dedup();
-        let mut incoming = Vec::new();
-        for p in preds {
-            incoming.push((*v, p));
-            if let Some(c) = copy_edge(p, *e) {
-                incoming.push((map_value(*v), c));
-            }
-        }
-        let subst: IndexMap<HirId, HirId> = [(*v, merged)].into_iter().collect();
-        // A phi reads its value at the end of the edge's source, so the
-        // phi's own block need not be one the exit dominates.
-        let outside: Vec<HirId> = func
-            .blocks
-            .keys()
-            .copied()
-            .filter(|b| !lp.body.contains(b))
-            .collect();
-        for b in outside {
-            let dominated = dt.dominates(*e, b);
-            let block = func.blocks.get_mut(&b).unwrap();
-            for p in &mut block.phis {
-                for (val, from) in &mut p.incoming {
-                    if *val == *v && !lp.body.contains(from) && dt.dominates(*e, *from) {
-                        *val = merged;
-                    }
-                }
-            }
-            if dominated {
-                for inst in &mut block.instructions {
-                    inst.replace_uses(&subst);
-                }
-                block.terminator.replace_uses(&subst);
-            }
-        }
-        func.blocks.get_mut(e).unwrap().phis.push(HirPhi {
-            result: merged,
-            ty,
-            incoming,
-        });
-    }
-
     // The version test, at the end of the preheader.
     let mut test: Vec<HirInstruction> = Vec::new();
     let mut conds: Vec<HirId> = Vec::new();
@@ -879,37 +892,76 @@ fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut H
             HirValueKind::Constant(HirConstant::I64(n)),
         )
     };
-    let mut offsets: Vec<i64> = plan.facts.iter().map(|f| f.offset).collect();
-    offsets.sort_unstable();
-    offsets.dedup();
-    for off in offsets {
-        let k = konst(func, -off);
-        compare(func, &mut test, BinaryOp::Ge, plan.start, k);
-    }
-    for fact in &plan.facts {
-        let Some(len) = fact.len else { continue };
-        if fact.offset <= 0 {
-            compare(func, &mut test, BinaryOp::Le, plan.limit, len);
-        } else {
-            let k = konst(func, fact.offset);
-            compare(func, &mut test, BinaryOp::Ge, len, k);
-            let room = new_value(func, HirType::I64, HirValueKind::Instruction);
-            test.push(HirInstruction::Binary {
-                op: BinaryOp::Sub,
-                result: room,
-                ty: HirType::I64,
-                left: len,
-                right: k,
-            });
-            compare(func, &mut test, BinaryOp::Le, plan.limit, room);
+    if let Some(bounds) = &plan.bounds {
+        let mut offsets: Vec<i64> = bounds.facts.iter().map(|f| f.offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        for off in offsets {
+            let k = konst(func, -off);
+            compare(func, &mut test, BinaryOp::Ge, bounds.start, k);
+        }
+        for fact in &bounds.facts {
+            let Some(len) = fact.len else { continue };
+            if fact.offset <= 0 {
+                compare(func, &mut test, BinaryOp::Le, bounds.limit, len);
+            } else {
+                let k = konst(func, fact.offset);
+                compare(func, &mut test, BinaryOp::Ge, len, k);
+                let room = new_value(func, HirType::I64, HirValueKind::Instruction);
+                test.push(HirInstruction::Binary {
+                    op: BinaryOp::Sub,
+                    result: room,
+                    ty: HirType::I64,
+                    left: len,
+                    right: k,
+                });
+                compare(func, &mut test, BinaryOp::Le, bounds.limit, room);
+            }
+        }
+        if bounds.step > 1 {
+            let k = konst(func, i64::MAX - bounds.step + 1);
+            compare(func, &mut test, BinaryOp::Le, bounds.limit, k);
         }
     }
-    if plan.step > 1 {
-        let k = konst(func, i64::MAX - plan.step + 1);
-        compare(func, &mut test, BinaryOp::Le, plan.limit, k);
+    if !plan.positive.is_empty() {
+        let zero = konst(func, 0);
+        for v in &plan.positive {
+            compare(func, &mut test, BinaryOp::Gt, *v, zero);
+        }
     }
-    let mut ok = conds[0];
-    for c in conds[1..].to_vec() {
+    // `v + 2^magnitude` of a small `v` has no bit past the magnitude's, so
+    // one compare asks it of them all.
+    if !plan.small.is_empty() {
+        let half = konst(func, 1 << plan.magnitude);
+        let mut all: Option<HirId> = None;
+        let mut step = |func: &mut HirFunction, op: BinaryOp, left: HirId, right: HirId| {
+            let result = new_value(func, HirType::I64, HirValueKind::Instruction);
+            test.push(HirInstruction::Binary {
+                op,
+                result,
+                ty: HirType::I64,
+                left,
+                right,
+            });
+            result
+        };
+        for v in &plan.small {
+            let moved = step(func, BinaryOp::Add, *v, half);
+            all = Some(match all {
+                Some(all) => step(func, BinaryOp::Or, all, moved),
+                None => moved,
+            });
+        }
+        let past = konst(func, i64::from(plan.magnitude) + 1);
+        let high = step(func, BinaryOp::Shr, all.expect("an int to test"), past);
+        let zero = konst(func, 0);
+        compare(func, &mut test, BinaryOp::Eq, high, zero);
+    }
+    let Some((&first, rest)) = conds.split_first() else {
+        unreachable!("a copy rests on a test");
+    };
+    let mut ok = first;
+    for &c in rest {
         let both = new_value(func, HirType::Bool, HirValueKind::Instruction);
         test.push(HirInstruction::Binary {
             op: BinaryOp::And,
@@ -927,9 +979,215 @@ fn apply(func: &mut HirFunction, lp: &NaturalLoop, mut plan: Plan, tried: &mut H
         true_target: block_map[&lp.header],
         false_target: lp.header,
     };
-    for (id, copy) in copies {
-        tried.insert(id);
-        func.blocks.insert(id, copy);
+    let copied: HashSet<HirId> = copies.keys().copied().collect();
+    func.blocks.extend(copies);
+    merge_reads(func, lp, &copied, &plan.read_after, &map_value);
+    header_copy
+}
+
+/// Makes each of `values`, which the loop `lp` defines and blocks after it
+/// read, whichever of the loop's value and its copy's the way there took:
+/// a phi where the two ways meet.
+fn merge_reads(
+    func: &mut HirFunction,
+    lp: &NaturalLoop,
+    copied: &HashSet<HirId>,
+    values: &[HirId],
+    in_copy: &dyn Fn(HirId) -> HirId,
+) {
+    if values.is_empty() {
+        return;
+    }
+    rebuild_cfg_edges(func);
+    let reached: HashSet<HirId> = {
+        let dt = DominatorTree::of(func);
+        dt.rpo().iter().copied().collect()
+    };
+    let after: Vec<HirId> = func
+        .blocks
+        .keys()
+        .copied()
+        .filter(|b| reached.contains(b) && !lp.body.contains(b) && !copied.contains(b))
+        .collect();
+    for &v in values {
+        let mut reads = Reads {
+            func,
+            body: &lp.body,
+            copied,
+            reached: &reached,
+            own: v,
+            copy: in_copy(v),
+            at: HashMap::default(),
+            phis: Vec::new(),
+        };
+        let mut changes: Vec<(HirId, Option<HirId>, HirId)> = Vec::new();
+        for &b in &after {
+            let block = &reads.func.blocks[&b];
+            let mut here = false;
+            for inst in &block.instructions {
+                inst.for_each_operand(|o| here |= o == v);
+            }
+            block.terminator.for_each_operand(|o| here |= o == v);
+            let edges: Vec<HirId> = block
+                .phis
+                .iter()
+                .flat_map(|p| &p.incoming)
+                .filter(|(o, from)| {
+                    *o == v
+                        && reached.contains(from)
+                        && !lp.body.contains(from)
+                        && !copied.contains(from)
+                })
+                .map(|(_, from)| *from)
+                .collect();
+            if here {
+                changes.push((b, None, reads.entering(b)));
+            }
+            for from in edges {
+                changes.push((b, Some(from), reads.entering(from)));
+            }
+        }
+        // A phi of one value, which a phi that reads it may name.
+        let phis = std::mem::take(&mut reads.phis);
+        let mut alias: HashMap<HirId, HirId> = HashMap::default();
+        let resolve = |alias: &HashMap<HirId, HirId>, mut v: HirId| {
+            while let Some(&n) = alias.get(&v) {
+                v = n;
+            }
+            v
+        };
+        loop {
+            let before = alias.len();
+            for (_, phi, incoming) in &phis {
+                if alias.contains_key(phi) {
+                    continue;
+                }
+                let mut others = incoming
+                    .iter()
+                    .map(|(o, _)| resolve(&alias, *o))
+                    .filter(|o| o != phi);
+                if let Some(first) = others.next()
+                    && others.all(|o| o == first)
+                {
+                    alias.insert(*phi, first);
+                }
+            }
+            if alias.len() == before {
+                break;
+            }
+        }
+        for (b, from, to) in changes {
+            let to = resolve(&alias, to);
+            let block = func.blocks.get_mut(&b).unwrap();
+            match from {
+                Some(from) => block
+                    .phis
+                    .iter_mut()
+                    .flat_map(|p| &mut p.incoming)
+                    .filter(|(o, f)| *o == v && *f == from)
+                    .for_each(|(o, _)| *o = to),
+                None => {
+                    let subst: IndexMap<HirId, HirId> = [(v, to)].into_iter().collect();
+                    for inst in &mut block.instructions {
+                        inst.replace_uses(&subst);
+                    }
+                    block.terminator.replace_uses(&subst);
+                }
+            }
+        }
+        let ty = func
+            .values
+            .get(&v)
+            .map(|x| x.ty.clone())
+            .unwrap_or(HirType::I64);
+        for (b, phi, incoming) in phis {
+            if alias.contains_key(&phi) {
+                continue;
+            }
+            func.values.insert(
+                phi,
+                HirValue {
+                    id: phi,
+                    ty: ty.clone(),
+                    kind: HirValueKind::Instruction,
+                    span: None,
+                },
+            );
+            func.blocks.get_mut(&b).unwrap().phis.push(HirPhi {
+                result: phi,
+                ty: ty.clone(),
+                incoming: incoming
+                    .into_iter()
+                    .map(|(o, from)| (resolve(&alias, o), from))
+                    .collect(),
+            });
+        }
+    }
+}
+
+/// Which value stands for one of a loop's in each block after it.
+struct Reads<'a> {
+    func: &'a HirFunction,
+    body: &'a HashSet<HirId>,
+    copied: &'a HashSet<HirId>,
+    /// The blocks control can reach. The others may form rings with no way
+    /// in, and what they pass on is never read.
+    reached: &'a HashSet<HirId>,
+    own: HirId,
+    copy: HirId,
+    /// The value entering a block.
+    at: HashMap<HirId, HirId>,
+    /// The phis that takes: block, result, incoming.
+    phis: Vec<(HirId, HirId, Vec<(HirId, HirId)>)>,
+}
+
+impl Reads<'_> {
+    fn entering(&mut self, block: HirId) -> HirId {
+        let mut b = block;
+        let mut chain = Vec::new();
+        let value = loop {
+            if let Some(v) = self.at.get(&b) {
+                break *v;
+            }
+            let preds = self.func.blocks[&b].predecessors.clone();
+            let mut ways = preds.iter().filter(|p| self.reached.contains(*p));
+            if let (Some(&pred), None) = (ways.next(), ways.next()) {
+                chain.push(b);
+                if self.body.contains(&pred) {
+                    break self.own;
+                }
+                if self.copied.contains(&pred) {
+                    break self.copy;
+                }
+                b = pred;
+                continue;
+            }
+            if !self.reached.contains(&b) {
+                break self.own;
+            }
+            // Noted before its edges are followed: one may lead back here.
+            let phi = HirId::new();
+            self.at.insert(b, phi);
+            let incoming = preds
+                .into_iter()
+                .map(|p| {
+                    let v = if self.body.contains(&p) || !self.reached.contains(&p) {
+                        self.own
+                    } else if self.copied.contains(&p) {
+                        self.copy
+                    } else {
+                        self.entering(p)
+                    };
+                    (v, p)
+                })
+                .collect();
+            self.phis.push((b, phi, incoming));
+            break phi;
+        };
+        for c in chain {
+            self.at.insert(c, value);
+        }
+        value
     }
 }
 
