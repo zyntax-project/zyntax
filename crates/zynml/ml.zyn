@@ -2356,7 +2356,7 @@ simple_assign_stmt = { target:identifier ~ "=" ~ value:expr }
 // if condition { ... } else { ... }
 if_stmt = { if_else_stmt | if_simple_stmt }
 
-if_else_stmt = { "if" ~ cond:expr ~ then_body:block ~ "else" ~ else_body:block }
+if_else_stmt = { "if" ~ cond:expr ~ then_body:block ~ "else" ~ else_body:else_branch }
   -> TypedStatement::If {
       condition: cond,
       then_branch: then_body,
@@ -2368,6 +2368,15 @@ if_simple_stmt = { "if" ~ cond:expr ~ then_body:block }
       condition: cond,
       then_branch: then_body,
       else_branch: None,
+  }
+
+// `else if` nests the next `if` as the only statement of the else block.
+else_branch = { body:else_if_block | body:block }
+  -> body
+
+else_if_block = { nested:if_stmt }
+  -> TypedBlock {
+      statements: [nested],
   }
 
 // while let PATTERN = expr { body } — iterates as long as `expr`
