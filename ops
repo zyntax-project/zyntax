@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1789243517,"nonce":"HEwQ0HjpXIplUNdsY76pr7jIsuk=","added":["debt","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798791304,"nonce":"wKoKZLKzrQRfOwfxoMA0W8AQTuA=","message":"The refused special methods are listed in zyntax_python/src/protocol.rs; __index__ and a dynamic __round__ are left (24a5617, cbb3d0b). Commits: 8d7eed33 df1c83c2.","files":null}]}
