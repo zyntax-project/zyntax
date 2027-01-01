@@ -43,14 +43,14 @@
 
 use crate::hir::{HirFunction, HirId, HirModule, HirType};
 use crate::llvm_backend::LLVMBackend;
+use crate::llvm_pipeline::{self, TargetCpu};
 use crate::{CompilerError, CompilerResult};
 use indexmap::IndexMap;
 use inkwell::{
     OptimizationLevel,
     context::Context,
     execution_engine::ExecutionEngine,
-    passes::PassBuilderOptions,
-    targets::{CodeModel, FileType, RelocMode, Target, TargetMachine},
+    targets::{FileType, TargetMachine},
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -378,104 +378,11 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         self.use_mcjit
     }
 
-    /// `ZYNTAX_LLVM_ARGS` holds LLVM command-line options (space
-    /// separated, as `opt` takes them), parsed once per process before
-    /// the first compile; safe to run with when the options are.
-    fn parse_llvm_args() {
-        static PARSED: std::sync::Once = std::sync::Once::new();
-        PARSED.call_once(|| {
-            crate::llvm_targets::run_static_initializers();
-            let Some(args) = std::env::var_os("ZYNTAX_LLVM_ARGS") else {
-                return;
-            };
-            let args: Vec<std::ffi::CString> = std::iter::once("zyntax")
-                .chain(args.to_string_lossy().split_whitespace())
-                .filter_map(|a| std::ffi::CString::new(a).ok())
-                .collect();
-            let argv: Vec<*const std::ffi::c_char> = args.iter().map(|a| a.as_ptr()).collect();
-            // SAFETY: `argv` holds `argc` pointers to NUL-terminated
-            // strings that outlive the call, and LLVM copies what it
-            // keeps.
-            unsafe {
-                inkwell::llvm_sys::support::LLVMParseCommandLineOptions(
-                    argv.len() as std::ffi::c_int,
-                    argv.as_ptr(),
-                    std::ptr::null(),
-                );
-            }
-        });
-    }
-
-    /// A target machine tuned to the host. PIC reloc mode is what a
-    /// shared object needs; the default code model serves both x86_64
-    /// and aarch64.
-    fn host_target_machine(opt_level: OptimizationLevel) -> CompilerResult<TargetMachine> {
-        let target_triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&target_triple).map_err(|e| {
-            CompilerError::Backend(format!("Failed to resolve target from triple: {}", e))
-        })?;
-        target
-            .create_target_machine(
-                &target_triple,
-                TargetMachine::get_host_cpu_name()
-                    .to_str()
-                    .unwrap_or("generic"),
-                TargetMachine::get_host_cpu_features()
-                    .to_str()
-                    .unwrap_or(""),
-                opt_level,
-                RelocMode::PIC,
-                CodeModel::Default,
-            )
-            .ok_or_else(|| CompilerError::Backend("Failed to create host target machine".into()))
-    }
-
     /// Interpreter and baseline execution need no LLVM target registration or
     /// machine. Configuration is retained until the first LLVM compilation.
     fn target_machine(&self) -> CompilerResult<&TargetMachine> {
-        self.target_machine.get_or_try_init(|| {
-            crate::llvm_targets::initialize_host();
-            Self::parse_llvm_args();
-            Self::host_target_machine(self.opt_level)
-        })
-    }
-
-    /// The pass pipeline for an optimisation level.
-    fn pass_pipeline(opt_level: OptimizationLevel) -> &'static str {
-        match opt_level {
-            OptimizationLevel::None => "default<O0>",
-            OptimizationLevel::Less => "default<O1>",
-            OptimizationLevel::Default => "default<O2>",
-            OptimizationLevel::Aggressive => "default<O3>",
-        }
-    }
-
-    /// Tag every defined function with the host's `target-cpu` and
-    /// `target-features`.
-    ///
-    /// A `TargetMachine` handed an explicit CPU applies it to the whole
-    /// module, but MCJIT constructs its own and would otherwise generate
-    /// for a generic CPU. Per-function attributes reach the same codegen
-    /// decisions, so the two install paths tune identically.
-    fn stamp_host_target_attributes(context: &'ctx Context, backend: &LLVMBackend<'ctx>) {
-        let cpu = TargetMachine::get_host_cpu_name();
-        let features = TargetMachine::get_host_cpu_features();
-        let cpu = cpu.to_str().unwrap_or("generic");
-        let features = features.to_str().unwrap_or("");
-
-        let cpu_attr = context.create_string_attribute("target-cpu", cpu);
-        let feat_attr = context.create_string_attribute("target-features", features);
-
-        let mut func = backend.module().get_first_function();
-        while let Some(f) = func {
-            // Declarations carry no body to generate, and attributing them
-            // would say something about host code we do not compile.
-            if f.count_basic_blocks() > 0 {
-                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cpu_attr);
-                f.add_attribute(inkwell::attributes::AttributeLoc::Function, feat_attr);
-            }
-            func = f.get_next_function();
-        }
+        self.target_machine
+            .get_or_try_init(|| llvm_pipeline::target_machine(&TargetCpu::host(), self.opt_level))
     }
 
     /// Install `hir_module` through an in-process execution engine.
@@ -736,30 +643,6 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         }
     }
 
-    /// Build `PassBuilderOptions` for LLVM optimisation passes.
-    ///
-    /// Loop vectorisation (LV) and SLP vectorisation stay on — those
-    /// are the headline x86_64 wins for the numerical kernels.
-    ///
-    /// `set_loop_unrolling(true)` is deliberately NOT set: under
-    /// `default<O3>`, forcing it overrides LLVM's own size/trip-count
-    /// heuristic — on kernels with very large trip counts (e.g.
-    /// inlined_call's 100M-iter loop with an inlinable callee) the
-    /// forced unroller tries to fully unroll and the pipeline hangs.
-    /// Without this override, `default<O3>` still runs the standard
-    /// unroller with its built-in trip-count cap.
-    ///
-    /// `set_loop_interleaving(true)` is left off because it composes
-    /// with the unroller. `merge_functions(true)` is on because it's
-    /// cheap and shrinks dispatch tables for monomorphised generics.
-    fn create_pass_options() -> PassBuilderOptions {
-        let opts = PassBuilderOptions::create();
-        opts.set_loop_vectorization(true);
-        opts.set_loop_slp_vectorization(true);
-        opts.set_merge_functions(true);
-        opts
-    }
-
     /// Mangle a function-symbol name for export through the system
     /// linker / dlsym pipeline.
     ///
@@ -909,13 +792,14 @@ impl<'ctx> LLVMJitBackend<'ctx> {
         self.last_ir_ms
             .set((lowering.elapsed().as_secs_f64() * 1e3, 0.0));
 
-        // Step 2: the module targets the host machine.
-        backend.module().set_triple(&target_machine.get_triple());
-        backend
-            .module()
-            .set_data_layout(&target_machine.get_target_data().get_data_layout());
-        // Both optimization cost models and MCJIT codegen use the host CPU.
-        Self::stamp_host_target_attributes(self.context(), &backend);
+        // Step 2: the module targets the host machine, which both the
+        // optimiser's cost models and MCJIT codegen read.
+        llvm_pipeline::set_target(
+            self.context(),
+            backend.module(),
+            target_machine,
+            &TargetCpu::host(),
+        );
 
         if std::env::var("ZYNTAX_DUMP_LLVM_IR").is_ok() {
             let ir = backend.module().print_to_string().to_string();
@@ -951,54 +835,12 @@ impl<'ctx> LLVMJitBackend<'ctx> {
 
         // Step 3: Run the optimisation pipeline.
         if self.opt_level != OptimizationLevel::None {
-            let passes = Self::pass_pipeline(self.opt_level);
-            let pass_options = Self::create_pass_options();
             let optimising = web_time::Instant::now();
-            backend
-                .module()
-                .run_passes(passes, target_machine, pass_options)
-                .map_err(|e| {
-                    CompilerError::Backend(format!("LLVM optimisation passes failed: {}", e))
-                })?;
-            // x86 codegen's cmov converter only handles integer selects.
-            // Price floating-point recurrences before instruction selection;
-            // modules without them need no additional analyses.
-            if cfg!(target_arch = "x86_64")
-                && matches!(
-                    self.opt_level,
-                    OptimizationLevel::Default | OptimizationLevel::Aggressive
-                )
-                && backend.module().get_functions().any(|f| {
-                    f.get_basic_blocks().iter().any(|b| {
-                        b.get_instructions().any(|i| {
-                            i.get_opcode() == inkwell::values::InstructionOpcode::Select
-                                && i.get_type().is_float_type()
-                        })
-                    })
-                })
-            {
-                backend
-                    .module()
-                    .run_passes(
-                        "require<profile-summary>,function(select-optimize)",
-                        target_machine,
-                        Self::create_pass_options(),
-                    )
-                    .map_err(|e| {
-                        CompilerError::Backend(format!("LLVM select optimisation failed: {e}"))
-                    })?;
-            }
+            llvm_pipeline::optimize(backend.module(), target_machine, self.opt_level)?;
             self.last_ir_ms.set((
                 self.last_ir_ms.get().0,
                 optimising.elapsed().as_secs_f64() * 1e3,
             ));
-
-            if let Err(msg) = backend.module().verify() {
-                return Err(CompilerError::Backend(format!(
-                    "LLVM module verification failed (post-opt): {}",
-                    msg.to_string()
-                )));
-            }
 
             if std::env::var("ZYNTAX_DUMP_LLVM_IR").is_ok() {
                 let ir = backend.module().print_to_string().to_string();

@@ -115,6 +115,7 @@ pub fn compile(
     grammar1: bool,
     packs: Vec<PathBuf>,
     static_libs: Vec<PathBuf>,
+    target_cpu: Option<String>,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Determine cache directory
@@ -249,6 +250,7 @@ pub fn compile(
         &module_arch,
         &loaded_packs,
         &static_libs,
+        target_cpu.as_deref(),
         verbose,
     )
 }

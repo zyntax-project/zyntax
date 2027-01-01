@@ -53,6 +53,7 @@ fn main() {
                     args.grammar1,
                     args.packs,
                     args.static_libs,
+                    args.target_cpu,
                     cli.verbose,
                 )
             } else {

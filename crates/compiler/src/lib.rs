@@ -146,6 +146,9 @@ pub mod llvm_jit_backend; // LLVM MCJIT for hot-path optimization
 pub mod llvm_link; // AOT-via-object: trampolines + system linker + dlopen
 
 #[cfg(feature = "llvm-backend")]
+pub mod llvm_pipeline; // Target and pass pipeline shared by JIT and AOT
+
+#[cfg(feature = "llvm-backend")]
 pub mod llvm_targets; // The host's LLVM target, the only one linked
 
 #[cfg(feature = "wasm-jit")]

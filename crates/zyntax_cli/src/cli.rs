@@ -123,6 +123,12 @@ pub enum Commands {
         /// Can be specified multiple times for multiple libraries
         #[arg(long = "lib", value_name = "LIB")]
         static_libs: Vec<PathBuf>,
+
+        /// Processor to generate an LLVM executable for: "baseline" (the default)
+        /// runs on every processor of the architecture, "native" is tuned to this
+        /// machine, and any other name is LLVM's own
+        #[arg(long = "target-cpu", value_name = "CPU")]
+        target_cpu: Option<String>,
     },
 
     /// Start an interactive REPL with a ZynPEG grammar
@@ -281,6 +287,7 @@ impl Commands {
                 grammar1,
                 packs,
                 static_libs,
+                target_cpu,
             } => Some(CompileArgs {
                 input: input.clone(),
                 source: source.clone(),
@@ -300,6 +307,7 @@ impl Commands {
                 grammar1: *grammar1,
                 packs: packs.clone(),
                 static_libs: static_libs.clone(),
+                target_cpu: target_cpu.clone(),
             }),
             _ => None,
         }
@@ -361,6 +369,7 @@ pub struct CompileArgs {
     pub grammar1: bool,
     pub packs: Vec<PathBuf>,
     pub static_libs: Vec<PathBuf>,
+    pub target_cpu: Option<String>,
 }
 
 #[derive(Debug, Clone)]

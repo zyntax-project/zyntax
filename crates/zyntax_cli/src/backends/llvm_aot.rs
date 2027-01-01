@@ -7,6 +7,8 @@ use colored::Colorize;
 use log::{debug, error, info};
 use std::path::{Path, PathBuf};
 use zyntax_compiler::hir::HirModule;
+#[cfg(feature = "llvm-backend")]
+use zyntax_compiler::hir::{HirFunction, HirId, HirType};
 
 /// Standard library search paths for different platforms
 #[cfg(all(feature = "llvm-backend", target_os = "macos"))]
@@ -266,6 +268,93 @@ fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), Stri
     module.link_in_module(intrinsics).map_err(|e| e.to_string())
 }
 
+/// The function the program is entered through: the first of `candidates`
+/// that `module` defines.
+#[cfg(feature = "llvm-backend")]
+fn find_entry<'m>(
+    module: &'m HirModule,
+    candidates: &[String],
+) -> Result<(HirId, &'m HirFunction), String> {
+    let defined = |wanted: &String| {
+        module
+            .functions
+            .iter()
+            .filter(|(_, f)| !f.is_external)
+            .find(|(_, f)| f.name.resolve_global().as_deref() == Some(wanted.as_str()))
+            .map(|(id, f)| (*id, f))
+    };
+    candidates
+        .iter()
+        .find_map(defined)
+        .ok_or_else(|| format!("No entry point found. Tried: {candidates:?}"))
+}
+
+/// Define the C `main` the system starts the program through: it calls
+/// `entry` and gives its integer result as the exit status, 0 where there
+/// is none. An entry that takes the argument count and vector is given
+/// them.
+#[cfg(feature = "llvm-backend")]
+fn define_c_main<'ctx>(
+    context: &'ctx inkwell::context::Context,
+    module: &inkwell::module::Module<'ctx>,
+    entry: inkwell::values::FunctionValue<'ctx>,
+    declared: &HirFunction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use inkwell::values::{BasicMetadataValueEnum, ValueKind};
+    let i32_type = context.i32_type();
+    let c_params: [inkwell::types::BasicMetadataTypeEnum<'ctx>; 2] = [
+        i32_type.into(),
+        context.ptr_type(inkwell::AddressSpace::default()).into(),
+    ];
+    let takes = entry.get_type().get_param_types();
+    if takes.len() > c_params.len() || takes.iter().zip(&c_params).any(|(a, b)| a != b) {
+        return Err(
+            "The entry point of an executable takes no parameters, or the argument count \
+             (a 32-bit integer) and the argument vector (a pointer)"
+                .into(),
+        );
+    }
+    let returned = declared
+        .signature
+        .returns
+        .iter()
+        .find(|ty| **ty != HirType::Void);
+
+    let main = module.add_function("main", i32_type.fn_type(&c_params, false), None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(main, "entry"));
+    let args: Vec<BasicMetadataValueEnum> = main
+        .get_params()
+        .into_iter()
+        .take(takes.len())
+        .map(Into::into)
+        .collect();
+    let call = builder.build_call(entry, &args, "status")?;
+    call.set_call_convention(entry.get_call_conventions());
+    let status = match (returned, call.try_as_basic_value()) {
+        (None, _) => i32_type.const_zero(),
+        (Some(ty), ValueKind::Basic(value)) if value.is_int_value() => {
+            let value = value.into_int_value();
+            match value.get_type().get_bit_width() {
+                32 => value,
+                width if width > 32 => builder.build_int_truncate(value, i32_type, "exit")?,
+                _ if matches!(ty, HirType::I8 | HirType::I16) => {
+                    builder.build_int_s_extend(value, i32_type, "exit")?
+                }
+                _ => builder.build_int_z_extend(value, i32_type, "exit")?,
+            }
+        }
+        (Some(ty), _) => {
+            return Err(format!(
+                "The entry point returns {ty:?}; an executable's exit status is an integer"
+            )
+            .into());
+        }
+    };
+    builder.build_return(Some(&status))?;
+    Ok(())
+}
+
 /// Resolve a library path, searching standard locations if needed
 ///
 /// If the path exists as-is, returns it unchanged.
@@ -329,61 +418,32 @@ fn resolve_library_path(lib: &Path, verbose: bool) -> Option<PathBuf> {
 }
 
 /// Compile HIR module with LLVM AOT backend
+///
+/// - `entry_candidates`: names of the entry point, most likely first
+/// - `target_cpu`: see [`TargetCpu::parse`](zyntax_compiler::llvm_pipeline::TargetCpu::parse);
+///   what every processor of the architecture has when absent
 #[cfg(feature = "llvm-backend")]
 pub fn compile_llvm(
-    module: HirModule,
+    mut module: HirModule,
     output: Option<PathBuf>,
     opt_level: u8,
-    entry_point: Option<&str>,
-    _pack_symbols: &[(&'static str, *const u8)],
+    entry_candidates: &[String],
+    target_cpu: Option<&str>,
     static_libs: &[PathBuf],
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use inkwell::OptimizationLevel;
     use inkwell::context::Context;
-    use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetMachine};
+    use inkwell::module::Linkage;
+    use inkwell::targets::FileType;
     use zyntax_compiler::llvm_backend::LLVMBackend;
+    use zyntax_compiler::llvm_pipeline::{self, TargetCpu};
 
     let output_path = output.unwrap_or_else(|| PathBuf::from("a.out"));
 
     if verbose {
         info!("Initializing LLVM backend...");
     }
-
-    zyntax_compiler::llvm_targets::initialize_host();
-
-    // Create LLVM context and backend
-    let context = Context::create();
-    let mut backend = LLVMBackend::new(&context, "zyntax_aot");
-    backend.set_entry_names(entry_point.into_iter().map(str::to_string).collect());
-
-    if verbose {
-        info!("Compiling HIR to LLVM IR...");
-    }
-
-    // Compile HIR module to LLVM IR
-    let llvm_ir = backend
-        .compile_module(&module)
-        .map_err(|e| format!("Compilation failed: {}", e))?;
-
-    define_string_intrinsics(backend.module())
-        .map_err(|e| format!("Failed to add the string intrinsics: {}", e))?;
-
-    if verbose {
-        info!("Generated {} bytes of LLVM IR", llvm_ir.len());
-        debug!("LLVM IR:\n{}", llvm_ir);
-        // Also write LLVM IR to file for debugging
-        let ir_path = output_path.with_extension("ll");
-        std::fs::write(&ir_path, &llvm_ir).unwrap_or_else(|e| {
-            error!("Failed to write LLVM IR: {}", e);
-        });
-        info!("Wrote LLVM IR to {:?}", ir_path);
-    }
-
-    // Get target triple for the host machine
-    let triple = TargetMachine::get_default_triple();
-    let target =
-        Target::from_triple(&triple).map_err(|e| format!("Failed to get target: {}", e))?;
 
     // Map optimization level
     let llvm_opt = match opt_level {
@@ -392,28 +452,73 @@ pub fn compile_llvm(
         2 => OptimizationLevel::Default,
         _ => OptimizationLevel::Aggressive,
     };
-
+    let cpu = target_cpu.map_or_else(TargetCpu::baseline, TargetCpu::parse);
+    let target_machine = llvm_pipeline::target_machine(&cpu, llvm_opt)
+        .map_err(|e| format!("Failed to create target machine: {}", e))?;
     if verbose {
         info!(
-            "Target: {}, Optimization: {:?}",
-            triple.as_str().to_str().unwrap_or("unknown"),
+            "Target: {} ({}), Optimization: {:?}",
+            target_machine.get_triple().as_str().to_string_lossy(),
+            cpu.name(),
             llvm_opt
         );
     }
 
-    // Create target machine
-    let target_machine = target
-        .create_target_machine(
-            &triple,
-            "generic",
-            "",
-            llvm_opt,
-            // `cc` links a position-independent executable where that is its
-            // default, and such a link takes no absolute addresses.
-            RelocMode::PIC,
-            CodeModel::Default,
-        )
-        .ok_or("Failed to create target machine")?;
+    // The passes every tier's code goes through before it is lowered.
+    if llvm_opt != OptimizationLevel::None {
+        zyntax_compiler::run_interp_safe_opts(&mut module);
+    }
+
+    // Create LLVM context and backend
+    let context = Context::create();
+    let mut backend = LLVMBackend::new(&context, "zyntax_aot");
+    #[cfg(target_arch = "x86_64")]
+    backend.set_x86_target_vnni(
+        target_cpu == Some("native")
+            && (std::arch::is_x86_feature_detected!("avxvnni")
+                || std::arch::is_x86_feature_detected!("avx512vnni")),
+    );
+
+    if verbose {
+        info!("Compiling HIR to LLVM IR...");
+    }
+
+    let (entry_id, entry) = find_entry(&module, entry_candidates)?;
+    backend
+        .lower_module(&module)
+        .map_err(|e| format!("Compilation failed: {}", e))?;
+    let entry_value = backend
+        .module()
+        .get_function(&format!("func_{entry_id:?}"))
+        .ok_or("The entry point was not compiled")?;
+    define_c_main(&context, backend.module(), entry_value, entry)?;
+
+    // Nothing outside the object names a function of the program but the
+    // C `main`, so a body inlined everywhere need not be kept.
+    for function in backend.module().get_functions() {
+        if function.count_basic_blocks() > 0 && function.get_name().to_bytes() != b"main" {
+            function.set_linkage(Linkage::Internal);
+        }
+    }
+
+    define_string_intrinsics(backend.module())
+        .map_err(|e| format!("Failed to add the string intrinsics: {}", e))?;
+
+    llvm_pipeline::set_target(&context, backend.module(), &target_machine, &cpu);
+    if let Err(msg) = backend.module().verify() {
+        return Err(format!("LLVM module verification failed: {}", msg.to_string()).into());
+    }
+    llvm_pipeline::optimize(backend.module(), &target_machine, llvm_opt)
+        .map_err(|e| format!("Optimization failed: {}", e))?;
+
+    if verbose {
+        // Also write LLVM IR to file for debugging
+        let ir_path = output_path.with_extension("ll");
+        match std::fs::write(&ir_path, backend.module().print_to_string().to_bytes()) {
+            Ok(()) => info!("Wrote LLVM IR to {:?}", ir_path),
+            Err(e) => error!("Failed to write LLVM IR: {}", e),
+        }
+    }
 
     // Write object file
     let obj_path = output_path.with_extension("o");
@@ -475,6 +580,12 @@ pub fn compile_llvm(
         }
     }
 
+    // A float operation the target has no instruction for is a call into
+    // the math library.
+    if cfg!(unix) {
+        linker.arg("-lm");
+    }
+
     // If no static libs provided, note that external symbols may fail
     if static_libs.is_empty() {
         if verbose {
@@ -515,8 +626,8 @@ pub fn compile_llvm(
     _module: HirModule,
     output: Option<PathBuf>,
     _opt_level: u8,
-    _entry_point: Option<&str>,
-    _pack_symbols: &[(&'static str, *const u8)],
+    _entry_candidates: &[String],
+    _target_cpu: Option<&str>,
     _static_libs: &[PathBuf],
     _verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {

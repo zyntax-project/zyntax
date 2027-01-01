@@ -48,6 +48,8 @@ impl Backend {
 /// - `resolver_arch`: Module architecture for entry point resolution
 /// - `packs`: Loaded ZPack archives containing runtime symbols (JIT mode only)
 /// - `static_libs`: Static libraries to link (AOT mode only - users provide these directly)
+/// - `target_cpu`: Processor an LLVM executable is generated for (AOT mode only)
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     module: HirModule,
     backend: Backend,
@@ -58,8 +60,13 @@ pub fn compile(
     resolver_arch: &ModuleArchitecture,
     packs: &[ZPack],
     static_libs: &[PathBuf],
+    target_cpu: Option<&str>,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if target_cpu.is_some() && (jit || backend != Backend::Llvm) {
+        return Err("--target-cpu applies to an executable built with --backend llvm".into());
+    }
+
     // Create entry point resolver based on module architecture
     let entry_resolver = EntryPointResolver::new(resolver_arch.clone());
     let entry = entry_point
@@ -111,8 +118,8 @@ pub fn compile(
                 module,
                 output,
                 opt_level,
-                Some(entry),
-                &pack_symbols,
+                &candidates,
+                target_cpu,
                 static_libs,
                 verbose,
             )

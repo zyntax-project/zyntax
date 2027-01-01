@@ -8,7 +8,7 @@
 #![cfg(feature = "llvm-backend")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Prints an integer and a newline through libc, for programs that
 /// cannot use the prelude's `println`.
@@ -55,16 +55,9 @@ fn grammar() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../zynml/ml.zyn")
 }
 
-/// Build `source` ahead of time and run it: its stdout and exit status.
-fn build_and_run(name: &str, source: &str) -> (String, i32) {
-    let (stdout, _, status) = build_and_run_all(name, source);
-    (stdout, status)
-}
-
-/// Build `source` ahead of time and run it: its stdout, stderr and exit
-/// status.
-fn build_and_run_all(name: &str, source: &str) -> (String, String, i32) {
-    let scratch = Scratch::new(name);
+/// Build `source` ahead of time with `options` added to the command line:
+/// the executable, in `scratch`, and what the build printed.
+fn build(scratch: &Scratch, name: &str, source: &str, options: &[&str]) -> (PathBuf, Output) {
     let src = scratch.0.join(format!("{name}.zynml"));
     let exe = scratch.0.join(name);
     std::fs::write(&src, source).expect("write source");
@@ -78,8 +71,27 @@ fn build_and_run_all(name: &str, source: &str) -> (String, String, i32) {
         .arg(&src)
         .arg("-o")
         .arg(&exe)
+        .args(options)
         .output()
         .expect("run zyntax compile");
+    (exe, build)
+}
+
+/// Build `source` ahead of time and run it: its stdout and exit status.
+fn build_and_run(name: &str, source: &str) -> (String, i32) {
+    build_and_run_with(name, source, &[])
+}
+
+fn build_and_run_with(name: &str, source: &str, options: &[&str]) -> (String, i32) {
+    let (stdout, _, status) = build_and_run_all(name, source, options);
+    (stdout, status)
+}
+
+/// Build `source` ahead of time and run it: its stdout, stderr and exit
+/// status.
+fn build_and_run_all(name: &str, source: &str, options: &[&str]) -> (String, String, i32) {
+    let scratch = Scratch::new(name);
+    let (exe, build) = build(&scratch, name, source, options);
     assert!(
         build.status.success() && exe.exists(),
         "zyntax compile failed for {name}:\n{}{}",
@@ -187,7 +199,6 @@ def main(): i64 {{
 
 /// A `main` that returns nothing exits with status 0.
 #[test]
-#[ignore = "a void main leaves the exit status undefined; git-bug 5558584fa8dd059b27d5c043d5d9f49e92bb8b1f039b93c863c90cc4d8398fef"]
 fn a_main_returning_nothing_exits_zero() {
     let source = format!(
         "{PRINT_I64}
@@ -199,6 +210,74 @@ def main() {{
     let (stdout, status) = build_and_run("void_main", &source);
     assert_eq!(stdout, "42\n");
     assert_eq!(status, 0);
+}
+
+/// A program computes the same unoptimised and tuned to this machine.
+#[test]
+fn every_optimisation_level_computes_the_same() {
+    let source = format!(
+        "{PRINT_I64}
+def main(): i64 {{
+    let mut x: f64 = 0.0
+    let mut s: i64 = 0
+    for k in range(0, 1000) {{
+        x = x + (k as f64) * 0.5
+        s = s + k % 7
+    }}
+    print_i64(x as i64)
+    print_i64(s)
+    return 0
+}}
+"
+    );
+    for (name, options) in [
+        ("plain", &["-O", "0"][..]),
+        ("tuned", &["-O", "3", "--target-cpu", "native"][..]),
+    ] {
+        let (stdout, status) = build_and_run_with(name, &source, options);
+        assert_eq!(stdout, "249750\n2997\n", "{name}");
+        assert_eq!(status, 0, "{name}");
+    }
+}
+
+/// The optimiser runs: a helper that is only ever inlined, and a loop
+/// with a closed form, leave no trace in the object's IR.
+#[test]
+fn the_optimiser_runs_over_the_program() {
+    let scratch = Scratch::new("optimised");
+    let source = "def twice(n: i64): i64 { return n + n }
+
+def main(): i64 {
+    return twice(21)
+}
+";
+    let (exe, built) = build(&scratch, "optimised", source, &["--verbose"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ir = std::fs::read_to_string(exe.with_extension("ll")).expect("the IR --verbose writes");
+    assert!(ir.contains("ret i32 42"), "{ir}");
+    assert_eq!(
+        ir.lines().filter(|l| l.starts_with("define")).count(),
+        1,
+        "{ir}"
+    );
+    let status = Command::new(&exe).status().expect("run the executable");
+    assert_eq!(status.code(), Some(42));
+}
+
+/// A result no exit status can hold is refused.
+#[test]
+fn a_main_returning_a_float_is_refused() {
+    let scratch = Scratch::new("float_main");
+    let source = "def main(): f64 { return 1.5 }\n";
+    let (exe, built) = build(&scratch, "float_main", source, &[]);
+    assert!(!built.status.success());
+    assert!(!exe.exists());
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(stderr.contains("exit status is an integer"), "{stderr}");
 }
 
 /// A method call on a struct.
@@ -341,7 +420,7 @@ def main(): i64 {{
             "runtime error: 55296 is not the number of a character\n",
         ),
     ] {
-        let (printed, error, status) = build_and_run_all(name, &program(main));
+        let (printed, error, status) = build_and_run_all(name, &program(main), &[]);
         assert_eq!(
             (printed.as_str(), error.as_str(), status),
             ("1\n", why, 1),

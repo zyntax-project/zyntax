@@ -166,6 +166,11 @@ jobs:
           cargo test -p zyntax_compiler --features llvm-backend,wasm-jit
           --test tier_agreement --test wasm_random_programs
 
+      - name: Build and run ahead-of-time executables (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: |
+          RUST_MIN_STACK=134217728 cargo test -p zyntax_cli --features llvm-backend --test llvm_aot_zynml
+
       # The build falls back to shared libraries and unpacked relocations
       # when an archive or linker support is missing, so a fallback passes
       # every other check. The launch cost depends on neither being loaded.
