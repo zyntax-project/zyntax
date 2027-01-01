@@ -172,6 +172,18 @@ fn run_async_compile_error_returns_ok_false() {
     assert!(matches!(r.error_kind(), ErrorKind::CompileError));
 }
 
+/// A finished poll that gives 0 or less is not a pending one.
+#[wasm_bindgen_test]
+fn run_async_gives_zero_and_negative_values() {
+    install_host_stubs();
+    for (task_id, value) in [(3, 0), (4, -5)] {
+        let source = format!("async def main(): i64 {{ return {value} }}");
+        let r = _zyntax_run_async(&source, task_id);
+        assert!(r.ok(), "{}", r.output());
+        assert_eq!(r.output(), value.to_string());
+    }
+}
+
 // ----- _zyntax_resolve_future / _zyntax_reject_future -----------
 //
 // Phase G plumbing. With no parked futures, `_zyntax_resolve_future`

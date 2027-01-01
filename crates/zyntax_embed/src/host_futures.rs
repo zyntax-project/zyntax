@@ -638,7 +638,7 @@ pub fn resolve_future(handle: i64, value: i64) -> ResolveOutcome {
                 return ResolveOutcome::Failed;
             }
         };
-        if rc != 0 {
+        if let Some(rc) = polled(rc) {
             // SM reached Ready. If it's an async handler op, route its return
             // value to the performer it handles (the handler's return IS the
             // perform's result). Otherwise forward to the scheduler.
@@ -663,6 +663,42 @@ pub fn resolve_future(handle: i64, value: i64) -> ResolveOutcome {
             ResolveOutcome::ReParked
         }
     }
+}
+
+/// What a poll returns for a ready value that cannot be its own code: 0 is
+/// pending, and a host's poll function reports a failure below 0.
+pub(crate) const SET_ASIDE: i64 = i64::MIN;
+
+thread_local! {
+    /// The value of the machine that last finished with [`SET_ASIDE`].
+    static READY: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The code of a finished machine's `value`: the value itself above 0, and
+/// [`SET_ASIDE`] otherwise. Whoever polled reads it back before polling
+/// anything else.
+#[unsafe(no_mangle)]
+pub extern "C" fn krio_async_ready(value: i64) -> i64 {
+    if value > 0 {
+        return value;
+    }
+    READY.with(|ready| ready.set(value));
+    SET_ASIDE
+}
+
+/// The value a poll's `code` stands for.
+#[unsafe(no_mangle)]
+pub extern "C" fn krio_async_value(code: i64) -> i64 {
+    if code == SET_ASIDE {
+        READY.with(std::cell::Cell::get)
+    } else {
+        code
+    }
+}
+
+/// The value of a poll, or `None` while it is pending.
+pub fn polled(code: i64) -> Option<i64> {
+    (code != 0).then(|| krio_async_value(code))
 }
 
 /// Poll the state machine once, through the dispatcher when the host has

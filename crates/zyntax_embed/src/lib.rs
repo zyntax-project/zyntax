@@ -134,7 +134,10 @@ pub use effect_runtime::{
 // Cooperative-async externs. Phase G plumbing — the browser shim
 // in zyntax_wasm exports thin wrappers around these so JS-side
 // host bridges can park / resolve / reject SMs.
-pub use host_futures::{__zyntax_register_future, __zyntax_reject_future, __zyntax_resolve_future};
+pub use host_futures::{
+    __zyntax_register_future, __zyntax_reject_future, __zyntax_resolve_future, krio_async_ready,
+    krio_async_value, polled,
+};
 
 pub use array::ZyntaxArray;
 pub use compiled_artifact::{CompiledArtifactError, CompiledImport};

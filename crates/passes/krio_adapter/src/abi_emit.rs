@@ -5,8 +5,8 @@
 //! its captures-lift transform but still has its original signature
 //! `(p1, p2, ...) -> T`. The ZynML runtime calls async functions
 //! through a Promise-returning entry function whose poll fn has
-//! signature `fn(*mut u8) -> i64` (0 = pending, positive = ready
-//! value encoded as i64). This module bridges between the two:
+//! signature `fn(*mut u8) -> i64` (0 = pending, anything else the code
+//! of a ready value, which `krio_async_value` reads). This module bridges between the two:
 //!
 //! * [`reshape_to_poll_abi`] mutates the krio-transformed function
 //!   in place into the poll ABI: drops original params, adds a
@@ -282,26 +282,11 @@ fn int_bits(ty: &HirType) -> Option<u32> {
     })
 }
 
-/// After F.2's CFG restructuring (await-call lowering + reshape +
-/// dispatcher), some phi nodes have stale predecessor references.
-/// Specifically: when a loop body contains an await, krio splits at
-/// the suspension and the post-suspension code lives in a new resume
-/// block that branches back to the loop header. The loop header's
-/// phi nodes still reference the OLD predecessor (the original loop
-/// body block), but that block no longer branches to the loop header
-/// (it now CondBranches to await_pending/ready).
-///
-/// This repair pass:
-/// 1. Computes actual predecessors per block from the current CFG.
-/// 2. For each phi, identifies entries whose predecessor no longer
-///    targets this block, and swaps them positionally with new
-///    predecessors that aren't in the phi yet.
-///
-/// Without this, Cranelift IR verification fails:
-///   "jump block4: got 0, expected 3"
-/// (because the new predecessor's Branch terminator doesn't supply
-/// phi args matching the block's parameter count).
-pub fn repair_phi_predecessors(function: &mut HirFunction) {
+/// Names the predecessors each phi has once blocks were split at their
+/// suspensions. `resumes` gives, for a block that suspends, the block its
+/// code goes on in; that one may suspend again, so the successor a phi
+/// stands in is at the end of a chain of them.
+pub fn repair_phi_predecessors(function: &mut HirFunction, resumes: &HashMap<HirId, HirId>) {
     use HirTerminator as T;
     fn successors(t: &T) -> Vec<HirId> {
         match t {
@@ -338,54 +323,20 @@ pub fn repair_phi_predecessors(function: &mut HirFunction) {
         }
     }
 
-    let block_ids: Vec<HirId> = function.blocks.keys().copied().collect();
-    for block_id in block_ids {
-        let actual = actual_preds.get(&block_id).cloned().unwrap_or_default();
-        let actual_set: HashSet<HirId> = actual.iter().copied().collect();
-        let block = match function.blocks.get_mut(&block_id) {
-            Some(b) => b,
-            None => continue,
+    for (block_id, block) in &mut function.blocks {
+        let Some(actual) = actual_preds.get(block_id) else {
+            continue;
         };
-        if block.phis.is_empty() {
-            continue;
-        }
-        // Determine stale vs missing preds for THIS block (uniform
-        // across all its phis — they all share the same predecessor
-        // list).
-        let phi_preds: HashSet<HirId> = block.phis[0].incoming.iter().map(|(_, p)| *p).collect();
-        let stale: Vec<HirId> = phi_preds
-            .iter()
-            .copied()
-            .filter(|p| !actual_set.contains(p))
-            .collect();
-        let new: Vec<HirId> = actual
-            .iter()
-            .copied()
-            .filter(|p| !phi_preds.contains(p))
-            .collect();
-        if stale.len() != new.len() {
-            // Heuristic gives up — log and continue. This means the
-            // CFG transform did something more complex than 1:1
-            // pred replacement.
-            log::debug!(
-                "[phi-repair] block {:?}: {} stale preds vs {} new preds — skipping",
-                block_id,
-                stale.len(),
-                new.len()
-            );
-            continue;
-        }
-        // Positional swap: stale[i] → new[i] in every phi's incoming.
-        let swap_map: HashMap<HirId, HirId> = stale
-            .iter()
-            .zip(new.iter())
-            .map(|(s, n)| (*s, *n))
-            .collect();
-        for phi in &mut block.phis {
-            for (_, pred) in &mut phi.incoming {
-                if let Some(&new_pred) = swap_map.get(pred) {
-                    *pred = new_pred;
+        for (_, pred) in block.phis.iter_mut().flat_map(|phi| &mut phi.incoming) {
+            let mut at = *pred;
+            while !actual.contains(&at) {
+                match resumes.get(&at) {
+                    Some(next) if *next != *pred => at = *next,
+                    _ => break,
                 }
+            }
+            if actual.contains(&at) {
+                *pred = at;
             }
         }
     }
@@ -695,11 +646,17 @@ pub fn lower_await_calls(
         // async_support.rs:2729-2745.
         let null_promise_const = mint_const_i64(&mut function.values, 0);
         let mut ready_block = ready_block;
+        let ready_value = mint_value(
+            &mut function.values,
+            HirType::I64,
+            HirValueKind::Instruction,
+        );
         ready_block.instructions = vec![
+            runtime_call(ASYNC_VALUE, poll_result_id, ready_value),
             HirInstruction::AsyncSaveSlot {
                 frame,
                 slot: result_slot,
-                value: poll_result_id,
+                value: ready_value,
             },
             HirInstruction::AsyncSaveSlot {
                 frame,
@@ -1894,7 +1851,7 @@ pub fn upgrade_resume_struct_at_perform_sites(
                 args: handler_args,
                 return_ty: site.return_ty.clone(),
             });
-            if matches!(site.return_ty, HirType::I64) {
+            let raw = if matches!(site.return_ty, HirType::I64) {
                 site.perform_result_temp
             } else {
                 // Cast non-i64 returns to i64 for the poll ABI.
@@ -1910,7 +1867,21 @@ pub fn upgrade_resume_struct_at_perform_sites(
                     operand: site.perform_result_temp,
                 });
                 cast_id
-            }
+            };
+            let code = mint_value(
+                &mut function.values,
+                HirType::I64,
+                HirValueKind::Instruction,
+            );
+            new_insts.push(HirInstruction::Call {
+                result: Some(code),
+                callee: HirCallable::Symbol("__zyntax_effect_result".to_string()),
+                args: vec![raw, r_ptr_id],
+                type_args: vec![],
+                const_args: vec![],
+                is_tail: false,
+            });
+            code
         };
 
         // Splice the new instructions in place of the PerformEffect.
@@ -2248,13 +2219,44 @@ pub fn reshape_to_poll_abi(
     new_name
 }
 
+/// Has `function` return the code of its value in place of the value, so
+/// that no value reads as pending. Runs on the body as written: the
+/// suspension passes add returns of their own, which are codes already.
+pub fn encode_results(function: &mut HirFunction) {
+    let HirFunction { blocks, values, .. } = function;
+    for block in blocks.values_mut() {
+        let HirTerminator::Return { values: results } = &mut block.terminator else {
+            continue;
+        };
+        let Some(result) = results.first_mut() else {
+            continue;
+        };
+        let ty = values
+            .get(result)
+            .map_or(HirType::I64, |value| value.ty.clone());
+        let word = mint_value(values, HirType::I64, HirValueKind::Instruction);
+        let code = mint_value(values, HirType::I64, HirValueKind::Instruction);
+        block.instructions.push(HirInstruction::Cast {
+            op: pick_to_i64_cast(&ty),
+            result: word,
+            ty: HirType::I64,
+            operand: *result,
+        });
+        block
+            .instructions
+            .push(runtime_call(ASYNC_READY, word, code));
+        *result = code;
+    }
+}
+
 /// Pick the right cast op to convert `from_ty` into i64 for the
 /// runtime's i64-encoded ready-value channel.
 fn pick_to_i64_cast(from_ty: &HirType) -> CastOp {
     match from_ty {
-        HirType::Bool | HirType::U8 | HirType::U16 | HirType::U32 | HirType::U64 => CastOp::ZExt,
+        HirType::Bool | HirType::U8 | HirType::U16 | HirType::U32 => CastOp::ZExt,
         HirType::I8 | HirType::I16 | HirType::I32 => CastOp::SExt,
-        HirType::I64 => CastOp::Bitcast, // same width — bitcast is a no-op cast
+        // The same width, so the cast does nothing.
+        HirType::I64 | HirType::U64 => CastOp::Bitcast,
         HirType::F32 | HirType::F64 => CastOp::Bitcast,
         HirType::Ptr(_) | HirType::Opaque(_) | HirType::Function(_) => CastOp::PtrToInt,
         _ => CastOp::Bitcast,
@@ -2837,6 +2839,9 @@ pub fn generate_sync_entry(
         is_tail: false,
     };
 
+    let value_id = mint_value(&mut entry.values, HirType::I64, HirValueKind::Instruction);
+    let read_value = runtime_call(ASYNC_VALUE, rc_id, value_id);
+
     // return_block: release SM, cast i64 → return type, return.
     let return_value = if original_signature.returns.is_empty() {
         // Void return — just return.
@@ -2845,7 +2850,7 @@ pub fn generate_sync_entry(
         let ret_ty = &original_signature.returns[0];
         if matches!(ret_ty, HirType::I64) {
             // No cast needed.
-            Some(rc_id)
+            Some(value_id)
         } else {
             // Cast i64 → ret_ty.
             let cast_id = mint_value(&mut entry.values, ret_ty.clone(), HirValueKind::Instruction);
@@ -2858,12 +2863,13 @@ pub fn generate_sync_entry(
                 label: Some(InternedString::new_global("sync_entry_return")),
                 phis: vec![],
                 instructions: vec![
+                    read_value,
                     release_call,
                     HirInstruction::Cast {
                         op: cast_op,
                         result: cast_id,
                         ty: ret_ty.clone(),
-                        operand: rc_id,
+                        operand: value_id,
                     },
                 ],
                 terminator: HirTerminator::Return {
@@ -2882,7 +2888,7 @@ pub fn generate_sync_entry(
         id: return_block_id,
         label: Some(InternedString::new_global("sync_entry_return")),
         phis: vec![],
-        instructions: vec![release_call],
+        instructions: vec![read_value, release_call],
         terminator: HirTerminator::Return {
             values: return_value.map(|v| vec![v]).unwrap_or_default(),
         },
@@ -2906,6 +2912,25 @@ fn pick_i64_to_ret_cast(ret_ty: &HirType) -> CastOp {
         HirType::F32 | HirType::F64 => CastOp::Bitcast,
         HirType::Ptr(_) => CastOp::IntToPtr,
         _ => CastOp::Bitcast,
+    }
+}
+
+/// Gives the code a poll returns for a finished machine with a value. 0
+/// is pending, so a value cannot always be its own code.
+const ASYNC_READY: &str = "krio_async_ready";
+
+/// Gives the value a poll's code stands for.
+const ASYNC_VALUE: &str = "krio_async_value";
+
+/// Call the runtime's `symbol` of one word and one result.
+fn runtime_call(symbol: &str, arg: HirId, result: HirId) -> HirInstruction {
+    HirInstruction::Call {
+        result: Some(result),
+        callee: HirCallable::Symbol(symbol.to_string()),
+        args: vec![arg],
+        type_args: vec![],
+        const_args: vec![],
+        is_tail: false,
     }
 }
 

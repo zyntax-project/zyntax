@@ -77,7 +77,7 @@ impl SsaBuilder {
             Type::Fiber(inner) => self.convert_type(inner),
             other => self.convert_type(other),
         };
-        let stored_result = crate::abi::needs_storage(&yielded);
+        let stored_result = crate::abi::returns_through_destination(&yielded);
 
         let args: Vec<HirId> = args
             .iter()

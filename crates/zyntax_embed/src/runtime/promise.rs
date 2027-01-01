@@ -317,7 +317,8 @@ impl ZyntaxPromise {
                 unsafe {
                     // Call the poll function on the state machine
                     // New ABI: poll(state_machine: *mut u8) -> i64
-                    // Return value: 0 = Pending, positive = Ready(value), negative = Failed
+                    // Return value: 0 = Pending, a code of `krio_async_ready` =
+                    // Ready(value), any other negative = Failed
 
                     // Drive the state machine one step. Under the cooperative
                     // executor the host bridges park a timer and return, so
@@ -328,18 +329,14 @@ impl ZyntaxPromise {
                     let f: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(poll_fn);
                     let result = f(state_machine);
 
-                    if result == 0 {
-                        // Pending - state remains unchanged
-                    } else if result < 0 {
-                        // Negative value indicates failure
-                        inner.state = PromiseState::Failed(format!(
-                            "Async operation failed with code {}",
-                            result
-                        ));
-                    } else {
-                        // Ready with value
-                        // For i64/i32 returns, the value is in the result directly
-                        inner.state = PromiseState::Ready(ZyntaxValue::Int(result));
+                    if let Some(value) = crate::host_futures::polled(result) {
+                        inner.state = if result < 0 && result != crate::host_futures::SET_ASIDE {
+                            PromiseState::Failed(format!(
+                                "Async operation failed with code {result}"
+                            ))
+                        } else {
+                            PromiseState::Ready(ZyntaxValue::Int(value))
+                        };
                     }
                 }
             } else {
@@ -967,9 +964,8 @@ impl HostTask {
             }
         } else {
             self.started = true;
-            let rc = poll(sm);
-            if rc != 0 {
-                return HostTaskStep::Ready(rc);
+            if let Some(value) = crate::host_futures::polled(poll(sm)) {
+                return HostTaskStep::Ready(value);
             }
         }
         // Finished by a resolve or a nested resume, so not polled again.
@@ -979,9 +975,8 @@ impl HostTask {
         // With nothing of its own parked, the machine is polled: what it
         // awaited finished under a resolve, or it advances by polling.
         if resumed && !task_has_parked(self.id) {
-            let rc = poll(sm);
-            if rc != 0 {
-                return HostTaskStep::Ready(rc);
+            if let Some(value) = crate::host_futures::polled(poll(sm)) {
+                return HostTaskStep::Ready(value);
             }
             if let Some(value) = take_sm_completion(sm) {
                 return HostTaskStep::Ready(value);

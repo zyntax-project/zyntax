@@ -313,6 +313,17 @@ fn register_static_plugins(rt: &mut InterpRuntime) {
         zyntax_embed::__zyntax_register_future as *const u8,
         6,
     );
+    // What a finished poll returns for its value, and the value back.
+    rt.register_symbol(
+        "krio_async_ready",
+        zyntax_embed::krio_async_ready as *const u8,
+        1,
+    );
+    rt.register_symbol(
+        "krio_async_value",
+        zyntax_embed::krio_async_value as *const u8,
+        1,
+    );
     // `__zyntax_async_set_timeout` is target-divergent. The
     // zyntax_embed wasm32 impl is a no-op stub (it can't call into
     // JS without the wasm-bindgen dep, which we keep in this crate
@@ -665,10 +676,10 @@ fn run_async_impl(source: &str, task_id: i64) -> RunResult {
             let value = output.parse::<i64>().unwrap_or(0);
             (output, value)
         }
-        (Ok(promise), true) => match first_poll(&promise) {
+        (Ok(promise), true) => match first_poll(&promise).map(zyntax_embed::polled) {
             // Parked: the runtime stays until the task ends.
-            Ok(0) => return ran(String::new()),
-            Ok(value) => (value.to_string(), value),
+            Ok(None) => return ran(String::new()),
+            Ok(Some(value)) => (value.to_string(), value),
             Err(e) => {
                 end_task(task_id);
                 return runtime_err(format!("runtime error: {e}"));

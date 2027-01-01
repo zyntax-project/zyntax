@@ -263,6 +263,8 @@ A handler operation may itself be `async def op(k: Resume<i64>): i64 { await sle
 | `__zyntax_effect_fiber_enter`, `_leave`, `_forget` | `apply_krio_fiber_lowering` | per-fiber handler segments |
 | `__zyntax_register_future` | `lower_await_calls`, before a host-bridge call (`__zyntax_async_*`, reached from source through a builtin alias) | park on a host event |
 | `__zyntax_runtime_release_sm_by_offset` | `generate_sync_entry` | release a sync performer's state machine |
+| `__zyntax_effect_result(raw, resume) -> code` | resumable perform sites with a sync handler | the code of what the handler returned (section 6.3) |
+| `krio_async_ready(value) -> code`, `krio_async_value(code) -> value` | `abi_emit::encode_results`, `lower_await_calls`, `generate_sync_entry` | a finished machine's value to its poll result and back (section 6.3) |
 | `krio_fiber_*` | `apply_krio_fiber_lowering`, and frontends directly | fiber operations |
 
 ## 5. Algebraic effects
@@ -388,12 +390,12 @@ A host binding (`fiber_bind_handler`, section 8.2) inserts a frame at the bottom
 
 ### 6.2 The transform
 
-`apply_krio_async_lowering` (`crates/zyntax_embed/src/krio_lowering.rs`) takes every function with `is_async`. It computes their liveness (`AnalysisRunner`) and the module's suspending set (`krio_adapter::HirSuspendingFns`: async functions, functions with effects or a `PerformEffect`, and their transitive callers), then for each function:
+`apply_krio_async_lowering` (`crates/zyntax_embed/src/krio_lowering.rs`) takes every function with `is_async`. It passes every returned value through `krio_async_ready` (`abi_emit::encode_results`), computes their liveness (`AnalysisRunner`) and the module's suspending set (`krio_adapter::HirSuspendingFns`: async functions, functions with effects or a `PerformEffect`, and their transitive callers), then for each function:
 
 1. `orchestrator::lower_async_function` (`crates/passes/krio_adapter/src/orchestrator.rs`) runs `krio_async::transform_to_state_machine_with_options` over a `HirCoroCfg` view of the function. `HirAsyncHooks::classify` (`krio_adapter/src/lib.rs`) reports both `Call(Intrinsic::Await)` and `PerformEffect` as suspension sites, so awaits and performs share one numbering and one dispatcher. Then it:
    - saves each value live across a suspension into a slot before the suspension and reloads it at the resume block (`emit::emit_save_load`);
    - adds the dispatcher, a `Switch` on slot 0 (`emit::emit_dispatcher`);
-   - rebuilds SSA for the reloads (`emit::repair_ssa_for_reloads`), treating each await or perform result as defined at its resume block, which is where it is reloaded (the suspension block returns and dominates nothing after it);
+   - rebuilds SSA for the reloads (`emit::repair_ssa_for_reloads`), treating each await or perform result as defined at its resume block, which is where it is reloaded (the suspension block returns and dominates nothing after it). A phi goes only where the value is live, and a phi that already stands at a join takes the reaching definition of each predecessor;
    - lowers awaits (`abi_emit::lower_await_calls`) and performs (`abi_emit::lower_perform_effect_calls`), and repairs phi predecessors and phi types (`repair_phi_predecessors`, `insert_phi_coercions`).
 2. `abi_emit::reshape_to_poll_abi` gives the function the poll signature, prepends a prologue that loads the parameters from their slots, rewrites every suspension return to Pending, and renames it `NAME$poll`.
 3. When the function performs an effect with a resumable handler, `upgrade_resume_struct_at_perform_sites` builds the perform sites of section 5.7.
@@ -403,9 +405,9 @@ A host binding (`fiber_bind_handler`, section 8.2) inserts a frame at the bottom
 
 ### 6.3 Poll ABI and the promise
 
-A poll function is `extern "C" fn(state_machine: *mut u8) -> i64`, pinned to the platform C convention because the runtime calls it through a transmuted pointer. It returns 0 for Pending and the result, cast to `i64`, for Ready; a function returning nothing returns 1.
+A poll function is `extern "C" fn(state_machine: *mut u8) -> i64`, pinned to the platform C convention because the runtime calls it through a transmuted pointer. It returns 0 for Pending and a code for Ready; a function returning nothing returns 1. The code is `krio_async_ready(value)`: a value above 0 is its own code, and any other value is set aside on the thread and stands as `i64::MIN`. Whoever polled reads it back with `krio_async_value(code)` before it polls anything else. Any other negative result is a failure reported by a host's poll function.
 
-The entry allocates the state machine and a 16-byte promise `{ state_machine @0, poll_fn @8 }` and returns the promise. `ZyntaxPromise::from_async_call` (`crates/zyntax_embed/src/runtime/promise.rs`) copies both fields and frees the 16 bytes at once. `ZyntaxPromise::poll` calls the poll function once and maps the result: 0 is Pending, a negative value is `Failed("Async operation failed with code N")`, and anything else is `Ready(ZyntaxValue::Int(v))`.
+The entry allocates the state machine and a 16-byte promise `{ state_machine @0, poll_fn @8 }` and returns the promise. `ZyntaxPromise::from_async_call` (`crates/zyntax_embed/src/runtime/promise.rs`) copies both fields and frees the 16 bytes at once. `ZyntaxPromise::poll` calls the poll function once and maps the result: 0 is Pending, a negative value other than `i64::MIN` is `Failed("Async operation failed with code N")`, and anything else is `Ready(ZyntaxValue::Int(v))` with the value the code stands for.
 
 `PromiseInner::drop` frees the state machine once the task is not Pending, on the thread that ran it, and only when `host_futures::sm_is_referenced` says no table still names it (a parked future, a latched completion, a handler-performer pairing). Before freeing, it clears the task's own completion latch, since a later allocation at the same address would otherwise look already complete.
 
@@ -462,13 +464,13 @@ For the collector, `stack_windows` reports the live window of every running and 
 
 ### 7.3 Lowering
 
-A call to a fiber def lowers to `CreateClosure` of the body with no captures, which yields the body's raw address, and `FiberNew { closure, stack_size: 0 }` (`SsaBuilder`, in the `Call` arm). The call's arguments are not passed (section 12). `f.next()` lowers through `FiberClass::dispatch` to `SsaBuilder::emit_fiber_next`: `FiberResume`, then an inline decode of the step into `Option<T>` (variant 1 `Some(payload)` for a yield, variant 0 `None` otherwise) using a `Select`.
+A call to a fiber def lowers to `SsaBuilder::emit_fiber_new` (`crates/compiler/src/ssa/fibers.rs`): it stores the arguments in a heap block and emits `FiberNew { closure, stack_size: 0, environment }`, where `closure` is the address of an entry that reads the arguments from `krio_fiber_env()` and calls the body (`closure_calls::fiber_entry`). A fiber def without parameters is its own entry and has no environment. A yielded integer, bool or address travels as a word, a float as its bits, and an aggregate as the address of its place in the suspended body's frame. `f.next()` lowers through `FiberClass::dispatch` to `SsaBuilder::emit_fiber_next`: `FiberResume`, then `krio_fiber_yielded()` for the word and an inline decode of the step into `Option<T>` (variant 1 `Some(payload)` for a yield, variant 0 `None` otherwise) using a `Select`.
 
 `apply_krio_fiber_lowering` (`crates/compiler/src/fiber_lowering.rs`) rewrites every fiber operation into runtime calls before any backend runs, so no backend needs a fiber arm:
 
 | HIR | Calls |
 |---|---|
-| `FiberNew` | `krio_fiber_new(closure, stack_size)` |
+| `FiberNew` | `krio_fiber_new(closure, stack_size)`, or `krio_fiber_new_with_env(closure, environment, stack_size)` |
 | `FiberResume` | `__zyntax_effect_fiber_enter`, `krio_fiber_resume(fiber)`, `__zyntax_effect_fiber_leave` |
 | `FiberResumeWith` | `__zyntax_effect_fiber_enter`, `krio_fiber_resume_with(fiber, value)`, `__zyntax_effect_fiber_leave` |
 | `FiberYield` | `krio_fiber_yield(value)` |
@@ -478,7 +480,7 @@ A call to a fiber def lowers to `CreateClosure` of the body with no captures, wh
 
 ### 7.4 Steps
 
-A resume returns a packed `i64`: bits 0 and 1 are the tag (0 Yielded, 1 Done, 2 Errored) and bits 2 to 63 hold the payload (`pack_fiber_step`, `unpack_fiber_step`). A yielded value therefore travels as a 62-bit signed integer. Resuming a fiber whose body has returned, or whose body panicked, returns Done again rather than failing.
+A resume returns a packed `i64`: bits 0 and 1 are the tag (0 Yielded, 1 Done, 2 Errored) and bits 2 to 63 hold the payload (`pack_fiber_step`, `unpack_fiber_step`). The payload holds 62 bits; `krio_fiber_yielded()` gives the whole word of the last yield on the thread, and it is what compiled code reads. Resuming a fiber whose body has returned, or whose body panicked, returns Done again rather than failing.
 
 ### 7.5 Cancel, abort and errors
 
@@ -494,7 +496,7 @@ A resume returns a packed `i64`: bits 0 and 1 are the tag (0 Yielded, 1 Done, 2 
 
 ### 7.7 Environments, resume values and transfer
 
-- **Environments.** `krio_fiber_new_with_env(body, env, stack)` attaches an address that the body reads with `krio_fiber_env()`. That is how a body with no parameters receives arguments and captures. zypy's generators and zylua's coroutines use it; ZynML's `fiber def` does not.
+- **Environments.** `krio_fiber_new_with_env(body, env, stack)` attaches an address that the body reads with `krio_fiber_env()`. That is how a body with no parameters receives arguments and captures. zypy's generators, zylua's coroutines and ZynML's `fiber def` with parameters use it.
 - **Resume values.** `krio_fiber_resume_with(fiber, v)` delivers `v` as the result of the fiber's pending yield. `FiberYield` is a void call, so the backend keeps `v` until the body reads it with `krio_fiber_take_input()`. ZynML's `yield` is a statement and has no receiving form.
 - **Transfer.** `FiberTransfer` exists in the HIR and lowers to `krio_fiber_transfer`, which panics: krio-fiber has no symmetric switch.
 
@@ -660,7 +662,7 @@ Each item states what the code does. The trailing ids are git-bug issues (`git-b
 
 **Async**
 
-- A poll result of 0 is Pending, so an async function whose result is 0, `false` or null never completes, and the host reports a negative result as a failure. ab01238df74d256eacb6482c2ec879540eec3e04305ba0c8c6f71ff183ff09ff
+- `ZyntaxPromise` hands a host the bits of a fraction as an integer.
 - The executor re-polls a task only through timers its own machine parked; a task that returns Pending with nothing parked waits until no timer is left. 2af438da470f05d30aa913ae21b68617ed51fb34ada9c3ee2b96b14b3ab24ec5
 - The promise and state machine of an awaited async function, and those of an async handler, are never freed. 90679a74258281aef8322c383110dbe466d18131d13677012e4326e576648d62
 - Cancellation runs none of the task's code and frees its handler segment without freeing the state of its open `with` scopes. Task ids are slice indices, and 0 doubles as "no task". 3cde2035080ecd7ff650450ebb650ea2e356a152b634a98562bf9615bfc56b33
@@ -670,10 +672,9 @@ Each item states what the code does. The trailing ids are git-bug issues (`git-b
 
 **Fibers**
 
-- A fiber def's parameters receive no arguments. 327a3a220c076ee63f56dcdfe5c6c0cde8a807a068fbdebc4fe68bcc8523405e
 - Compiled code frees only fibers made in a function's entry block that are never returned; others leak, and an entry-block fiber stored into memory is still freed at return. 1e74c68a113719046d075411cba8bf8977d7e78bb3ef42ddaa5564db8dc464a6
 - `error()` decodes the payload as a `String` whatever `Fiber.abort` was given, and resuming after an abort continues the body past the abort point. 4bf11db6488368b067c22e9c36dea6517ebd3a1956734737bfa04f8c974d8f0c
-- A yielded value must fit in 62 bits.
+- The argument block of a fiber is never freed.
 - `FiberTransfer` panics at run time; `FiberResumeWith` and expression `yield` are not reachable from ZynML source.
 - `ZyntaxFiber` resumes without the handler-segment bracket, and `TieredRuntime::resume_fiber_within` leaks the state it allocates for each step. a7adf968f352b2f3c516a28386c8781e3eb052ab4daef972ccdbe8cf2745d368
 - `krio_fiber_resume` accepts a call from any thread; only `ZyntaxFiber` checks. A single scheduler for fibers, tasks and continuations, with per-task storage in place of the thread-locals, is part of 754e04e0a256d001130951f71acd7db20d2ffa2e608f443123d18b96546f626c.

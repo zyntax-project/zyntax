@@ -512,15 +512,15 @@ impl ZynML {
         self.grammar2.as_ref()
     }
 
-    /// Call a function by name with no arguments
+    /// Call a function by name with no arguments, an async one to its end
     ///
     /// The function's return value (if any) is discarded — the CLI just
     /// wants to drive the program to completion. Use
     /// [`Self::call_with_result`] if you need the value.
     pub fn call(&mut self, name: &str) -> Result<()> {
         match &self.runtime {
-            RuntimeEngine::Classic(rt) => rt.call_raw(name, &[]).map(|_| ()),
-            RuntimeEngine::Tiered(rt) => rt.call_raw(name, &[]).map(|_| ()),
+            RuntimeEngine::Classic(rt) => rt.call_to_end(name, &[]).map(|_| ()),
+            RuntimeEngine::Tiered(rt) => rt.call_to_end(name, &[]).map(|_| ()),
         }
         .with_context(|| format!("Failed to call function: {}", name))
     }

@@ -135,6 +135,12 @@ pub fn apply_krio_effect_lowering(
         return Ok(());
     }
 
+    for fn_id in &resumable_fn_ids {
+        if let Some(function) = module.functions.get_mut(fn_id) {
+            krio_adapter::abi_emit::encode_results(function);
+        }
+    }
+
     let mut live_out: HashMap<HirId, HashMap<HirId, HashSet<HirId>>> = HashMap::new();
     let mut analyzer = AnalysisRunner::new(module.clone());
     if let Ok(analysis) = analyzer.run_for(&resumable_fn_ids) {
@@ -288,6 +294,7 @@ pub fn apply_krio_async_lowering(
         for fn_id in &async_fn_ids {
             if let Some(function) = _module.functions.get_mut(fn_id) {
                 krio_adapter::abi_emit::strip_host_bridge_ownership_ops(function);
+                krio_adapter::abi_emit::encode_results(function);
             }
         }
         let mut live_out: HashMap<HirId, HashMap<HirId, HashSet<HirId>>> = HashMap::new();

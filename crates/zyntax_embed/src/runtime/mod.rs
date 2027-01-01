@@ -163,6 +163,19 @@ pub(super) fn export_conflicts(holder: Option<&str>, taker: Option<&str>) -> boo
     }
 }
 
+/// Whether a call of a function with `signature` gives a promise: the
+/// address of a state machine and of the function that polls it.
+pub(crate) fn gives_promise(signature: &zyntax_compiler::hir::HirFunctionSignature) -> bool {
+    use zyntax_compiler::hir::HirType;
+    match signature.returns.first() {
+        Some(HirType::Promise(_)) => true,
+        Some(HirType::Ptr(to)) => matches!(&**to, HirType::Struct(s)
+            if s.name.and_then(|n| n.resolve_global()).as_deref() == Some("Promise")
+                && matches!(&s.fields[..], [HirType::Ptr(_), HirType::Function(_)])),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

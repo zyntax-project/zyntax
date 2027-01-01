@@ -251,6 +251,7 @@ pub fn lower_async_function(
     // value's effective def site — otherwise a value live across a LATER
     // conditional suspension has its merge phi wrongly pruned. Block ids map by
     // seq index the same way `lower_await_calls` resolves them.
+    let mut resumes: HashMap<HirId, HirId> = HashMap::new();
     let await_resume_def: HashMap<HirId, HirId> = {
         let f = cfg.function();
         let block_keys: Vec<HirId> = f.blocks.keys().copied().collect();
@@ -269,6 +270,7 @@ pub fn lower_async_function(
                 Some(h) => h,
                 None => continue,
             };
+            resumes.insert(yhir, rhir);
             if let Some(block) = f.blocks.get(&yhir) {
                 for inst in &block.instructions {
                     // Both await results and perform (resumable-effect) results
@@ -298,6 +300,11 @@ pub fn lower_async_function(
         }
         m
     };
+
+    // A branch to a loop header or a join moved with the code after the
+    // suspension, so their phis name its new block before anything reads
+    // which value arrives from where.
+    crate::abi_emit::repair_phi_predecessors(cfg.function_mut(), &resumes);
 
     // SSA reconstruction for the captures-lift reloads. Runs AFTER the
     // dispatcher wires the entry switch → resume-entry edges, so the CFG is
@@ -350,15 +357,7 @@ pub fn lower_async_function(
     let refcount_slot: u32 = after_scratch_slot;
     let num_slots: u32 = after_scratch_slot + 1;
 
-    // F.2 follow-up: the await lowering creates new resume blocks
-    // that may now be predecessors of phi blocks (e.g. loop headers
-    // when the loop body contains an await). The original phi.incoming
-    // entries reference the OLD loop body block which no longer
-    // branches to the phi. Repair the predecessors so Cranelift sees
-    // valid SSA.
-    crate::abi_emit::repair_phi_predecessors(cfg_function);
-
-    // Then coerce phi-incoming types: when an await result was Void-
+    // Coerce phi-incoming types: when an await result was Void-
     // typed in the SSA and gets reloaded as i64 by F.2, downstream
     // Binary ops widen to i64 too. Phi nodes at loop headers were
     // declared with the original (smaller) types, so the i64 incoming

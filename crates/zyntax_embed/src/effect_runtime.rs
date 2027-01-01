@@ -188,8 +188,29 @@ pub extern "C" fn __zyntax_effect_finish_op(raw: i64, is_async: i64, resume_ptr:
     if is_async != 0 {
         __zyntax_effect_launch_handler(raw as *mut u8, resume_ptr)
     } else {
-        raw
+        __zyntax_effect_result(raw, resume_ptr)
     }
+}
+
+/// What the performer's poll returns once a synchronous handler gave `raw`:
+/// the code of that result. A host handler that kept the performer to
+/// resume it later gives 0, and the performer is pending.
+#[unsafe(no_mangle)]
+pub extern "C" fn __zyntax_effect_result(raw: i64, resume_ptr: *mut u8) -> i64 {
+    if raw == 0 && !resume_ptr.is_null() {
+        // SAFETY: the perform site built the structure, and its machine is
+        // the one being polled.
+        let kept = unsafe {
+            let resume = &*(resume_ptr as *const Resume);
+            let machine = resume.state_machine_ptr;
+            let count = machine.add(resume.refcount_offset as usize) as *const i64;
+            crate::host_futures::sm_is_referenced(machine) || *count > 1
+        };
+        if kept {
+            return 0;
+        }
+    }
+    crate::host_futures::krio_async_ready(raw)
 }
 
 /// Pop a handler frame.
@@ -722,9 +743,8 @@ pub extern "C" fn __zyntax_effect_resume(resume_struct: *mut u8, value: i64) -> 
 
         let mut iter = 0u32;
         loop {
-            let rc = poll_fn(r.state_machine_ptr);
-            if rc != 0 {
-                return rc;
+            if let Some(value) = crate::host_futures::polled(poll_fn(r.state_machine_ptr)) {
+                return value;
             }
             // Pending. If the resumed caller reached a real suspension
             // point after this resume — an `await` inside the `@effect`
@@ -838,10 +858,13 @@ pub extern "C" fn __zyntax_effect_launch_handler(promise_ptr: *mut u8, resume_pt
         // Kick off the handler. If it awaits it parks its own timer (tagged
         // with handler_task) and returns 0 — the executor drives it from here.
         // If it completes inline (no await), route its return to the performer.
-        let rc = poll_fn(sm);
-        if rc != 0 {
-            crate::host_futures::route_handler_completion(sm, rc);
-        }
+        let rc = match crate::host_futures::polled(poll_fn(sm)) {
+            Some(value) => {
+                crate::host_futures::route_handler_completion(sm, value);
+                crate::host_futures::krio_async_ready(value)
+            }
+            None => 0,
+        };
 
         task_handler_leave(handler_task, baseline);
         crate::host_futures::set_current_task_id(prev_task);
@@ -1202,6 +1225,18 @@ pub fn register_effect_runtime_symbols(runtime: &mut impl TypedSymbolSink) {
         },
     );
 
+    // effect_result(raw: i64, resume: *u8) -> i64
+    runtime.register_function_typed(
+        "__zyntax_effect_result",
+        __zyntax_effect_result as *const u8,
+        ZrtlSymbolSig {
+            param_count: 2,
+            flags: ZrtlSigFlags::EFFECTFUL,
+            return_type: TypeTag::I64,
+            params: params2(TypeTag::I64, ptr_tag()),
+        },
+    );
+
     // pop_handler(frame_id: u64) -> u64
     runtime.register_function_typed(
         "__zyntax_effect_pop_handler",
@@ -1360,6 +1395,29 @@ pub fn register_effect_runtime_symbols(runtime: &mut impl TypedSymbolSink) {
             params: params2(ptr_tag(), TypeTag::I64),
         },
     );
+
+    // async_ready(value: i64) -> i64, async_value(code: i64) -> i64
+    for (name, ptr) in [
+        (
+            "krio_async_ready",
+            crate::host_futures::krio_async_ready as *const u8,
+        ),
+        (
+            "krio_async_value",
+            crate::host_futures::krio_async_value as *const u8,
+        ),
+    ] {
+        runtime.register_function_typed(
+            name,
+            ptr,
+            ZrtlSymbolSig {
+                param_count: 1,
+                flags: ZrtlSigFlags::EFFECTFUL,
+                return_type: TypeTag::I64,
+                params: params1(TypeTag::I64),
+            },
+        );
+    }
 
     // async_set_timeout(handle: i64, ms: i64) -> void
     // Phase I.0 — native side spawns a worker thread that sleeps
@@ -1752,6 +1810,17 @@ pub fn fiber_runtime_symbol_infos() -> Vec<zyntax_compiler::zrtl::RuntimeSymbolI
                 param_count: 0,
                 flags: no_flags,
                 return_type: ptr_tag(),
+                params: [zyntax_compiler::zrtl::TypeTag::VOID; 16],
+            },
+        ),
+        // krio_fiber_yielded() -> i64
+        (
+            "krio_fiber_yielded",
+            zyntax_compiler::zrtl::krio_fiber_yielded as *const u8,
+            ZrtlSymbolSig {
+                param_count: 0,
+                flags: no_flags,
+                return_type: i64_tag(),
                 params: [zyntax_compiler::zrtl::TypeTag::VOID; 16],
             },
         ),

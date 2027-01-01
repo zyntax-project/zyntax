@@ -64,6 +64,8 @@ pub struct ZyntaxRuntime {
     extension_map: HashMap<String, String>,
     /// Names of async functions (original name, not _new suffix)
     async_functions: std::collections::HashSet<String>,
+    /// Functions whose call gives a promise, run only by driving it.
+    promise_functions: std::collections::HashSet<String>,
     /// Whether to run the interp-safe HIR optimisations before a
     /// module reaches a backend.
     ///
@@ -164,6 +166,7 @@ impl ZyntaxRuntime {
             grammars: HashMap::new(),
             extension_map: HashMap::new(),
             async_functions: std::collections::HashSet::new(),
+            promise_functions: std::collections::HashSet::new(),
             plugin_signatures: HashMap::new(),
             loaded_plugins: Vec::new(),
             initialized: Default::default(),
@@ -220,6 +223,7 @@ impl ZyntaxRuntime {
             grammars: HashMap::new(),
             extension_map: HashMap::new(),
             async_functions: std::collections::HashSet::new(),
+            promise_functions: std::collections::HashSet::new(),
             plugin_signatures: HashMap::new(),
             loaded_plugins: Vec::new(),
             initialized: Default::default(),
@@ -289,6 +293,11 @@ impl ZyntaxRuntime {
                 // Store the function signature for later use in call/call_async
                 let native_sig = NativeSignature::from_hir_signature(&func.signature);
                 self.function_signatures.insert(name.clone(), native_sig);
+                if super::gives_promise(&func.signature) {
+                    self.promise_functions.insert(name.clone());
+                } else {
+                    self.promise_functions.remove(&name);
+                }
 
                 // Track async functions by their original name
                 // Async functions are transformed into {name}_new (constructor) and {name}_poll (poll)
@@ -804,6 +813,16 @@ impl ZyntaxRuntime {
             .lock()
             .map(|i| i.bead_for(func_id).map(|b| b.generation()).unwrap_or(0))
             .unwrap_or(0)
+    }
+
+    /// Call a function and wait for its end: what an async one gives is
+    /// driven until it is ready, where [`Self::call_raw`] hands back the
+    /// promise.
+    pub fn call_to_end(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxValue> {
+        if self.promise_functions.contains(name) {
+            return self.call_async(name, args)?.await_raw();
+        }
+        self.call_raw(name, args)
     }
 
     /// Call an async function, returning a Promise

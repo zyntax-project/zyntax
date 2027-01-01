@@ -117,6 +117,8 @@ pub struct TieredRuntime {
     function_ids: HashMap<String, HirId>,
     /// Function signatures for native calling
     function_signatures: HashMap<String, NativeSignature>,
+    /// Functions whose call gives a promise, run only by driving it.
+    promise_functions: HashSet<String>,
     /// Tiered configuration
     config: TieredConfig,
     /// Registered language grammars (language name -> grammar)
@@ -368,6 +370,7 @@ pub struct HostFiberInfo {
 enum HostYieldKind {
     Int,
     Bool,
+    Float,
     /// Anything that isn't a scalar the host channel can carry —
     /// surfaced as the raw payload.
     Opaque,
@@ -396,6 +399,7 @@ fn yield_kind_of(ty: &zyntax_typed_ast::Type) -> HostYieldKind {
     use zyntax_typed_ast::{PrimitiveType as P, Type as T};
     match ty {
         T::Primitive(P::Bool) => HostYieldKind::Bool,
+        T::Primitive(P::F32 | P::F64) => HostYieldKind::Float,
         T::Primitive(
             P::I8
             | P::I16
@@ -440,6 +444,7 @@ fn decode_yield(kind: HostYieldKind, payload: i64) -> ZyntaxValue {
     match kind {
         HostYieldKind::Int | HostYieldKind::Opaque => ZyntaxValue::Int(payload),
         HostYieldKind::Bool => ZyntaxValue::Bool(payload != 0),
+        HostYieldKind::Float => ZyntaxValue::Float(f64::from_bits(payload as u64)),
     }
 }
 
@@ -519,6 +524,7 @@ impl TieredRuntime {
             interpreter: Mutex::new(interpreter),
             function_ids: HashMap::new(),
             function_signatures: HashMap::new(),
+            promise_functions: HashSet::new(),
             config,
             grammars: HashMap::new(),
             extension_map: HashMap::new(),
@@ -806,6 +812,11 @@ impl TieredRuntime {
 
                 // Store the function signature for later use in call/call_async
                 let native_sig = NativeSignature::from_hir_signature(&func.signature);
+                if super::gives_promise(&func.signature) {
+                    self.promise_functions.insert(name.clone());
+                } else {
+                    self.promise_functions.remove(&name);
+                }
                 self.function_signatures.insert(name, native_sig);
             }
         }
@@ -971,16 +982,9 @@ impl TieredRuntime {
             .find(|(effect_id, _)| !crate::effect_runtime::has_handler_for(*effect_id))
     }
 
-    /// Call a function and get the raw ZyntaxValue result
-    pub fn call_raw(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxValue> {
-        if let Some(error) = &self.initialization_error {
-            return Err(RuntimeError::Execution(error.clone()));
-        }
-        let func_id = self
-            .function_ids
-            .get(name)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
-
+    /// Refuse a call that performs an effect whose handler has state and
+    /// is not active here.
+    fn check_handlers(&self, name: &str) -> RuntimeResult<()> {
         // A perform whose effect has no frame in scope resolves its
         // handler op statically, and a stateful op then reads an
         // implicit `self` that nothing supplied. Refusing the call is
@@ -997,6 +1001,34 @@ impl TieredRuntime {
                  `{effect_name}` keep their own state, so one has to be active around the call"
             )));
         }
+        Ok(())
+    }
+
+    /// Call a function and wait for its end: what an async one gives is
+    /// driven until it is ready, where [`Self::call_raw`] hands back the
+    /// promise.
+    pub fn call_to_end(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxValue> {
+        if self.promise_functions.contains(name) {
+            if let Some(error) = &self.initialization_error {
+                return Err(RuntimeError::Execution(error.clone()));
+            }
+            self.check_handlers(name)?;
+            return self.call_async(name, args)?.await_raw();
+        }
+        self.call_raw(name, args)
+    }
+
+    /// Call a function and get the raw ZyntaxValue result
+    pub fn call_raw(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxValue> {
+        if let Some(error) = &self.initialization_error {
+            return Err(RuntimeError::Execution(error.clone()));
+        }
+        let func_id = self
+            .function_ids
+            .get(name)
+            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+
+        self.check_handlers(name)?;
 
         // A cold entry starts in the HIR interpreter. Its tick callback
         // drives beadie for every interpreted function, including callees.
@@ -2290,9 +2322,12 @@ impl TieredRuntime {
         use zyntax_compiler::fiber_backend::{
             FIBER_STEP_DONE, FIBER_STEP_YIELDED, unpack_fiber_step,
         };
-        let (tag, payload) = unpack_fiber_step(raw);
+        let (tag, _) = unpack_fiber_step(raw);
         let step = if tag == FIBER_STEP_YIELDED {
-            HostFiberStep::Yielded(decode_yield(kind, payload))
+            HostFiberStep::Yielded(decode_yield(
+                kind,
+                zyntax_compiler::zrtl::krio_fiber_yielded(),
+            ))
         } else if tag == FIBER_STEP_DONE {
             HostFiberStep::Done
         } else {

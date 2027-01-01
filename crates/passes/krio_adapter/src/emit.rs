@@ -276,6 +276,46 @@ fn compute_reaching_defs(
     reaching
 }
 
+/// The blocks `value` is live into: those a use is reached from without
+/// passing one of `defs`, where it is defined (again) before any use.
+fn blocks_live_into(
+    func: &zyntax_compiler::hir::HirFunction,
+    value: HirId,
+    defs: &HashSet<HirId>,
+) -> HashSet<HirId> {
+    let mut open: Vec<HirId> = Vec::new();
+    for (id, block) in &func.blocks {
+        for (_, pred) in block
+            .phis
+            .iter()
+            .flat_map(|phi| &phi.incoming)
+            .filter(|(read, _)| *read == value)
+        {
+            open.push(*pred);
+        }
+        let mut read = false;
+        for inst in &block.instructions {
+            inst.for_each_operand(|operand| read |= operand == value);
+        }
+        block
+            .terminator
+            .for_each_operand(|operand| read |= operand == value);
+        if read {
+            open.push(*id);
+        }
+    }
+    let mut live = HashSet::new();
+    while let Some(id) = open.pop() {
+        if defs.contains(&id) || !live.insert(id) {
+            continue;
+        }
+        if let Some(block) = func.blocks.get(&id) {
+            open.extend(block.predecessors.iter().copied());
+        }
+    }
+    live
+}
+
 /// Proper SSA reconstruction for values that are saved before a suspend and
 /// reloaded on resume. The reload creates a second definition of the value;
 /// where the pre-suspend definition and the reload paths merge (loop
@@ -362,20 +402,17 @@ pub fn repair_ssa_for_reloads(
             .map(|v| v.ty.clone())
             .unwrap_or(HirType::I64);
 
-        // Reaching definitions from the base defs only (no phis yet). Used
-        // to prune spurious phis: a phi is only needed where the value has
-        // ≥2 distinct reaching defs among the block's predecessors. A value
-        // re-defined each iteration inside the loop (e.g. the `let Some(x)`
-        // binding) is NOT live-in at the loop header — one predecessor has
-        // no reaching def — so it must not get a (would-be-undefined) phi.
         let mut base_defs: HashMap<HirId, HirId> = HashMap::new();
         base_defs.insert(odb, *original);
         for (rid, rb) in reload_list {
             base_defs.insert(*rb, *rid);
         }
-        let reaching0 = compute_reaching_defs(&dt, &base_defs);
 
-        // Allocate a phi value per IDF block that is a genuine merge.
+        // Allocate a phi value per IDF block the value is live into. One that
+        // each pass of a loop defines again, as a `let Some(x)` binding, is not
+        // live into the header, and a phi there would have an undefined
+        // operand.
+        let live = blocks_live_into(func, *original, &def_blocks);
         let phi_blocks = iterated_dominance_frontier(&dt, &def_blocks);
         let mut def_value = base_defs.clone();
         let mut phi_result: HashMap<HirId, HirId> = HashMap::new();
@@ -387,21 +424,7 @@ pub fn repair_ssa_for_reloads(
             if def_value.contains_key(&pb) {
                 continue;
             }
-            // Prune: only a real merge (≥2 distinct reaching defs among
-            // predecessors) needs a phi. Fewer means the value isn't
-            // live-in here on all paths — a phi would introduce an
-            // undefined operand that gets read at runtime.
-            let distinct: HashSet<HirId> = func
-                .blocks
-                .get(&pb)
-                .map(|b| {
-                    b.predecessors
-                        .iter()
-                        .filter_map(|q| reaching0.get(q).copied())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if distinct.len() < 2 {
+            if !live.contains(&pb) {
                 continue;
             }
             let pid = HirId::new();
@@ -420,10 +443,16 @@ pub fn repair_ssa_for_reloads(
 
         let reaching = compute_reaching_defs(&dt, &def_value);
 
-        // Rename uses (instructions + terminator, NOT phis) to the reaching
-        // def. Phis are wired separately below so their per-predecessor
-        // operands stay correct.
+        // Rename uses to the reaching def. A phi reads its operand at the end
+        // of the predecessor it is for; the phis made here are wired below.
         for (bid, block) in func.blocks.iter_mut() {
+            for (value, pred) in block.phis.iter_mut().flat_map(|phi| &mut phi.incoming) {
+                if value == original
+                    && let Some(&reached) = reaching.get(pred)
+                {
+                    *value = reached;
+                }
+            }
             let rd = match reaching.get(bid) {
                 Some(&v) => v,
                 None => continue,
