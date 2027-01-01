@@ -61,6 +61,7 @@ pub mod effect_codegen; // Code generation support for algebraic effects
 pub mod effect_handler_resolution; // Handler resolution for effect dispatch
 pub mod error_flag; // Pending-error checks the error flag's state decides
 pub mod exclusive_args; // An exclusive argument may not be a second name for another
+pub mod exit_merge; // Equal ways out of a function become one
 pub mod fiber_backend; // `FiberCfg` trait + global install slot for fiber primitives
 pub mod fiber_lowering; // First-class fiber HIR ops → Call::Symbol("krio_fiber_*") rewrite
 pub mod fma_contract; // FMA contraction: rewrite fadd(fmul a b, c) → fma(a, b, c)
@@ -2173,6 +2174,11 @@ fn run_interp_safe_opts_with(
     stats.alloca_promote.kept_on_stack += ap.kept_on_stack;
     stats.alloca_promote.skipped_unsupported += ap.skipped_unsupported;
 
+    // Ahead of the sweep, whose every pass walks what is left.
+    exit_merge::run_module(module);
+    checkpoint!("exit_merge");
+    check_hir_uses(module, "exit_merge");
+
     // Purity inference feeds the pure-call CSE inside the sweep: with
     // `signature.is_pure` populated, `cse::eliminate_module` can collapse
     // two identical calls to an effect-free function into one. Runs once
@@ -2446,6 +2452,12 @@ fn run_interp_safe_opts_with(
     }
     checkpoint!("partial_escape");
     check_hir_uses(module, "partial_escape");
+
+    // What inlining brought in.
+    at = web_time::Instant::now();
+    exit_merge::run_module(module);
+    checkpoint!("exit_merge");
+    check_hir_uses(module, "exit_merge");
 
     // Once the sweep has hoisted what leaves the loops: a bound read
     // before the loop is what the copy's checks are decided against.
