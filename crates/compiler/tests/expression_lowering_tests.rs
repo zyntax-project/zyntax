@@ -2277,12 +2277,26 @@ fn test_pattern_matching_lowering() {
         test_func.blocks.len()
     );
 
-    // Verify we have multiple blocks (entry + test blocks + body blocks + next blocks + end block)
-    // Expected: 1 entry + (3 arms * 3 blocks per arm) + 1 end = 11 blocks minimum
+    // Each of the two literal arms is tested by a branch of its own, each of
+    // the three arms has a body, and the bodies meet in one block. The first
+    // test is made in the entry block.
+    let tests = test_func
+        .blocks
+        .values()
+        .filter(|block| matches!(block.terminator, HirTerminator::CondBranch { .. }))
+        .count();
+    assert_eq!(tests, 2, "one test per literal arm");
     assert!(
-        test_func.blocks.len() >= 10,
-        "Expected at least 10 blocks for match with 3 arms, got {}",
+        test_func.blocks.len() >= 6,
+        "expected two tests, three bodies and a merge, got {} blocks",
         test_func.blocks.len()
+    );
+    assert!(
+        test_func
+            .blocks
+            .values()
+            .any(|block| block.phis.iter().any(|phi| phi.incoming.len() == 3)),
+        "the value of every arm reaches the merge"
     );
 
     // Verify we have comparison operations for literal pattern matching

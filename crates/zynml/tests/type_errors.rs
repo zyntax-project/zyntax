@@ -122,7 +122,7 @@ def main(): i64 {
     let none: ?i64 = null
     let p = P { x: 1, y: 2 } + P { x: 2.5, y: whole }
     let mut names: List<String> = ["a", "b"]
-    for name in names { println(name) }
+    println(names[1])
     println(half(whole) + p.x)
     return whole
 }
