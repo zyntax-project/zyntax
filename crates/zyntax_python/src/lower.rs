@@ -12470,7 +12470,15 @@ impl<'m> Lowerer<'m> {
                     span,
                 )
             }
-            Produce::Yield(elt) => self.expr_as(elt, Ty::Object)?,
+            Produce::Yield(elt) => match crate::lazy::resumed(elt) {
+                Some(elt) => {
+                    self.escapes.push(Escape::Break);
+                    let value = self.expr_as(elt, Ty::Object);
+                    self.escapes.pop();
+                    value?
+                }
+                None => self.expr_as(elt, Ty::Object)?,
+            },
             Produce::Found(sought, elt) => {
                 let test = self.expr_num(elt)?;
                 let test = self.truthy(test);
@@ -12489,6 +12497,14 @@ impl<'m> Lowerer<'m> {
             }
         };
         let mut inner: Vec<Stmt> = std::mem::take(&mut self.hoisted);
+        let add = match produce {
+            Produce::Yield(elt) if crate::lazy::resumed(elt).is_some() => {
+                let (pass, value) = self.attempt(inner, add, Ty::Object, span);
+                inner = pass;
+                value
+            }
+            _ => add,
+        };
         inner.push(TypedNode::new(
             match produce {
                 Produce::Yield(_) => TypedStatement::Yield(Box::new(add)),
@@ -12520,9 +12536,43 @@ impl<'m> Lowerer<'m> {
         ));
         for (depth, g) in generators.iter().enumerate().rev() {
             for cond in g.ifs.iter().rev() {
-                let test = self.expr_num(cond)?;
-                let condition = self.truthy(test);
+                let resumed = crate::lazy::resumed(cond);
+                if resumed.is_some() {
+                    self.escapes.push(Escape::Break);
+                }
+                let test = self.expr_num(resumed.unwrap_or(cond));
+                let condition = test.map(|test| self.truthy(test));
+                if resumed.is_some() {
+                    self.escapes.pop();
+                }
+                let mut condition = condition?;
                 let mut with_test = std::mem::take(&mut self.hoisted);
+                let mut otherwise = None;
+                if resumed.is_some() {
+                    (with_test, condition) = self.attempt(with_test, condition, Ty::Bool, span);
+                    // The step that raised gives its turn.
+                    let nothing = self.zero_of(Ty::Object, span);
+                    otherwise = Some(TypedBlock {
+                        statements: vec![TypedNode::new(
+                            TypedStatement::If(TypedIf {
+                                condition: Box::new(self.pending(span)),
+                                then_block: TypedBlock {
+                                    statements: vec![TypedNode::new(
+                                        TypedStatement::Yield(Box::new(nothing)),
+                                        Type::Unknown,
+                                        span,
+                                    )],
+                                    span,
+                                },
+                                else_block: None,
+                                span,
+                            }),
+                            Type::Unknown,
+                            span,
+                        )],
+                        span,
+                    });
+                }
                 with_test.push(TypedNode::new(
                     TypedStatement::If(TypedIf {
                         condition: Box::new(condition),
@@ -12530,7 +12580,7 @@ impl<'m> Lowerer<'m> {
                             statements: inner,
                             span,
                         },
-                        else_block: None,
+                        else_block: otherwise,
                         span,
                     }),
                     Type::Unknown,
@@ -12629,6 +12679,40 @@ impl<'m> Lowerer<'m> {
             node: var(out, ty, span),
             ty,
         })
+    }
+
+    /// `value`, made by `pre`, in a loop of one pass that an exception
+    /// leaves: what runs it, and the value, which is nothing when one is
+    /// pending.
+    fn attempt(
+        &mut self,
+        mut pre: Vec<Stmt>,
+        value: Node,
+        ty: Ty,
+        span: Span,
+    ) -> (Vec<Stmt>, Node) {
+        let out = self.temp();
+        let made = TypedNode::new(
+            TypedStatement::Let(TypedLet {
+                name: out,
+                ty: ir(ty),
+                mutability: Mutability::Mutable,
+                initializer: Some(Box::new(self.zero_of(ty, span))),
+                span,
+            }),
+            Type::Unknown,
+            span,
+        );
+        pre.push(expression_stmt(
+            binary(BinaryOp::Assign, var(out, ty, span), value, Ty::None, span),
+            span,
+        ));
+        pre.push(TypedNode::new(
+            TypedStatement::Break(None),
+            Type::Unknown,
+            span,
+        ));
+        (vec![made, one_pass(pre, span)], var(out, ty, span))
     }
 
     /// A method call on a value whose type is known.
@@ -14603,6 +14687,7 @@ impl<'m> Lowerer<'m> {
                         ty: Ty::Object,
                     });
                 }
+                crate::lazy::RESUMED => return self.expr(&args[0]),
                 "__absent__" => {
                     let v = self.expr_as(&args[0], Ty::Object)?;
                     let missing = call("zb_missing_arg", vec![], Ty::Object, span);
@@ -16499,6 +16584,27 @@ impl<'m> Lowerer<'m> {
             step,
             span,
         );
+        // An iterator of a builtin gives a turn to what its step raised.
+        let some = if k == 0 && crate::lazy::any_resumed() {
+            vec![TypedNode::new(
+                TypedStatement::If(TypedIf {
+                    condition: Box::new(self.pending(span)),
+                    then_block: TypedBlock {
+                        statements: none.clone(),
+                        span,
+                    },
+                    else_block: Some(TypedBlock {
+                        statements: some,
+                        span,
+                    }),
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            )]
+        } else {
+            some
+        };
         let arm = |pattern: TypedNode<TypedPattern>, statements: Vec<Stmt>| TypedMatchArm {
             pattern: Box::new(pattern),
             guard: None,

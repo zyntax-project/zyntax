@@ -21,19 +21,42 @@ use std::cell::{Cell, RefCell};
 
 const LAZY: [&str; 5] = ["map", "filter", "zip", "enumerate", "reversed"];
 
+/// What the step of an iterator of a builtin is wrapped in: the iterator
+/// goes on after the step raises, which a generator does not.
+pub(crate) const RESUMED: &str = "__resumed__";
+
+thread_local! {
+    /// Whether the program has an iterator with such a step.
+    static ANY_RESUMED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn any_resumed() -> bool {
+    ANY_RESUMED.with(Cell::get)
+}
+
+/// The step `e` is, when it is one of [`RESUMED`].
+pub(crate) fn resumed(e: &py::Expr) -> Option<&py::Expr> {
+    match e {
+        py::Expr::Call(c) if matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == RESUMED) => {
+            c.arguments.args.first()
+        }
+        _ => None,
+    }
+}
+
 /// The generator functions, each under the name a program calls it by.
 const SOURCES: [(&str, &str); 7] = [
     (
         "__iter_map",
-        "def __iter_map(f, xs):\n    for x in xs:\n        yield f(x)\n",
+        "def __iter_map(f, xs):\n    return (__resumed__(f(x)) for x in xs)\n",
     ),
     (
         "__iter_maps",
-        "def __iter_maps(f, *its):\n    for row in __iter_zip(*its):\n        yield f(*row)\n",
+        "def __iter_maps(f, *its):\n    return (__resumed__(f(*row)) for row in __iter_zip(*its))\n",
     ),
     (
         "__iter_filter",
-        "def __iter_filter(f, xs):\n    for x in xs:\n        if f(x):\n            yield x\n",
+        "def __iter_filter(f, xs):\n    return (x for x in xs if __resumed__(f(x)))\n",
     ),
     (
         "__iter_zip",
@@ -112,6 +135,7 @@ const SILENT: [&str; 10] = [
 ];
 
 pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) {
+    ANY_RESUMED.with(|r| r.set(false));
     // The names each module binds, by how often and as what.
     let mut names: HashMap<Option<String>, Bindings> = HashMap::default();
     for (s, origin) in body.iter().zip(origins.iter()) {
@@ -152,6 +176,12 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         out.extend(one);
     }
     let mut called = called.into_inner();
+    if ["__iter_map", "__iter_maps", "__iter_filter"]
+        .iter()
+        .any(|f| called.contains(f))
+    {
+        ANY_RESUMED.with(|r| r.set(true));
+    }
     if called.contains("__iter_maps") {
         called.insert("__iter_zip");
     }
@@ -673,6 +703,12 @@ impl Lazy<'_> {
             ),
         };
         let (open, close) = brackets;
+        let call = if open == "(" {
+            ANY_RESUMED.with(|r| r.set(true));
+            format!("{RESUMED}({call})")
+        } else {
+            call
+        };
         let template = match name {
             "map" => format!("{open}{call} for {} in {over}{close}", items.join(", ")),
             _ => format!("{open}{0} for {0} in {over} if {call}{close}", items[0]),

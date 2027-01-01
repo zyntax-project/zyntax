@@ -10601,6 +10601,7 @@ impl Typer<'_> {
             "__absent__" => Ty::Bool,
             "__args_text__" | "__key_text__" | "__args_repr__" => Ty::Str,
             "__args_first__" => Ty::Object,
+            crate::lazy::RESUMED => arg(0),
             crate::widen::WIDENED => match arg(0) {
                 ty @ Ty::Class(_) => {
                     crate::records::demote_reached(self.module, ty);

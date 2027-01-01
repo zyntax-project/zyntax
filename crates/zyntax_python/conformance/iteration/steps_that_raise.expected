@@ -1,0 +1,15 @@
+[1, 'err', 3, 'end'] [1, 'err', 3, 'end']
+[1, 'err', 3, 'end'] [1, 'err', 3, 'end']
+[2, 'err', 4, 'end']
+[2, 'err', 4, 'end']
+[[1], 'err', [3], 'end']
+['err', 3, 4, 'end']
+[1, 'err', 'end'] [1, 'err', 'end']
+1
+caught two
+[3, 4]
+err
+err
+5 none
+err [3]
+9 [4] True

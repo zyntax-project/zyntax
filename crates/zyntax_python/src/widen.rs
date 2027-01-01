@@ -1418,6 +1418,7 @@ impl<'a> Graph<'a> {
                         Some(a) => self.holds(*a),
                         None => self.fresh(),
                     },
+                    crate::lazy::RESUMED if !args.is_empty() => args[0],
                     "min" | "max" => {
                         let n = self.fresh();
                         for a in &args {
