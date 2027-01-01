@@ -59,6 +59,9 @@ impl<'a> Round<'a> {
                     self.out.shapes[k].born = 0;
                     changed = true;
                 }
+                if !self.out.shapes[k].escapes && self.out.handed_untyped(ShapeId(k as u32)) {
+                    changed |= self.escape_new(Ty::Shape(ShapeId(k as u32)));
+                }
                 if !self.out.shapes[k].escapes {
                     continue;
                 }

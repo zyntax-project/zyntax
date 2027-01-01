@@ -111,8 +111,9 @@ impl<'a> Round<'a> {
 
     /// A store by assignment: into `receiver`, or into what a metatable
     /// it may have sends the keys it lacks to. A `__newindex` table takes
-    /// the value as an assignment to it does, a function is handed it, and
-    /// one the types do not follow may be any table that escapes.
+    /// the value as an assignment to it does, a function is handed it and
+    /// the table, and one the types do not follow may be any table that
+    /// escapes.
     pub(super) fn store_indexed(
         &mut self,
         receiver: Ty,
@@ -133,6 +134,10 @@ impl<'a> Round<'a> {
             let Some(info) = known.shapes.get(t.0 as usize) else {
                 continue;
             };
+            // A key the table always holds goes to no metatable.
+            if key.is_some_and(|name| info.always_present(name)) {
+                continue;
+            }
             blind |= info.unknown_meta && known.newindex_tables();
             for c in &info.classes {
                 match known.shape(*c).field("__newindex") {
@@ -142,7 +147,10 @@ impl<'a> Round<'a> {
                             todo.push(next);
                         }
                     }
-                    Some((_, Ty::Func(_))) => self.escape(ty),
+                    Some((_, Ty::Func(_))) => {
+                        self.escape(ty);
+                        self.escape(Ty::Shape(t));
+                    }
                     Some((_, Ty::Nil | Ty::Unknown)) => {}
                     Some(_) => blind = true,
                     None => blind |= known.may_hold_unnamed(*c, "__newindex"),

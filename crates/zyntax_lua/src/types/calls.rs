@@ -388,7 +388,11 @@ impl<'a> Round<'a> {
                     // a field call the lookups resolve to known
                     // functions. Those a library function borrows keep
                     // theirs. Anything else takes values, and every
-                    // function a field call may reach escapes.
+                    // function a field call may reach escapes. A table
+                    // called is passed to its `__call`.
+                    if matches!(receiver, Ty::Shape(k) if !self.known.plain(k)) {
+                        self.escape(receiver);
+                    }
                     let field = match receiver {
                         Ty::Func(_) | Ty::Unknown => None,
                         _ => self.typer().field_callee(prefix, &suffixes[..=i]),

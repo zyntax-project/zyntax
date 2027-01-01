@@ -405,6 +405,13 @@ impl<'a> Round<'a> {
                 for (v, ty) in names.iter().zip(types) {
                     self.assign_var(*v, ty);
                 }
+                // A `<close>` variable's value is passed to its `__close`.
+                for (v, attribute) in names.iter().zip(l.attributes()) {
+                    if attribute.is_some_and(|a| ident(a.name()) == "close") {
+                        let ty = self.typer().known.var(*v);
+                        self.escape(ty);
+                    }
+                }
             }
             Stmt::LocalFunction(f) => {
                 let v = self.scopes.declared(f.name());

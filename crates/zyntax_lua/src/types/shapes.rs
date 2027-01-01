@@ -56,6 +56,24 @@ impl Inferred {
             })
     }
 
+    /// Whether a metamethod the types do not follow may be called with a
+    /// table of shape `k`, by the collector or by a plain access of it: a
+    /// finalizer, a handler that may be any function, or one of a
+    /// metatable that may be any table.
+    pub fn handed_untyped(&self, k: ShapeId) -> bool {
+        let info = self.shape(k);
+        info.unknown_meta
+            || info.classes.iter().any(|c| {
+                self.class_may_hold(*c, "__gc")
+                    || ["__index", "__newindex"].iter().any(|event| {
+                        match self.shape(*c).field(event) {
+                            Some((_, ty)) => ty == Ty::Any,
+                            None => self.may_hold_unnamed(*c, event),
+                        }
+                    })
+            })
+    }
+
     /// Whether a table of shape `k` may be weak: a metatable it may get
     /// holds `__mode`, or is one the types do not follow. The collector
     /// reaches a weak table's entries only outside slots.
