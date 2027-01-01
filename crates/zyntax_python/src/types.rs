@@ -1766,6 +1766,8 @@ pub(crate) struct Module {
     pub(crate) func_values: HashMap<String, u16>,
     /// The functions that are methods, by the name they lower to.
     pub(crate) methods: HashSet<String>,
+    /// Whether any of [`Self::methods`] takes its arguments as one list.
+    pub(crate) packs: bool,
     /// For each item, which parameters keep their declared type in
     /// every instance: a method's receiver and an annotated parameter,
     /// whose annotation is checked on the way in.
@@ -3277,8 +3279,10 @@ impl Module {
     /// Whether class `k` has a method that takes the arguments of its
     /// `method` as one list.
     pub(crate) fn packs_arguments(&self, k: usize, method: &str) -> bool {
-        self.method_sig_fixed(k, &crate::callables::packed_method(method))
-            .is_some()
+        self.packs
+            && self
+                .method_sig_fixed(k, &crate::callables::packed_method(method))
+                .is_some()
     }
 
     /// What a call of `method` on an instance of `k` returns: the join

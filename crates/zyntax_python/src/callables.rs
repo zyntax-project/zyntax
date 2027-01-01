@@ -834,6 +834,11 @@ fn value_name(f: &str) -> String {
     format!("{f}$value")
 }
 
+/// Whether `function` is a method [`packed_method`] names.
+pub(crate) fn is_packed(function: &str) -> bool {
+    function.contains(BINDER)
+}
+
 /// The method that takes the arguments of `method` as one list, for the
 /// calls that reach it through a value.
 pub(crate) fn packed_method(method: &str) -> String {

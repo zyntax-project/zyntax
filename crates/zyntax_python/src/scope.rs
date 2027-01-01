@@ -177,7 +177,10 @@ impl Collector {
     }
 
     fn bind(&mut self, name: &str) {
-        if !self.globals.contains(name) && !self.nonlocals.contains(name) {
+        if !self.bound.contains(name)
+            && !self.globals.contains(name)
+            && !self.nonlocals.contains(name)
+        {
             self.bound.insert(name.to_string());
         }
     }
@@ -243,7 +246,9 @@ impl<'a> Visitor<'a> for Collector {
                     if let Some(check) = crate::unbound::check_of(n) {
                         self.loads.insert(check.flag());
                     }
-                    self.loads.insert(n.id.to_string());
+                    if !self.loads.contains(n.id.as_str()) {
+                        self.loads.insert(n.id.to_string());
+                    }
                 }
                 py::ExprContext::Store | py::ExprContext::Del => self.bind(n.id.as_str()),
                 py::ExprContext::Invalid => {}

@@ -76,6 +76,31 @@ const OS_NAMES: &[&str] = &[
     "replace", "fspath", "walk",
 ];
 
+/// The modules the program imports, at any depth.
+fn imported(main: &[py::Stmt]) -> HashSet<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+    struct V(HashSet<String>);
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            match s {
+                py::Stmt::Import(i) => {
+                    self.0.extend(i.names.iter().map(|n| n.name.to_string()));
+                }
+                py::Stmt::ImportFrom(i) => {
+                    self.0.extend(i.module.iter().map(|m| m.to_string()));
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, _: &'a py::Expr) {}
+    }
+    let mut v = V(HashSet::default());
+    for s in main {
+        v.visit_stmt(s);
+    }
+    v.0
+}
+
 /// Whether the program uses one of the decorators `names` other than as
 /// the only one of a module function, which `decorators` writes out, or
 /// asks a cache what it holds.
@@ -169,17 +194,18 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
     if !big_ints {
         add("math", MATH, WHOLE_NAMES);
     }
+    let imports = imported(body);
     add("random", RANDOM, RANDOM_NAMES);
     // The value `gauss` keeps for its next call goes when a seed is set.
-    if needs_value(body, &["gauss"]) {
+    if imports.contains("random") && needs_value(body, &["gauss"]) {
         add("random", RANDOM, &["seed"]);
     }
     add("functools", FUNCTOOLS, FUNCTOOLS_NAMES);
-    if needs_value(body, CACHE_NAMES) {
+    if imports.contains("functools") && needs_value(body, CACHE_NAMES) {
         add("functools", FUNCTOOLS, CACHE_NAMES);
     }
     add("contextlib", CONTEXTLIB, CONTEXTLIB_NAMES);
-    if needs_value(body, MANAGER_NAMES) {
+    if imports.contains("contextlib") && needs_value(body, MANAGER_NAMES) {
         add("contextlib", CONTEXTLIB, MANAGER_NAMES);
     }
     let mut rewriter = Redirect {

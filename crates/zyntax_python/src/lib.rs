@@ -623,10 +623,12 @@ fn parse_program_once(
     let linked = modules::link(main, big, modules, hosts)?;
     // A host may read any attribute of what the program hands it.
     let embedded = !matches!(uncaught, Uncaught::Report) || !linked.hosts.is_empty();
-    let prelude_source = prelude::source(
-        std::iter::once(source).chain(linked.modules.iter().map(|(_, text)| text.as_str())),
-        embedded,
-    );
+    let names: Vec<HashSet<&str>> = std::iter::once(source)
+        .chain(linked.modules.iter().map(|(_, text)| text.as_str()))
+        .map(prelude::names)
+        .collect();
+    let prelude_source = prelude::source(&names, embedded);
+    let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
     let mut source_files = vec![zyntax_typed_ast::source::SourceFile::new(
@@ -683,7 +685,9 @@ fn parse_program_once(
     })?;
     exceptions::rewrite(&mut statements, &mut origins);
     defaults::rewrite(&mut statements, &mut origins)?;
-    walrus::rewrite(&mut statements, &mut origins)?;
+    if has_walrus {
+        walrus::rewrite(&mut statements, &mut origins)?;
+    }
     namedtuple::rewrite(&mut statements, &mut origins);
     enums::rewrite(&mut statements, &mut origins);
     patterns::rewrite(&mut statements, &mut origins)?;
@@ -869,6 +873,7 @@ fn parse_program_once(
         .filter(|item| item.class.is_some())
         .map(|item| item.name.clone())
         .collect();
+    inferred.packs = inferred.methods.iter().any(|m| callables::is_packed(m));
     inferred.fixed_params = items
         .iter()
         .map(|item| {

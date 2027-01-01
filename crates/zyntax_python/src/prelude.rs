@@ -103,9 +103,9 @@ const READS_RESULT: [&str; 9] = [
     "__dict__",
 ];
 
-/// The names a text uses, those in its strings with them and those in its
-/// comments without.
-fn names(text: &str) -> HashSet<&str> {
+/// The names a text uses and the operator `:=`, those in its strings with
+/// them and those in its comments without.
+pub(crate) fn names(text: &str) -> HashSet<&str> {
     let bytes = text.as_bytes();
     let mut found = HashSet::default();
     // The quote of the string being read, and whether three of them end it.
@@ -126,6 +126,9 @@ fn names(text: &str) -> HashSet<&str> {
                 continue;
             }
             (b'\\', Some(_)) => at += 1,
+            (b':', _) if bytes.get(at + 1) == Some(&b'=') => {
+                found.insert(&text[at..at + 2]);
+            }
             (b'#', None) => {
                 while bytes.get(at).is_some_and(|b| *b != b'\n') {
                     at += 1;
@@ -265,13 +268,12 @@ def __print_to(file: Any, text: str) -> None:
 /// The prelude of a program made of `texts`: the classes every program
 /// has, and those of the rest that one of the texts calls for. `embedded`
 /// is whether a host program may read what the texts do not.
-pub(crate) fn source<'t>(texts: impl Iterator<Item = &'t str>, embedded: bool) -> String {
+pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool) -> String {
     let mut wanted = vec![false; NAMED.len()];
     let mut prints_to = false;
     let mut reads_result = embedded;
     let mut aliased = [false; OS_ERROR_NAMES.len()];
-    for text in texts {
-        let names = names(text);
+    for names in texts {
         prints_to |= names.contains("file");
         reads_result |= READS_RESULT.iter().any(|t| names.contains(t));
         let of_files = names.contains("os") || names.contains("pathlib");
@@ -322,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_text_calls_for_the_classes_its_names_raise() {
-        let of = |text: &str| source([text].into_iter(), false);
+        let of = |text: &str| source(&[names(text)], false);
         let has = |text: &str, class: &str| of(text).contains(&format!("class {class}("));
         assert!(!has("# open a file, exit\nx = '#'\n", "OSError"));
         assert!(!has("xs.remove(1)\nreopened = 1\n", "FileNotFoundError"));
