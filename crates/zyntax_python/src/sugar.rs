@@ -164,7 +164,16 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
                     info.props.insert(name);
                     kept.push(py::Stmt::FunctionDef(f));
                 }
-                other => kept.push(other),
+                other => {
+                    if let py::Stmt::Assign(a) = &other {
+                        for t in &a.targets {
+                            if let py::Expr::Name(n) = t {
+                                info.constants.insert(n.id.to_string());
+                            }
+                        }
+                    }
+                    kept.push(other);
+                }
             }
         }
         // A store to a property with no setter raises.
@@ -282,40 +291,55 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         *body = kept;
         *origins = kept_origins;
     }
-    // A property is not rewritten where a class that does not own it
-    // keeps a plain attribute of the name.
-    let owns = |class: &str, prop: &str| {
-        let mut seen: Vec<&str> = vec![class];
+    // Where another class keeps a plain attribute of a property's name, it
+    // gets accessors of its own, so a read through any receiver is one
+    // call.
+    let above = |class: &str| {
+        let mut seen: Vec<String> = vec![class.to_string()];
         let mut at = 0;
         while at < seen.len() {
-            let Some(info) = class_info.iter().find(|c| c.name == seen[at]) else {
-                at += 1;
-                continue;
-            };
-            if info.props.contains(prop) {
-                return true;
-            }
-            for b in &info.bases {
-                if !seen.contains(&b.as_str()) {
-                    seen.push(b.as_str());
+            if let Some(info) = class_info.iter().find(|c| c.name == seen[at]) {
+                for b in &info.bases {
+                    if !seen.contains(b) {
+                        seen.push(b.clone());
+                    }
                 }
             }
             at += 1;
         }
-        false
+        seen
     };
-    let conflicts: HashSet<String> = getters
+    let lineage: HashMap<String, Vec<String>> = class_info
         .iter()
-        .chain(&setters)
-        .filter(|p| {
-            class_info
-                .iter()
-                .any(|c| c.assigns.contains(*p) && !owns(&c.name, p))
-        })
-        .cloned()
+        .map(|c| (c.name.clone(), above(&c.name)))
         .collect();
-    getters.retain(|p| !conflicts.contains(p));
-    setters.retain(|p| !conflicts.contains(p));
+    let info_of = |class: &String| class_info.iter().find(|c| c.name == *class);
+    let mut plain: HashSet<(String, String)> = HashSet::default();
+    let mut accessors: HashMap<String, Vec<(String, bool)>> = HashMap::default();
+    for c in &class_info {
+        for p in getters
+            .iter()
+            .filter(|p| c.assigns.contains(*p) || c.constants.contains(*p))
+        {
+            let line = &lineage[&c.name];
+            let owns = |of: &[String]| of.iter().filter_map(info_of).any(|i| i.props.contains(p));
+            if owns(line) {
+                continue;
+            }
+            accessors
+                .entry(c.name.clone())
+                .or_default()
+                .push((p.clone(), c.assigns.contains(p)));
+            // No class under this one makes it a property: its own methods
+            // reach the attribute itself.
+            let overridden = lineage
+                .iter()
+                .any(|(_, line)| line.contains(&c.name) && owns(line));
+            if !overridden {
+                plain.insert((c.name.clone(), p.clone()));
+            }
+        }
+    }
     let classes: HashSet<String> = body
         .iter()
         .filter_map(|s| match s {
@@ -324,6 +348,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         })
         .collect();
     let rewriter = Rewriter {
+        plain,
         getters,
         setters,
         classes,
@@ -372,6 +397,31 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     for (s, origin) in body.iter_mut().zip(origins.iter()) {
         rewriter.origin.replace(origin.clone());
         rewriter.visit_stmt(s);
+    }
+    for s in body.iter_mut() {
+        if let py::Stmt::ClassDef(c) = s
+            && let Some(names) = accessors.get(c.name.as_str())
+        {
+            let mut methods: Vec<py::Stmt> = std::mem::take(&mut c.body).into_iter().collect();
+            for (p, stored) in names {
+                let source = format!(
+                    "def getter(self):\n    return self.{p}\ndef setter(self, value):\n    self.{p} = value\n"
+                );
+                let parsed = ruff_python_parser::parse_module(&source).expect("accessors parse");
+                for (mut m, suffix) in parsed.into_syntax().body.into_iter().zip(["get", "set"]) {
+                    // An attribute of the class alone is not stored on its
+                    // instances by a name of ours.
+                    if suffix == "set" && !stored {
+                        continue;
+                    }
+                    if let py::Stmt::FunctionDef(f) = &mut m {
+                        f.name = py::Identifier::new(format!("{p}${suffix}"), f.name.range());
+                    }
+                    methods.push(m);
+                }
+            }
+            c.body = methods.into_iter().collect();
+        }
     }
     for f in rewriter.folders.take() {
         body.push(folder(&f.name, f.op, f.range));
@@ -571,6 +621,8 @@ struct ClassInfo {
     bases: Vec<String>,
     props: HashSet<String>,
     assigns: HashSet<String>,
+    /// The attributes its body gives the class itself.
+    constants: HashSet<String>,
 }
 
 /// The attributes `body` assigns on the name `this`.
@@ -598,6 +650,9 @@ fn assigned_on(body: &[py::Stmt], this: &str, out: &mut HashSet<String>) {
 }
 
 struct Rewriter {
+    /// The classes whose methods reach an attribute of a property's name
+    /// as an attribute, with the name.
+    plain: HashSet<(String, String)>,
     /// The names of properties with a getter, and with a setter.
     getters: HashSet<String>,
     setters: HashSet<String>,
@@ -1064,6 +1119,18 @@ impl Rewriter {
     }
 }
 
+impl Rewriter {
+    /// Whether `a` is an attribute of the receiver of the method being
+    /// walked, whose class keeps it as one.
+    fn is_plain(&self, a: &py::ExprAttribute) -> bool {
+        let method = self.method_of.borrow();
+        let Some((class, this)) = method.as_ref() else {
+            return false;
+        };
+        is_name(&a.value, this) && self.plain.contains(&(class.clone(), a.attr.to_string()))
+    }
+}
+
 impl Transformer for Rewriter {
     fn visit_interpolated_string_element(&self, part: &mut py::InterpolatedStringElement) {
         if let py::InterpolatedStringElement::Interpolation(i) = part
@@ -1128,6 +1195,7 @@ impl Transformer for Rewriter {
                     && let py::Expr::Attribute(t) = &a.targets[0]
                     && self.setters.contains(t.attr.as_str())
                     && !is_super(&t.value)
+                    && !self.is_plain(t)
                     && !self.names_module_or_class(&t.value) =>
             {
                 let range = a.range;
@@ -1157,6 +1225,7 @@ impl Transformer for Rewriter {
                     && self.getters.contains(t.attr.as_str())
                     && is_pure_path(&t.value)
                     && !is_super(&t.value)
+                    && !self.is_plain(t)
                     && !self.names_module_or_class(&t.value) =>
             {
                 let range = a.range;
@@ -1387,6 +1456,47 @@ impl Transformer for Rewriter {
                 let range = c.func.range();
                 *c.func = name_expr(&name, range);
             }
+            // `getattr(obj, "p")` of a property reads `obj.p`, and
+            // `hasattr(obj, "p")` asks for its getter. With a default
+            // the receiver is named twice, so it has to be a name.
+            py::Expr::Call(c)
+                if let [object, py::Expr::StringLiteral(name), rest @ ..] = &*c.arguments.args
+                    && self.getters.contains(name.value.to_str())
+                    && !self.names_module_or_class(object)
+                    && (is_name(&c.func, "hasattr") && rest.is_empty()
+                        || is_name(&c.func, "getattr")
+                            && (rest.is_empty()
+                                || rest.len() == 1 && matches!(object, py::Expr::Name(_)))) =>
+            {
+                let range = c.range();
+                for arg in c.arguments.args.iter_mut() {
+                    self.visit_expr(arg);
+                }
+                let get = format!("{}$get", name_of(&c.arguments.args[1]));
+                let asks = |object: py::Expr| {
+                    crate::spreads::call(
+                        "hasattr",
+                        vec![object, crate::spreads::key(&get, range)],
+                        range,
+                    )
+                };
+                let mut args = std::mem::take(&mut c.arguments.args).into_vec();
+                let default = (args.len() == 3).then(|| args.pop().expect("three arguments"));
+                let object = args.swap_remove(0);
+                *e = if is_name(&c.func, "hasattr") {
+                    asks(object)
+                } else if let Some(default) = default {
+                    py::Expr::If(py::ExprIf {
+                        node_index: Default::default(),
+                        range,
+                        test: Box::new(asks(object.clone())),
+                        body: Box::new(method_call(object, &get, Vec::new(), range)),
+                        orelse: Box::new(default),
+                    })
+                } else {
+                    method_call(object, &get, Vec::new(), range)
+                };
+            }
             // A call of an attribute is a method call: the receiver and
             // the arguments are rewritten, not the callee.
             py::Expr::Call(c)
@@ -1407,6 +1517,7 @@ impl Transformer for Rewriter {
                 if self.getters.contains(a.attr.as_str())
                     && a.ctx.is_load()
                     && !is_super(&a.value)
+                    && !self.is_plain(a)
                     && !self.names_module_or_class(&a.value) =>
             {
                 self.visit_expr(&mut a.value);

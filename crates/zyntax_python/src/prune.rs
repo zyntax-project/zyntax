@@ -223,7 +223,7 @@ impl<'a> Visitor<'a> for Reach<'a> {
                     self.found.extend(at);
                 }
             }
-            py::Expr::Attribute(a) => self.attribute(a.attr.as_str()),
+            py::Expr::Attribute(a) => self.attribute(attribute_of(a.attr.as_str())),
             // An attribute named by its text.
             py::Expr::StringLiteral(s) => self.attribute(s.value.to_str()),
             _ => {}

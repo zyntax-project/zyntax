@@ -88,7 +88,7 @@ fn name(id: &str, range: TextRange) -> py::Expr {
     })
 }
 
-fn call(func: &str, args: Vec<py::Expr>, range: TextRange) -> py::Expr {
+pub(crate) fn call(func: &str, args: Vec<py::Expr>, range: TextRange) -> py::Expr {
     py::Expr::Call(py::ExprCall {
         node_index: Default::default(),
         range_start: range.start(),
