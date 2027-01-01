@@ -2442,29 +2442,84 @@ pub extern "C" fn tensor_transpose_axes(tensor: TensorPtr, dim0: u32, dim1: u32)
 
 #[cfg(target_vendor = "apple")]
 mod blas {
-    use std::os::raw::c_int;
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
 
     pub const ROW_MAJOR: c_int = 101;
     pub const NO_TRANS: c_int = 111;
 
+    /// `cblas_sgemm`: order, trans_a, trans_b, m, n, k, alpha, a, lda, b,
+    /// ldb, beta, c, ldc.
+    pub type Sgemm = unsafe extern "C" fn(
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        *const f32,
+        c_int,
+        *const f32,
+        c_int,
+        f32,
+        *mut f32,
+        c_int,
+    );
+
     extern "C" {
-        #[allow(clippy::too_many_arguments)]
-        pub fn cblas_sgemm(
-            order: c_int,
-            trans_a: c_int,
-            trans_b: c_int,
-            m: c_int,
-            n: c_int,
-            k: c_int,
-            alpha: f32,
-            a: *const f32,
-            lda: c_int,
-            b: *const f32,
-            ldb: c_int,
-            beta: f32,
-            c: *mut f32,
-            ldc: c_int,
-        );
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 0x1;
+    const RTLD_LOCAL: c_int = 0x4;
+    const ACCELERATE: &CStr = c"/System/Library/Frameworks/Accelerate.framework/Accelerate";
+
+    /// Accelerate's `cblas_sgemm`. The framework ships with the OS and is
+    /// opened at the first product: linked instead, every process that
+    /// carries this plugin would load it at launch.
+    pub fn sgemm() -> Option<Sgemm> {
+        static SGEMM: OnceLock<Option<Sgemm>> = OnceLock::new();
+        *SGEMM.get_or_init(|| {
+            // SAFETY: NUL-terminated names; the library stays open, and the
+            // symbol has the C signature `Sgemm` spells.
+            unsafe {
+                let library = dlopen(ACCELERATE.as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+                if library.is_null() {
+                    return None;
+                }
+                let symbol = dlsym(library, c"cblas_sgemm".as_ptr());
+                (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, Sgemm>(symbol))
+            }
+        })
+    }
+}
+
+/// `C += A @ B` for an `m` by `k` and a `k` by `n` row-major matrix, a row
+/// at a time so the inner loop walks both operands forwards rather than
+/// striding down a column.
+///
+/// # Safety
+/// The pointers cover `m * k`, `k * n` and `m * n` elements, and `pc` is
+/// written by nothing else.
+unsafe fn multiply_by_rows(
+    pa: *const f32,
+    pb: *const f32,
+    pc: *mut f32,
+    (m, k, n): (usize, usize, usize),
+) {
+    for i in 0..m {
+        for kk in 0..k {
+            let aik = *pa.add(i * k + kk);
+            if aik == 0.0 {
+                continue;
+            }
+            for j in 0..n {
+                *pc.add(i * n + j) += aik * *pb.add(kk * n + j);
+            }
+        }
     }
 }
 
@@ -2505,8 +2560,8 @@ pub extern "C" fn tensor_matmul_2d(a: TensorPtr, b: TensorPtr) -> TensorPtr {
         let pc = (*out).data as *mut f32;
 
         #[cfg(target_vendor = "apple")]
-        {
-            blas::cblas_sgemm(
+        if let Some(sgemm) = blas::sgemm() {
+            sgemm(
                 blas::ROW_MAJOR,
                 blas::NO_TRANS,
                 blas::NO_TRANS,
@@ -2522,23 +2577,9 @@ pub extern "C" fn tensor_matmul_2d(a: TensorPtr, b: TensorPtr) -> TensorPtr {
                 pc,
                 n as i32,
             );
+            return out;
         }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            // Accumulate a row at a time so the inner loop walks both
-            // operands forwards, rather than striding down a column.
-            for i in 0..m {
-                for kk in 0..k {
-                    let aik = *pa.add(i * k + kk);
-                    if aik == 0.0 {
-                        continue;
-                    }
-                    for j in 0..n {
-                        *pc.add(i * n + j) += aik * *pb.add(kk * n + j);
-                    }
-                }
-            }
-        }
+        multiply_by_rows(pa, pb, pc, (m, k, n));
         out
     }
 }
@@ -2874,5 +2915,28 @@ mod matmul_tests {
                 );
             }
         }
+    }
+
+    /// The portable product is what runs where the system library is
+    /// missing, so it is checked on every host.
+    #[test]
+    fn the_portable_product_agrees_with_the_definition() {
+        let (m, k, n) = (3usize, 4usize, 5usize);
+        let a: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 - 3.0).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 - 2.0).collect();
+        let mut c = vec![0.0f32; m * n];
+        unsafe { multiply_by_rows(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), (m, k, n)) };
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+                assert_eq!(c[i * n + j], want, "({i},{j})");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_library_is_found() {
+        assert!(blas::sgemm().is_some());
     }
 }
