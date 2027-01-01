@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1790349531,"nonce":"pntcKG6ivEWtr99gZk91uIJKRWA=","added":["bug","area:llvm"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798818050,"nonce":"vJfwxYD/WKvDLkIqFGxkBjObf8s=","message":"On wave2-zynml (head 5e94b25d4c1884efbb98e3e4cca8b9f80b18ec1e) the ahead-of-time test a_lambda_is_called passes with LLVM on CI and is no longer ignored. Close when it lands.","files":null}]}
