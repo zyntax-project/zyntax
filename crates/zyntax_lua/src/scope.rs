@@ -653,6 +653,20 @@ mod tests {
     }
 
     #[test]
+    fn what_is_replaced_is_stored_and_restored() {
+        for source in [
+            "local x = 1",
+            "print = f; string.upper = f; string.lower = f; math.sqrt = f",
+            "table[k] = f; getmetatable(x).y = f",
+        ] {
+            let replaced = scopes(source).replaced;
+            let stored = replaced.stored();
+            assert_eq!(super::Replaced::restored(&stored), Ok(replaced), "{source}");
+            assert!(super::Replaced::restored(&stored[..stored.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
     fn a_library_table_passed_on_may_be_replaced_whole() {
         for source in [
             "string[k] = f",

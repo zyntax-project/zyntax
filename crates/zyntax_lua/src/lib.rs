@@ -556,6 +556,32 @@ pub fn parse_program(source: &str, file: &str) -> Result<TypedProgram> {
         .map_err(|e| e.in_original(source))
 }
 
+/// What compiling a program leaves in this process for its run: the text
+/// of its chunks, which `string.dump` reads, and for the chunks it loads
+/// whether they keep the call stack and which library functions the
+/// program may have replaced. A program built to run in another process
+/// stores it for [`restore_program_state`] there.
+pub fn program_state() -> Vec<u8> {
+    let mut state = vec![lower::stored_program_debug()];
+    dump::put_bytes(&mut state, &lower::stored_replaced());
+    state.extend(dump::stored_chunks());
+    state
+}
+
+/// Take up the [`program_state`] of the program about to run.
+pub fn restore_program_state(state: &[u8]) -> std::result::Result<(), String> {
+    let mut r = dump::Reader::new(state);
+    lower::restore_program_debug(r.byte()?);
+    lower::restore_replaced(r.bytes()?)?;
+    dump::restore_chunks(r.rest())
+}
+
+/// Whether the program just parsed can see when its objects die, through
+/// a finalizer or a weak table.
+pub fn program_sees_deaths() -> bool {
+    dump::a_chunk_sees_deaths()
+}
+
 /// What a module whose chunk is `source` exports, by Lua's convention:
 /// the value the chunk returns, as the types of a chunk `load` compiles
 /// know it. Nothing is compiled or run.

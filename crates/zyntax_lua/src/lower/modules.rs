@@ -12,6 +12,23 @@ pub(super) fn remember_replaced(replaced: &Replaced) {
     *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) = Some(replaced.clone());
 }
 
+/// What [`remember_replaced`] holds, for [`restore_replaced`] in another
+/// process.
+pub(crate) fn stored_replaced() -> Vec<u8> {
+    REPLACED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, Replaced::stored)
+}
+
+pub(crate) fn restore_replaced(stored: &[u8]) -> std::result::Result<(), String> {
+    if !stored.is_empty() {
+        remember_replaced(&Replaced::restored(stored)?);
+    }
+    Ok(())
+}
+
 /// Join what the program may have replaced with what a loaded chunk may,
 /// for it and for the chunks loaded after it.
 pub(super) fn join_replaced(chunk: &mut Replaced) {

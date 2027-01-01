@@ -82,10 +82,49 @@ pub(crate) fn note_chunk(index: i64, text: &str, source: &str, stripped: bool) {
     }
 }
 
+/// Every chunk kept so far, as [`restore_chunks`] reads them back.
+pub(crate) fn stored_chunks() -> Vec<u8> {
+    let mut out = Vec::new();
+    let Ok(chunks) = chunks().lock() else {
+        return out;
+    };
+    let mut kept: Vec<(&i64, &Arc<Chunk>)> = chunks.iter().collect();
+    kept.sort_by_key(|(index, _)| **index);
+    for (index, chunk) in kept {
+        put_varint(&mut out, *index as u64);
+        out.push(u8::from(chunk.stripped));
+        put_bytes(&mut out, chunk.source.as_bytes());
+        put_bytes(&mut out, chunk.text.as_bytes());
+    }
+    out
+}
+
+/// Keep the chunks [`stored_chunks`] wrote, as their compilation here
+/// would have.
+pub(crate) fn restore_chunks(bytes: &[u8]) -> Result<(), String> {
+    let mut r = Reader::new(bytes);
+    while !r.at_end() {
+        let index = r.varint()? as i64;
+        let stripped = r.byte()? != 0;
+        let source = r.text()?;
+        note_chunk(index, &r.text()?, &source, stripped);
+    }
+    Ok(())
+}
+
 /// Whether a chunk of `text` can see when an object dies: it has the
 /// name of a finalizer or of a weak table's mode.
 fn names_object_deaths(text: &str) -> bool {
     ["__gc", "__mode"].iter().any(|name| text.contains(name))
+}
+
+/// Whether a chunk kept so far can see when an object dies.
+pub(crate) fn a_chunk_sees_deaths() -> bool {
+    chunks().lock().is_ok_and(|chunks| {
+        chunks
+            .values()
+            .any(|chunk| names_object_deaths(&chunk.text))
+    })
 }
 
 /// The functions of a chunk's text, numbered as its compilation
@@ -236,7 +275,7 @@ pub(crate) fn dump(key: i64, strip: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut n: u64) {
     loop {
         let byte = (n & 0x7f) as u8;
         n >>= 7;
@@ -248,7 +287,7 @@ fn put_varint(out: &mut Vec<u8>, mut n: u64) {
     }
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
@@ -267,7 +306,7 @@ pub(crate) struct Undumped {
 
 /// Reads a binary chunk, refusing it as `lundump.c` does: the reason
 /// is what goes in `bad binary format (...)`.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
@@ -275,6 +314,10 @@ struct Reader<'a> {
 const TRUNCATED: &str = "truncated chunk";
 
 impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
     fn block(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.at.checked_add(n).filter(|&e| e <= self.bytes.len());
         let end = end.ok_or(TRUNCATED)?;
@@ -283,11 +326,19 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn byte(&mut self) -> Result<u8, String> {
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.at..]
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+
+    pub(crate) fn byte(&mut self) -> Result<u8, String> {
         Ok(self.block(1)?[0])
     }
 
-    fn varint(&mut self) -> Result<u64, String> {
+    pub(crate) fn varint(&mut self) -> Result<u64, String> {
         let mut n = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
@@ -299,9 +350,13 @@ impl<'a> Reader<'a> {
         Err("corrupted chunk".to_string())
     }
 
-    fn bytes(&mut self) -> Result<&'a [u8], String> {
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], String> {
         let n = usize::try_from(self.varint()?).map_err(|_| TRUNCATED)?;
         self.block(n)
+    }
+
+    pub(crate) fn text(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|e| e.to_string())
     }
 
     fn literal(&mut self, expected: &[u8], why: &str) -> Result<(), String> {
@@ -404,4 +459,29 @@ pub(crate) fn wrapper_text(u: &Undumped, call: bool) -> String {
         out.push_str(&text);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_chunks_are_stored_and_restored() {
+        // Numbers no compilation in this process gives.
+        let (first, second) = (1 << 40, (1 << 40) + 1);
+        note_chunk(first, "return 1", "@one.lua", false);
+        note_chunk(second, "local é = '\u{e0ff}'", "=two", true);
+        let stored = stored_chunks();
+        chunks().lock().unwrap().retain(|index, _| *index < first);
+        restore_chunks(&stored).unwrap();
+        let chunks = chunks().lock().unwrap();
+        assert_eq!(chunks[&first].text, "return 1");
+        assert_eq!(chunks[&first].source, "@one.lua");
+        assert!(!chunks[&first].stripped);
+        assert_eq!(chunks[&second].text, "local é = '\u{e0ff}'");
+        assert_eq!(chunks[&second].source, "=two");
+        assert!(chunks[&second].stripped);
+        drop(chunks);
+        assert!(restore_chunks(&stored[..stored.len() - 1]).is_err());
+    }
 }

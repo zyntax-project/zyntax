@@ -92,6 +92,7 @@ use builders::*;
 use context::*;
 pub(crate) use loaded::{error_text_program, loaded_program, loaded_types};
 use modules::*;
+pub(crate) use modules::{restore_replaced, stored_replaced};
 use order::*;
 pub(crate) use program::program;
 use program_debug::*;
@@ -696,6 +697,16 @@ struct DebugMode {
 
 /// The debug mode of the program running, for chunks it loads.
 static PROGRAM_DEBUG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The running program's debug mode, for [`restore_program_debug`] in
+/// another process.
+pub(crate) fn stored_program_debug() -> u8 {
+    PROGRAM_DEBUG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn restore_program_debug(stored: u8) {
+    PROGRAM_DEBUG.store(stored, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The entry the host reports an uncaught table error through, in the
 /// program [`error_text_program`] builds.

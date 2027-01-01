@@ -7,10 +7,11 @@
 //! one function; a table that goes anywhere else, all it leads to.
 
 use super::*;
+use crate::dump::{Reader, put_bytes, put_varint};
 use crate::library::stdlib::LIBS;
 
 /// The library functions a program may replace.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Replaced {
     /// Globals holding a library value that some chunk assigns.
     pub globals: HashSet<String>,
@@ -42,6 +43,44 @@ impl Replaced {
         self.globals.contains(lib)
             || self.libraries.contains(lib)
             || self.members.get(lib).is_some_and(|m| m.contains(name))
+    }
+
+    /// As bytes [`Self::restored`] reads back.
+    pub(crate) fn stored(&self) -> Vec<u8> {
+        fn names(out: &mut Vec<u8>, names: &HashSet<String>) {
+            let mut names: Vec<&String> = names.iter().collect();
+            names.sort();
+            put_varint(out, names.len() as u64);
+            for name in names {
+                put_bytes(out, name.as_bytes());
+            }
+        }
+        let mut out = vec![u8::from(self.string_methods)];
+        names(&mut out, &self.globals);
+        names(&mut out, &self.libraries);
+        for (lib, members) in &self.members {
+            put_bytes(&mut out, lib.as_bytes());
+            names(&mut out, members);
+        }
+        out
+    }
+
+    pub(crate) fn restored(bytes: &[u8]) -> Result<Self, String> {
+        fn names(r: &mut Reader<'_>) -> Result<HashSet<String>, String> {
+            (0..r.varint()?).map(|_| r.text()).collect()
+        }
+        let mut r = Reader::new(bytes);
+        let mut replaced = Replaced {
+            string_methods: r.byte()? != 0,
+            globals: names(&mut r)?,
+            libraries: names(&mut r)?,
+            members: BTreeMap::new(),
+        };
+        while !r.at_end() {
+            let lib = r.text()?;
+            replaced.members.insert(lib, names(&mut r)?);
+        }
+        Ok(replaced)
     }
 }
 
