@@ -7,7 +7,7 @@
 //! - `object.__setattr__(o, n, v)`, and `super().__setattr__(n, v)` in a
 //!   class whose bases define none, store past the class's `__setattr__`;
 //! - `reversed(x)`, in a program with a class that defines
-//!   `__reversed__`, asks `x` for it;
+//!   `__reversed__` or is a sequence by its methods, asks `x` for them;
 //! - the names of the operator methods that may answer `NotImplemented`
 //!   are kept, so only an operator reaching one of them tests for it.
 
@@ -18,7 +18,7 @@ use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// The special methods nothing calls, which a class may not define.
 const REFUSED: &[&str] = &[
@@ -406,47 +406,108 @@ pub(crate) fn mark_stores(body: &mut [py::Stmt], this: &str) {
 
 const REVERSED: &str = "reversed$asked";
 
-/// `reversed(x)` for an `x` that may have a method for it.
-const REVERSED_SOURCE: &str = "\
-def reverse(x: Any):
-    if hasattr(x, '__reversed__'):
-        return x.__reversed__()
-    return reversed(x)
+/// The items of `x` from the last. It ends at the first, whatever
+/// `__getitem__` does past the end.
+const FROM_END_SOURCE: &str = "\
+def __from_end(x: Any):
+    at = len(x) - 1
+    while at >= 0:
+        yield x[at]
+        at -= 1
 ";
 
-/// Call [`REVERSED_SOURCE`] for `reversed` where a class has a
-/// `__reversed__`.
+/// Where a class has a `__reversed__`, or a length and items by position,
+/// make `reversed(x)` a call of a function that asks `x` for them.
 fn reverses(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) {
-    struct Calls;
+    struct Calls(Cell<bool>);
     impl Transformer for Calls {
         fn visit_expr(&self, e: &mut py::Expr) {
             walk_expr(self, e);
             if let py::Expr::Call(c) = e
                 && c.arguments.args.len() == 1
                 && c.arguments.keywords.is_empty()
+                && !is_builtin_sequence(&c.arguments.args[0])
                 && let py::Expr::Name(n) = &mut *c.func
                 && n.id.as_str() == "reversed"
             {
                 n.id = py::name::Name::new(REVERSED);
+                self.0.set(true);
             }
         }
     }
-    if !body
-        .iter()
-        .any(|s| matches!(s, py::Stmt::ClassDef(c) if defines(c, "__reversed__")))
-    {
+    let has = |c: &py::StmtClassDef, method: &str| {
+        defines(c, method) || above(body, c.name.as_str(), method).is_some()
+    };
+    let mut asks = false;
+    let mut sequences = Vec::new();
+    let mut fill = HashMap::default();
+    for s in body.iter() {
+        let py::Stmt::ClassDef(c) = s else { continue };
+        asks |= defines(c, "__reversed__");
+        if has(c, "__getitem__") && has(c, "__len__") {
+            let stands = format!("__class{}", sequences.len());
+            fill.insert(stands.clone(), class_name(c.name.as_str()));
+            sequences.push(stands);
+        }
+    }
+    if !asks && sequences.is_empty() {
         return;
     }
+    let calls = Calls(Cell::new(false));
     for s in body.iter_mut() {
-        Calls.visit_stmt(s);
+        calls.visit_stmt(s);
     }
-    let parsed = ruff_python_parser::parse_module(REVERSED_SOURCE).expect("the source parses");
+    if !calls.0.get() {
+        return;
+    }
+    let mut source = "def reverse(x: Any):\n".to_string();
+    if asks {
+        source += "    if hasattr(x, '__reversed__'):\n        return x.__reversed__()\n";
+    }
+    if !sequences.is_empty() {
+        source += &format!(
+            "    if isinstance(x, ({},)):\n        return __from_end(x)\n",
+            sequences.join(", ")
+        );
+    }
+    source += "    return reversed(x)\n";
+    if !sequences.is_empty() {
+        source += FROM_END_SOURCE;
+    }
+    let fill = crate::dataclass::Fill(fill);
+    let parsed = ruff_python_parser::parse_module(&source).expect("the source parses");
     for mut s in parsed.into_syntax().body {
-        if let py::Stmt::FunctionDef(f) = &mut s {
+        fill.visit_stmt(&mut s);
+        if let py::Stmt::FunctionDef(f) = &mut s
+            && f.name.as_str() == "reverse"
+        {
             f.name = py::Identifier::new(REVERSED, f.name.range);
         }
         body.push(s);
         origins.push(None);
+    }
+}
+
+fn class_name(id: &str) -> py::Expr {
+    py::Expr::Name(py::ExprName {
+        node_index: Default::default(),
+        range: Default::default(),
+        id: py::name::Name::new(id),
+        ctx: py::ExprContext::Load,
+    })
+}
+
+/// Whether `e` is written as a sequence of a builtin type.
+fn is_builtin_sequence(e: &py::Expr) -> bool {
+    match e {
+        py::Expr::List(_)
+        | py::Expr::Tuple(_)
+        | py::Expr::ListComp(_)
+        | py::Expr::StringLiteral(_)
+        | py::Expr::Dict(_) => true,
+        py::Expr::Call(c) => matches!(&*c.func, py::Expr::Name(n)
+            if matches!(n.id.as_str(), "range" | "sorted" | "list" | "tuple" | "str")),
+        _ => false,
     }
 }
 
