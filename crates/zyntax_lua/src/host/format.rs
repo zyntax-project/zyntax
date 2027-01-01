@@ -224,10 +224,12 @@ pub fn format(fmt: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>, String> {
             'f' | 'e' | 'E' | 'g' | 'G' => {
                 let v = float_arg(take(&mut next)?, arg_no)?;
                 let p = precision.unwrap_or(6);
+                let upper = matches!(conv, 'E' | 'G');
                 if v.is_nan() {
-                    "nan".to_string()
+                    if upper { "NAN" } else { "nan" }.to_string()
                 } else if v.is_infinite() {
-                    signed("inf".to_string(), v < 0.0, plus, space)
+                    let word = if upper { "INF" } else { "inf" };
+                    signed(word.to_string(), v < 0.0, plus, space)
                 } else {
                     let mag = v.abs();
                     let digits = match conv {
@@ -326,19 +328,14 @@ pub fn format(fmt: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>, String> {
                 if left {
                     padded.extend_from_slice(&body);
                     padded.resize(w, b' ');
-                } else if zero
-                    && matches!(
-                        conv,
-                        'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'f' | 'e' | 'E' | 'g' | 'G'
-                    )
-                {
-                    let sign = match body.first() {
-                        Some(b'-' | b'+' | b' ') => 1,
-                        _ => 0,
-                    };
-                    padded.extend_from_slice(&body[..sign]);
-                    padded.resize(sign + pad, b'0');
-                    padded.extend_from_slice(&body[sign..]);
+                } else if zero && zeros_pad(conv, precision, &body) {
+                    let mut at = usize::from(matches!(body.first(), Some(b'-' | b'+' | b' ')));
+                    if matches!(body.get(at + 1), Some(b'x' | b'X')) {
+                        at += 2;
+                    }
+                    padded.extend_from_slice(&body[..at]);
+                    padded.resize(at + pad, b'0');
+                    padded.extend_from_slice(&body[at..]);
                 } else {
                     padded.resize(pad, b' ');
                     padded.extend_from_slice(&body);
@@ -350,6 +347,16 @@ pub fn format(fmt: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&padded);
     }
     Ok(out)
+}
+
+/// Whether the `0` flag pads `body` with zeros: a number's digits do,
+/// unless an integer names its precision; `inf` and `nan` do not.
+fn zeros_pad(conv: char, precision: Option<usize>, body: &[u8]) -> bool {
+    match conv {
+        'd' | 'i' | 'u' | 'x' | 'X' | 'o' => precision.is_none(),
+        'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => !body.iter().any(|c| matches!(c, b'n' | b'N')),
+        _ => false,
+    }
 }
 
 pub(super) fn signed(digits: String, negative: bool, plus: bool, space: bool) -> String {
