@@ -1347,12 +1347,14 @@ pub(crate) struct Lowerer<'m> {
     module: &'m Module,
     /// The function's name, which nested functions prefix theirs with.
     name: String,
-    sig: Sig,
+    pub(crate) sig: Sig,
     locals: Locals,
     /// Names already bound in emission order, so the first sight of a
     /// name is its `let` and later ones are assignments.
     bound: Vec<InternedString>,
     temps: usize,
+    /// How many results of nested library calls were held.
+    held: usize,
     /// Compiler names for comprehension targets, scoped to their expression.
     comp_symbols: HashMap<String, InternedString>,
     /// Statements an expression needs run before the statement it is
@@ -1534,6 +1536,7 @@ impl<'m> Lowerer<'m> {
             locals,
             bound,
             temps: 0,
+            held: 0,
             comp_symbols: HashMap::default(),
             hoisted: Vec::new(),
             nonnull: HashSet::default(),
@@ -8051,7 +8054,7 @@ impl<'m> Lowerer<'m> {
     }
 
     fn iterable(&mut self, v: Val, span: Span) -> Node {
-        match v.ty {
+        let node = match v.ty {
             // A text file yields its lines.
             Ty::File(types::Mode::Text) => {
                 let lines = self.file_lines(v.node, span);
@@ -8078,7 +8081,12 @@ impl<'m> Lowerer<'m> {
                 call("zb_any_iter", vec![boxed], Ty::List(Elem::Object), span)
             }
             _ => self.coerce(v, Ty::List(Elem::Object)),
-        }
+        };
+        self.checked(Val {
+            node,
+            ty: Ty::List(Elem::Object),
+        })
+        .node
     }
 
     /// The name Python gives the type of a value, for what an error says.
@@ -8890,7 +8898,11 @@ impl<'m> Lowerer<'m> {
             v.ty = Ty::Object;
         }
         // A library call that can raise is checked before its value is
-        // used, wherever the lowering above produced it.
+        // used, wherever the lowering above produced it: as an argument
+        // of another call, too.
+        if self.guards {
+            v.node = self.hold_nested(v.node);
+        }
         let fallible = match &v.node.node {
             TypedExpression::Call(c) => self.is_fallible_callee(&c.callee),
             TypedExpression::Cast(c) => match &c.expr.node {
@@ -8904,6 +8916,22 @@ impl<'m> Lowerer<'m> {
             return self.guard(v, span);
         }
         v
+    }
+
+    /// `e` with the library calls among its operands that can raise held
+    /// and checked ahead of it.
+    fn hold_nested(&mut self, e: Node) -> Node {
+        let raising = |name: &str| name.starts_with("zb_") && self.is_fallible_name(name);
+        if !zyntax_builtins::raises_within(&e, &raising) {
+            return e;
+        }
+        let leave = self.pending_check(e.span);
+        let mut held = self.held;
+        let raising = |name: &str| name.starts_with("zb_") && self.is_fallible_name(name);
+        let (pre, e) = zyntax_builtins::hold_raising(e, &raising, leave, &mut held);
+        self.held = held;
+        self.hoisted.extend(pre);
+        e
     }
 
     /// A library result read as `ty`: a call that can raise is checked
@@ -13822,7 +13850,7 @@ impl<'m> Lowerer<'m> {
                                 },
                                 _ => {
                                     let o = self.coerce(v, Ty::Object);
-                                    Val {
+                                    self.checked(Val {
                                         node: call(
                                             "zb_any_iter",
                                             vec![o],
@@ -13830,7 +13858,7 @@ impl<'m> Lowerer<'m> {
                                             span,
                                         ),
                                         ty: Ty::List(Elem::Object),
-                                    }
+                                    })
                                 }
                             }
                         }
@@ -14530,16 +14558,26 @@ impl<'m> Lowerer<'m> {
         }
         // An exception left pending ends the program; the report and
         // the exit are the library's, kept out of this function's code.
-        let report = vec![TypedNode::new(
+        // It is no longer in flight then: its `__str__` runs as any
+        // code of the program's does.
+        let pending = Val {
+            node: var(intern(PENDING), Ty::Object, span),
+            ty: Ty::Object,
+        };
+        let mut report = Vec::new();
+        let caught = self.hold(pending, &mut report, span);
+        let nothing = self.zero_of(Ty::Object, span);
+        report.push(self.set_pending(nothing, span));
+        report.push(TypedNode::new(
             TypedStatement::Expression(Box::new(call(
                 "zb_uncaught",
-                vec![var(intern(PENDING), Ty::Object, span)],
+                vec![caught.node],
                 Ty::None,
                 span,
             ))),
             Type::Unknown,
             span,
-        )];
+        ));
         let pending_now = self.pending(span);
         Ok(vec![
             one_pass(body, span),
@@ -19198,7 +19236,9 @@ impl<'m> Lowerer<'m> {
             if i > 0 {
                 pieces.push(sep.clone());
             }
-            pieces.push(self.str_of(v));
+            // A repr that raised ends the statement with nothing printed.
+            let node = self.str_of(v);
+            pieces.push(self.checked(Val { node, ty: Ty::Str }).node);
         }
         if let Some(file) = file {
             pieces.push(end.unwrap_or_else(|| str_lit("\n", span)));

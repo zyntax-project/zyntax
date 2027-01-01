@@ -97,9 +97,10 @@ fn build() -> Result<(), BuildError> {
         .portable_code_for_build_target()?
         .build_in(&out)?;
 
-    // Which library functions can raise, for the frontend's guards.
+    // Which library functions may come back with an exception pending,
+    // for the checks after calls to them.
     let mut fallible = String::from("pub const FALLIBLE: &[&str] = &[\n");
-    for name in &library.fallible {
+    for name in &library.raising {
         fallible.push_str(&format!("    {name:?},\n"));
     }
     fallible.push_str("];\n");

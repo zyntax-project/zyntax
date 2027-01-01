@@ -1009,10 +1009,10 @@ impl Lowerer<'_> {
                     },
                     _ => {
                         let o = self.coerce(v, Ty::Object);
-                        Val {
+                        self.checked(Val {
                             node: call("zb_any_iter", vec![o], Ty::List(Elem::Object), span),
                             ty: Ty::List(Elem::Object),
-                        }
+                        })
                     }
                 };
                 match stored {

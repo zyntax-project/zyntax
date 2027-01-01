@@ -23,6 +23,7 @@ mod iteration;
 mod json;
 pub mod lists;
 mod math;
+mod raising;
 mod random;
 mod strings;
 
@@ -30,6 +31,7 @@ use zyntax_typed_ast::typed_builder::TypedASTBuilder;
 use zyntax_typed_ast::{TypeId, TypeRegistry};
 
 pub use build::{Decl, MODULE};
+pub use raising::{guard, hold_raising, raises_within, raising_functions};
 
 /// How a language spells the values the library prints.
 #[derive(Clone, Debug)]
@@ -55,8 +57,8 @@ pub struct Policy {
     /// after the hook, and the frontend checks for the pending exception
     /// after calling one; see [`Library::fallible`]. The frontend then
     /// also defines `zb_hook_pending()`, whether an exception is pending,
-    /// which a library loop calling back into the program asks after
-    /// each call, returning a placeholder once one raised.
+    /// which the library asks after each call of its own that may raise,
+    /// returning a placeholder once one did; see [`guard`].
     pub exceptions: bool,
     /// Whether a boolean equals the number it stands for, as in Python
     /// (`True == 1`, one dict key), or is its own kind of value that
@@ -260,6 +262,12 @@ pub struct Library {
     /// The functions that can report an error: those calling `zb_fatal`,
     /// and those calling one of them, and so on.
     pub fallible: std::collections::BTreeSet<String>,
+    /// The functions that can come back with an error pending: the
+    /// fallible ones, and those reaching a hook or a call through a value
+    /// that runs the program's code. Empty without exceptions. What a
+    /// frontend generates on the library is guarded with [`guard`] and
+    /// these.
+    pub raising: std::collections::BTreeSet<String>,
     /// The functions that never touch the frontend's pending error: not
     /// fallible, and reaching no hook the frontend defines, no fiber or
     /// foreign call and no call through a value. Their declarations
@@ -320,6 +328,14 @@ pub fn library(policy: &Policy) -> Library {
             vec![build::ret(build::bool(false))],
         ));
     }
+    // `zb_fatal` returns to its caller only where the frontend raises.
+    let raising = if policy.exceptions {
+        let raising = raising_functions(&declarations, &|_| true);
+        guard(&mut declarations, &|name| raising.contains(name));
+        raising
+    } else {
+        Default::default()
+    };
     // Every call is typed as its callee returns; checked where the
     // library is built in a debug build, and by the crate's tests.
     debug_assert!(
@@ -347,6 +363,7 @@ pub fn library(policy: &Policy) -> Library {
         type_registry: b.registry,
         list_type,
         fallible,
+        raising,
         nothrow,
     }
 }

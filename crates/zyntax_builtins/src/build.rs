@@ -501,7 +501,7 @@ fn is_fatal(stmt: &Stmt) -> bool {
 }
 
 /// The value a function hands back when it has reported an error.
-fn placeholder(ret_ty: &Type) -> Option<Expr> {
+pub(crate) fn placeholder(ret_ty: &Type) -> Option<Expr> {
     Some(match ret_ty {
         Type::Primitive(PrimitiveType::Unit) => return None,
         Type::Primitive(PrimitiveType::Bool) => bool(false),
@@ -512,6 +512,14 @@ fn placeholder(ret_ty: &Type) -> Option<Expr> {
         Type::Primitive(PrimitiveType::I64) => int(0),
         // A zero at the width the function returns.
         Type::Primitive(_) => cast(int(0), ret_ty.clone()),
+        // A tuple is held by value: each field's placeholder.
+        Type::Tuple(fields) => tuple(
+            fields
+                .iter()
+                .map(placeholder)
+                .collect::<Option<Vec<Expr>>>()?,
+            ret_ty.clone(),
+        ),
         // Boxes, lists and code addresses: a null of the type.
         other => node(TypedExpression::Literal(TypedLiteral::Null), other.clone()),
     })
@@ -782,7 +790,11 @@ pub fn named_calls_of_stmt(
     }
 }
 
-fn named_calls_of_expr(e: &Expr, out: &mut std::collections::BTreeSet<String>, opaque: &mut bool) {
+pub(crate) fn named_calls_of_expr(
+    e: &Expr,
+    out: &mut std::collections::BTreeSet<String>,
+    opaque: &mut bool,
+) {
     fn each(es: &[Expr], out: &mut std::collections::BTreeSet<String>, opaque: &mut bool) {
         for a in es {
             named_calls_of_expr(a, out, opaque);
@@ -801,6 +813,11 @@ fn named_calls_of_expr(e: &Expr, out: &mut std::collections::BTreeSet<String>, o
                 *opaque = true;
             }
             each(&c.positional_args, out, opaque);
+        }
+        TypedExpression::MethodCall(m) => {
+            *opaque = true;
+            named_calls_of_expr(&m.receiver, out, opaque);
+            each(&m.positional_args, out, opaque);
         }
         TypedExpression::Binary(b) => {
             named_calls_of_expr(&b.left, out, opaque);
@@ -822,6 +839,12 @@ fn named_calls_of_expr(e: &Expr, out: &mut std::collections::BTreeSet<String>, o
         TypedExpression::Struct(s) => {
             for f in &s.fields {
                 named_calls_of_expr(&f.value, out, opaque);
+            }
+        }
+        TypedExpression::Block(b) => {
+            *opaque = true;
+            for s in &b.statements {
+                named_calls_of_stmt(s, out, opaque);
             }
         }
         TypedExpression::Reference(r) => named_calls_of_expr(&r.expr, out, opaque),

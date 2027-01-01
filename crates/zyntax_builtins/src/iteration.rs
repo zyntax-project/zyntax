@@ -428,11 +428,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             &i,
             int(0),
             n.e(),
-            vec![
-                y.decl(call1(&f, at(&xs, i.e()))),
-                leave_if_pending(&anys),
-                push(&out, y.e()),
-            ],
+            vec![y.decl(call1(&f, at(&xs, i.e()))), push(&out, y.e())],
         ));
         s.push(ret(out.e()));
         s
@@ -449,7 +445,6 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     vec![f.e(), at(&xs, i.e()), at(&ys, i.e())],
                     any(),
                 )),
-                leave_if_pending(&anys),
                 push(&out, y.e()),
             ],
         ));
@@ -467,14 +462,11 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             &i,
             int(0),
             n.e(),
-            vec![
-                acc.set(call(
-                    "zb_call_2",
-                    vec![f.e(), acc.e(), at(&xs, i.e())],
-                    any(),
-                )),
-                leave_if_pending(&any()),
-            ],
+            vec![acc.set(call(
+                "zb_call_2",
+                vec![f.e(), acc.e(), at(&xs, i.e())],
+                any(),
+            ))],
         ));
         s.push(ret(acc.e()));
         s
@@ -495,14 +487,11 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             &i,
             int(1),
             n.e(),
-            vec![
-                acc.set(call(
-                    "zb_call_2",
-                    vec![f.e(), acc.e(), at(&xs, i.e())],
-                    any(),
-                )),
-                leave_if_pending(&any()),
-            ],
+            vec![acc.set(call(
+                "zb_call_2",
+                vec![f.e(), acc.e(), at(&xs, i.e())],
+                any(),
+            ))],
         ));
         s.push(ret(acc.e()));
         s
@@ -518,7 +507,6 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             vec![
                 x.decl(at(&xs, i.e())),
                 y.decl(call1(&f, x.e())),
-                leave_if_pending(&anys),
                 when(truthy(y.e()), vec![push(&out, x.e())]),
             ],
         ));

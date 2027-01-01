@@ -268,7 +268,8 @@ const SNAPSHOT: &[u8] = zyntax_embed::include_snapshot!("python");
 mod fallible {
     include!(concat!(env!("OUT_DIR"), "/fallible.rs"));
 
-    /// Whether the library function `name` can raise. `FALLIBLE` is sorted.
+    /// Whether the library function `name` can come back with an
+    /// exception pending. `FALLIBLE` is sorted.
     pub(crate) fn contains(name: &str) -> bool {
         FALLIBLE.binary_search(&name).is_ok()
     }
@@ -1304,6 +1305,10 @@ fn parse_program_once(
         declarations.push(describe());
     }
 
+    // The spans of `declarations` generated here, whose calls are checked
+    // for a pending exception below.
+    let mut unchecked = Vec::new();
+    let adapters_from = declarations.len();
     for name in inferred.adapters.borrow().iter() {
         let sig = &inferred.funcs[name];
         declarations.push(TypedNode::new(
@@ -1328,6 +1333,7 @@ fn parse_program_once(
             Span::new(0, 0),
         ));
     }
+    unchecked.push(adapters_from..declarations.len());
     emit_lifted(&inferred, &mut declarations);
     records::watch(false);
     if !records::demoted().is_empty() {
@@ -1346,6 +1352,7 @@ fn parse_program_once(
         Type::Unknown,
         Span::new(0, 0),
     ));
+    let generated_from = declarations.len();
     for func in classes::generated(&inferred) {
         declarations.push(TypedNode::new(
             TypedDeclaration::Function(func),
@@ -1353,9 +1360,23 @@ fn parse_program_once(
             Span::new(0, 0),
         ));
     }
+    unchecked.push(generated_from..declarations.len());
     // What generating them lifted, a bound method a dynamic read makes.
     emit_lifted(&inferred, &mut declarations);
+    let shapes_from = declarations.len();
     declarations.extend(lower::shape_declarations(&inferred, library.list_type));
+    unchecked.push(shapes_from..declarations.len());
+    let raising =
+        zyntax_builtins::raising_functions(&declarations[shapes_from..], &fallible::contains);
+    for span in unchecked {
+        zyntax_builtins::guard(&mut declarations[span], &|name| {
+            if name.starts_with("zb_") {
+                raising.contains(name) || fallible::contains(name)
+            } else {
+                !inferred.non_raising.contains(name)
+            }
+        });
+    }
     // A tuple field of a class set reads its box back through the set's
     // unboxer, which describing the shapes may have asked for.
     for s in types::class_set_unboxes() {
