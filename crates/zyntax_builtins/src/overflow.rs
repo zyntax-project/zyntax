@@ -187,5 +187,59 @@ pub(crate) fn declarations(message: &str) -> Vec<Decl> {
             ret(p.e()),
         ],
     ));
+    // Raises where a loop that counts from `start` by `step` while it is
+    // short of `stop` would step past the last int. Asked when `stop + step`
+    // does not fit. A range down is the range up of the complements. In the
+    // top `step` ints there is one value the counter can take: past it the
+    // count wraps, if it lies before the stop. A loop that needs 2^40
+    // rounds to get there is left alone: it ends by a break.
+    let (start, stop, step) = (
+        local("start", i64()),
+        local("stop", i64()),
+        local("step", i64()),
+    );
+    let top = local("top", i64());
+    let rest = local("rest", i64());
+    let last = local("last", i64());
+    let all = || int(-1);
+    let half_rounds = |v: Expr| div(div(v, step.e()), int(2));
+    d.push(define_cold(
+        "zb_range_check",
+        &[&start, &stop, &step],
+        i64(),
+        vec![
+            when(eq(step.e(), least()), too_wide(int(0))),
+            when(
+                lt(step.e(), int(0)),
+                vec![
+                    start.set(bin(BinaryOp::BitXor, start.e(), all())),
+                    stop.set(bin(BinaryOp::BitXor, stop.e(), all())),
+                    step.set(sub(int(0), step.e())),
+                ],
+            ),
+            top.decl(add(sub(int(i64::MAX), step.e()), int(1))),
+            rest.decl(sub(rem(start.e(), step.e()), rem(top.e(), step.e()))),
+            while_(
+                lt(rest.e(), int(0)),
+                vec![rest.set(add(rest.e(), step.e()))],
+            ),
+            when(
+                ge(rest.e(), step.e()),
+                vec![rest.set(sub(rest.e(), step.e()))],
+            ),
+            last.decl(add(top.e(), rest.e())),
+            when(
+                and(
+                    and(lt(start.e(), stop.e()), lt(last.e(), stop.e())),
+                    lt(
+                        sub(half_rounds(last.e()), half_rounds(start.e())),
+                        int(1 << 39),
+                    ),
+                ),
+                too_wide(int(0)),
+            ),
+            ret(int(0)),
+        ],
+    ));
     d
 }

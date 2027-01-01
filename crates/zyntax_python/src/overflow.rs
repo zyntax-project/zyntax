@@ -389,6 +389,34 @@ impl Lowerer<'_> {
         self.raise_if(cond, "OverflowError", message, span, out);
     }
 
+    /// The start, end and step of a counted loop, tested in `out` when a
+    /// step past the last value could leave the ints.
+    pub(crate) fn counter_fits(
+        &mut self,
+        [start, end, step]: [Node; 3],
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> [Node; 3] {
+        // By ones the counter ends on the end itself.
+        let by_one = matches!(int_literal_node(&step), Some(1 | -1));
+        if by_one
+            || fits(combined(
+                BinaryOp::Add,
+                self.range_of(&end),
+                self.range_of(&step),
+            ))
+        {
+            return [start, end, step];
+        }
+        let start = self.operand(start, out);
+        let end = self.operand(end, out);
+        let step = self.operand(step, out);
+        let past = Self::overflows(BinaryOp::Add, end.clone(), step.clone(), span);
+        let args = vec![start.clone(), end.clone(), step.clone()];
+        self.check_if(past, "zb_range_check", args, out);
+        [start, end, step]
+    }
+
     /// `l ** r` on ints, `r` not negative.
     pub(crate) fn int_power(&mut self, l: Node, r: Node, span: Span) -> Node {
         match int_literal_node(&r) {

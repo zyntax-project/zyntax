@@ -467,6 +467,7 @@ impl Lowerer<'_> {
         span: Span,
     ) -> crate::Result<Val> {
         use ruff_python_ast::Operator as O;
+        let wrapping = std::mem::take(&mut self.wrapping);
         // An operand that may be None is checked first: None goes to the
         // dynamic operation, which raises the TypeError Python does, and
         // the numbers are computed on as they are.
@@ -518,6 +519,7 @@ impl Lowerer<'_> {
             } else {
                 r
             };
+            self.wrapping = wrapping;
             return self.arithmetic(op, l, r, right_expr, span);
         }
         let ints = |t: Ty| t.mask().unwrap_or(0) & !(Ty::NUM_BOOL | Ty::NUM_INT) == 0;
@@ -532,6 +534,7 @@ impl Lowerer<'_> {
         if let Some(kind) = kinds {
             let l = self.coerce(left, kind);
             let r = self.coerce(right, kind);
+            self.wrapping = wrapping;
             return self.arithmetic(
                 op,
                 Val { node: l, ty: kind },
@@ -587,7 +590,9 @@ impl Lowerer<'_> {
                 );
                 let int = binary(bin, l.int.clone(), r.int.clone(), Ty::Int, span);
                 let float = binary(bin, l.as_f64(span), r.as_f64(span), Ty::Float, span);
-                self.num_fits(bin, l.int, r.int, both_int, span, &mut pre);
+                if !wrapping {
+                    self.num_fits(bin, l.int, r.int, both_int, span, &mut pre);
+                }
                 value(tag, int, float, ty, span)
             }
             // A float quotient, whose zero text depends on the kinds.

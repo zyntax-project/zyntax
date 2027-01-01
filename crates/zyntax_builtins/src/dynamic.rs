@@ -2538,6 +2538,34 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             )),
         ],
     ));
+    // Under a mask, where the low 64 bits of an int result are all that is
+    // read: a sum, difference, product or left shift keeps just those.
+    let (p, q) = (local("p", i64()), local("q", i64()));
+    let on = |op: i64, value: Expr| when(eq(code.e(), int(op)), vec![ret(box_i64(value))]);
+    d.push(define(
+        "zb_any_arith_word",
+        &[&code, &a, &b],
+        any(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
+                and(is_integral(&ca), is_integral(&cb)),
+                vec![
+                    p.decl(number_i64(a.e(), ca.e())),
+                    q.decl(number_i64(b.e(), cb.e())),
+                    on(0, add(p.e(), q.e())),
+                    on(1, sub(p.e(), q.e())),
+                    on(2, mul(p.e(), q.e())),
+                    when(
+                        and(ge(q.e(), int(0)), lt(q.e(), int(64))),
+                        vec![on(10, shl(p.e(), q.e()))],
+                    ),
+                ],
+            ),
+            ret(call("zb_any_arith", vec![code.e(), a.e(), b.e()], any())),
+        ],
+    ));
     d.push(define(
         "zb_any_arith_other",
         &[&code, &a, &b],

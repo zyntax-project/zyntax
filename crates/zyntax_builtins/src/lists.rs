@@ -3096,6 +3096,17 @@ fn shared(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let stop = local("stop", i64());
     let step = local("step", i64());
     let out = local("out", ints.clone());
+    // No int is past this one, so none is left before the stop.
+    let last_of_all = || {
+        when(
+            call(
+                crate::overflow::ADD_OVERFLOWS,
+                vec![i.e(), step.e()],
+                boolean(),
+            ),
+            vec![ret(out.e())],
+        )
+    };
     d.push(define(
         "zb_list_range",
         &[&start, &stop, &step],
@@ -3113,6 +3124,7 @@ fn shared(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     lt(i.e(), stop.e()),
                     vec![
                         expr(mcall(out.e(), "push", vec![i.e()], unit())),
+                        last_of_all(),
                         i.set(add(i.e(), step.e())),
                     ],
                 )],
@@ -3120,6 +3132,7 @@ fn shared(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     gt(i.e(), stop.e()),
                     vec![
                         expr(mcall(out.e(), "push", vec![i.e()], unit())),
+                        last_of_all(),
                         i.set(add(i.e(), step.e())),
                     ],
                 )],

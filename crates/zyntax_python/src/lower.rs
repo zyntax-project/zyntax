@@ -8038,6 +8038,13 @@ impl<'m> Lowerer<'m> {
             }
             other => (start, end, other),
         };
+        let (start, end, step) = match step {
+            Some(s) => {
+                let [start, end, s] = self.counter_fits([start, end, s], span, &mut pre);
+                (start, end, Some(s))
+            }
+            None => (start, end, None),
+        };
         // The loop counts in the target itself when the target is a
         // plain int local the body never assigns and the step's sign is
         // known; a shared, global or object-typed target, or one the
@@ -10426,7 +10433,7 @@ impl<'m> Lowerer<'m> {
                 let mark = self.hoisted.len();
                 let r = self.expr_num(&b.right)?;
                 self.settle_before(mark, [&mut l.node]);
-                self.wrapping = self.may_wrap(b) && l.ty == Ty::Int && r.ty == Ty::Int;
+                self.wrapping = self.may_wrap(b);
                 self.arithmetic(b.op, l, r, &b.right, span)?
             }
             py::Expr::UnaryOp(u) => self.unary(u, span)?,
@@ -10800,7 +10807,9 @@ impl<'m> Lowerer<'m> {
         right_expr: &py::Expr,
         span: Span,
     ) -> Result<Val> {
+        let wrapping = std::mem::take(&mut self.wrapping);
         if let Some(ty) = num::num_binop(op, left.ty, right.ty, right_expr) {
+            self.wrapping = wrapping;
             return self.num_arith(op, left, right, right_expr, ty, span);
         }
         // Any other operation reads a run-time number as its box.
@@ -11172,7 +11181,20 @@ impl<'m> Lowerer<'m> {
             // operation from the tags. An integer on the other side
             // travels as itself.
             let code = int_lit(types::arith_code(op), span);
+            let in_word = wrapping
+                && matches!(
+                    op,
+                    py::Operator::Add
+                        | py::Operator::Sub
+                        | py::Operator::Mult
+                        | py::Operator::LShift
+                );
             let node = match (left.ty, right.ty) {
+                _ if in_word => {
+                    let l = self.coerce(left, Ty::Object);
+                    let r = self.coerce(right, Ty::Object);
+                    call("zb_any_arith_word", vec![code, l, r], Ty::Object, span)
+                }
                 (Ty::Object, Ty::Int | Ty::Bool) => {
                     let r = self.coerce(right, Ty::Int);
                     call(
@@ -11285,10 +11307,7 @@ impl<'m> Lowerer<'m> {
             call("zb_floordiv_f64", vec![l, r], Ty::Float, span)
         } else if operand_ty == Ty::Float && op == py::Operator::Mod {
             call("zb_rem_f64", vec![l, r], Ty::Float, span)
-        } else if operand_ty == Ty::Int
-            && !std::mem::take(&mut self.wrapping)
-            && !crate::bigint::implementing()
-        {
+        } else if operand_ty == Ty::Int && !wrapping && !crate::bigint::implementing() {
             match op {
                 py::Operator::Add | py::Operator::Sub | py::Operator::Mult => {
                     self.checked_int(bin, l, r, span)

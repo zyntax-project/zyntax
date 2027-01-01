@@ -136,3 +136,45 @@ for _ in range(5):
     seed = step(seed)
     print(seed)
 print(times33('the quick brown fox jumps over the lazy dog'))
+
+
+def mix(values):
+    h = values[0]
+    for v in values:
+        h = ((h << 5) * 6364136223846793005 + v - 7) & 0xffffffffffff
+    return h
+
+
+print(mix([1, 2, 3]), mix([2**62, 5, True, 2**61]), mix([d[0], d[1], d[3]]))
+print((d[0] * d[3]) & 255, (d[3] * 3 + d[0]) % 1024, (d[1] * 2) & -1)
+
+
+print('ranges')
+
+
+def rounds(start, stop, step):
+    n = 0
+    for i in range(start, stop, step):
+        n += 1
+        if n > 9:
+            break
+    return n
+
+
+def fives(start, stop):
+    xs = []
+    for i in range(start, stop, 5):
+        xs.append(i)
+        if len(xs) > 9:
+            break
+    return xs
+
+
+print(right(lambda: rounds(big - 7, big, 5), '2'), rounds(big - 7, big - 1, 7))
+print(right(lambda: rounds(low + 7, low, -5), '2'), rounds(low + 7, low, -7))
+print(right(lambda: rounds(0, big, 2**62 + 1), '2'), right(lambda: rounds(-1, low, low), '1'))
+print(rounds(0, big, 2), rounds(0, low, -3), rounds(low, big, 1), rounds(big, 5, 7), rounds(1, 20, 4))
+print(right(lambda: len(fives(big - 7, big)), '2'), fives(0, 20))
+print(list(range(big - 7, big, 5)), list(range(low + 7, low, -5)), list(range(big - 2, big)))
+print(right(lambda: [i for i in range(big - 7, big, 5)], str([big - 7, big - 2])))
+print(right(lambda: sum(1 for i in range(big - 7, big, 5)), '2'))
