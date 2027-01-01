@@ -1,0 +1,10 @@
+<s> <2> <0.5> false	for_bound_order.lua:6: bad 'for' initial value (number expected, got string)
+<s> <s> false	for_bound_order.lua:7: bad 'for' limit (number expected, got string)
+<2> <s> false	for_bound_order.lua:8: bad 'for' step (number expected, got string)
+<s> <s> false	for_bound_order.lua:9: bad 'for' step (number expected, got string)
+false	for_bound_order.lua:10: bad 'for' limit (number expected, got string)
+false	for_bound_order.lua:11: bad 'for' initial value (number expected, got string)
+false	for_bound_order.lua:12: bad 'for' step (number expected, got string)
+false	for_bound_order.lua:14: 'for' step is zero
+false	for_bound_order.lua:15: 'for' step is zero
+1.5 2 2.5 3 3 2 1 2 3 

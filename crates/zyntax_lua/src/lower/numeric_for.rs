@@ -51,6 +51,57 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         self.m.debug.as_ref().is_some_and(|d| d.locals)
     }
 
+    /// The bounds of a float loop as floats, converted once each has been
+    /// evaluated and in the order Lua does: the limit, the step, the
+    /// start.
+    fn float_bounds(
+        &mut self,
+        start: Val,
+        limit: Val,
+        step: Option<Val>,
+        span: Span,
+        out: &mut Vec<St>,
+    ) -> (Val, Val, Option<Val>) {
+        let number = |v: &Val| matches!(v.ty, Ty::Int | Ty::Float);
+        if number(&start) && number(&limit) && step.as_ref().is_none_or(number) {
+            return (start, limit, step);
+        }
+        let mut made = |this: &mut Self, v: Val| {
+            let v = if number(&v) {
+                v
+            } else {
+                Val {
+                    node: this.boxed(v),
+                    ty: Ty::Any,
+                }
+            };
+            this.capture(v, out)
+        };
+        let start = made(self, start);
+        let limit = made(self, limit);
+        let step = step.map(|s| made(self, s));
+        let mut float = |this: &mut Self, v: Val, what: &str| {
+            if number(&v) {
+                return v;
+            }
+            let node = call(
+                "zl_for_float",
+                vec![v.node, str_lit(what, span)],
+                prim(PrimitiveType::F64),
+                span,
+            );
+            let v = this.guard(Val {
+                node,
+                ty: Ty::Float,
+            });
+            this.hold(v, out)
+        };
+        let limit = float(self, limit, "limit");
+        let step = step.map(|s| float(self, s, "step"));
+        let start = float(self, start, "initial value");
+        (start, limit, step)
+    }
+
     pub(super) fn numeric_for(
         &mut self,
         f: &ast::NumericFor,
@@ -69,37 +120,20 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let num_ty = if is_float { Ty::Float } else { Ty::Int };
         let ir = self.ir(num_ty);
         let bool_t = prim(PrimitiveType::Bool);
+        let (start, limit, step) = if is_float {
+            self.float_bounds(start, limit, step, span, out)
+        } else {
+            (start, limit, step)
+        };
         let may_be_nan = is_float
             && [Some(&start), Some(&limit), step.as_ref()]
                 .into_iter()
                 .flatten()
                 .any(may_be_nan);
-        // A limit or start of another type is converted as Lua would:
-        // a float limit of an integer loop is the last integer the
-        // loop may reach, which depends on the step's direction.
-        let start_node = match start.ty {
-            t if t == num_ty => start.node,
-            Ty::Int | Ty::Float => self.coerce(start, num_ty),
-            _ => {
-                let b = self.boxed(start);
-                let node = if is_float {
-                    call(
-                        "zl_for_float",
-                        vec![b, str_lit("initial value", span)],
-                        ir.clone(),
-                        span,
-                    )
-                } else {
-                    call(
-                        "zl_for_int",
-                        vec![b, str_lit("initial value", span)],
-                        ir.clone(),
-                        span,
-                    )
-                };
-                self.guard(Val { node, ty: num_ty }).node
-            }
-        };
+        // A limit of another type is converted as Lua would: a float
+        // limit of an integer loop is the last integer the loop may
+        // reach, which depends on the step's direction.
+        let start_node = self.coerce(start, num_ty);
         let limit_literal = match &limit.node.node {
             TypedExpression::Literal(TypedLiteral::Integer(n)) if limit.ty == Ty::Int => {
                 Some(*n as i64)
@@ -117,16 +151,6 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             t if t == num_ty => Limit::Ready(limit.node),
             Ty::Int => Limit::Ready(self.coerce(limit, num_ty)),
             Ty::Float => Limit::Float(limit.node),
-            _ if is_float => {
-                let b = self.boxed(limit);
-                let node = call(
-                    "zl_for_float",
-                    vec![b, str_lit("limit", span)],
-                    ir.clone(),
-                    span,
-                );
-                Limit::Ready(self.guard(Val { node, ty: num_ty }).node)
-            }
             _ => Limit::Dynamic(self.boxed(limit)),
         };
         // The step's sign, when it is a literal, picks the test.
@@ -145,72 +169,71 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     TypedExpression::Literal(TypedLiteral::Float(x)) => Some(*x),
                     _ => None,
                 };
-                let n = match s.ty {
-                    t if t == num_ty => s.node,
-                    Ty::Int | Ty::Float => self.coerce(s, num_ty),
-                    _ => {
-                        let b = self.boxed(s);
-                        let node = if is_float {
-                            call(
-                                "zl_for_float",
-                                vec![b, str_lit("step", span)],
-                                ir.clone(),
-                                span,
-                            )
-                        } else {
-                            call(
-                                "zl_for_int",
-                                vec![b, str_lit("step", span)],
-                                ir.clone(),
-                                span,
-                            )
-                        };
-                        self.guard(Val { node, ty: num_ty }).node
-                    }
-                };
-                (n, literal)
+                (self.coerce(s, num_ty), literal)
             }
         };
         let counter = self.temp();
         let lim = self.temp();
         let st = self.temp();
         out.push(let_(counter, ir.clone(), start_node, span));
-        let converted = match limit {
+        // Any other limit than one of the loop's kind waits for the step.
+        let raw = match limit {
             Limit::Ready(node) => {
                 out.push(let_(lim, ir.clone(), node, span));
-                out.push(let_(st, ir.clone(), step_node, span));
-                false
+                None
             }
-            Limit::Float(node) => {
-                let raw = self.temp();
-                let f64_t = prim(PrimitiveType::F64);
-                out.push(let_(raw, f64_t.clone(), node, span));
-                out.push(let_(st, ir.clone(), step_node, span));
-                let node = call(
-                    "zl_for_limit_f",
-                    vec![var(raw, f64_t, span), var(st, ir.clone(), span)],
-                    ir.clone(),
-                    span,
-                );
-                out.push(let_(lim, ir.clone(), node, span));
-                true
-            }
-            Limit::Dynamic(b) => {
-                let raw = self.temp();
-                out.push(let_(raw, Type::Any, b, span));
-                out.push(let_(st, ir.clone(), step_node, span));
-                let node = call(
-                    "zl_for_limit",
-                    vec![var(raw, Type::Any, span), var(st, ir.clone(), span)],
-                    ir.clone(),
-                    span,
-                );
-                let node = self.guard(Val { node, ty: num_ty }).node;
-                out.push(let_(lim, ir.clone(), node, span));
-                true
-            }
+            Limit::Float(node) => Some((node, prim(PrimitiveType::F64), "zl_for_limit_f")),
+            Limit::Dynamic(node) => Some((node, Type::Any, "zl_for_limit")),
+        }
+        .map(|(node, ty, convert)| {
+            let raw = self.temp();
+            out.push(let_(raw, ty.clone(), node, span));
+            (var(raw, ty, span), convert)
+        });
+        out.push(let_(st, ir.clone(), step_node, span));
+        let zero = if is_float {
+            float_lit(0.0, span)
+        } else {
+            int_lit(0, span)
         };
-        if converted {
+        let counter_v = || var(counter, ir.clone(), span);
+        let lim_v = || var(lim, ir.clone(), span);
+        let st_v = || var(st, ir.clone(), span);
+        // A zero step is an error, a literal one at once.
+        if step_literal.is_none_or(|x| x == 0.0) {
+            let raise = expr_stmt(call(
+                "zb_fatal",
+                vec![str_lit("error", span), str_lit("'for' step is zero", span)],
+                prim(PrimitiveType::Unit),
+                span,
+            ));
+            let leave = self.pending_check(span);
+            if step_literal.is_none() {
+                out.push(if_(
+                    binary(BinaryOp::Eq, st_v(), zero.clone(), bool_t.clone(), span),
+                    vec![raise, leave],
+                    None,
+                    span,
+                ));
+            } else {
+                out.push(raise);
+                out.push(leave);
+            }
+        }
+        if let Some((raw, convert)) = raw {
+            let raises = convert == "zl_for_limit";
+            let node = call(
+                convert,
+                vec![raw, var(st, ir.clone(), span)],
+                ir.clone(),
+                span,
+            );
+            let node = if raises {
+                self.guard(Val { node, ty: num_ty }).node
+            } else {
+                node
+            };
+            out.push(let_(lim, ir.clone(), node, span));
             // A limit past the integers against the step: the counter
             // is put past the (clamped) limit, so the loop does not run.
             let past = if_value(
@@ -244,35 +267,6 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 None,
                 span,
             ));
-        }
-        let zero = if is_float {
-            float_lit(0.0, span)
-        } else {
-            int_lit(0, span)
-        };
-        let counter_v = || var(counter, ir.clone(), span);
-        let lim_v = || var(lim, ir.clone(), span);
-        let st_v = || var(st, ir.clone(), span);
-        // A zero step is an error, a literal one at once.
-        if step_literal.is_none_or(|x| x == 0.0) {
-            let raise = expr_stmt(call(
-                "zb_fatal",
-                vec![str_lit("error", span), str_lit("'for' step is zero", span)],
-                prim(PrimitiveType::Unit),
-                span,
-            ));
-            let leave = self.pending_check(span);
-            if step_literal.is_none() {
-                out.push(if_(
-                    binary(BinaryOp::Eq, st_v(), zero.clone(), bool_t.clone(), span),
-                    vec![raise, leave],
-                    None,
-                    span,
-                ));
-            } else {
-                out.push(raise);
-                out.push(leave);
-            }
         }
         let cond = match step_literal {
             Some(x) if x > 0.0 => binary(BinaryOp::Le, counter_v(), lim_v(), bool_t.clone(), span),
