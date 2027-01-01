@@ -426,38 +426,56 @@ pub(crate) fn demote_reached(module: &types::Module, ty: Ty) {
     reach(module, ty, &mut seen);
 }
 
+/// Demote the records a value of `from` holds that `to` does not type,
+/// when the program's lowering converts one to the other.
+pub(crate) fn demote_converted(module: &types::Module, from: Ty, to: Ty) {
+    if !watching() || !any() {
+        return;
+    }
+    let mut seen = HashSet::default();
+    walk(module, to, &mut seen, &mut |_| {});
+    reach(module, from, &mut seen);
+}
+
 fn reach(module: &types::Module, ty: Ty, seen: &mut HashSet<Ty>) {
+    walk(module, ty, seen, &mut |n| {
+        DEMOTED.with(|d| d.borrow_mut().insert(n));
+    });
+}
+
+/// Give `found` each record a value of `ty` holds or is, `seen` aside.
+fn walk(module: &types::Module, ty: Ty, seen: &mut HashSet<Ty>, found: &mut dyn FnMut(usize)) {
     if !seen.insert(ty) {
         return;
     }
     match ty {
         Ty::Class(k) => {
             if let Some(n) = record_of_class(k as usize) {
-                DEMOTED.with(|d| d.borrow_mut().insert(n));
+                found(n);
             }
             if let Some(class) = module.classes.get(k as usize) {
                 crate::infer_deps::read(crate::infer_deps::Dep::Class(k as usize));
                 for (_, t) in &class.fields {
-                    reach(module, *t, seen);
+                    walk(module, *t, seen, found);
                 }
             }
         }
-        Ty::List(e) => match e {
+        Ty::List(e) | Ty::TupleOf(e) | Ty::MaybeList(e) => match e {
             Elem::Object | Elem::Int | Elem::Float | Elem::Str | Elem::Array(_) => {}
-            e => reach(module, e.ty(), seen),
+            e => walk(module, e.ty(), seen, found),
         },
-        Ty::Tuple(k) => {
+        Ty::Tuple(k) | Ty::MaybeTuple(k) => {
             for t in types::tuple_shape(k) {
-                reach(module, t, seen);
+                walk(module, t, seen, found);
             }
         }
         Ty::Dict(k) => {
             let (key, value) = types::dict_shape(k);
-            reach(module, key, seen);
-            reach(module, value, seen);
+            walk(module, key, seen, found);
+            walk(module, value, seen, found);
         }
-        Ty::Set(k) => reach(module, types::set_shape(k).0, seen),
-        Ty::Gen(k) if k > 0 => reach(module, types::gen_yield(k), seen),
+        Ty::Set(k) => walk(module, types::set_shape(k).0, seen, found),
+        Ty::Gen(k) if k > 0 => walk(module, types::gen_yield(k), seen, found),
         _ => {}
     }
 }

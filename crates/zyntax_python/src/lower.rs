@@ -3216,8 +3216,8 @@ impl<'m> Lowerer<'m> {
     /// `v` as a value of type `target`, converting where the two differ.
     pub(crate) fn coerce(&mut self, v: Val, target: Ty) -> Node {
         let span = v.node.span;
-        if target == Ty::Object && v.ty != Ty::Object {
-            crate::records::demote_reached(self.module, v.ty);
+        if v.ty != target && target != Ty::Unknown {
+            crate::records::demote_converted(self.module, v.ty, target);
         }
         if v.ty != target && target != Ty::Unknown && self.in_env == 0 {
             types::note_held(self.module, v.ty, target);
