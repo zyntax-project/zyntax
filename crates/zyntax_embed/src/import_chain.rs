@@ -873,13 +873,26 @@ pub(crate) fn resolve_in_expr(
                 // be registered yet at this pass — downstream
                 // Path-based resolution uses the name string to
                 // mangle `$TypeName$method`, so registry presence
-                // isn't a precondition.
+                // isn't a precondition. A receiver of some other type
+                // is a variable with a capital in its name.
+                let holds_a_value = match &method_call.receiver.ty {
+                    Type::Unknown
+                    | Type::Any
+                    | Type::Error
+                    | Type::Unresolved(_)
+                    | Type::TypeVar(_) => false,
+                    Type::Extern { name, .. } => name != type_name,
+                    Type::Named { id, .. } => type_registry
+                        .get_type_by_id(*id)
+                        .is_some_and(|def| def.name != *type_name),
+                    _ => true,
+                };
                 let looks_like_type = type_name
                     .resolve_global()
                     .and_then(|s| s.chars().next())
                     .map(|c| c.is_ascii_uppercase())
                     .unwrap_or(false);
-                if looks_like_type {
+                if looks_like_type && !holds_a_value {
                     // Compute the return type up front so the
                     // rewrite below has it. Avoid borrowing
                     // `method_call` across the rewrite (which
