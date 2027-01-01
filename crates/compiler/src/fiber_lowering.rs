@@ -24,6 +24,7 @@
 //! | HIR op                | symbol                    | args                           |
 //! |-----------------------|---------------------------|--------------------------------|
 //! | `FiberNew`            | `krio_fiber_new`          | `(closure: ptr, stack: i64)`   |
+//! | with an environment   | `krio_fiber_new_with_env` | `(closure: ptr, env: ptr, stack: i64)` |
 //! | `FiberResume`         | `krio_fiber_resume`       | `(fiber: ptr)`                 |
 //! | `FiberResumeWith`     | `krio_fiber_resume_with`  | `(fiber: ptr, value: i64)`     |
 //! | `FiberYield`          | `krio_fiber_yield`        | `(value: i64)`                 |
@@ -153,13 +154,14 @@ fn rewrite(inst: &HirInstruction) -> Option<HirInstruction> {
             ty: _,
             closure,
             stack_size,
-        } => Some(HirInstruction::Call {
-            result: Some(*result),
-            callee: HirCallable::Symbol("krio_fiber_new".to_string()),
-            args: vec![*closure, *stack_size],
-            type_args: vec![],
-            const_args: vec![],
-            is_tail: false,
+            environment,
+        } => Some(match environment {
+            Some(environment) => sym_call(
+                "krio_fiber_new_with_env",
+                Some(*result),
+                vec![*closure, *environment, *stack_size],
+            ),
+            None => sym_call("krio_fiber_new", Some(*result), vec![*closure, *stack_size]),
         }),
 
         HirInstruction::FiberResume {
@@ -258,9 +260,31 @@ mod tests {
             ty: HirType::I64,
             closure: HirId::new(),
             stack_size: HirId::new(),
+            environment: None,
         };
         let lowered = rewrite(&inst).expect("FiberNew should rewrite");
         assert_eq!(call_sym(&lowered), Some(("krio_fiber_new", 2, true)));
+    }
+
+    #[test]
+    fn a_fiber_with_an_environment_is_made_with_it() {
+        let (closure, stack_size, environment) = (HirId::new(), HirId::new(), HirId::new());
+        let inst = HirInstruction::FiberNew {
+            result: HirId::new(),
+            ty: HirType::I64,
+            closure,
+            stack_size,
+            environment: Some(environment),
+        };
+        let lowered = rewrite(&inst).expect("FiberNew should rewrite");
+        assert_eq!(
+            call_sym(&lowered),
+            Some(("krio_fiber_new_with_env", 3, true))
+        );
+        let HirInstruction::Call { args, .. } = lowered else {
+            panic!("expected a call");
+        };
+        assert_eq!(args, vec![closure, environment, stack_size]);
     }
 
     #[test]
@@ -329,6 +353,7 @@ mod tests {
             ty: HirType::I64,
             closure: HirId::new(),
             stack_size: HirId::new(),
+            environment: None,
         };
         let lowered = rewrite(&inst).expect("rewrite");
         match lowered {

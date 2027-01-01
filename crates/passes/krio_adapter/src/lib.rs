@@ -876,10 +876,12 @@ fn instruction_uses(inst: &HirInstruction) -> smallvec::SmallVec<[HirId; 4]> {
         I::FiberNew {
             closure,
             stack_size,
+            environment,
             ..
         } => {
             uses.push(*closure);
             uses.push(*stack_size);
+            uses.extend(*environment);
         }
         I::FiberResume { fiber, .. } => uses.push(*fiber),
         I::FiberResumeWith { fiber, value, .. } => {

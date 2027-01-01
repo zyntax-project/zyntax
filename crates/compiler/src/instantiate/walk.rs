@@ -24,11 +24,24 @@ struct Known {
     ty: Type,
     /// Whether it is a literal, which takes the type it is asked to have.
     weak: bool,
+    /// The integer it spells, when it is one written out.
+    spells: Option<i128>,
 }
 
 impl Known {
     fn of(ty: Type) -> Self {
-        Self { ty, weak: false }
+        Self {
+            ty,
+            weak: false,
+            spells: None,
+        }
+    }
+
+    fn with_weakness(ty: Type, weak: bool) -> Self {
+        Self {
+            weak,
+            ..Self::of(ty)
+        }
     }
 
     fn unknown() -> Self {
@@ -74,6 +87,8 @@ struct Body {
     /// Whether every name a body can read is one this pass has bound. A
     /// handler and a kernel are given others.
     closed: bool,
+    /// Whether a yield here suspends it, giving what the function declares.
+    fiber: bool,
 }
 
 impl Body {
@@ -86,6 +101,7 @@ impl Body {
             returned: Vec::new(),
             own,
             closed: true,
+            fiber: false,
         }
     }
 
@@ -139,8 +155,9 @@ impl Body {
     }
 }
 
-/// The type a set of values has in common; literals give way to the rest,
-/// and whole ones to those with a fraction.
+/// The type a set of values has in common. Numbers meet where an operation
+/// on them would happen; literals give way to the rest, and whole ones to
+/// those with a fraction.
 fn agreed(values: &[Known]) -> Known {
     let leads = values
         .iter()
@@ -150,6 +167,22 @@ fn agreed(values: &[Known]) -> Known {
     let Some(first) = leads else {
         return Known::unknown();
     };
+    let number = |v: &Known| matches!(&v.ty, Type::Primitive(p) if p.is_numeric());
+    if !first.weak && values.iter().all(number) {
+        let (typed, literals): (Vec<_>, Vec<_>) = values.iter().partition(|v| !v.weak);
+        let mut rest = typed.into_iter().chain(literals);
+        let first = rest.next().cloned().unwrap_or_else(Known::unknown);
+        return rest.fold(first, |met, next| {
+            let float = is_float(&met.ty) || is_float(&next.ty);
+            if is_unknown(&met.ty) || met.ty == next.ty && !next.weak {
+                met
+            } else if float && is_float(&met.ty) != is_float(&next.ty) {
+                arithmetic(BinaryOp::Add, &met, next)
+            } else {
+                meeting(BinaryOp::Add, &met, next).map_or_else(Known::unknown, Known::of)
+            }
+        });
+    }
     let gives_way = |v: &Known| v.ty == first.ty || (v.weak && adopts(&v.ty, &first.ty));
     if !values.iter().all(gives_way) {
         return Known::unknown();
@@ -157,18 +190,21 @@ fn agreed(values: &[Known]) -> Known {
     first.clone()
 }
 
+/// Whether `ty` is a number with a fraction, or an array of such.
 fn is_float(ty: &Type) -> bool {
-    matches!(ty, Type::Primitive(p) if p.is_float())
+    match ty {
+        Type::Primitive(p) => p.is_float(),
+        Type::Array { element_type, .. } => is_float(element_type),
+        _ => false,
+    }
 }
 
-/// What arithmetic on two primitives gives: a whole number beside one with
-/// a fraction is made one too, and the wider of two whole numbers decides.
-fn arithmetic(left: &Known, right: &Known) -> Known {
+/// What `op` between two primitives gives: a whole number beside one with a
+/// fraction is made one too, and two whole numbers meet where the operation
+/// is built.
+fn arithmetic(op: BinaryOp, left: &Known, right: &Known) -> Known {
     let weak = left.weak && right.weak;
-    let of = |ty: &Type| Known {
-        ty: ty.clone(),
-        weak,
-    };
+    let of = |ty: &Type| Known::with_weakness(ty.clone(), weak);
     let (Type::Primitive(l), Type::Primitive(r)) = (&left.ty, &right.ty) else {
         return Known::unknown();
     };
@@ -178,18 +214,37 @@ fn arithmetic(left: &Known, right: &Known) -> Known {
     if l.is_integral() && r.is_float() {
         return of(&right.ty);
     }
-    if !left.weak && !right.weak && l.is_integral() && r.is_integral() {
-        let wider = if l.size_of() >= r.size_of() {
-            &left.ty
-        } else {
-            &right.ty
-        };
-        return of(wider);
+    if weak || !l.is_numeric() || !r.is_numeric() {
+        return Known::with_weakness(agreed(&[left.clone(), right.clone()]).ty, weak);
     }
-    Known {
-        weak,
-        ..agreed(&[left.clone(), right.clone()])
+    if let Some(ty) = meeting(op, left, right) {
+        return Known::of(ty);
     }
+    // The bits of the result are the same at either type.
+    of(if l.size_of() >= r.size_of() {
+        &left.ty
+    } else {
+        &right.ty
+    })
+}
+
+/// The type two numbers of one kind meet at for `op`, where one holds both.
+/// At most one of them is a literal.
+fn meeting(op: BinaryOp, left: &Known, right: &Known) -> Option<Type> {
+    let (Type::Primitive(l), Type::Primitive(r)) = (&left.ty, &right.ty) else {
+        return None;
+    };
+    if l.is_float() && r.is_float() {
+        let takes_left = right.weak || !left.weak && l.size_of() >= r.size_of();
+        return Some(if takes_left { &left.ty } else { &right.ty }.clone());
+    }
+    // A literal is built as a whole number of its own before it meets the
+    // other side.
+    let side = |known: &Known, p: PrimitiveType| {
+        let p = if known.weak { PrimitiveType::I64 } else { p };
+        (p, known.spells)
+    };
+    crate::ssa::widths::primitive_operation(&op, side(left, *l), side(right, *r))
 }
 
 /// The parameters of a call, or fields of a literal, and what is given for
@@ -354,11 +409,23 @@ const PRINTS: [&str; 5] = ["println", "print", "eprintln", "eprint", "print_dyna
 fn makes_text(name: &str) -> bool {
     matches!(
         name,
-        "__fstring__" | "__fstring_format__" | "format_dynamic" | "to_string"
+        "__fstring__"
+            | "__fstring_format__"
+            | "__fstring_format_as__"
+            | "format_dynamic"
+            | "to_string"
     )
 }
 
 impl Instantiate {
+    /// The function or global a body means by `name`, which no local has.
+    fn meant(&self, b: &Body, name: InternedString) -> InternedString {
+        match self.set_apart.get(&name) {
+            Some(apart) if !b.own && b.find(name).is_none() => *apart,
+            _ => name,
+        }
+    }
+
     /// Whether `ty` is or holds a copied type.
     fn holds_copy(&self, ty: &Type) -> bool {
         match ty {
@@ -521,6 +588,7 @@ impl Instantiate {
         let copied = !subst.is_empty();
         let mut b = Body::new(subst, returns, f.module.is_none());
         b.returns = self.sure(&b.returns);
+        b.fiber = is_fiber;
         for (name, ty) in params {
             let ty = self.sure(&ty);
             b.bind(name, Known::of(ty));
@@ -532,7 +600,7 @@ impl Instantiate {
         let agreed = b.agreed();
         if let TypedDeclaration::Function(f) = &mut self.decls[decl].node {
             f.body = Some(body);
-            if copied && unstated && !is_unknown(&agreed) {
+            if (copied || is_fiber) && unstated && !is_unknown(&agreed) {
                 f.return_type = agreed.clone();
             }
         }
@@ -623,6 +691,22 @@ impl Instantiate {
         self.statements(b, &mut body.statements).map(|_| ())
     }
 
+    /// Warn of a statement that only negates a value. Nothing reads it, and
+    /// the line above may have been meant to go on with it.
+    fn warn_of_unused_negation(&self, statements: &[Stmt]) {
+        for statement in statements {
+            if let TypedStatement::Expression(e) = &statement.node
+                && let TypedExpression::Unary(unary) = &e.node
+                && unary.op == UnaryOp::Minus
+            {
+                let message = "nothing uses the value of this line; an expression that goes \
+                               on over two lines has its operator at the end of the first, or \
+                               is in parentheses";
+                log::warn!("{}", self.refuse(true, statement.span, message.to_string()));
+            }
+        }
+    }
+
     fn block_of(&mut self, b: &mut Body, block: &mut TypedBlock) -> CompilerResult<Known> {
         b.scopes.push(FxHashMap::default());
         let last = self.statements(b, &mut block.statements);
@@ -632,6 +716,11 @@ impl Instantiate {
 
     /// Read statements in order; the value is that of a last expression.
     fn statements(&mut self, b: &mut Body, statements: &mut [Stmt]) -> CompilerResult<Known> {
+        if b.own
+            && let [before @ .., _] = &*statements
+        {
+            self.warn_of_unused_negation(before);
+        }
         let mut last = Known::unknown();
         for statement in statements {
             last = self.statement(b, statement)?;
@@ -698,6 +787,15 @@ impl Instantiate {
             TypedStatement::LetPattern(l) => {
                 let known = self.expr(b, &mut l.initializer, &anything)?;
                 self.pattern(b, &mut l.pattern, &known.ty)?;
+            }
+            TypedStatement::Yield(value) if b.fiber => {
+                let want = b.returns.clone();
+                let known = self.expr(b, value, &want)?;
+                if b.own {
+                    self.goes(&known.ty, &want, "what the fiber yields")
+                        .map_err(|e| self.refuse(b.own, value.span, e))?;
+                }
+                b.returned.push(known);
             }
             TypedStatement::Return(value) => {
                 if let Some(value) = value {
@@ -873,8 +971,8 @@ impl Instantiate {
                 None => Known::unknown(),
             };
             return Ok(match (start, end) {
-                (Known { ty, weak: false }, _) if !is_unknown(&ty) => ty,
-                (_, Known { ty, weak: false }) if !is_unknown(&ty) => ty,
+                (known, _) if !known.weak && !is_unknown(&known.ty) => known.ty,
+                (_, known) if !known.weak && !is_unknown(&known.ty) => known.ty,
                 _ => integer(),
             });
         }
@@ -1147,7 +1245,7 @@ impl Instantiate {
                         _ if float => Type::Primitive(PrimitiveType::F64),
                         _ => integer(),
                     };
-                    Known { ty, weak: true }
+                    Known::with_weakness(ty, true)
                 }
                 TypedLiteral::Bool(_) => Known::of(boolean()),
                 TypedLiteral::String(_) => Known::primitive(PrimitiveType::String),
@@ -1156,6 +1254,7 @@ impl Instantiate {
                 TypedLiteral::Null | TypedLiteral::Undefined => Known::of(want.clone()),
             },
             TypedExpression::Variable(name) => {
+                *name = self.meant(b, *name);
                 let name = *name;
                 if let Some(local) = b.find(name) {
                     let known = local.known.clone();
@@ -1241,6 +1340,10 @@ impl Instantiate {
                 let object = self.expr(b, &mut i.object, &anything)?;
                 self.expr(b, &mut i.index, &anything)?;
                 match &object.ty {
+                    Type::Primitive(PrimitiveType::String) => {
+                        let what = "text is not indexed: a character can take more than one byte";
+                        return Err(self.refuse(b.own, e.span, what.to_string()));
+                    }
                     Type::Fiber(_) => Known::unknown(),
                     ty => Known::of(self.item_of(ty).unwrap_or(Type::Unknown)),
                 }
@@ -1256,19 +1359,41 @@ impl Instantiate {
                     values.push(known);
                 }
                 let known = agreed(&values);
+                let stated = !is_unknown(&self.item_of(want).unwrap_or(Type::Unknown));
                 if b.own
                     && let Some(first) = values.iter().find(|v| !is_unknown(&v.ty))
                 {
                     for (item, value) in items.iter().zip(&values) {
                         self.goes(&value.ty, &first.ty, "the first element here")
                             .map_err(|e| self.refuse(b.own, item.span, e))?;
+                        if !stated && is_unknown(&known.ty) && self.unlike(&value.ty, &first.ty) {
+                            let message = format!(
+                                "a list holds values of one type, and this element is of type {} \
+                                 after one of type {}",
+                                self.spell(&value.ty),
+                                self.spell(&first.ty)
+                            );
+                            return Err(self.refuse(b.own, item.span, message));
+                        }
                     }
                 }
+                // The parser types it after its first element.
+                let mixed = !stated
+                    && !is_unknown(&known.ty)
+                    && values
+                        .iter()
+                        .any(|v| v.ty != known.ty || v.weak != known.weak);
                 let size = i64::try_from(items.len()).unwrap_or(i64::MAX);
-                Known {
-                    ty: array(known.ty, Some(ConstValue::Int(size))),
-                    weak: known.weak,
+                let ty = array(known.ty.clone(), Some(ConstValue::Int(size)));
+                if mixed {
+                    for (item, value) in items.iter_mut().zip(&values) {
+                        if value.weak {
+                            fit(item, &known.ty);
+                        }
+                    }
+                    e.ty = ty.clone();
                 }
+                Known::with_weakness(ty, known.weak)
             }
             TypedExpression::Tuple(items) => {
                 let wants = match want {
@@ -1282,10 +1407,7 @@ impl Instantiate {
                     weak &= known.weak;
                     types.push(known.ty);
                 }
-                Known {
-                    ty: Type::Tuple(types),
-                    weak,
-                }
+                Known::with_weakness(Type::Tuple(types), weak)
             }
             TypedExpression::Struct(literal) => {
                 let (name, fields) = (literal.name, &mut literal.fields);
@@ -1315,7 +1437,6 @@ impl Instantiate {
                 let known = agreed(&branches);
                 if let [Type::Primitive(l), Type::Primitive(r)] = [&branches[0].ty, &branches[1].ty]
                     && is_unknown(&known.ty)
-                    && !(l.is_numeric() && r.is_numeric())
                     && ![l, r].contains(&&PrimitiveType::Unit)
                 {
                     let message = format!(
@@ -1431,7 +1552,10 @@ impl Instantiate {
         } else {
             self.unaliased(&mut e.ty);
         }
-        Ok(known)
+        Ok(Known {
+            spells: crate::ssa::widths::literal_int(e),
+            ..known
+        })
     }
 
     fn binary(
@@ -1517,7 +1641,7 @@ impl Instantiate {
             });
         }
         Ok(Known::of(match (&left.ty, &right.ty) {
-            (Type::Primitive(_), Type::Primitive(_)) => return Ok(arithmetic(&left, &right)),
+            (Type::Primitive(_), Type::Primitive(_)) => return Ok(arithmetic(op, &left, &right)),
             (Type::Vector(..), _) => left.ty.clone(),
             (Type::Named { .. }, _) => match operator_method(op) {
                 Some((symbol, method)) => {
@@ -1783,7 +1907,7 @@ impl Instantiate {
                     && !self.globals.contains_key(name)
                     && self
                         .functions
-                        .get(name)
+                        .get(&self.meant(b, *name))
                         .is_some_and(|f| !f.type_params.is_empty())
             }
             _ => false,
@@ -1980,8 +2104,11 @@ impl Instantiate {
         want: &Type,
         span: Span,
     ) -> CompilerResult<(Known, Option<Type>)> {
-        let name = match &call.callee.node {
-            TypedExpression::Variable(name) => *name,
+        let name = match &mut call.callee.node {
+            TypedExpression::Variable(name) => {
+                *name = self.meant(b, *name);
+                *name
+            }
             TypedExpression::Path(path) => match path.segments.as_slice() {
                 [ty, method] => {
                     let (ty, method) = (*ty, *method);
@@ -2047,7 +2174,7 @@ impl Instantiate {
                 Type::Unknown => Type::Unknown,
                 ty => self.optional(ty),
             };
-            return Ok((Known::of(ty), None));
+            return Ok((Known::with_weakness(ty, known.weak), None));
         };
         if known.type_params.is_empty() {
             self.reach(name)?;
@@ -2595,6 +2722,7 @@ impl Instantiate {
             nullability: NullabilityKind::NonNull,
         };
         let what = name.as_str().unwrap_or("?");
+        self.declares_fields(b, id, &given, span)?;
         let infer = Infer::new(class.params);
         let result = applied.clone();
         let subst = self.infer(b, infer, &patterns, given, &result, want, what, span)?;

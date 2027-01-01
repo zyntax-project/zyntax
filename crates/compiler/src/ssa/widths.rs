@@ -12,7 +12,7 @@ use zyntax_typed_ast::typed_ast::{BinaryOp as FrontendOp, TypedLiteral, UnaryOp}
 type Expr = TypedNode<TypedExpression>;
 
 /// The integer `expr` spells, a sign in front of it included.
-pub(super) fn literal_int(expr: &Expr) -> Option<i128> {
+pub(crate) fn literal_int(expr: &Expr) -> Option<i128> {
     match &expr.node {
         TypedExpression::Literal(TypedLiteral::Integer(n)) => Some(*n),
         TypedExpression::Unary(unary) if unary.op == UnaryOp::Minus => {
@@ -98,6 +98,33 @@ pub(super) fn integer_type(ty: &HirType) -> Option<Type> {
         HirType::U128 => PrimitiveType::U128,
         _ => return None,
     }))
+}
+
+/// [`operation_type`] for operands known by their declared types, which
+/// the passes ahead of lowering type an operation by.
+pub(crate) fn primitive_operation(
+    op: &FrontendOp,
+    left: (PrimitiveType, Option<i128>),
+    right: (PrimitiveType, Option<i128>),
+) -> Option<Type> {
+    let (l, r) = (integer_storage(left.0)?, integer_storage(right.0)?);
+    integer_type(&operation_type(op, (&l, left.1), (&r, right.1))?)
+}
+
+fn integer_storage(ty: PrimitiveType) -> Option<HirType> {
+    Some(match ty {
+        PrimitiveType::I8 => HirType::I8,
+        PrimitiveType::I16 => HirType::I16,
+        PrimitiveType::I32 => HirType::I32,
+        PrimitiveType::I64 => HirType::I64,
+        PrimitiveType::I128 => HirType::I128,
+        PrimitiveType::U8 => HirType::U8,
+        PrimitiveType::U16 => HirType::U16,
+        PrimitiveType::U32 => HirType::U32,
+        PrimitiveType::U64 => HirType::U64,
+        PrimitiveType::U128 => HirType::U128,
+        _ => return None,
+    })
 }
 
 impl SsaBuilder {

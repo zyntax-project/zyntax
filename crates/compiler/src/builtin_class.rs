@@ -427,7 +427,7 @@ impl BuiltinClass for ListClass {
     }
 
     fn matches(&self, ty: &Type) -> bool {
-        matches!(ty, Type::Array { size: None, .. })
+        matches!(ty, Type::Array { .. })
     }
 
     fn dispatch(
@@ -440,9 +440,17 @@ impl BuiltinClass for ListClass {
         args: &[TypedNode<TypedExpression>],
         _result_ty: &Type,
     ) -> CompilerResult<Option<HirId>> {
-        let Type::Array { element_type, .. } = receiver_ty else {
+        let Type::Array {
+            element_type, size, ..
+        } = receiver_ty
+        else {
             return Ok(None);
         };
+        // A literal keeps its header in the frame, where it can be read and
+        // not grown.
+        if size.is_some() && !matches!(method, "len" | "length") {
+            return Ok(None);
+        }
         let elem = element_type.as_ref();
         let arity = |n: usize| -> CompilerResult<()> {
             if args.len() == n {

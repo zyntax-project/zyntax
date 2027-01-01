@@ -467,6 +467,7 @@ impl SsaBuilder {
                 }
                 None => self.read_variable(name, block_id),
             };
+            let outer = self.shared_header(block_id, outer);
             let Some(value) = self.function.values.get(&outer).cloned() else {
                 continue;
             };
@@ -565,8 +566,25 @@ impl SsaBuilder {
         Ok(value)
     }
 
+    /// The address of the list `value` is, when it is one a call gave by
+    /// its header. A copied header would not see the list change.
+    pub(super) fn shared_header(&mut self, block: HirId, value: HirId) -> HirId {
+        let value = self.outlive_frame(block, value);
+        match self.value_type(value) {
+            Some(ty @ HirType::Struct(_)) if crate::ssa::is_list_header(&ty) => {
+                self.emit_cast(block, CastOp::Bitcast, value, HirType::Ptr(Arc::new(ty)))
+            }
+            _ => value,
+        }
+    }
+
     /// The address of a function that takes no environment, as a `ty`.
-    fn emit_function_address(&mut self, block: HirId, function: HirId, ty: HirType) -> HirId {
+    pub(super) fn emit_function_address(
+        &mut self,
+        block: HirId,
+        function: HirId,
+        ty: HirType,
+    ) -> HirId {
         let result = self.create_value(ty.clone(), HirValueKind::Instruction);
         self.add_instruction(
             block,
@@ -705,7 +723,13 @@ impl SsaBuilder {
         value
     }
 
-    fn emit_cast(&mut self, block: HirId, op: CastOp, operand: HirId, ty: HirType) -> HirId {
+    pub(super) fn emit_cast(
+        &mut self,
+        block: HirId,
+        op: CastOp,
+        operand: HirId,
+        ty: HirType,
+    ) -> HirId {
         let result = self.create_value(ty.clone(), HirValueKind::Instruction);
         self.add_instruction(
             block,

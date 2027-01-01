@@ -109,6 +109,10 @@ pub trait FiberCfg: Send + Sync {
         std::ptr::null_mut()
     }
 
+    /// The word yielded at the last step that was a yield on this thread,
+    /// whole. The payload of a packed step has lost its top bits.
+    fn fiber_yielded(&self) -> i64;
+
     /// Symmetric switch — abandon the caller and transfer to `target`
     /// with `value`. Returns the value the current fiber receives when
     /// somebody later transfers back to it. Packed return shape

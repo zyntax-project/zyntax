@@ -49,6 +49,10 @@ type Stmt = TypedNode<TypedStatement>;
 /// with an ever larger argument has no end, and its name grows with it.
 const LONGEST_NAME: usize = 4096;
 
+/// How many types the argument of a copy may have inside one another, which
+/// stops a row whose names grow slowly.
+const DEEPEST_ARGUMENT: usize = 64;
+
 /// A function a call can name.
 #[derive(Clone)]
 struct Function {
@@ -117,6 +121,9 @@ struct Instantiate {
     registry: TypeRegistry,
     file: Option<SourceFile>,
     functions: FxHashMap<InternedString, Function>,
+    /// What a module's function is called here when the program has one of
+    /// its name. Bodies of a module mean their own.
+    set_apart: FxHashMap<InternedString, InternedString>,
     copies: FxHashMap<(InternedString, Args), InternedString>,
     classes: FxHashMap<TypeId, Class>,
     instances: FxHashMap<TypeId, Instance>,
@@ -186,6 +193,7 @@ impl Instantiate {
             registry,
             file: program.source_files.first().cloned(),
             functions: FxHashMap::default(),
+            set_apart: FxHashMap::default(),
             copies: FxHashMap::default(),
             classes: FxHashMap::default(),
             instances: FxHashMap::default(),
@@ -200,8 +208,45 @@ impl Instantiate {
             globals: FxHashMap::default(),
             queue: VecDeque::new(),
         };
+        pass.set_modules_apart();
         pass.collect();
         pass
+    }
+
+    /// Rename each function a module brings a body for where the program has
+    /// one of its name, so that each keeps its own.
+    fn set_modules_apart(&mut self) {
+        let written = |decl: &Decl| match &decl.node {
+            TypedDeclaration::Function(f)
+                if is_parsed(decl) && f.body.is_some() && !f.is_external =>
+            {
+                Some((f.name, f.module))
+            }
+            _ => None,
+        };
+        let own: FxHashSet<InternedString> = self
+            .decls
+            .iter()
+            .filter_map(written)
+            .filter(|(_, module)| module.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        for decl in &mut self.decls {
+            let Some((name, Some(module))) = written(decl) else {
+                continue;
+            };
+            if !own.contains(&name) {
+                continue;
+            }
+            if let TypedDeclaration::Function(f) = &mut decl.node {
+                f.name = InternedString::new_global(&format!(
+                    "{}@{}",
+                    name.as_str().unwrap_or_default(),
+                    module.as_str().unwrap_or_default()
+                ));
+                self.set_apart.insert(name, f.name);
+            }
+        }
     }
 
     fn collect(&mut self) {
@@ -701,7 +746,7 @@ impl Instantiate {
             name.as_str().unwrap_or_default(),
             self.spell_args(&key.1)
         );
-        within_reason(name, &spelled)?;
+        self.within_reason(name, &spelled, &key.1)?;
         while self
             .functions
             .contains_key(&InternedString::new_global(&spelled))
@@ -757,6 +802,22 @@ impl Instantiate {
         Ok(made)
     }
 
+    /// Refuse a copy of `name` that only an endless row of others leads to.
+    fn within_reason(
+        &self,
+        name: InternedString,
+        spelled: &str,
+        args: &Args,
+    ) -> Result<(), String> {
+        if spelled.len() <= LONGEST_NAME && self.args_depth(args) <= DEEPEST_ARGUMENT {
+            return Ok(());
+        }
+        Err(format!(
+            "'{}' uses itself with an ever larger type argument, which has no end",
+            name.as_str().unwrap_or("?")
+        ))
+    }
+
     /// The copy of a generic type for `args`.
     fn copy_type(&mut self, class: TypeId, args: Args) -> Result<TypeId, String> {
         let key = (class, args);
@@ -774,7 +835,7 @@ impl Instantiate {
             template_name.as_str().unwrap_or_default(),
             self.spell_args(&key.1)
         );
-        within_reason(template_name, &spelled)?;
+        self.within_reason(template_name, &spelled, &key.1)?;
         while self
             .registry
             .get_type_by_name(InternedString::new_global(&spelled))
@@ -967,11 +1028,13 @@ impl Instantiate {
             name
         } else {
             let args = types::args_for(&own, subst);
-            InternedString::new_global(&format!(
+            let spelled = format!(
                 "{}{}",
                 name.as_str().unwrap_or_default(),
                 self.spell_args(&args)
-            ))
+            );
+            self.within_reason(name, &spelled, &args)?;
+            InternedString::new_global(&spelled)
         };
         if !self.made_methods.insert((owner, block, made)) {
             return Ok(made);
@@ -1115,17 +1178,6 @@ impl Instantiate {
             }
         });
     }
-}
-
-/// Refuse a copy of `name` that only an endless row of others leads to.
-fn within_reason(name: InternedString, spelled: &str) -> Result<(), String> {
-    if spelled.len() <= LONGEST_NAME {
-        return Ok(());
-    }
-    Err(format!(
-        "'{}' uses itself with an ever larger type argument, which has no end",
-        name.as_str().unwrap_or("?")
-    ))
 }
 
 fn is_inherent(block: &TypedTraitImpl) -> bool {

@@ -87,6 +87,21 @@ impl Instantiate {
         ))
     }
 
+    /// Whether two known types lay a value out in different ways, so that one
+    /// cannot be held as the other.
+    pub(super) fn unlike(&self, a: &Type, b: &Type) -> bool {
+        let laid_out = |ty: &Type| {
+            matches!(ty, Type::Primitive(_) | Type::Tuple(_)) || self.item_of(ty).is_some()
+        };
+        if let (Type::Tuple(a), Type::Tuple(b)) = (a, b) {
+            return a.len() != b.len() || a.iter().zip(b).any(|(a, b)| self.unlike(a, b));
+        }
+        match (self.item_of(a), self.item_of(b)) {
+            (Some(a), Some(b)) => self.unlike(&a, &b),
+            _ => a != b && laid_out(a) && laid_out(b),
+        }
+    }
+
     /// Refuse an operator between two values the program does not define it
     /// for. Only a struct of the program's own has no operator to begin
     /// with.

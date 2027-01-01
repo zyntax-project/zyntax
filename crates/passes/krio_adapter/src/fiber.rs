@@ -84,6 +84,9 @@ thread_local! {
     /// starts it.
     static BODIES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
+    /// The word yielded last to a resume on this thread.
+    static YIELDED: Cell<i64> = const { Cell::new(0) };
+
     /// The fibers being resumed right now, innermost last, so a body
     /// can find its own handle.
     static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -440,6 +443,7 @@ fn encode_step(step: FiberStep, key: usize, fiber: &Fiber) -> i64 {
     match step {
         FiberStep::Yielded => {
             let payload = fiber.take_yield_u64().unwrap_or(0) as i64;
+            YIELDED.with(|word| word.set(payload));
             fiber_backend::pack_fiber_step(FIBER_STEP_YIELDED, payload)
         }
         FiberStep::Done => fiber_backend::pack_fiber_step(FIBER_STEP_DONE, 0),
@@ -550,6 +554,10 @@ impl FiberCfg for KrioFiberBackend {
                 .unwrap_or(0) as *mut u8,
             None => std::ptr::null_mut(),
         }
+    }
+
+    fn fiber_yielded(&self) -> i64 {
+        YIELDED.with(Cell::get)
     }
 
     unsafe fn fiber_resume(&self, fiber: *mut FiberRepr) -> i64 {

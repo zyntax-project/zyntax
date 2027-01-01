@@ -1022,6 +1022,7 @@ pub enum HirInstruction {
     /// per-fiber stack allocation in bytes; backends may round up to
     /// platform page size. `result` is a `Ptr(Opaque("$Fiber"))` —
     /// the opaque handle the rest of the fiber ops thread through.
+    /// `environment` is the block the body reads its arguments from.
     ///
     /// Lowers to `krio_fiber_new` on native, `cont.new` on wasm
     /// stack-switching, or a state-machine lift on stackless.
@@ -1030,6 +1031,7 @@ pub enum HirInstruction {
         ty: HirType,
         closure: HirId,
         stack_size: HirId,
+        environment: Option<HirId>,
     },
 
     /// Drive a paused fiber until its next yield or completion.
@@ -1365,10 +1367,14 @@ impl HirInstruction {
             HirInstruction::FiberNew {
                 closure,
                 stack_size,
+                environment,
                 ..
             } => {
                 replace(closure, replacements);
                 replace(stack_size, replacements);
+                if let Some(environment) = environment {
+                    replace(environment, replacements);
+                }
             }
             HirInstruction::FiberResume { fiber, .. } => {
                 replace(fiber, replacements);
@@ -1710,10 +1716,12 @@ impl HirInstruction {
             HirInstruction::FiberNew {
                 closure,
                 stack_size,
+                environment,
                 ..
             } => {
                 f(*closure);
                 f(*stack_size);
+                environment.iter().for_each(|e| f(*e));
             }
             HirInstruction::FiberResume { fiber, .. } => {
                 f(*fiber);

@@ -317,6 +317,72 @@ pub(crate) fn storing_entry(
     func
 }
 
+/// What a fiber runs when `body` takes arguments or gives back more than a
+/// word: it reads the arguments from the fiber's environment and calls
+/// `body`. With it come the offset of each argument there and the size of
+/// the whole.
+pub(crate) fn fiber_entry(
+    body: HirId,
+    params: &[HirType],
+    returned: &HirType,
+) -> (HirFunction, Vec<usize>, usize) {
+    let (mut func, _) = function_named(
+        "__fiber_entry_",
+        signature_of(std::iter::empty(), vec![], &[]),
+    );
+    let entry = func.entry_block;
+    let environment = func.create_value(environment_type(), HirValueKind::Instruction);
+    let mut code = vec![HirInstruction::Call {
+        result: Some(environment),
+        callee: HirCallable::Symbol("krio_fiber_env".to_string()),
+        args: vec![],
+        type_args: vec![],
+        const_args: vec![],
+        is_tail: false,
+    }];
+    let (mut offsets, mut size, mut args) = (Vec::new(), 0, Vec::new());
+    for ty in params {
+        let align = crate::value_layout::align_of_hir_ty(ty).max(1);
+        let offset = usize::next_multiple_of(size, align);
+        size = offset + crate::value_layout::size_of_hir_ty(ty);
+        let bytes = constant(&mut func, offset as i64);
+        let field = func.create_value(
+            HirType::Ptr(Arc::new(ty.clone())),
+            HirValueKind::Instruction,
+        );
+        code.push(HirInstruction::GetElementPtr {
+            result: field,
+            ty: HirType::U8,
+            ptr: environment,
+            indices: vec![bytes],
+        });
+        let arg = func.create_value(ty.clone(), HirValueKind::Instruction);
+        code.push(HirInstruction::Load {
+            result: arg,
+            ty: ty.clone(),
+            ptr: field,
+            align: align as u32,
+            volatile: false,
+        });
+        offsets.push(offset);
+        args.push(arg);
+    }
+    let result = (*returned != HirType::Void)
+        .then(|| func.create_value(returned.clone(), HirValueKind::Instruction));
+    code.push(HirInstruction::Call {
+        result,
+        callee: HirCallable::Function(body),
+        args,
+        type_args: vec![],
+        const_args: vec![],
+        is_tail: false,
+    });
+    let block = &mut func.blocks[&entry];
+    block.instructions = code;
+    block.set_terminator(HirTerminator::Return { values: vec![] });
+    (func, offsets, size.max(1))
+}
+
 /// `call(f, args...)`: the function whose code `f` names, called with
 /// `args`, and with its environment ahead of them when it has one.
 fn calling_function(shape: &HirFunctionType, type_params: &[HirTypeParam]) -> HirFunction {

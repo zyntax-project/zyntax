@@ -493,13 +493,16 @@ impl AnalysisRunner {
             HirInstruction::FiberNew {
                 closure,
                 stack_size,
+                environment,
                 ..
             } => {
-                if !defs.contains(closure) {
-                    uses.insert(*closure);
-                }
-                if !defs.contains(stack_size) {
-                    uses.insert(*stack_size);
+                for operand in [Some(closure), Some(stack_size), environment.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !defs.contains(operand) {
+                        uses.insert(*operand);
+                    }
                 }
             }
             HirInstruction::FiberResume { fiber, .. } => {

@@ -37,15 +37,28 @@ pub(crate) fn effective_return_type(func: &TypedFunction) -> Type {
         return unit();
     };
 
+    if func.is_fiber {
+        let mut yielded = Vec::new();
+        collect_types(body, Gives::Yields, &mut yielded);
+        return join_returned_types(yielded);
+    }
+
     let func_name = func.name.resolve_global().unwrap_or_default();
     infer_from_body(&func_name, body)
+}
+
+/// The statements that say what a body gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gives {
+    Returns,
+    Yields,
 }
 
 /// The type a body returns, for a context that has no annotation to fall
 /// back on. Same rules as [`effective_return_type`].
 pub(crate) fn infer_from_body(func_name: &str, body: &TypedBlock) -> Type {
     let mut returned = Vec::new();
-    collect_returned_types(body, &mut returned);
+    collect_types(body, Gives::Returns, &mut returned);
     if let Some(tail) = implicit_tail_return(func_name, body) {
         returned.push(tail);
     }
@@ -90,32 +103,37 @@ pub(crate) fn returned_type_of(expr: &TypedNode<TypedExpression>) -> Type {
     }
 }
 
-/// Collect the type of every `return <expr>` reachable in `body`,
+/// Collect the type of every `return <expr>` or `yield <expr>` reachable in `body`,
 /// including those nested inside control flow.
 ///
 /// Only the enclosing function's returns count: a `return` inside a nested
 /// lambda or coroutine body belongs to that body, not this one, and those
 /// live in expression position so this statement walk does not reach them.
-fn collect_returned_types(body: &TypedBlock, out: &mut Vec<Type>) {
+fn collect_types(body: &TypedBlock, gives: Gives, out: &mut Vec<Type>) {
     for stmt in &body.statements {
         match &stmt.node {
-            TypedStatement::Return(Some(expr)) => out.push(returned_type_of(expr)),
-            TypedStatement::Block(inner) => collect_returned_types(inner, out),
+            TypedStatement::Return(Some(expr)) if gives == Gives::Returns => {
+                out.push(returned_type_of(expr))
+            }
+            TypedStatement::Yield(expr) if gives == Gives::Yields => {
+                out.push(returned_type_of(expr))
+            }
+            TypedStatement::Block(inner) => collect_types(inner, gives, out),
             TypedStatement::If(if_stmt) => {
-                collect_returned_types(&if_stmt.then_block, out);
+                collect_types(&if_stmt.then_block, gives, out);
                 if let Some(else_block) = &if_stmt.else_block {
-                    collect_returned_types(else_block, out);
+                    collect_types(else_block, gives, out);
                 }
             }
-            TypedStatement::While(while_stmt) => collect_returned_types(&while_stmt.body, out),
-            TypedStatement::For(for_stmt) => collect_returned_types(&for_stmt.body, out),
-            TypedStatement::ForCStyle(for_stmt) => collect_returned_types(&for_stmt.body, out),
+            TypedStatement::While(while_stmt) => collect_types(&while_stmt.body, gives, out),
+            TypedStatement::For(for_stmt) => collect_types(&for_stmt.body, gives, out),
+            TypedStatement::ForCStyle(for_stmt) => collect_types(&for_stmt.body, gives, out),
             TypedStatement::Loop(loop_stmt) => match loop_stmt {
                 TypedLoop::ForEach { body, .. }
                 | TypedLoop::ForCStyle { body, .. }
                 | TypedLoop::While { body, .. }
                 | TypedLoop::DoWhile { body, .. }
-                | TypedLoop::Infinite { body } => collect_returned_types(body, out),
+                | TypedLoop::Infinite { body } => collect_types(body, gives, out),
             },
             TypedStatement::Match(match_stmt) => {
                 // Arm bodies are expressions; a `return` inside one is an
@@ -123,26 +141,26 @@ fn collect_returned_types(body: &TypedBlock, out: &mut Vec<Type>) {
                 // block-bodied arms contribute.
                 for arm in &match_stmt.arms {
                     if let TypedExpression::Block(block) = &arm.body.node {
-                        collect_returned_types(block, out);
+                        collect_types(block, gives, out);
                     }
                 }
             }
             TypedStatement::Try(try_stmt) => {
-                collect_returned_types(&try_stmt.body, out);
+                collect_types(&try_stmt.body, gives, out);
                 for catch in &try_stmt.catch_clauses {
-                    collect_returned_types(&catch.body, out);
+                    collect_types(&catch.body, gives, out);
                 }
                 if let Some(finally) = &try_stmt.finally_block {
-                    collect_returned_types(finally, out);
+                    collect_types(finally, gives, out);
                 }
             }
-            TypedStatement::With(with_stmt) => collect_returned_types(&with_stmt.body, out),
+            TypedStatement::With(with_stmt) => collect_types(&with_stmt.body, gives, out),
             TypedStatement::Select(select) => {
                 for arm in &select.arms {
-                    collect_returned_types(&arm.body, out);
+                    collect_types(&arm.body, gives, out);
                 }
                 if let Some(default) = &select.default {
-                    collect_returned_types(default, out);
+                    collect_types(default, gives, out);
                 }
             }
             _ => {}

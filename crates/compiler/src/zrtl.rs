@@ -2285,6 +2285,13 @@ pub extern "C" fn krio_fiber_env() -> *mut u8 {
     fiber_backend().fiber_env()
 }
 
+/// `krio_fiber_yielded`: the word the fiber resumed last on this thread
+/// yielded, whole; the packed step has room for 62 bits of it.
+#[unsafe(no_mangle)]
+pub extern "C" fn krio_fiber_yielded() -> i64 {
+    fiber_backend().fiber_yielded()
+}
+
 /// `krio_fiber_take_input` — read and clear the scalar delivered by the most
 /// recent bidirectional resume of the currently-running fiber.
 ///
@@ -2380,6 +2387,7 @@ pub fn fiber_runtime_symbols() -> Vec<(&'static str, *const u8, u8)> {
             3,
         ),
         ("krio_fiber_env", krio_fiber_env as *const u8, 0),
+        ("krio_fiber_yielded", krio_fiber_yielded as *const u8, 0),
         ("krio_fiber_resume", krio_fiber_resume as *const u8, 1),
         (
             "krio_fiber_resume_with",

@@ -6,10 +6,12 @@
 
 mod closures;
 mod equality;
+mod fibers;
+mod formats;
 mod outcomes;
 mod patterns;
 mod variants;
-mod widths;
+pub(crate) mod widths;
 
 pub(crate) use patterns::pattern_names;
 
@@ -2309,21 +2311,19 @@ impl SsaBuilder {
                 return self.lower_nested_statements(block_id, &block.statements);
             }
             TypedStatement::Yield(expr) => {
-                let yielded = self.translate_expression(block_id, expr)?;
-
-                // Inside `fiber def NAME(...)` bodies, `yield expr`
-                // is a suspension point — emit `FiberYield(value)`
-                // which the fiber_lowering pass rewrites into a
-                // `Call::Symbol("krio_fiber_yield")`. Outside fibers,
-                // the legacy compute-reduction semantics apply:
-                // push the value onto the yield stack the
-                // surrounding `compute` block consumes.
+                // In a fiber's body a yield suspends; in a reduction it
+                // adds to what the surrounding `compute` block consumes.
                 if self.function.signature.is_fiber {
-                    // A value with control flow of its own is ready in the
-                    // block it ends in.
-                    let ready = self.continuation_block.unwrap_or(block_id);
-                    self.add_instruction(ready, HirInstruction::FiberYield { value: yielded });
-                } else if let Some(active_yields) = self.compute_yield_stack.last_mut() {
+                    let declared = self.original_return_type.clone();
+                    let value = self.under_declared(declared.as_ref(), |this| {
+                        this.translate_expression(block_id, expr)
+                    })?;
+                    let at = self.continuation_block.unwrap_or(block_id);
+                    self.emit_fiber_yield(at, value, expr)?;
+                    return Ok(self.continuation_block.take().unwrap_or(block_id));
+                }
+                let yielded = self.translate_expression(block_id, expr)?;
+                if let Some(active_yields) = self.compute_yield_stack.last_mut() {
                     active_yields.push(yielded);
                 } else {
                     return Err(crate::CompilerError::Analysis(
@@ -4316,6 +4316,15 @@ impl SsaBuilder {
                     }
                 }
 
+                if let TypedExpression::Variable(name) = &callee.node
+                    && name.resolve_global().as_deref() == Some(formats::FORMAT_AS)
+                {
+                    let mut block = block_id;
+                    let text = self.translate_format_as(&mut block, args, expr.span)?;
+                    self.settle(block_id, block);
+                    return Ok(text);
+                }
+
                 // F-string closure inlining: println(f"text {expr}") desugars to
                 // println(__fstring__("text", expr)). Intercept this pattern and
                 // emit individual print_dynamic() calls for each part, which properly
@@ -4513,95 +4522,6 @@ impl SsaBuilder {
                             self.add_instruction(block_id, inst);
                             return Ok(result.unwrap_or_else(|| self.create_undef(HirType::Void)));
                         }
-                    }
-                }
-
-                // Fiber-def call-site lowering. When the callee is a
-                // `fiber def` (signature.is_fiber == true), construct
-                // a paused fiber via `FiberNew` instead of running
-                // the body synchronously. The fiber-fn name set is
-                // populated by lowering before any body is processed
-                // so direct calls in either direction work.
-                //
-                // The function pointer to the fiber body is
-                // materialised via `CreateClosure` with empty
-                // captures — the cranelift backend lowers that to a
-                // raw `func_addr`, which is exactly what
-                // `krio_fiber_new` needs as its first argument.
-                if let TypedExpression::Variable(func_name) = &callee.node {
-                    let is_fiber_call = self.fiber_fn_names.contains(func_name) || {
-                        let resolved = func_name.resolve_global().unwrap_or_default();
-                        !resolved.is_empty()
-                            && self
-                                .fiber_fn_names
-                                .contains(&InternedString::new_global(&resolved))
-                    };
-                    if is_fiber_call {
-                        // Look up the fiber body's HirFunction id.
-                        let fiber_fn_id = self
-                            .function_symbols
-                            .get(func_name)
-                            .copied()
-                            .or_else(|| {
-                                let resolved = func_name.resolve_global().unwrap_or_default();
-                                if resolved.is_empty() {
-                                    None
-                                } else {
-                                    self.function_symbols
-                                        .get(&InternedString::new_global(&resolved))
-                                        .copied()
-                                }
-                            })
-                            .ok_or_else(|| {
-                                crate::CompilerError::Lowering(format!(
-                                    "fiber function `{}` not found in function table",
-                                    func_name.resolve_global().unwrap_or_default()
-                                ))
-                            })?;
-
-                        // CreateClosure with no captures yields the
-                        // raw function pointer, pointer-wide; see the
-                        // backend's `func_addr` lowering for the op.
-                        let fn_ptr = self.create_value(HirType::USize, HirValueKind::Instruction);
-                        self.add_instruction(
-                            block_id,
-                            HirInstruction::CreateClosure {
-                                result: fn_ptr,
-                                closure_ty: HirType::USize,
-                                function: fiber_fn_id,
-                                captures: vec![],
-                            },
-                        );
-
-                        // Stack size 0 → krio_fiber_new uses its
-                        // default. A future API surface can plumb
-                        // an explicit stack-size hint from a
-                        // `@stack_size(N)` annotation.
-                        let zero_stack = self.create_value(
-                            HirType::I64,
-                            HirValueKind::Constant(crate::hir::HirConstant::I64(0)),
-                        );
-
-                        // Result type is `Fiber<T>` where T is the
-                        // fiber def's declared return (yield) type.
-                        let fiber_inner = match &expr.ty {
-                            Type::Fiber(inner) => inner.as_ref().clone(),
-                            other => other.clone(),
-                        };
-                        let fiber_hir_ty =
-                            HirType::Fiber(Box::new(self.convert_type(&fiber_inner)));
-                        let result =
-                            self.create_value(fiber_hir_ty.clone(), HirValueKind::Instruction);
-                        self.add_instruction(
-                            block_id,
-                            HirInstruction::FiberNew {
-                                result,
-                                ty: fiber_hir_ty,
-                                closure: fn_ptr,
-                                stack_size: zero_stack,
-                            },
-                        );
-                        return Ok(result);
                     }
                 }
 
@@ -5068,6 +4988,14 @@ impl SsaBuilder {
                 } else {
                     None
                 };
+
+                if let crate::hir::HirCallable::Function(body) = hir_callable
+                    && let Some(name) = callee_func_key.filter(|name| self.makes_fiber(*name))
+                {
+                    let fiber = self.emit_fiber_new(block_id, name, body, &arg_vals, &expr.ty)?;
+                    self.settle(started, block_id);
+                    return Ok(fiber);
+                }
 
                 let inst = HirInstruction::Call {
                     result,
@@ -5908,7 +5836,16 @@ impl SsaBuilder {
                         (else_branch, else_val, else_tail),
                     )
                 } else {
-                    (then_val, else_val, None)
+                    let stated = self.convert_type(&expr.ty);
+                    if Self::scalar_class(&stated).is_some() {
+                        (
+                            self.hold_at(then_tail, then_val, &stated),
+                            self.hold_at(else_tail, else_val, &stated),
+                            None,
+                        )
+                    } else {
+                        (then_val, else_val, None)
+                    }
                 };
                 let result_type = met.unwrap_or_else(|| self.convert_type(&expr.ty));
                 let result = if matches!(result_type, HirType::Void) {
@@ -6016,7 +5953,8 @@ impl SsaBuilder {
                         // `aggregate_split` / `scalar_replace_alloc`
                         // expect.
                         let field_typed_types = self.get_field_typed_types(&expr.ty);
-                        for (i, field) in struct_lit.fields.iter().enumerate() {
+                        for (at, field) in struct_lit.fields.iter().enumerate() {
+                            let i = self.declared_position(&expr.ty, at, field.name);
                             let field_ty = hir_struct.fields[i + first_field].clone();
                             let declared = field_typed_types.as_ref().and_then(|t| t.get(i));
                             let mut field_val = self.under_declared(declared, |this| {
@@ -6103,7 +6041,8 @@ impl SsaBuilder {
                 // Every field is evaluated before the first insertion, so a
                 // field reading a struct this one replaces sees it whole.
                 let mut field_vals = Vec::with_capacity(struct_lit.fields.len());
-                for (i, field) in struct_lit.fields.iter().enumerate() {
+                for (at, field) in struct_lit.fields.iter().enumerate() {
+                    let i = self.declared_position(&expr.ty, at, field.name);
                     let declared = field_typed_types.as_ref().and_then(|t| t.get(i));
                     let mut field_val = self.under_declared(declared, |this| {
                         this.translate_expression(block_id, &field.value)
@@ -6127,14 +6066,14 @@ impl SsaBuilder {
                             field_val = self.read_aggregate(block_id, field_val, &field_ty);
                         }
                     }
-                    field_vals.push(field_val);
+                    field_vals.push((i, field_val));
                 }
 
                 // Start with an undefined struct value
                 let mut current_struct = self.create_value(struct_ty.clone(), HirValueKind::Undef);
 
                 // Insert each field value into the struct
-                for (i, field_val) in field_vals.into_iter().enumerate() {
+                for (i, field_val) in field_vals {
                     log::trace!("[SSA STRUCT LIT] Inserting field {}", i);
 
                     // Create new struct value with the field inserted
@@ -7022,141 +6961,32 @@ impl SsaBuilder {
                     ));
                 }
 
-                // Emit an Intrinsic::Await call for the async state machine transformation.
-                // The AsyncCompiler will later detect these await points and split the function
-                // into a state machine with states before/after each await.
-                //
-                // Translation: `await future_expr` becomes:
-                //   %future = <translate future_expr>  -- this is a *Promise<T> pointer
-                //   %result = call @intrinsic::await(%future)  -- this returns T
-                //
-                // The async transformation phase will then convert this into proper
-                // state machine code that yields and resumes.
-
-                // The result type is what the await expression evaluates to (T, not *Promise<T>)
-                let result_ty = self.convert_type(&expr.ty);
-
-                // The future type is *Promise<T> - the async call returns a Promise pointer
-                let promise_ty = HirType::Ptr(std::sync::Arc::new(HirType::Opaque(
-                    InternedString::new_global("Promise"),
-                )));
-
-                // Translate the expression being awaited (the future/async call)
-                // We need to ensure the Call result has Promise pointer type, not the final value type
-                // First check if it's a Call expression - if so, override its result type
-                if let TypedExpression::Call(call) = &async_expr.node {
-                    // Translate the call with Promise result type instead of the declared return type
-                    let callee = &call.callee;
-                    let args = &call.positional_args;
-
-                    // Resolve the callable. Mirrors the resolution order
-                    // used by the main `TypedExpression::Call` handler
-                    // earlier in this file — function_symbols first,
-                    // then extern_link_names (the alias mechanism the
-                    // builtins map flows through). Without the
-                    // extern_link_names step, calls like
-                    // `await sleep(100)` where `sleep` is aliased to
-                    // `__zyntax_async_set_timeout` via
-                    // `config.builtins` fall through to `Indirect`
-                    // (translating the bare `sleep` identifier as a
-                    // value lookup), and the krio_adapter Phase I.2
-                    // cooperative-await detection — which keys off
-                    // `HirCallable::Symbol("__zyntax_async_*")` — never
-                    // fires.
-                    let (hir_callable, _) =
-                        if let TypedExpression::Variable(func_name) = &callee.node {
-                            let _name_str = func_name.resolve_global().unwrap_or_else(|| {
-                                let arena = self.arena.lock().unwrap();
-                                arena
-                                    .resolve_string(*func_name)
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default()
-                            });
-
-                            if let Some(&func_id) = self.function_symbols.get(func_name) {
-                                (crate::hir::HirCallable::Function(func_id), None)
-                            } else if let Some(link_name) = self.extern_link_names.get(func_name) {
-                                (crate::hir::HirCallable::Symbol(link_name.clone()), None)
-                            } else {
-                                let callee_val = self.translate_expression(block_id, callee)?;
-                                (
-                                    crate::hir::HirCallable::Indirect(callee_val),
-                                    Some(callee_val),
-                                )
-                            }
-                        } else {
-                            let callee_val = self.translate_expression(block_id, callee)?;
-                            (
-                                crate::hir::HirCallable::Indirect(callee_val),
-                                Some(callee_val),
-                            )
-                        };
-
-                    // Translate arguments
-                    let mut arg_vals = Vec::new();
-                    for arg in args {
-                        let arg_val = self.translate_expression(block_id, arg)?;
-                        arg_vals.push(arg_val);
-                    }
-
-                    // Create the Call result with Promise pointer type (not the function's return type)
-                    let future_val =
-                        self.create_value(promise_ty.clone(), HirValueKind::Instruction);
-
-                    let call_inst = HirInstruction::Call {
-                        result: Some(future_val),
-                        callee: hir_callable,
-                        args: arg_vals,
-                        type_args: vec![],
-                        const_args: vec![],
-                        is_tail: false,
+                // `Intrinsic::Await` marks where the async transformation
+                // splits this function: it takes the promise the operand
+                // gives and results in what that promise comes to.
+                let result_ty = self.convert_type(&self.resolve_expr_type(expr));
+                let started = block_id;
+                let mut block_id = block_id;
+                let future = if matches!(async_expr.node, TypedExpression::Call(_)) {
+                    // An async function is declared with the type its
+                    // promise comes to, and a call of it gives the promise.
+                    let mut call = (**async_expr).clone();
+                    call.ty = Type::Extern {
+                        name: InternedString::new_global("Promise"),
+                        layout: None,
                     };
-
-                    self.add_instruction(block_id, call_inst);
-                    log::trace!(
-                        "[DEBUG] SSA: Created async Call with Promise result type, future_val={:?}",
-                        future_val
-                    );
-
-                    // Create result value for the await (with actual T type)
-                    let result = self.create_value(result_ty.clone(), HirValueKind::Instruction);
-
-                    // Emit the intrinsic await call
-                    let await_inst = HirInstruction::Call {
-                        callee: crate::hir::HirCallable::Intrinsic(crate::hir::Intrinsic::Await),
-                        args: vec![future_val],
-                        result: Some(result),
-                        type_args: vec![],
-                        const_args: vec![],
-                        is_tail: false,
-                    };
-
-                    self.add_instruction(block_id, await_inst);
-                    Ok(result)
+                    self.translate_operand(&mut block_id, &call)?
                 } else {
-                    // For non-call await expressions (e.g., await some_promise_variable)
-                    let future_val = self.translate_expression(block_id, async_expr)?;
-                    log::trace!("[SSA] Await non-call: future_val = {:?}", future_val);
-
-                    // Create result value for the await
-                    let result = self.create_value(result_ty.clone(), HirValueKind::Instruction);
-
-                    // Emit the intrinsic await call
-                    let await_inst = HirInstruction::Call {
-                        callee: crate::hir::HirCallable::Intrinsic(crate::hir::Intrinsic::Await),
-                        args: vec![future_val],
-                        result: Some(result),
-                        type_args: vec![],
-                        const_args: vec![],
-                        is_tail: false,
-                    };
-
-                    if let Some(block) = self.function.blocks.get_mut(&block_id) {
-                        block.add_instruction(await_inst);
-                    }
-
-                    Ok(result)
-                }
+                    self.translate_operand(&mut block_id, async_expr)?
+                };
+                let result = self.emit_intrinsic(
+                    block_id,
+                    crate::hir::Intrinsic::Await,
+                    vec![future],
+                    &result_ty,
+                );
+                self.settle(started, block_id);
+                Ok(result)
             }
 
             TypedExpression::Try(operand) => self.translate_try_operator(block_id, operand),
@@ -9612,6 +9442,18 @@ impl SsaBuilder {
     /// Returns `None` if the struct's type can't be resolved (the
     /// field-store path then falls through to the standard raw-coerce
     /// behaviour, which is what every non-Any field already does).
+    /// Where the field `name`, written at `at` in a literal of type `ty`,
+    /// is in the declaration of the type.
+    fn declared_position(&self, ty: &Type, at: usize, name: InternedString) -> usize {
+        let def = match ty {
+            Type::Named { id, .. } => self.type_registry.get_type_by_id(*id),
+            Type::Unresolved(name) => self.type_registry.get_type_by_name(*name),
+            _ => None,
+        };
+        def.and_then(|def| def.fields.iter().position(|f| f.name == name))
+            .unwrap_or(at)
+    }
+
     fn get_field_typed_types(&self, expr_ty: &Type) -> Option<Vec<Type>> {
         let type_def = match expr_ty {
             Type::Named { id, .. } => self.type_registry.get_type_by_id(*id)?,
@@ -10435,146 +10277,6 @@ impl SsaBuilder {
         )
     }
 
-    /// Emit the HIR for `Fiber<T>::next() -> Option<T>`. The prelude
-    /// impl's stub body never runs — this lowering replaces it with
-    /// a `FiberResume` plus an inline decode of the packed FiberStep
-    /// into the `Option<T>` enum variants (Some on Yielded, None on
-    /// Done / Errored).
-    pub(crate) fn emit_fiber_next(
-        &mut self,
-        block_id: HirId,
-        receiver_expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
-        result_ty: &Type,
-    ) -> CompilerResult<HirId> {
-        // Translate the receiver. After this, `receiver_val` holds
-        // a `HirType::Fiber(_)` value — really an opaque i64 handle
-        // wrapped in the HIR variant.
-        let receiver_val = self.translate_expression(block_id, receiver_expr)?;
-
-        // FiberResume(handle) -> packed i64. The `fiber` argument is
-        // expected to be a pointer-shaped value at the HIR layer;
-        // since `HirType::Fiber(_)` lowers to a pointer-sized
-        // handle, the receiver value works directly.
-        let step_val = self.create_value(HirType::I64, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::FiberResume {
-                result: step_val,
-                ty: HirType::I64,
-                fiber: receiver_val,
-            },
-        );
-
-        // tag = step & 3
-        let three_const = self.create_value(
-            HirType::I64,
-            HirValueKind::Constant(crate::hir::HirConstant::I64(3)),
-        );
-        let tag_val = self.create_value(HirType::I64, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                op: crate::hir::BinaryOp::And,
-                result: tag_val,
-                ty: HirType::I64,
-                left: step_val,
-                right: three_const,
-            },
-        );
-
-        // is_yielded = (tag == 0)
-        let zero_const = self.create_value(
-            HirType::I64,
-            HirValueKind::Constant(crate::hir::HirConstant::I64(0)),
-        );
-        let is_yielded = self.create_value(HirType::Bool, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                op: crate::hir::BinaryOp::Eq,
-                result: is_yielded,
-                ty: HirType::I64,
-                left: tag_val,
-                right: zero_const,
-            },
-        );
-
-        // payload = step >> 2 (arithmetic shift preserves sign)
-        let two_const = self.create_value(
-            HirType::I64,
-            HirValueKind::Constant(crate::hir::HirConstant::I64(2)),
-        );
-        let payload_val = self.create_value(HirType::I64, HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Binary {
-                op: crate::hir::BinaryOp::Shr,
-                result: payload_val,
-                ty: HirType::I64,
-                left: step_val,
-                right: two_const,
-            },
-        );
-
-        // Build Some(payload) and None unconditionally, then Select
-        // between them. Avoids splitting the basic block for a
-        // 1-bit dispatch.
-        let option_hir_ty = self.convert_type(result_ty);
-
-        // `Type::Optional` -> `HirType::Union` convention from
-        // `convert_type`: variant 0 = None, variant 1 = Some. The
-        // discriminants embedded in the union descriptor are the
-        // source of truth for `GetUnionDiscriminant` / pattern
-        // dispatch, so we MUST match that ordering here. Earlier
-        // versions of this emitter had Some=0/None=1 inverted,
-        // causing `case Some(x)` to fire with `x = 0` (extracted
-        // from the actually-None payload slot).
-        let some_val = self.create_value(option_hir_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::CreateUnion {
-                result: some_val,
-                union_ty: option_hir_ty.clone(),
-                variant_index: 1, // Some
-                value: payload_val,
-            },
-        );
-
-        // None has no payload — feed an i64 zero constant
-        // (CreateUnion's `value` slot accepts any HirId, and an
-        // empty-struct constant trips the Cranelift backend's
-        // `value_map[value]` lookup since constants aren't always
-        // pre-populated). i64(0) is well-supported.
-        let unit_val = self.create_value(
-            HirType::I64,
-            HirValueKind::Constant(crate::hir::HirConstant::I64(0)),
-        );
-        let none_val = self.create_value(option_hir_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::CreateUnion {
-                result: none_val,
-                union_ty: option_hir_ty.clone(),
-                variant_index: 0, // None
-                value: unit_val,
-            },
-        );
-
-        let result = self.create_value(option_hir_ty.clone(), HirValueKind::Instruction);
-        self.add_instruction(
-            block_id,
-            HirInstruction::Select {
-                result,
-                ty: option_hir_ty,
-                condition: is_yielded,
-                true_val: some_val,
-                false_val: none_val,
-            },
-        );
-
-        Ok(result)
-    }
-
     /// Emit the HIR for `Fiber<T>::cancel() -> ()`. The fiber is
     /// signalled to exit on its next yield point; subsequent
     /// `next()` calls return `None`. Returns an i64 constant 0 as
@@ -10911,6 +10613,14 @@ impl SsaBuilder {
         };
         if &src == target {
             return value;
+        }
+        // A slot holds a list by address.
+        if matches!(src, HirType::Struct(_))
+            && matches!(target, HirType::Ptr(_))
+            && is_list_header(&src)
+            && is_list_header(target)
+        {
+            return self.shared_header(block_id, value);
         }
         let address_sized = [&src, target]
             .iter()
@@ -11724,6 +11434,26 @@ impl SsaBuilder {
         let len = self.list_len(cur, list);
         self.settle(block, cur);
         Ok(len)
+    }
+
+    /// A place for a `ty` in this function's frame, made once however often
+    /// the block that asks for it runs.
+    pub(super) fn frame_slot(&mut self, ty: &HirType) -> HirId {
+        let slot = self.create_value(
+            HirType::Ptr(std::sync::Arc::new(ty.clone())),
+            HirValueKind::Instruction,
+        );
+        let entry = self.function.entry_block;
+        self.function.blocks[&entry].instructions.insert(
+            0,
+            HirInstruction::Alloca {
+                result: slot,
+                ty: ty.clone(),
+                count: None,
+                align: crate::value_layout::align_of_hir_ty(ty).max(1) as u32,
+            },
+        );
+        slot
     }
 
     /// `list.push(x)`.
@@ -13640,6 +13370,13 @@ impl SsaBuilder {
             return ty;
         }
 
+        if let TypedExpression::MethodCall(call) = &node.node
+            && call.method.as_str() == Some("next")
+            && let Type::Fiber(yielded) = self.resolve_expr_type(&call.receiver)
+        {
+            return Type::Optional(yielded);
+        }
+
         // If the parser already gave us a real type, use it — but
         // an `Array { element_type: Any|Unknown }` isn't a "real"
         // type for our purposes; the per-variant code below
@@ -13653,6 +13390,14 @@ impl SsaBuilder {
         // as genuinely void, and the callee's recorded return type says
         // which. Looking it up returns `Unit` again for a real void
         // call, so re-resolving costs nothing and recovers the rest.
+        if let TypedExpression::Await(promise) = &node.node
+            && matches!(
+                node.ty,
+                Type::Any | Type::Unknown | Type::Primitive(zyntax_typed_ast::PrimitiveType::Unit)
+            )
+        {
+            return self.resolve_expr_type(promise);
+        }
         let call_typed_unit = matches!(
             (&node.node, &node.ty),
             (
@@ -13802,7 +13547,9 @@ impl SsaBuilder {
             // registered type here so `let bodies = [a]` records
             // `Array<Body>` (where `a: Body`) rather than `Array<Any>`.
             TypedExpression::Array(elements) if !elements.is_empty() => {
-                let resolved = self.resolve_expr_type(&elements[0]);
+                let resolved = self
+                    .declared_element_type(&node.ty)
+                    .unwrap_or_else(|| self.resolve_expr_type(&elements[0]));
                 Type::Array {
                     element_type: Box::new(resolved),
                     size: Some(zyntax_typed_ast::ConstValue::Int(elements.len() as i64)),

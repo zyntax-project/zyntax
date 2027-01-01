@@ -1056,11 +1056,23 @@ fn fmt_instruction(inst: &HirInstruction, mapper: &mut IdMapper) -> String {
             ty,
             closure,
             stack_size,
+            environment,
         } => {
             let r = mapper.value(result);
             let c = mapper.value(closure);
             let s = mapper.value(stack_size);
-            format!("{}: {} = fiber.new {}, stack {}", r, fmt_type(ty), c, s)
+            let e = environment
+                .as_ref()
+                .map(|e| format!(", env {}", mapper.value(e)))
+                .unwrap_or_default();
+            format!(
+                "{}: {} = fiber.new {}, stack {}{}",
+                r,
+                fmt_type(ty),
+                c,
+                s,
+                e
+            )
         }
         HirInstruction::FiberResume { result, ty, fiber } => {
             let r = mapper.value(result);

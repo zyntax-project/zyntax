@@ -474,7 +474,7 @@ impl SsaBuilder {
 
     /// A list is returned by the address of its header, so one put
     /// together field by field in this function goes to the heap first.
-    fn outlive_frame(&mut self, block: HirId, value: HirId) -> HirId {
+    pub(super) fn outlive_frame(&mut self, block: HirId, value: HirId) -> HirId {
         let ty = self.hir_type_of(value);
         let built_here = matches!(ty, HirType::Struct(_))
             && crate::ssa::is_list_header(&ty)

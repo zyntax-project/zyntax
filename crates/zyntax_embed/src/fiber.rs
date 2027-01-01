@@ -14,7 +14,7 @@ use zyntax_compiler::fiber_backend::{
 };
 use zyntax_compiler::zrtl::{
     FiberRepr, krio_fiber_cancel, krio_fiber_free, krio_fiber_new, krio_fiber_resume,
-    krio_fiber_resume_with,
+    krio_fiber_resume_with, krio_fiber_yielded,
 };
 
 use crate::runtime::{RuntimeError, RuntimeResult};
@@ -74,7 +74,7 @@ impl ZyntaxFiber {
     fn decode_step(&mut self, packed: i64) -> ZyntaxFiberStep {
         let (tag, payload) = unpack_fiber_step(packed);
         match tag {
-            FIBER_STEP_YIELDED => ZyntaxFiberStep::Yielded(payload),
+            FIBER_STEP_YIELDED => ZyntaxFiberStep::Yielded(krio_fiber_yielded()),
             FIBER_STEP_DONE => {
                 self.terminal = true;
                 ZyntaxFiberStep::Done

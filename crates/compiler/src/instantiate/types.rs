@@ -587,6 +587,18 @@ impl Instantiate {
                     )
                 });
         }
+        // An optional and a result are each a type of their own and a
+        // declaration of the library.
+        for name in ["Option", "Result"] {
+            if let (Some(wants), Some(has)) =
+                (self.parts_as(pattern, name), self.parts_as(actual, name))
+            {
+                for (pattern, actual) in wants.into_iter().zip(has) {
+                    self.unify(pattern, actual, weak, infer)?;
+                }
+                return Ok(());
+            }
+        }
         match (pattern, actual) {
             (
                 Type::Named {
@@ -693,6 +705,46 @@ impl Instantiate {
             }
             _ => Ok(()),
         }
+    }
+
+    /// What an optional or a result is of, however it is spelled, when `ty`
+    /// is the one `name` says.
+    fn parts_as<'a>(&self, ty: &'a Type, name: &str) -> Option<Vec<&'a Type>> {
+        match ty {
+            Type::Optional(ty) | Type::Nullable(ty) if name == "Option" => Some(vec![&**ty]),
+            Type::Result { ok_type, err_type } if name == "Result" => {
+                Some(vec![&**ok_type, &**err_type])
+            }
+            Type::Named { id, type_args, .. } if !type_args.is_empty() => {
+                let def = self.registry.get_type_by_id(*id)?;
+                (def.name.as_str() == Some(name)).then(|| type_args.iter().collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// How many types are inside one another in `ty`, through the arguments
+    /// of copied types.
+    fn depth(&self, ty: &Type) -> usize {
+        let deepest = match ty {
+            Type::Named { id, .. } if self.instances.contains_key(id) => {
+                self.args_depth(&self.instances[id].args)
+            }
+            ty => inner(&mut ty.clone())
+                .into_iter()
+                .map(|ty| self.depth(ty))
+                .max()
+                .unwrap_or(0),
+        };
+        deepest + 1
+    }
+
+    pub(super) fn args_depth(&self, args: &Args) -> usize {
+        let depth = |arg: &Arg| match arg {
+            Arg::Type(ty) => self.depth(ty),
+            Arg::Const { .. } => 0,
+        };
+        args.iter().map(depth).max().unwrap_or(0)
     }
 
     /// `pattern` with what is known filled in. An open parameter makes the

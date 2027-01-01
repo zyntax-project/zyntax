@@ -497,13 +497,36 @@ pub(crate) fn resolve_unresolved_types(
         program.declarations.len()
     );
 
+    // A function of the program hides a module's of the same name, except in
+    // that module, whose bodies mean their own.
+    let written_here: std::collections::HashSet<InternedString> = program
+        .declarations
+        .iter()
+        .filter_map(|decl| match &decl.node {
+            TypedDeclaration::Function(f) if f.module.is_none() && f.body.is_some() => Some(f.name),
+            _ => None,
+        })
+        .collect();
+    let mut hidden: std::collections::HashMap<InternedString, Vec<(InternedString, Type)>> =
+        std::collections::HashMap::new();
+
     // Build a map of function names to return types from declarations
     let mut function_returns: std::collections::HashMap<InternedString, Type> =
         std::collections::HashMap::new();
     for decl in program.declarations.iter() {
         match &decl.node {
             TypedDeclaration::Function(func) => {
-                function_returns.insert(func.name, func.return_type.clone());
+                let own = func.module.is_none() && func.body.is_some();
+                if own || !written_here.contains(&func.name) {
+                    function_returns.insert(func.name, func.return_type.clone());
+                } else if let Some(module) = func.module
+                    && func.body.is_some()
+                {
+                    hidden
+                        .entry(module)
+                        .or_default()
+                        .push((func.name, func.return_type.clone()));
+                }
             }
             TypedDeclaration::Impl(impl_block) => {
                 // Add methods from impl blocks with mangled names (TypeName$method)
@@ -544,8 +567,24 @@ pub(crate) fn resolve_unresolved_types(
     );
 
     // Walk all declarations and resolve types
+    let returns_in: std::collections::HashMap<InternedString, _> = hidden
+        .into_iter()
+        .map(|(module, own)| {
+            let mut returns = function_returns.clone();
+            returns.extend(own);
+            (module, returns)
+        })
+        .collect();
     for decl in &mut program.declarations {
-        resolve_in_declaration(&mut decl.node, type_registry, &function_returns);
+        let module = match &decl.node {
+            TypedDeclaration::Function(f) => f.module,
+            TypedDeclaration::Impl(block) => block.module,
+            _ => None,
+        };
+        let returns = module
+            .and_then(|module| returns_in.get(&module))
+            .unwrap_or(&function_returns);
+        resolve_in_declaration(&mut decl.node, type_registry, returns);
         resolve_in_type(&mut decl.ty, type_registry);
     }
 }
