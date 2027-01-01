@@ -1785,6 +1785,19 @@ fn returns_own_allocation(block: &HirBlock) -> bool {
     false
 }
 
+/// The cast a call makes between a value's type and the declared type it
+/// is passed or returned as.
+///
+/// A struct may be named by its address, as a list header is. The code
+/// across the boundary reads its fields through that address, so the value
+/// must keep the struct's type and not the pointer's.
+fn boundary_cast(actual: &HirType, declared: &HirType) -> Option<crate::hir::CastOp> {
+    numeric_cast_op(actual, declared).or_else(|| {
+        (matches!(declared, HirType::Struct(_)) && matches!(actual, HirType::Ptr(_)))
+            .then_some(crate::hir::CastOp::Bitcast)
+    })
+}
+
 /// Splice the callee's single-block body into the caller's
 /// `job.block_id` immediately before instruction index
 /// `job.inst_idx` (the Call). Then rewire `job.call_result` to point
@@ -1809,15 +1822,8 @@ fn convert_args_to_params(
         let Some(actual) = caller.values.get(&arg).map(|v| v.ty.clone()) else {
             continue;
         };
-        let op = match numeric_cast_op(&actual, &param.ty) {
-            Some(op) => op,
-            // A struct the caller names by its address, as a list header
-            // is: the body reads its fields through that address, so it
-            // must see the struct's type, not the pointer's.
-            None if matches!(param.ty, HirType::Struct(_)) && matches!(actual, HirType::Ptr(_)) => {
-                crate::hir::CastOp::Bitcast
-            }
-            None => continue,
+        let Some(op) = boundary_cast(&actual, &param.ty) else {
+            continue;
         };
         let converted = HirId::new();
         caller.values.insert(
@@ -1953,7 +1959,7 @@ fn apply_inline(
                 .get(&ret)
                 .map(|v| v.ty.clone())
                 .or_else(|| callee.values.get(&ret).map(|v| v.ty.clone()));
-            if let Some(op) = actual.as_ref().and_then(|a| numeric_cast_op(a, &ret_ty)) {
+            if let Some(op) = actual.as_ref().and_then(|a| boundary_cast(a, &ret_ty)) {
                 let converted = HirId::new();
                 caller.values.insert(
                     converted,
@@ -2232,7 +2238,7 @@ fn apply_inline_multi_block(
                 Some(v) => v.ty.clone(),
                 None => continue,
             };
-            let Some(op) = numeric_cast_op(&actual, &ret_ty) else {
+            let Some(op) = boundary_cast(&actual, &ret_ty) else {
                 continue;
             };
             let converted = HirId::new();

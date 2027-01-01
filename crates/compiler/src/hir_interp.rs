@@ -2340,10 +2340,19 @@ fn lower_inst(
             let dst = reg(*result)?;
             let src = reg(*aggregate)?;
             let agg_ty = &cf.reg_types[src as usize];
+            // A pointer stands for the aggregate it points at.
+            let (by_address, agg_ty) = match agg_ty {
+                HirType::Ptr(inner)
+                    if matches!(**inner, HirType::Struct(_) | HirType::Array(..)) =>
+                {
+                    (true, &**inner)
+                }
+                _ => (false, agg_ty),
+            };
             let op = match held(agg_ty) {
                 // The struct is its field.
-                Held::Flattened | Held::Scalar => Op::Move { dst, src },
-                Held::ByReference => {
+                Held::Flattened | Held::Scalar if !by_address => Op::Move { dst, src },
+                _ => {
                     let (offset, leaf) = field_path(agg_ty, indices);
                     let ty = type_idx(cf, &leaf);
                     Op::ExtractValue {
