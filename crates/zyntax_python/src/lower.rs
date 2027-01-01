@@ -5448,8 +5448,20 @@ impl<'m> Lowerer<'m> {
                         return unsupported("del of anything but an item", target);
                     };
                     if let py::Expr::Slice(slice) = &*sub.slice {
-                        if slice.lower.is_some() || slice.upper.is_some() || slice.step.is_some() {
-                            return unsupported("del of a bounded slice", target);
+                        if slice.step.is_some() {
+                            return unsupported("del of a slice with a step", target);
+                        }
+                        // The items between two places go as an empty list
+                        // takes theirs.
+                        if slice.lower.is_some() || slice.upper.is_some() {
+                            let elem = self.ty_of(&sub.value).element().unwrap_or(Ty::Object);
+                            let elem = Elem::of(elem);
+                            let none = Val {
+                                node: self.list_of(Vec::new(), elem, span),
+                                ty: Ty::List(elem),
+                            };
+                            self.bind(target, none, span, out)?;
+                            continue;
                         }
                         let seq = self.expr(&sub.value)?;
                         if !matches!(seq.ty, Ty::List(_)) {
