@@ -8074,6 +8074,31 @@ impl Walker<'_> {
         }
     }
 
+    /// `setattr(o, name, v)` writes the field it names, or with a name
+    /// known only at run time any field nothing else gives a value.
+    fn named_write(&mut self, args: &[py::Expr]) {
+        let [object, name, value] = args else {
+            return;
+        };
+        let Ty::Class(k) = self.expr(object) else {
+            return;
+        };
+        let literal = match name {
+            py::Expr::StringLiteral(s) => Some(s.value.to_str()),
+            _ => None,
+        };
+        let ty = self.expr(value);
+        for (field, held) in &self.module.classes[k as usize].fields {
+            deps::read(Dep::Field(k as usize, deps::name_key(field)));
+            let named = literal.map_or(*held == Ty::None, |l| l == field);
+            if named {
+                self.locals
+                    .other_field_writes
+                    .push((k as usize, field.to_string(), ty));
+            }
+        }
+    }
+
     fn target(&mut self, target: &py::Expr, ty: Ty) {
         match target {
             py::Expr::Name(n) => self.assign(n.id.as_str(), ty),
@@ -8219,6 +8244,10 @@ impl Walker<'_> {
         let mut calls = Calls::default();
         calls.visit_expr(e);
         for c in calls.found {
+            if is_name(&c.func, "setattr") && !self.typer().is_variable("setattr") {
+                self.named_write(&c.arguments.args);
+                continue;
+            }
             let (sig, skip) = match &*c.func {
                 py::Expr::Name(n) if !self.typer().is_variable(n.id.as_str()) => {
                     let name = n.id.as_str();
