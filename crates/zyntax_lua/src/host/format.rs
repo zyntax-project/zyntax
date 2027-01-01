@@ -243,12 +243,7 @@ pub fn format(fmt: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>, String> {
                         }
                         _ => format_g_flags(mag, p, alt, conv == 'G'),
                     };
-                    signed(
-                        digits,
-                        v.is_sign_negative() && v != 0.0 || v < 0.0,
-                        plus,
-                        space,
-                    )
+                    signed(digits, v.is_sign_negative(), plus, space)
                 }
                 .into_bytes()
             }
