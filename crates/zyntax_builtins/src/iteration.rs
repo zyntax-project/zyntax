@@ -600,16 +600,25 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             int(0),
             n.e(),
             vec![
-                kv.decl(call(
-                    "zb_unbox_tuple",
-                    vec![at(&items, i.e())],
-                    anys.clone(),
-                )),
+                // Any iterable of two items is a pair.
+                kv.decl(call("zb_any_iter", vec![at(&items, i.e())], anys.clone())),
                 when(
                     ne(len(&kv), int(2)),
                     vec![fatal(
                         "ValueError",
-                        text("dictionary update sequence element is not a pair"),
+                        add(
+                            add(
+                                add(
+                                    text("dictionary update sequence element #"),
+                                    call("zb_str_of_int", vec![i.e()], string()),
+                                ),
+                                text(" has length "),
+                            ),
+                            add(
+                                call("zb_str_of_int", vec![len(&kv)], string()),
+                                text("; 2 is required"),
+                            ),
+                        ),
                     )],
                 ),
                 expr(call(

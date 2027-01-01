@@ -5851,6 +5851,22 @@ impl<'m> Lowerer<'m> {
         held
     }
 
+    /// `held.update(value)` of two dicts, ahead of the statement.
+    fn dict_update(&mut self, held: Val, value: Val, span: Span) {
+        let other = self.coerce(value, held.ty);
+        let update = call(
+            &tables::dict_fn("update", held.ty),
+            vec![held.node, other],
+            Ty::None,
+            span,
+        );
+        self.hoisted.push(TypedNode::new(
+            TypedStatement::Expression(Box::new(update)),
+            Type::Unknown,
+            span,
+        ));
+    }
+
     /// `held op value` for an augmented assignment. A list extends or
     /// repeats in place, so every alias of it sees the change, and is
     /// itself the result, whether the list is typed or found behind a
@@ -5908,6 +5924,19 @@ impl<'m> Lowerer<'m> {
                 (py::Operator::Add | py::Operator::Mult, Ty::Object) => {
                     self.object_pair_arith(op, held, value, "zb_any_arith_inplace", span)
                 }
+                // `d |= other`: a dict of the library's takes the items.
+                (py::Operator::BitOr, Ty::Object) => {
+                    self.object_pair_arith(op, held, value, "zb_any_arith_inplace", span)
+                }
+                (py::Operator::BitOr, Ty::Dict(_) | Ty::List(_)) => {
+                    let other = self.coerce(value, Ty::Object);
+                    call(
+                        "zb_any_arith_inplace",
+                        vec![code, held.node, other],
+                        Ty::Object,
+                        span,
+                    )
+                }
                 (
                     py::Operator::Add,
                     Ty::List(_)
@@ -5941,6 +5970,11 @@ impl<'m> Lowerer<'m> {
                 node,
                 ty: Ty::Object,
             });
+        }
+        if let (py::Operator::BitOr, Ty::Dict(_), Ty::Dict(_)) = (op, held.ty, value.ty) {
+            let held = self.hold_ahead(held, span);
+            self.dict_update(held.clone(), value, span);
+            return Ok(held);
         }
         let Ty::List(e) = held.ty else {
             return self.arithmetic(op, held, value, value_expr, span);
@@ -10363,6 +10397,20 @@ impl<'m> Lowerer<'m> {
                 });
             }
         }
+        if let (py::Operator::BitOr, Ty::Dict(a), Ty::Dict(b)) = (op, left.ty, right.ty) {
+            let ((ka, va), (kb, vb)) = (types::dict_shape(a), types::dict_shape(b));
+            let ty = types::dict_of(ka.join(kb), va.join(vb)).settled();
+            let right = self.hold_ahead(right, span);
+            let node = call(
+                &tables::dict_fn("copy", ty),
+                vec![self.coerce(left, ty)],
+                ty,
+                span,
+            );
+            let made = self.hold_ahead(Val { node, ty }, span);
+            self.dict_update(made.clone(), right, span);
+            return Ok(made);
+        }
         // Sequences concatenate and repeat. An array concatenates with
         // an array of its own typecode and nothing else.
         match (op, left.ty, right.ty) {
@@ -12296,6 +12344,7 @@ impl<'m> Lowerer<'m> {
                                     node: call("zb_dict_from_any", vec![given.node], library, span),
                                     ty: library,
                                 };
+                                let made = self.checked(made);
                                 self.convert_table(made, dict_ty, span)
                             }
                             // Anything else is a sequence of pairs.
@@ -12306,6 +12355,7 @@ impl<'m> Lowerer<'m> {
                                     node: call("zb_dict_from_tuples", vec![items], library, span),
                                     ty: library,
                                 };
+                                let pairs = self.checked(pairs);
                                 self.convert_table(pairs, dict_ty, span)
                             }
                         };

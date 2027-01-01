@@ -1,0 +1,10 @@
+{1: 2}
+{1: 2}
+{1: 2}
+{'a': 2}
+ValueError dictionary update sequence element #0 has length 3; 2 is required
+TypeError 'int' object is not iterable
+{1: 2}
+{1: 2}
+1 0
+defaultdict(<class 'int'>, {1: 2}) defaultdict(<class 'list'>, {})

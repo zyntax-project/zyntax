@@ -2367,6 +2367,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             any(),
         ))],
     ));
+    let merged = local("merged", dict_ty.clone());
     d.push(define(
         "zb_any_arith",
         &[&code, &a, &b],
@@ -2609,6 +2610,24 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         ],
                         any(),
                     )),
+                ],
+            ),
+            when(
+                and(
+                    eq(code.e(), int(8)),
+                    call("zb_any_dict_pair", vec![a.e(), b.e()], boolean()),
+                ),
+                vec![
+                    merged.decl(call("zb_dict_from_any", vec![a.e()], dict_ty.clone())),
+                    expr(call(
+                        "zb_dict_update",
+                        vec![
+                            merged.e(),
+                            call("zb_dict_from_any", vec![b.e()], dict_ty.clone()),
+                        ],
+                        unit(),
+                    )),
+                    ret(call("zb_dict_box", vec![merged.e()], any())),
                 ],
             ),
             when(
@@ -2878,6 +2897,34 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     dict_ty.clone(),
                 ))],
             ),
+            when(is_keyed_dict(x.e()), {
+                let keys = local("keys", anys.clone());
+                let copied = local("copied", dict_ty.clone());
+                let (at, key) = (local("i", i64()), local("k", any()));
+                let mut s = vec![
+                    keys.decl(shaped_items(x.e(), anys.clone())),
+                    copied.decl(call("zb_dict_new", vec![], dict_ty.clone())),
+                ];
+                s.extend(for_range(
+                    &at,
+                    int(0),
+                    mcall(keys.e(), "len", vec![], i64()),
+                    vec![
+                        key.decl(idx(keys.e(), at.e(), any())),
+                        expr(call(
+                            "zb_dict_set",
+                            vec![
+                                copied.e(),
+                                key.e(),
+                                call("zb_hook_shaped_getitem", vec![x.e(), key.e()], any()),
+                            ],
+                            unit(),
+                        )),
+                    ],
+                ));
+                s.push(ret(copied.e()));
+                s
+            }),
             ret(call(
                 "zb_dict_from_tuples",
                 vec![call("zb_any_iter", vec![x.e()], anys.clone())],
@@ -2951,6 +2998,18 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
+    let is_any_dict = |x: &Local| {
+        and(
+            eq(category(x.e()), int(CUSTOM)),
+            or(is_dict(x.e()), is_keyed_dict(x.e())),
+        )
+    };
+    d.push(define_cold(
+        "zb_any_dict_pair",
+        &[&a, &b],
+        boolean(),
+        vec![ret(and(is_any_dict(&a), is_any_dict(&b)))],
+    ));
     // `a += b` and `a *= n` on a boxed list of the library's own kinds:
     // the list itself grows or empties, so every reference to it sees
     // the change, and is the result. A list of one kind grows in place
@@ -3056,6 +3115,51 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         s
                     }),
                 ],
+            ),
+            when(
+                and(
+                    eq(code.e(), int(8)),
+                    and(is(&ca, CUSTOM), or(is_dict(a.e()), is_keyed_dict(a.e()))),
+                ),
+                {
+                    let given = local("given", dict_ty.clone());
+                    let keys = local("keys", anys.clone());
+                    let (at, key) = (local("i", i64()), local("k", any()));
+                    let mut s = vec![
+                        given.decl(call("zb_dict_from_any", vec![b.e()], dict_ty.clone())),
+                        when(
+                            is_dict(a.e()),
+                            vec![
+                                expr(call(
+                                    "zb_dict_update",
+                                    vec![raw_dict(a.e()), given.e()],
+                                    unit(),
+                                )),
+                                ret(a.e()),
+                            ],
+                        ),
+                        keys.decl(call("zb_dict_keys", vec![given.e()], anys.clone())),
+                    ];
+                    s.extend(for_range(
+                        &at,
+                        int(0),
+                        mcall(keys.e(), "len", vec![], i64()),
+                        vec![
+                            key.decl(idx(keys.e(), at.e(), any())),
+                            expr(call(
+                                "zb_hook_shaped_setitem",
+                                vec![
+                                    a.e(),
+                                    key.e(),
+                                    call("zb_dict_get", vec![given.e(), key.e()], any()),
+                                ],
+                                unit(),
+                            )),
+                        ],
+                    ));
+                    s.push(ret(a.e()));
+                    s
+                },
             ),
             ret(call("zb_any_arith", vec![code.e(), a.e(), b.e()], any())),
         ],

@@ -9307,6 +9307,11 @@ pub(crate) fn binop(op: py::Operator, l: Ty, r: Ty, right: &py::Expr) -> Ty {
             let ((ea, frozen), (eb, _)) = (set_shape(a), set_shape(b));
             set_of(ea.join(eb), frozen)
         }
+        // Two dicts merge into one of either's keys and values.
+        py::Operator::BitOr if let (Ty::Dict(a), Ty::Dict(b)) = (l, r) => {
+            let ((ka, va), (kb, vb)) = (dict_shape(a), dict_shape(b));
+            dict_of(ka.join(kb), va.join(vb))
+        }
         // A set less, or cut to, another value holds values of its own:
         // the other is a set only the runtime knows, or the TypeError.
         py::Operator::BitAnd | py::Operator::Sub
