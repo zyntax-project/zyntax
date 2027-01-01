@@ -7881,6 +7881,7 @@ impl<'m> Lowerer<'m> {
                 (None, Some(kw)) => self.expr_as(&kw.value, Ty::Int)?,
                 (None, None) => int_lit(0, span),
             };
+            let start = self.enumerate_start(start, span);
             if zipped.is_some() {
                 return self.for_pulled(f, seqs, Some(start), extra, span);
             }

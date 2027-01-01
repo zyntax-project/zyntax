@@ -368,7 +368,14 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
             n.e(),
             vec![push(
                 &out,
-                pair(box_int(add(start.e(), i.e())), at(&xs, i.e())),
+                pair(
+                    box_int(if policy.int_overflow.is_some() {
+                        call("zb_add_i64", vec![start.e(), i.e()], i64())
+                    } else {
+                        add(start.e(), i.e())
+                    }),
+                    at(&xs, i.e()),
+                ),
             )],
         ));
         s.push(ret(out.e()));

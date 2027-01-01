@@ -47,7 +47,10 @@ fn constant(e: &py::Expr) -> Option<Constant> {
                 // The magnitude of the least int is part of its spelling.
                 py::UnaryOp::USub => {
                     let literal = matches!(&*u.operand, py::Expr::NumberLiteral(_));
-                    made(inner.value.map(|v| -v), inner.wide && !literal)
+                    made(
+                        inner.value.and_then(i128::checked_neg),
+                        inner.wide && !literal,
+                    )
                 }
                 py::UnaryOp::UAdd => Some(inner),
                 py::UnaryOp::Invert => made(inner.value.map(|v| !v), inner.wide),
@@ -569,6 +572,27 @@ impl Lowerer<'_> {
     }
 
     /// `-n` of an int.
+    /// The first number of an `enumerate`, held: one so near the last int
+    /// that the count could pass it is refused.
+    pub(crate) fn enumerate_start(&mut self, start: Node, span: Span) -> Node {
+        let most = 1i64 << 62;
+        if self.range_of(&start).1 <= most as i128 {
+            return start;
+        }
+        let mut pre = Vec::new();
+        let start = self.operand(start, &mut pre);
+        let far = binary(
+            BinaryOp::Gt,
+            start.clone(),
+            int_lit(most, span),
+            Ty::Bool,
+            span,
+        );
+        self.overflow_if(far, span, &mut pre);
+        self.hoisted.extend(pre);
+        start
+    }
+
     pub(crate) fn int_negated(&mut self, n: Node, span: Span) -> Node {
         let minus = |n: Node| {
             node(

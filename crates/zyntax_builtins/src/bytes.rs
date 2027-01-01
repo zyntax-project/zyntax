@@ -38,7 +38,20 @@ pub(crate) fn parsed(policy: &crate::Policy, s: Expr) -> Expr {
     } else {
         "zb_str_parse_int"
     };
-    call(parse, vec![s], i64())
+    call(
+        parse,
+        vec![call("zb_str_undivided", vec![s], string())],
+        i64(),
+    )
+}
+
+/// The float a text already checked to be a number spells.
+pub(crate) fn parsed_float(s: Expr) -> Expr {
+    call(
+        "zb_str_parse_float",
+        vec![call("zb_str_undivided", vec![s], string())],
+        f64(),
+    )
 }
 
 pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Decl> {
@@ -1821,6 +1834,26 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
     ));
     // int(s) and float(s): the parse, or the ValueError Python raises.
     let s = local("s", string());
+    // A number's text without the underscores between its digits.
+    d.push(define(
+        "zb_str_undivided",
+        &[&s],
+        string(),
+        vec![
+            when(
+                lt(
+                    call("zb_str_index_of", vec![s.e(), text("_")], i64()),
+                    int(0),
+                ),
+                vec![ret(s.e())],
+            ),
+            ret(call(
+                "zb_str_replace",
+                vec![s.e(), text("_"), text("")],
+                string(),
+            )),
+        ],
+    ));
     d.push(define(
         "zb_int_of_str",
         &[&s],
@@ -1857,7 +1890,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                     ),
                 )],
             ),
-            ret(call("zb_str_parse_float", vec![s.e()], f64())),
+            ret(parsed_float(s.e())),
         ],
     ));
     // eval(s) of a number; the frontend handles the names it knows first.
@@ -1872,11 +1905,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
             ),
             when(
                 ne(call("zb_str_is_float_literal", vec![s.e()], i64()), int(0)),
-                vec![ret(call(
-                    "zb_box_f64",
-                    vec![call("zb_str_parse_float", vec![s.e()], f64())],
-                    any(),
-                ))],
+                vec![ret(call("zb_box_f64", vec![parsed_float(s.e())], any()))],
             ),
             fatal(
                 "NameError",

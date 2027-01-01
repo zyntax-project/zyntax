@@ -994,7 +994,7 @@ impl Lowerer<'_> {
                 spec.ty = 'd' as i64;
                 match value.ty {
                     Ty::Float => Val {
-                        node: crate::lower::cast(value.node, Ty::Int, span),
+                        node: self.int_of_float(value.node, span),
                         ty: Ty::Int,
                     },
                     Ty::Int | Ty::Bool => value,

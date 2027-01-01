@@ -700,7 +700,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cat.decl(category(x.e())),
             when(
                 is(&cat, FLOAT),
-                vec![ret(box_i64(cast(get_f64(x.e()), i64())))],
+                vec![ret(box_i64(crate::math::whole(policy, get_f64(x.e()))))],
             ),
             when(is_integral(&cat), vec![ret(x.e())]),
             type_error(add(
@@ -2286,7 +2286,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             add(text("could not convert string to float: "), repr_of(x.e())),
                         )],
                     ),
-                    ret(call("zb_str_parse_float", vec![get_str(x.e())], f64())),
+                    ret(crate::bytes::parsed_float(get_str(x.e()))),
                 ],
             ),
             when(

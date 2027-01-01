@@ -199,13 +199,20 @@ pub(crate) fn declarations(policy: &crate::Policy) -> Vec<Decl> {
         &[&a, &b],
         i64(),
         vec![
-            p.decl(if_expr(lt(a.e(), int(0)), sub(int(0), a.e()), a.e())),
-            q.decl(if_expr(lt(b.e(), int(0)), sub(int(0), b.e()), b.e())),
+            // On the negative side, where the least int has its magnitude. A
+            // remainder by -1 may trap, and the answer is 1 by then.
+            p.decl(if_expr(lt(a.e(), int(0)), a.e(), sub(int(0), a.e()))),
+            q.decl(if_expr(lt(b.e(), int(0)), b.e(), sub(int(0), b.e()))),
             while_(
-                ne(q.e(), int(0)),
+                lt(q.e(), int(-1)),
                 vec![t.decl(rem(p.e(), q.e())), p.set(q.e()), q.set(t.e())],
             ),
-            ret(p.e()),
+            when(eq(q.e(), int(-1)), vec![ret(int(1))]),
+            ret(if policy.int_overflow.is_some() {
+                call("zb_sub_i64", vec![int(0), p.e()], i64())
+            } else {
+                sub(int(0), p.e())
+            }),
         ],
     ));
     let n = local("n", i64());
