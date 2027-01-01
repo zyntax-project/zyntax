@@ -186,7 +186,12 @@ impl Stream {
             Inner::Stdout => std::io::stdout().lock().write_all(bytes),
             Inner::Stderr => std::io::stderr().lock().write_all(bytes),
             Inner::Pipe { child, read: false } => match child.stdin.as_mut() {
-                Some(stdin) => stdin.write_all(bytes),
+                // The write can wait for the process to read, so it reads a
+                // copy.
+                Some(stdin) => {
+                    let bytes = bytes.to_vec();
+                    blocking(|| stdin.write_all(&bytes))
+                }
                 None => Ok(()),
             },
             _ => Err(crate::host_os::errno_error(libc::EBADF)),
