@@ -7,7 +7,10 @@
 use std::path::Path;
 use zynml::{ZynML, ZynMLConfig, ZynMLRuntimeProfile};
 
-fn run_in<T: zynml::FromZyntax>(src: &str, profile: ZynMLRuntimeProfile) -> Result<T, String> {
+fn run_in<T: zynml::FromZyntax + 'static>(
+    src: &str,
+    profile: ZynMLRuntimeProfile,
+) -> Result<T, String> {
     let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/target/zrtl");
     let cfg = ZynMLConfig {
         plugins_dir: plugins.to_string_lossy().to_string(),
@@ -21,7 +24,7 @@ fn run_in<T: zynml::FromZyntax>(src: &str, profile: ZynMLRuntimeProfile) -> Resu
         .map_err(|e| format!("{e:?}"))
 }
 
-fn run<T: zynml::FromZyntax + PartialEq + std::fmt::Debug>(src: &str) -> T {
+fn run<T: zynml::FromZyntax + 'static + PartialEq + std::fmt::Debug>(src: &str) -> T {
     let classic = run_in::<T>(src, ZynMLRuntimeProfile::Classic).expect("the classic runtime");
     let tiered =
         run_in::<T>(src, ZynMLRuntimeProfile::TieredDevelopment).expect("the tiered runtime");

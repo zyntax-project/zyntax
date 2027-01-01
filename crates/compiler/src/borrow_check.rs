@@ -684,7 +684,6 @@ impl<'a> HirBorrowChecker<'a> {
     }
 }
 
-/// Run borrow checking on a module
 /// Check ownership over a copy of the module, and return what it found.
 ///
 /// The move insertion this depends on rewrites call arguments, and no
@@ -692,14 +691,26 @@ impl<'a> HirBorrowChecker<'a> {
 /// never be the compiled one. Taking the copy here rather than asking
 /// callers to remember it is what keeps an analysis from changing what
 /// runs.
+///
+/// A function without a body takes part only by the arguments it consumes,
+/// so the copy leaves out the ones that consume none.
 pub fn check_ownership(module: &HirModule) -> CompilerResult<BorrowCheckResult> {
-    let mut checked = module.clone();
+    let mut checked = HirModule::new(module.name);
+    checked.functions = module
+        .functions
+        .iter()
+        .filter(|(_, f)| {
+            !f.is_external || f.signature.params.iter().any(|p| p.ownership.consumes())
+        })
+        .map(|(id, f)| (*id, f.clone()))
+        .collect();
     crate::move_insert::run_module(&mut checked);
-    let mut runner = crate::analysis::AnalysisRunner::new(checked.clone());
+    let mut runner = crate::analysis::AnalysisRunner::new(checked);
     let analysis = runner.run_all()?;
-    run_borrow_check(&checked, Some(&analysis))
+    run_borrow_check(runner.module(), Some(&analysis))
 }
 
+/// Run borrow checking on a module
 pub fn run_borrow_check(
     module: &HirModule,
     analysis: Option<&ModuleAnalysis>,

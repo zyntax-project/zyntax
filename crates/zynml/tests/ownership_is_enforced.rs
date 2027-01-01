@@ -15,11 +15,16 @@ fn load_under(profile: ZynMLRuntimeProfile, src: &str) -> Result<Vec<String>, St
     rt.load_source(src).map_err(|e| format!("{e:?}"))
 }
 
-/// What every runtime profile says of `src`: the first acceptance, or
-/// the last refusal when all refuse.
+/// What both runtime profiles say of `src`, which has to be the same.
 fn load(src: &str) -> Result<Vec<String>, String> {
-    load_under(ZynMLRuntimeProfile::Classic, src)
-        .or_else(|_| load_under(ZynMLRuntimeProfile::TieredDevelopment, src))
+    let classic = load_under(ZynMLRuntimeProfile::Classic, src);
+    let tiered = load_under(ZynMLRuntimeProfile::TieredDevelopment, src);
+    assert_eq!(
+        classic.is_ok(),
+        tiered.is_ok(),
+        "classic {classic:?}, tiered {tiered:?}"
+    );
+    classic
 }
 
 /// Releasing the same buffer twice does not compile.

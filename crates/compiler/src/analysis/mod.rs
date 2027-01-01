@@ -234,6 +234,11 @@ impl AnalysisRunner {
         Self { module }
     }
 
+    /// The module the analyses are of.
+    pub fn module(&self) -> &HirModule {
+        &self.module
+    }
+
     /// Run all analyses
     pub fn run_all(&mut self) -> CompilerResult<ModuleAnalysis> {
         let ids: Vec<HirId> = self.module.functions.keys().copied().collect();
