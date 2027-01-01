@@ -1,0 +1,6 @@
+file	true	6	true
+closed file	false	file_methods_dynamic.lua:7: attempt to use a closed file
+one
+2
+FILE*	true
+true	nil
