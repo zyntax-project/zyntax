@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798808316,"nonce":"e8JFOa1QB5Anc/VGBH2h2zbHJrw=","message":"Fixed in e82cf0ad079cbcd9a18d02dc7b765e7accdda1c7: assigning a class attribute through a subclass gives that class its own. Cases class/class_attribute_of_subclass and class_attribute_redeclared.","files":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1798808316,"nonce":"Y3xbFHXPl3hUL+rc3W1lWhF7yM0=","status":2}]}
