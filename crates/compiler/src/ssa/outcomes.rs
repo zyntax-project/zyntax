@@ -38,7 +38,7 @@ impl Outcome {
 
 impl SsaBuilder {
     /// The optional or result type that `ty` spells.
-    fn outcome_type(&self, ty: &Type) -> Option<Type> {
+    pub(super) fn outcome_type(&self, ty: &Type) -> Option<Type> {
         match ty {
             Type::Optional(_) | Type::Result { .. } => Some(ty.clone()),
             Type::Named { id, type_args, .. } => {
@@ -97,7 +97,11 @@ impl SsaBuilder {
 
     /// Go on in a new block where each `(value, block)` ends up, with
     /// the value of the one control came from.
-    fn join_values(&mut self, incoming: Vec<(HirId, HirId)>, ty: HirType) -> (HirId, HirId) {
+    pub(super) fn join_values(
+        &mut self,
+        incoming: Vec<(HirId, HirId)>,
+        ty: HirType,
+    ) -> (HirId, HirId) {
         let end = self.new_block();
         for (_, block) in &incoming {
             self.set_pattern_branch(*block, end);

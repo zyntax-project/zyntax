@@ -5,6 +5,7 @@
 //! by Braun et al.
 
 mod closures;
+mod equality;
 mod outcomes;
 mod patterns;
 mod variants;
@@ -3756,7 +3757,13 @@ impl SsaBuilder {
                 let started = block_id;
                 let mut block_id = block_id;
                 let left_val = self.translate_operand(&mut block_id, left)?;
-                let right_val = self.translate_operand(&mut block_id, right)?;
+                let right_val = if matches!(op, FrontendOp::Eq | FrontendOp::Ne)
+                    && self.has_comparable_parts(&left_with_type.ty)
+                {
+                    self.translate_into(&mut block_id, right, &left_with_type.ty)?
+                } else {
+                    self.translate_operand(&mut block_id, right)?
+                };
 
                 // First-class SIMD: when either lowered operand is a
                 // vector register this is element-wise vector
@@ -3789,6 +3796,18 @@ impl SsaBuilder {
                 if let Some(equality) = equality
                     && let Some(result) = self
                         .emit_enum_comparison(block_id, equality, left_val, right_val, expr.span)?
+                {
+                    self.settle(started, block_id);
+                    return Ok(result);
+                }
+                if let Some(equality) = equality
+                    && let Some(result) = self.emit_comparison_by_parts(
+                        &mut block_id,
+                        equality,
+                        &left_with_type.ty,
+                        (left_val, right_val),
+                        expr.span,
+                    )?
                 {
                     self.settle(started, block_id);
                     return Ok(result);
