@@ -216,6 +216,7 @@ pub(crate) fn for_each_free_block(mut f: impl FnMut(usize)) {
             }
         };
         walk(&p.free);
+        walk(&p.parked);
         walk(&p.swept);
         for class in 0..CLASSES {
             let mut next = p.fresh[class].get();
@@ -236,6 +237,7 @@ pub(crate) fn clear_free_lists() {
         for list in p
             .free
             .iter()
+            .chain(p.parked.iter())
             .chain(p.swept.iter())
             .chain(p.fresh.iter())
             .chain(p.fresh_end.iter())
@@ -280,6 +282,10 @@ struct Lists {
     /// next pointer in its payload, which is why a class must be at
     /// least a pointer wide.
     free: [Cell<*mut u8>; CLASSES],
+    /// Blocks released while a collection is due, kept from reuse so
+    /// that the free lists run out and the next request starts it. The
+    /// sweep serves them again; without one, [`alloc_slow`] does.
+    parked: [Cell<*mut u8>; CLASSES],
     /// Unused reserved blocks in [fresh, fresh_end), with no payload links.
     /// Cleared before a sweep can retire or reassign their slab.
     fresh: [Cell<*mut u8>; CLASSES],
@@ -304,6 +310,7 @@ const NO_LISTS: [Cell<*mut u8>; CLASSES] = [const { Cell::new(std::ptr::null_mut
 const fn new_lists() -> Lists {
     Lists {
         free: NO_LISTS,
+        parked: NO_LISTS,
         fresh: NO_LISTS,
         fresh_end: NO_LISTS,
         swept: NO_LISTS,
@@ -583,6 +590,20 @@ unsafe fn alloc_slow(class: usize, size: usize) -> *mut u8 {
         if !swept.is_null() {
             crate::collector::note_spent(slot_bytes(class));
             return swept;
+        }
+    }
+    // What was set aside for a collection that did not run, or was
+    // released by what ran after one.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let released = with_pool(|p| {
+            if p.free[class].get().is_null() {
+                p.free[class].set(p.parked[class].replace(std::ptr::null_mut()));
+            }
+            pop(&p.free[class])
+        });
+        if !released.is_null() {
+            return released;
         }
     }
     if !refill(class) {
@@ -867,6 +888,10 @@ pub unsafe extern "C" fn zyntax_free(ptr: *mut u8) {
     #[cfg(debug_assertions)]
     std::ptr::write_bytes(block, POISON, slot_bytes(class));
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let parked = crate::collector::parks_released(slot_bytes(class));
+    #[cfg(target_arch = "wasm32")]
+    let parked = false;
     with_pool(|p| {
         // A thread that frees will allocate from its own list without
         // ever carving, which is the other way a second mutator
@@ -877,8 +902,13 @@ pub unsafe extern "C" fn zyntax_free(ptr: *mut u8) {
         // holds nothing a live one needed, and the poison above is
         // overwritten here for that word alone, which is why the test
         // for it reads past the first pointer.
-        *(block as *mut *mut u8) = p.free[class].get();
-        p.free[class].set(block);
+        let list = if parked {
+            &p.parked[class]
+        } else {
+            &p.free[class]
+        };
+        *(block as *mut *mut u8) = list.get();
+        list.set(block);
     });
 }
 

@@ -47,7 +47,10 @@
 //! live, or a floor below which no collection is worth its time. The
 //! pool spends the budget on what it carves from slab space, takes
 //! from libc, or hands back out from what the last sweep reclaimed;
-//! a block the program itself released and takes again costs nothing.
+//! a block the program itself released and takes again costs nothing,
+//! unless the program sees objects die (finalizers, weak entries): then
+//! released storage is spent too, and once the budget is used up it is
+//! kept from reuse until the collection that is due has run.
 //! So a program whose drop analysis releases everything it makes
 //! never collects at all, and one that releases nothing collects once
 //! per live set's worth of allocation, with the heap held near twice
@@ -440,6 +443,22 @@ pub(crate) fn note_spent(bytes: usize) {
     update(|l| l.spent += bytes);
 }
 
+/// Count a block of `bytes` the program released, and say whether it is
+/// kept from reuse until the next collection. Where the program sees
+/// objects die it waits for collections, so storage that only goes round
+/// the free lists has to bring one on too. Elsewhere a released block
+/// costs nothing.
+#[inline]
+pub(crate) fn parks_released(bytes: usize) -> bool {
+    DEATHS_VISIBLE.load(Ordering::Relaxed) && spend_released(bytes)
+}
+
+#[inline(never)]
+fn spend_released(bytes: usize) -> bool {
+    note_spent(bytes);
+    wants_collection()
+}
+
 /// Whether this collector runs and the calling thread is the one it
 /// belongs to.
 pub fn collecting_here() -> bool {
@@ -538,8 +557,8 @@ pub struct Stats {
     /// Bytes reached by the last collection.
     pub live: usize,
     /// Bytes spent against the budget since the last collection, on
-    /// the calling thread: fresh storage and reclaimed blocks handed
-    /// out again.
+    /// the calling thread: fresh storage, reclaimed blocks handed out
+    /// again and, where the program sees objects die, what it released.
     pub allocated: usize,
     /// Threads the last collection marked on, counting the one that
     /// collected.
