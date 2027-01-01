@@ -28,8 +28,20 @@ impl Shape<'_> {
     }
 }
 
+/// Which of its type's values a form stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// Those of the variant the patterns number alike.
+    Variant,
+    /// Sequences of this many elements, or of at least as many.
+    Length { count: usize, or_more: bool },
+    /// The integers or characters from the first to the last.
+    Span(i128, i128),
+}
+
 /// One way a value of some type can be made, and what it is made of.
 struct Form {
+    of: Of,
     name: String,
     /// The components' names, when they are given by name.
     fields: Option<Vec<InternedString>>,
@@ -39,14 +51,59 @@ struct Form {
 impl Form {
     fn plain(name: impl Into<String>, parts: Vec<Type>) -> Self {
         Form {
+            of: Of::Variant,
             name: name.into(),
             fields: None,
             parts,
         }
     }
 
+    /// The patterns `head` has for the parts of this form, when it takes
+    /// values of the form at all. `index` is the form's place.
+    fn parts_of<'s, 'a>(
+        &self,
+        index: usize,
+        head: &'s Shape<'a>,
+        any: &'s Shape<'a>,
+    ) -> Option<Row<'s, 'a>> {
+        let width = self.parts.len();
+        let shapes = |parts: &'s [Part<'a>]| parts.iter().map(|p| &p.shape);
+        Some(match head {
+            Shape::Any => vec![any; width],
+            Shape::Variant(at, parts) if *at == index => shapes(parts).collect(),
+            Shape::Tuple(parts) => shapes(parts).collect(),
+            Shape::Struct(fields) => fields.iter().map(|(_, p)| &p.shape).collect(),
+            Shape::Deref(part) => vec![&part.shape],
+            Shape::Sequence { front, rest, back } => {
+                let Of::Length { count, or_more } = self.of else {
+                    return None;
+                };
+                let given = front.len() + back.len();
+                if given > count || (!rest && (given < count || or_more)) {
+                    return None;
+                }
+                shapes(front)
+                    .chain(std::iter::repeat_n(any, count - given))
+                    .chain(shapes(back))
+                    .collect()
+            }
+            Shape::Literal(TypedLiteralPattern::Bool(b)) if *b as usize == index => vec![],
+            Shape::Literal(TypedLiteralPattern::Unit) => vec![],
+            Shape::Literal(_) | Shape::Range { .. } => match (self.of, span_of(head)) {
+                (Of::Span(first, last), Some((from, to))) if from <= first && last <= to => vec![],
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
     /// A value of this form with the given components, as source.
     fn spell(&self, parts: &[String]) -> String {
+        if let Of::Length { or_more, .. } = self.of {
+            let rest = or_more.then(|| "..".to_string());
+            let parts: Vec<_> = parts.iter().cloned().chain(rest).collect();
+            return format!("[{}]", parts.join(", "));
+        }
         match &self.fields {
             Some(names) => {
                 let parts: Vec<_> = names
@@ -60,6 +117,128 @@ impl Form {
             None => format!("{}({})", self.name, parts.join(", ")),
         }
     }
+}
+
+/// The integers or characters `shape` takes, when it is one or a range of
+/// them.
+fn span_of(shape: &Shape) -> Option<(i128, i128)> {
+    let number = |literal: &TypedLiteralPattern| match literal {
+        TypedLiteralPattern::Integer(n) => Some(*n),
+        TypedLiteralPattern::Char(c) => Some(*c as i128),
+        TypedLiteralPattern::Byte(b) => Some(*b as i128),
+        _ => None,
+    };
+    match shape {
+        Shape::Literal(literal) => number(literal).map(|n| (n, n)),
+        Shape::Range {
+            start,
+            end,
+            inclusive,
+        } => Some((number(start)?, number(end)? - i128::from(!inclusive))),
+        _ => None,
+    }
+}
+
+/// The least and the greatest value of an integer type or of `char`.
+fn bounds(ty: &Type) -> Option<(i128, i128)> {
+    let Type::Primitive(prim) = ty else {
+        return None;
+    };
+    let signed = |bits: u32| (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
+    let unsigned = |bits: u32| (0, (1i128 << bits) - 1);
+    let word = crate::target_pointer_size() as u32 * 8;
+    Some(match prim {
+        PrimitiveType::I8 => signed(8),
+        PrimitiveType::I16 => signed(16),
+        PrimitiveType::I32 => signed(32),
+        PrimitiveType::I64 => signed(64),
+        PrimitiveType::ISize => signed(word),
+        PrimitiveType::U8 => unsigned(8),
+        PrimitiveType::U16 => unsigned(16),
+        PrimitiveType::U32 => unsigned(32),
+        PrimitiveType::U64 => unsigned(64),
+        PrimitiveType::USize => unsigned(word),
+        PrimitiveType::Char => (0, char::MAX as i128),
+        _ => return None,
+    })
+}
+
+/// The values from `least` to `greatest`, cut wherever a range or literal
+/// among `heads` starts or ends, so each takes all of a piece or none. What
+/// lies between single values is spelled as any other value.
+fn pieces<'s, 'a: 's>(
+    heads: impl Iterator<Item = &'s Shape<'a>>,
+    (least, greatest): (i128, i128),
+    character: bool,
+) -> Vec<Form> {
+    let mut starts = vec![least];
+    let mut ranges = false;
+    for head in heads {
+        if let Some((from, to)) = span_of(head) {
+            starts.extend([from, to + 1]);
+            ranges |= matches!(head, Shape::Range { .. });
+        }
+    }
+    starts.retain(|at| (least..=greatest).contains(at));
+    starts.sort_unstable();
+    starts.dedup();
+    let ends = starts.iter().skip(1).map(|next| next - 1).chain([greatest]);
+    let spell = |n: i128| match char::from_u32(n as u32) {
+        Some(c) if character => format!("{c:?}"),
+        _ => n.to_string(),
+    };
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&first, last)| Form {
+            of: Of::Span(first, last),
+            name: if first == last {
+                spell(first)
+            } else if !ranges {
+                "_".to_string()
+            } else {
+                format!("{}..={}", spell(first), spell(last))
+            },
+            fields: None,
+            parts: vec![],
+        })
+        .collect()
+}
+
+/// Sequences of each length the patterns among `heads` tell apart, and
+/// the longer ones as one form. `None` when no head is a sequence.
+fn lengths<'s, 'a: 's>(heads: impl Iterator<Item = &'s Shape<'a>>) -> Option<Vec<Form>> {
+    let mut element = None;
+    let mut longest = None::<(usize, usize, usize)>;
+    for head in heads {
+        let Shape::Sequence { front, rest, back } = head else {
+            continue;
+        };
+        element = element.or_else(|| front.iter().chain(back).next().map(|p| p.ty.clone()));
+        let (exact, ahead, behind) = longest.get_or_insert((0, 0, 0));
+        if *rest {
+            *ahead = front.len().max(*ahead);
+            *behind = back.len().max(*behind);
+        } else {
+            *exact = front.len().max(*exact);
+        }
+    }
+    let (exact, ahead, behind) = longest?;
+    let most = (exact + 1).max(ahead + behind);
+    let element = element.unwrap_or(Type::Unknown);
+    Some(
+        (0..=most)
+            .map(|count| Form {
+                of: Of::Length {
+                    count,
+                    or_more: count == most,
+                },
+                name: String::new(),
+                fields: None,
+                parts: vec![element.clone(); count],
+            })
+            .collect(),
+    )
 }
 
 impl SsaBuilder {
@@ -120,7 +299,13 @@ impl SsaBuilder {
         let forms = if split.iter().all(|row| matches!(row[0], Shape::Any)) {
             None
         } else {
-            self.forms(first)
+            let heads = || split.iter().map(|row| row[0]);
+            lengths(heads())
+                .or_else(|| {
+                    let character = matches!(first, Type::Primitive(PrimitiveType::Char));
+                    Some(pieces(heads(), bounds(first)?, character))
+                })
+                .or_else(|| self.forms(first))
         };
         let Some(forms) = forms else {
             // The type has too many values to list, or no row looks at
@@ -139,20 +324,7 @@ impl SsaBuilder {
             let rows: Vec<Row> = split
                 .iter()
                 .filter_map(|row| {
-                    let mut parts: Row = match row[0] {
-                        Shape::Any => vec![any; width],
-                        Shape::Variant(at, parts) if *at == index => {
-                            parts.iter().map(|p| &p.shape).collect()
-                        }
-                        Shape::Tuple(parts) => parts.iter().map(|p| &p.shape).collect(),
-                        Shape::Struct(fields) => fields.iter().map(|(_, p)| &p.shape).collect(),
-                        Shape::Deref(part) => vec![&part.shape],
-                        Shape::Literal(TypedLiteralPattern::Bool(b)) if *b as usize == index => {
-                            vec![]
-                        }
-                        Shape::Literal(TypedLiteralPattern::Unit) => vec![],
-                        _ => return None,
-                    };
+                    let mut parts = form.parts_of(index, row[0], any)?;
                     parts.extend_from_slice(&row[1..]);
                     Some(parts)
                 })
@@ -204,6 +376,7 @@ impl SsaBuilder {
                         let fields: Option<Vec<_>> =
                             variant.payload.iter().map(|(name, _)| *name).collect();
                         Form {
+                            of: Of::Variant,
                             name: text(variant.name).to_string(),
                             fields: fields.filter(|names| !names.is_empty()),
                             parts: variant.payload.into_iter().map(|(_, ty)| ty).collect(),
@@ -224,6 +397,7 @@ impl SsaBuilder {
                 let (name, fields) = self.struct_fields(ty)?;
                 let (names, parts) = fields.into_iter().unzip();
                 Some(vec![Form {
+                    of: Of::Variant,
                     name: text(name).to_string(),
                     fields: Some(names),
                     parts,
