@@ -78,7 +78,13 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
                 ],
                 any(),
             )),
-            when(is_nil(handler.e()), vec![ret(nil())]),
+            when(
+                is_nil(handler.e()),
+                vec![
+                    type_error(text("attempt to index a string value"), int(OPERAND_LEFT)),
+                    ret(nil()),
+                ],
+            ),
             when(
                 is_func(handler.e()),
                 vec![ret(call(

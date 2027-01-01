@@ -614,7 +614,14 @@ pub(super) fn append(context: &Context, t: &Types, d: &mut Vec<Decl>) {
                     any(),
                 ))],
             ),
-            when(eq(category(o.e()), int(STR)), vec![ret(nil())]),
+            when(
+                eq(category(o.e()), int(STR)),
+                vec![ret(call(
+                    "zl_string_member",
+                    vec![o.e(), box_i64(i.e())],
+                    any(),
+                ))],
+            ),
             type_index(o, box_i64(i.e())),
             not_indexable(o),
             ret(nil()),
