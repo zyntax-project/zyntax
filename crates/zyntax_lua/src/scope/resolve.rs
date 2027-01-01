@@ -37,6 +37,7 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
         library_reads: HashSet::default(),
         require_calls: HashSet::default(),
         no_module_vars,
+        top_skipped: false,
     };
     w.out.funcs.push(FuncInfo {
         params: Vec::new(),

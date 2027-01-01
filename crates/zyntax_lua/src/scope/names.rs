@@ -418,10 +418,11 @@ impl Walker {
     }
 
     /// A global assigned here; the first mention of a global being an
-    /// assignment at the outermost block makes it initialized.
+    /// assignment at the outermost block makes it initialized, unless a
+    /// `goto` may have skipped that assignment.
     pub(super) fn global_write(&mut self, name: String) {
         *self.out.global_writes.entry(name.clone()).or_insert(0) += 1;
-        let top = self.current() == CHUNK && self.frames[0].blocks.len() == 1;
+        let top = self.current() == CHUNK && self.frames[0].blocks.len() == 1 && !self.top_skipped;
         if top && !self.out.mentioned.contains(&name) {
             self.out.globals_initialized.insert(name.clone());
         }

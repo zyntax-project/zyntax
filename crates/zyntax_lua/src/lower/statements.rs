@@ -212,12 +212,8 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                         .binding(token)
                         .cloned()
                         .unwrap_or_else(|| Binding::Global(ident(token).into_owned()));
-                    if let Binding::Global(name) = &binding
-                        && self.scopes().known_global_function(name) == Some(id)
-                    {
-                        // The typed entry is the function.
-                        return Ok(());
-                    }
+                    // The one record of the function: every read of the
+                    // name yields it.
                     let record = self.function_value(id, span);
                     let st = match binding {
                         Binding::Local(v) | Binding::Upvalue(v) => self.write_var(v, record, span),

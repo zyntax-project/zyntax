@@ -241,9 +241,6 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let desc = self.m.env_var.and_then(|_| self.env_var_desc(true));
             return Ok(self.index_read(g, key, desc, span));
         }
-        if let Some(f) = self.scopes().known_global_function(name) {
-            return Ok(self.function_value(f, span));
-        }
         if !self.scopes().global_writes.contains_key(name) {
             if let Some(v) = self.preset_value(name, span) {
                 return Ok(v);
@@ -281,22 +278,41 @@ impl<'m, 'a> Lowerer<'m, 'a> {
             let desc = self.m.env_var.and_then(|_| self.env_var_desc(true));
             return Ok(self.index_write(g, key, value, desc, span));
         }
-        if self.scopes().known_global_function(name).is_some() {
-            // The one declaration of a known function is its typed
-            // entry; nothing is stored.
-            return Ok(stmt(
-                TypedStatement::Block(TypedBlock {
-                    statements: Vec::new(),
-                    span,
-                }),
-                span,
-            ));
-        }
         let ty = self.typer().global_ty(name);
         let symbol = Module::global_symbol(name);
         self.m.declare_module_var(symbol, ty);
         let value = self.coerce(value, ty);
         Ok(assign(var(symbol, self.ir(ty), span), value, span))
+    }
+
+    /// Drop, from the chunk's lowered `statements`, the records stored
+    /// into globals that only direct calls reach: the function's typed
+    /// entry is all those need.
+    pub(super) fn drop_unread_records(&self, statements: &mut Vec<St>) {
+        // The debug library finds a function by its record.
+        if self.m.debug.is_some() {
+            return;
+        }
+        let scopes = self.scopes();
+        let unread: HashSet<InternedString> = scopes
+            .global_functions
+            .keys()
+            .filter(|name| scopes.known_global_function(name).is_some())
+            .map(|name| Module::global_symbol(name))
+            .filter(|symbol| !self.m.assigned_vars.borrow().contains(symbol))
+            .collect();
+        statements.retain(|s| {
+            let TypedStatement::Expression(e) = &s.node else {
+                return true;
+            };
+            let TypedExpression::Binary(b) = &e.node else {
+                return true;
+            };
+            let TypedExpression::Variable(target) = &b.left.node else {
+                return true;
+            };
+            b.op != BinaryOp::Assign || !unread.contains(target)
+        });
     }
 
     /// What the global `name` holds when the program starts, when it

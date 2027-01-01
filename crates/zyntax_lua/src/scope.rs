@@ -405,11 +405,12 @@ impl Scopes {
             .collect();
     }
 
-    /// The function a global name is, when it is declared once by a
+    /// The one function a global name ever holds: it is declared by a
     /// top-level `function name()` and assigned nowhere else, no global
     /// can be reached through the globals table, and a library value of
-    /// the name is never read before the declaration.
-    pub fn known_global_function(&self, name: &str) -> Option<FuncId> {
+    /// the name is never read before the declaration. Before that
+    /// declaration runs the name is nil.
+    pub fn sole_global_function(&self, name: &str) -> Option<FuncId> {
         if self.dynamic_globals
             || (crate::types::preset_global(name) && !self.globals_initialized.contains(name))
         {
@@ -417,6 +418,13 @@ impl Scopes {
         }
         let f = *self.global_functions.get(name)?;
         (self.global_writes.get(name).copied().unwrap_or(0) == 1).then_some(f)
+    }
+
+    /// [`Self::sole_global_function`] of a name no code mentions before
+    /// its declaration has run: every read is the function.
+    pub fn known_global_function(&self, name: &str) -> Option<FuncId> {
+        self.sole_global_function(name)
+            .filter(|_| self.globals_initialized.contains(name))
     }
 
     /// Whether a variable holds a function from its declaration on and
@@ -438,7 +446,8 @@ impl Scopes {
                         Init::Function(f) if !self.var(*u).assigned => f,
                         _ => return false,
                     },
-                    Some(Binding::Global(name)) => match self.known_global_function(name) {
+                    // The call returned, so the callee was declared.
+                    Some(Binding::Global(name)) => match self.sole_global_function(name) {
                         Some(f) => f,
                         None => return false,
                     },
@@ -506,6 +515,9 @@ struct Walker {
     /// Whether the chunk's outermost locals are kept as any function's
     /// locals rather than module variables.
     no_module_vars: bool,
+    /// Whether a `goto` passed already may have skipped statements of
+    /// the chunk's outermost block.
+    top_skipped: bool,
 }
 
 #[cfg(test)]
@@ -763,6 +775,35 @@ mod tests {
         ] {
             let s = scopes(source);
             assert!(s.debug_rebinds && s.debug_setlocal, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_global_function_is_known_once_its_declaration_has_run() {
+        let known = |source: &str| scopes(source).known_global_function("f").is_some();
+        for source in [
+            "function f() end f()",
+            "function f(n) return f(n) end",
+            "function f() end local function g() return f() end",
+            "for i = 1, 2 do goto next; ::next:: end function f() end f()",
+        ] {
+            assert!(known(source), "{source}");
+        }
+        for source in [
+            "f() function f() end",
+            "local function g() return f() end function f() end",
+            "function f() end f = nil",
+            "if x then function f() end end f()",
+            "goto past; function f() end ::past:: f()",
+        ] {
+            assert!(!known(source), "{source}");
+            let s = scopes(source);
+            let sole = s.sole_global_function("f").is_some();
+            assert_eq!(
+                sole,
+                !source.contains("f = nil") && !source.starts_with("if"),
+                "{source}"
+            );
         }
     }
 

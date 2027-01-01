@@ -138,6 +138,7 @@ pub(crate) fn program(
                 .iter()
                 .any(|(n, _)| *n == intern(RETURNED));
             for (k, mut body) in segments.into_iter().enumerate() {
+                main.drop_unread_records(&mut body);
                 if main.entry_line {
                     body.insert(0, entry_line_save(span));
                 }
@@ -177,6 +178,7 @@ pub(crate) fn program(
             driver
         } else {
             let mut statements = main.block(ast.nodes())?;
+            main.drop_unread_records(&mut statements);
             if main.entry_line {
                 statements.insert(0, entry_line_save(span));
             }

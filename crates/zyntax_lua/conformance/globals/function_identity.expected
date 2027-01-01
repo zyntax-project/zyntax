@@ -1,0 +1,13 @@
+true
+true	true
+1
+true	nil
+false	function_identity.lua:7: attempt to call a nil value (global 'h')
+function	h
+true	true	false
+false	1	2
+true
+true
+true
+no m yet
+true

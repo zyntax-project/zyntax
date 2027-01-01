@@ -1,0 +1,7 @@
+false	function_before_declaration.lua:2: attempt to call a nil value (global 'later')
+nil	true
+argument
+false	function_before_declaration.lua:5: attempt to call a nil value (global 'later')
+2	function
+nil	false	function_before_declaration.lua:14: attempt to call a nil value (global 'skipped')
+kept	true

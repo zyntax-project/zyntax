@@ -401,6 +401,15 @@ impl Walker {
                     .rev()
                     .find_map(|labels| labels.get(&name).copied());
                 if let Some(id) = target {
+                    // A label of the chunk's outermost block further on.
+                    let ahead = self
+                        .out
+                        .labels
+                        .iter()
+                        .any(|(at, label)| *label == id && *at > pos_of(g.goto_token()));
+                    if self.current() == CHUNK && self.out.label_depths[&id] == 1 && ahead {
+                        self.top_skipped = true;
+                    }
                     self.out.gotos.insert(pos_of(g.goto_token()), id);
                 }
             }
