@@ -1355,31 +1355,47 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let count = local("count", i64());
     let loaded = local("loaded", string());
     let old_len = local("old_len", i64());
+    // A write into the buffer; anything but an open file to write to is
+    // told apart out of line.
+    let state = local("state", i64());
     d.push(define(
         "zb_file_write",
         &[&f, &written],
         unit(),
         vec![
+            state.decl(file_flags()),
+            if_(
+                and(
+                    eq(bitand(state.e(), int(CLOSED | STDOUT | STDERR)), int(0)),
+                    ne(bitand(state.e(), int(WRITE | APPEND)), int(0)),
+                ),
+                vec![expr(call("zb_file_fill", vec![f.e(), written.e()], unit()))],
+                vec![expr(call(
+                    "zb_file_write_other",
+                    vec![f.e(), written.e()],
+                    unit(),
+                ))],
+            ),
+            ret_void(),
+        ],
+    ));
+    // A write to a closed file or one opened to read, which fail, or to
+    // one of the process's own streams.
+    d.push(define_cold(
+        "zb_file_write_other",
+        &[&f, &written],
+        unit(),
+        vec![
             closed_check(),
-            when(
-                eq(bitand(file_flags(), int(WRITE | APPEND)), int(0)),
-                vec![fatal("UnsupportedOperation", text("not writable"))],
-            ),
-            when(
+            if_(
                 ne(bitand(file_flags(), int(STDOUT)), int(0)),
-                vec![
-                    expr(call("zb_print", vec![written.e()], unit())),
-                    ret_void(),
-                ],
+                vec![expr(call("zb_print", vec![written.e()], unit()))],
+                vec![if_(
+                    ne(bitand(file_flags(), int(STDERR)), int(0)),
+                    vec![expr(call("zb_eprint", vec![written.e()], unit()))],
+                    vec![fatal("UnsupportedOperation", text("not writable"))],
+                )],
             ),
-            when(
-                ne(bitand(file_flags(), int(STDERR)), int(0)),
-                vec![
-                    expr(call("zb_eprint", vec![written.e()], unit())),
-                    ret_void(),
-                ],
-            ),
-            expr(call("zb_file_fill", vec![f.e(), written.e()], unit())),
             ret_void(),
         ],
     ));
