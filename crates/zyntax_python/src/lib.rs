@@ -514,6 +514,10 @@ fn parse_with_host(
     hosts: &HostResolver<'_>,
     uncaught: Uncaught,
 ) -> Result<TypedProgram> {
+    // The one name `register_runtime` interns. Taken first here too, so
+    // every name gets the same handle whichever thread runs ahead, and a
+    // map keyed by name is walked in the same order in every run.
+    intern(lower::PENDING);
     // A record shape the lowering demotes is typed again as a dict, so
     // the program is read again without it; shapes only ever leave.
     let mut demoted: HashSet<Vec<String>> = HashSet::default();

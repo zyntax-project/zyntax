@@ -18,6 +18,10 @@ static ALLOCATOR: allocation_audit::CountingAllocator = allocation_audit::Counti
 /// thread's is 8 MB on Linux and macOS and 1 MB on Windows.
 const STACK_BYTES: usize = 1 << 30;
 
+/// The stack the program is parsed on, deep enough for any nesting the
+/// program's own stack would take.
+const PARSE_STACK_BYTES: usize = STACK_BYTES;
+
 /// Interpreted calls of a function before its baseline compiles.
 const PYTHON_BASELINE_THRESHOLD: u32 = 80;
 
@@ -103,9 +107,8 @@ fn run() -> ExitCode {
     let mut lap = |what: &str| {
         #[cfg(feature = "allocation-audit")]
         allocation_audit::set_phase(match what {
-            "parse" => Phase::Runtime,
             "runtime" => Phase::Register,
-            "register" => Phase::Lower,
+            "parse" => Phase::Lower,
             "compile" => Phase::Execute,
             _ => Phase::Other,
         });
@@ -141,23 +144,6 @@ fn run() -> ExitCode {
             }
         }
     }
-    #[cfg(feature = "allocation-audit")]
-    allocation_audit::set_phase(Phase::Parse);
-    let program = match zyntax_python::parse_program_with(&source, &file, &resolve) {
-        Ok(p) => p,
-        Err(e) => {
-            // Shown against the file it happened in.
-            let (name, text) = match e.module().and_then(|m| resolve(m).map(|t| (m, t))) {
-                Some((module, text)) => (module.to_string(), text),
-                None => (file.clone(), source.clone()),
-            };
-            // Colour follows the terminal, NO_COLOR and CLICOLOR_FORCE.
-            let colors = zyntax_typed_ast::diagnostics::colors_enabled();
-            eprint!("{}", e.render(&name, &text, colors));
-            return ExitCode::from(3);
-        }
-    };
-    lap("parse");
     // Only the LLVM build changes the default backend.
     #[allow(unused_mut)]
     let mut config = TieredConfig::default();
@@ -173,21 +159,48 @@ fn run() -> ExitCode {
         config.tier2_backend = zyntax_compiler::tiered_backend::Tier2Backend::LLVM;
         config.llvm_install_hold_ms = zyntax_compiler::tiered_backend::SCRIPT_LLVM_INSTALL_HOLD_MS;
     }
-    let mut rt = match TieredRuntime::new(config) {
+    // The runtime does not depend on the program, so it is made while the
+    // program is parsed. It stays on this thread, which runs the program,
+    // and which parses too where a second such stack may not be reserved.
+    let parse = || {
+        #[cfg(feature = "allocation-audit")]
+        allocation_audit::set_phase(Phase::Parse);
+        zyntax_python::parse_program_with(&source, &file, &resolve)
+    };
+    let (parsed, runtime) = std::thread::scope(|scope| {
+        let parser = std::thread::Builder::new()
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, parse);
+        #[cfg(feature = "allocation-audit")]
+        allocation_audit::set_phase(Phase::Runtime);
+        let runtime = start_runtime(config, &mut lap);
+        let parsed = match parser {
+            Ok(parser) => parser
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Err(_) => parse(),
+        };
+        (parsed, runtime)
+    });
+    let mut rt = match runtime {
         Ok(rt) => rt,
+        Err(code) => return code,
+    };
+    let program = match parsed {
+        Ok(p) => p,
         Err(e) => {
-            eprintln!("zypy: runtime: {e}");
-            return ExitCode::from(4);
+            // Shown against the file it happened in.
+            let (name, text) = match e.module().and_then(|m| resolve(m).map(|t| (m, t))) {
+                Some((module, text)) => (module.to_string(), text),
+                None => (file.clone(), source.clone()),
+            };
+            // Colour follows the terminal, NO_COLOR and CLICOLOR_FORCE.
+            let colors = zyntax_typed_ast::diagnostics::colors_enabled();
+            eprint!("{}", e.render(&name, &text, colors));
+            return exit_now(rt, 3);
         }
     };
-    lap("runtime");
-    if let Err(e) = zyntax_python::register_runtime(&mut rt) {
-        eprintln!("zypy: runtime: {e}");
-        return ExitCode::from(4);
-    }
-    // The program is entered through its module body and nothing else.
-    rt.enter_only_through_entry_points();
-    lap("register");
+    lap("parse");
     if let Err(e) = rt.compile_typed_program(program) {
         eprintln!("zypy: compile: {e}");
         return ExitCode::from(3);
@@ -209,6 +222,30 @@ fn run() -> ExitCode {
     #[cfg(feature = "allocation-audit")]
     allocation_audit::report();
     exit_now(rt, code)
+}
+
+/// The runtime a program runs on: made, given the library and plugins,
+/// and entered through the module body only. The error is the exit status.
+fn start_runtime(
+    config: TieredConfig,
+    lap: &mut impl FnMut(&str),
+) -> Result<TieredRuntime, ExitCode> {
+    let mut rt = match TieredRuntime::new(config) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("zypy: runtime: {e}");
+            return Err(ExitCode::from(4));
+        }
+    };
+    lap("runtime");
+    if let Err(e) = zyntax_python::register_runtime(&mut rt) {
+        eprintln!("zypy: runtime: {e}");
+        return Err(ExitCode::from(4));
+    }
+    // The program is entered through its module body and nothing else.
+    rt.enter_only_through_entry_points();
+    lap("register");
+    Ok(rt)
 }
 
 /// End the process at once, the runtime left where it stands: no
