@@ -25,6 +25,12 @@ pub(super) fn prefix_name(prefix: &Prefix) -> Option<&TokenReference> {
     }
 }
 
+/// Whether `e` is a numeral that is plainly not zero.
+fn nonzero_numeral(e: &Expression) -> bool {
+    matches!(e, Expression::Number(token)
+        if token.token().to_string().contains(|c| matches!(c, '1'..='9')))
+}
+
 /// Whether `test` holds of any key or value a constructor makes.
 fn fields_any(t: &ast::TableConstructor, test: impl Fn(&Expression) -> bool) -> bool {
     t.fields().iter().any(|f| match f {
@@ -35,8 +41,8 @@ fn fields_any(t: &ast::TableConstructor, test: impl Fn(&Expression) -> bool) -> 
 }
 
 impl<'m, 'a> Lowerer<'m, 'a> {
-    /// Whether evaluating `e` may run the program's code: a call, or an
-    /// operation a metamethod may take.
+    /// Whether evaluating `e` may run the program's code or raise: a
+    /// call, or an operation its operands' types do not settle.
     pub(super) fn may_run_code(&self, e: &Expression) -> bool {
         self.may_run_within(e, 16)
     }
@@ -65,20 +71,40 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     || match unop {
                         UnOp::Not(_) => false,
                         UnOp::Hash(_) => self.typer().ty_of(expression) != Ty::Str,
-                        _ => !self.typer().ty_of(expression).is_scalar(),
+                        UnOp::Tilde(_) => self.typer().ty_of(expression) != Ty::Int,
+                        _ => !self.typer().ty_of(expression).is_number(),
                     }
             }
             Expression::BinaryOperator { lhs, binop, rhs } => {
-                let plain = |e: &Expression| {
-                    let ty = self.typer().ty_of(e);
-                    ty.is_scalar() || ty == Ty::Str
-                };
-                runs(lhs)
-                    || runs(rhs)
-                    || !(matches!(binop, BinOp::And(_) | BinOp::Or(_))
-                        || (plain(lhs) && plain(rhs)))
+                runs(lhs) || runs(rhs) || !self.settled_operation(lhs, binop, rhs)
             }
             _ => true,
+        }
+    }
+
+    /// Whether the types of the operands leave no metamethod and no
+    /// error to the operation.
+    fn settled_operation(&self, lhs: &Expression, op: &BinOp, rhs: &Expression) -> bool {
+        let (a, b) = (self.typer().ty_of(lhs), self.typer().ty_of(rhs));
+        let both = |test: fn(Ty) -> bool| test(a) && test(b);
+        match op {
+            BinOp::And(_) | BinOp::Or(_) => true,
+            BinOp::TwoEqual(_) | BinOp::TildeEqual(_) => both(|t| t.is_scalar() || t == Ty::Str),
+            BinOp::TwoDots(_) => both(|t| t.is_number() || t == Ty::Str),
+            BinOp::LessThan(_)
+            | BinOp::LessThanEqual(_)
+            | BinOp::GreaterThan(_)
+            | BinOp::GreaterThanEqual(_) => both(Ty::is_number) || both(|t| t == Ty::Str),
+            BinOp::Plus(_)
+            | BinOp::Minus(_)
+            | BinOp::Star(_)
+            | BinOp::Slash(_)
+            | BinOp::Caret(_) => both(Ty::is_number),
+            // Two integers divide by zero with an error.
+            BinOp::Percent(_) | BinOp::DoubleSlash(_) => {
+                both(Ty::is_number) && (a == Ty::Float || b == Ty::Float || nonzero_numeral(rhs))
+            }
+            _ => both(|t| t == Ty::Int),
         }
     }
 

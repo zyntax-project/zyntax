@@ -421,8 +421,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     _ => (false, false, true),
                 };
                 let obj_late = init.is_empty() && self.table_read_late(ve.prefix(), constant);
-                let after_key =
-                    init.is_empty() && self.table_read_after_key(ve.prefix(), constant);
+                let after_key = init.is_empty() && self.table_read_after_key(ve.prefix(), constant);
                 let mut pre = Vec::new();
                 let (obj, key, v) = self.ordered_store(
                     (obj, obj_late),

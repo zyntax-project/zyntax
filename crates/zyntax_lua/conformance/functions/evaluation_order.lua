@@ -58,6 +58,7 @@ end
 print("upv", up())
 do local u, o = {}, nil; o = u; (function() u.x = (function() u = {} return 1 end)() end)() print("upvx", o.x, u.x) end
 do local o = {k = {1, 2}}; local p = o; print("field", o.k[(function() o = {k = {5, 6}} return 1 end)()]) end
+local function why(ok, e) return ok, (tostring(e):gsub("^.-:%d+: ", "")) end
 -- An upvalue's table is read between the key and the value of a store.
 do
   local t, old, new = {}, {}, {}
@@ -72,6 +73,13 @@ do
   (function() t[(function() t = new return 3 end)()], x = "y", "z" end)()
   print("upv store", old[3], new[3], x)
   t = nil
-  print(pcall(function() t[(function() t = new return 4 end)()] = "n" end), new[4])
-  print(pcall(function() t[(function() t = nil end)()] = "n" end))
+  print(why(pcall(function() t[(function() t = new return 4 end)()] = "n" end)), new[4])
+  print(why(pcall(function() t[(function() t = nil end)()] = "n" end)))
+end
+-- Of two operands that raise, the first one to run does.
+do
+  local zero, none = 0, nil
+  print(why(pcall(function() return (0 .. none) > (none < "7") end)))
+  print(why(pcall(function() return (1 // zero) >= (-none) end)))
+  print(why(pcall(function() return (1 % zero) < (~1.5) end)))
 end

@@ -1,0 +1,6 @@
+true
+year month day hour min sec isdst
+year=2022 month=2 day=3 hour=12 min=0 sec=0 yday=34 wday=5 isdst=false
+nil
+false	no year
+false	field 'month' is not an integer

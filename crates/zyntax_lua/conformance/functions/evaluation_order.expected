@@ -42,4 +42,7 @@ upv store	nil	v
 upv store	nil	w	nil
 upv store	nil	y	z
 true	n
-false	functions/evaluation_order.lua:76: attempt to index a nil value (upvalue 't')
+false	attempt to index a nil value (upvalue 't')
+false	attempt to concatenate a nil value (upvalue 'none')
+false	attempt to divide by zero
+false	attempt to perform 'n%0'

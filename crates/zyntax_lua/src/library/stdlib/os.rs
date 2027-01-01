@@ -32,7 +32,7 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
         &[&tb, &key, &default, &delta],
         i64(),
         vec![
-            v.decl(call("zl_rawget_str", vec![tb.e(), key.e()], any())),
+            v.decl(call("zl_table_index_str", vec![tb.e(), key.e()], any())),
             when(
                 is_nil(v.e()),
                 vec![
@@ -72,17 +72,26 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
         ],
     ));
     // The date table's fields set from a time, as `*t` lists them.
-    let fields = ["year", "month", "day", "hour", "min", "sec", "wday", "yday"];
+    let fields = [
+        ("year", 0),
+        ("month", 1),
+        ("day", 2),
+        ("hour", 3),
+        ("min", 4),
+        ("sec", 5),
+        ("yday", 7),
+        ("wday", 6),
+    ];
     let mut st = Vec::new();
-    for (i, name) in fields.iter().enumerate() {
+    for (name, i) in fields {
         st.push(expr(call(
-            "zl_rawset_str",
+            "zl_table_setindex_str",
             vec![
                 tb.e(),
                 text(name),
                 box_i64(call(
                     "zl_date_field",
-                    vec![time.e(), utc.e(), int(i as i64)],
+                    vec![time.e(), utc.e(), int(i)],
                     i64(),
                 )),
             ],
@@ -90,7 +99,7 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
         )));
     }
     st.push(expr(call(
-        "zl_rawset_str",
+        "zl_table_setindex_str",
         vec![
             tb.e(),
             text("isdst"),
@@ -117,7 +126,25 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
             i64(),
         )
     };
-    let isdst = local("isdst", i64());
+    // Whether the table says summer time: 1, 0, or -1 when it does not.
+    d.push(define(
+        "zl_date_table_dst",
+        &[&tb],
+        i64(),
+        vec![
+            v.decl(call(
+                "zl_table_index_str",
+                vec![tb.e(), text("isdst")],
+                any(),
+            )),
+            when(is_nil(v.e()), vec![ret(int(-1))]),
+            ret(if_expr(
+                call("zl_truthy", vec![v.e()], boolean()),
+                int(1),
+                int(0),
+            )),
+        ],
+    ));
     d.push(define(
         "zl_os_time_of",
         &[&x],
@@ -133,16 +160,6 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
                 ]))],
             ),
             tb.decl(unbox_table(x.e(), t)),
-            isdst.decl(int(-1)),
-            v.decl(call("zl_rawget_str", vec![tb.e(), text("isdst")], any())),
-            when(
-                not(is_nil(v.e())),
-                vec![isdst.set(if_expr(
-                    call("zl_truthy", vec![v.e()], boolean()),
-                    int(1),
-                    int(0),
-                ))],
-            ),
             time.decl(call(
                 "zl_time_of",
                 vec![
@@ -152,7 +169,7 @@ pub(super) fn os_declarations(t: &Types) -> Vec<Decl> {
                     field("hour", 12, 0),
                     field("min", 0, 0),
                     field("sec", 0, 0),
-                    isdst.e(),
+                    call("zl_date_table_dst", vec![tb.e()], i64()),
                 ],
                 i64(),
             )),
