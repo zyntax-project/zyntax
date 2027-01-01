@@ -1,6 +1,26 @@
 //! Modules for Lua lowering.
 
 use super::*;
+use crate::scope::Replaced;
+use std::sync::Mutex;
+
+/// The library functions the running program may have replaced, for the
+/// chunks it loads.
+static REPLACED: Mutex<Option<Replaced>> = Mutex::new(None);
+
+pub(super) fn remember_replaced(replaced: &Replaced) {
+    *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) = Some(replaced.clone());
+}
+
+/// Join what the program may have replaced with what a loaded chunk may,
+/// for it and for the chunks loaded after it.
+pub(super) fn join_replaced(chunk: &mut Replaced) {
+    let mut program = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(program) = program.as_ref() {
+        chunk.join(program);
+    }
+    *program = Some(chunk.clone());
+}
 
 /// The files `require`d by name, transitively, each parsed once. A
 /// name that is a standard library or has no file is left to

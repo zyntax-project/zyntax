@@ -1,0 +1,14 @@
+5
+Ua	Ub
+cc
+alias	alias
+through _G
+loaded
+required	required	1
+by key
+in a list
+a	b
+false	library_replaced.lua:30: attempt to call a nil value (field 'byte')
+false	library_replaced.lua:32: attempt to call a nil value (field 'insert')
+10	Uc	Ud
+10	5

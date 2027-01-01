@@ -204,7 +204,7 @@ impl Walker {
                                 }
                                 writes.push(name);
                             }
-                            None => self.var_expression(v),
+                            None => self.var_expression(v, true),
                         },
                         _ => {}
                     }
@@ -266,6 +266,13 @@ impl Walker {
                     // `function a.b.c()`: `a` is read, the rest indexed;
                     // the types decide whether the table it is stored in
                     // is known.
+                    match f.name().method_name() {
+                        Some(m) => self.note_library_function(&names, name_of(m)),
+                        None => {
+                            let (last, holder) = names.split_last().expect("a name");
+                            self.note_library_function(holder, name_of(last));
+                        }
+                    }
                     self.use_name(names[0]);
                     self.function(f.body(), is_method, fname.clone());
                 }
@@ -282,10 +289,12 @@ impl Walker {
                 self.frame().blocks.pop();
             }
             Stmt::If(i) => {
+                self.only_read(i.condition());
                 self.expr(i.condition());
                 self.block(i.block());
                 if let Some(elseifs) = i.else_if() {
                     for e in elseifs {
+                        self.only_read(e.condition());
                         self.expr(e.condition());
                         self.block(e.block());
                     }
@@ -304,7 +313,13 @@ impl Walker {
                         .next()
                         .is_some_and(|e| self.requires_debug(e));
                 self.requiring_debug = alias;
+                let mut libraries = Vec::new();
                 for e in l.expressions() {
+                    let library = self.library_named(e);
+                    if library.is_some() {
+                        self.only_read(e);
+                    }
+                    libraries.push(library);
                     self.expr(e);
                 }
                 self.requiring_debug = false;
@@ -331,6 +346,9 @@ impl Walker {
                     self.out.vars[var.0 as usize].init = init;
                     if alias {
                         self.debug_aliases.insert(var);
+                    }
+                    if let Some(library) = libraries.get_mut(i).and_then(Option::take) {
+                        self.library_aliases.insert(var, library);
                     }
                 }
             }

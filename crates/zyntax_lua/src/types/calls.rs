@@ -131,8 +131,8 @@ impl<'a> Round<'a> {
     /// Whether the global `name` is a library function that reads a
     /// table it is given, or the library table holding such functions.
     pub(super) fn is_reader(&self, name: &str) -> bool {
-        builtin_named(self.scopes, name).is_some_and(|b| library_reads(b).is_some())
-            || (name == "table" && !self.scopes.global_writes.contains_key(name))
+        !self.scopes.global_writes.contains_key(name)
+            && (name == "table" || builtin_global(name).is_some_and(|b| library_reads(b).is_some()))
     }
 
     /// `setmetatable`, `getmetatable`, `rawset`, `rawget`: what they do
@@ -237,6 +237,15 @@ impl<'a> Round<'a> {
     /// field read or method call goes through is noted.
     pub(super) fn chain(&mut self, prefix: &Prefix, suffixes: &[&Suffix]) {
         self.prefix(prefix);
+        // A reader another file may have replaced, called as a value.
+        if let Prefix::Name(token) = prefix
+            && let Some(Binding::Global(g)) = self.scopes.binding(token)
+            && let Some(Suffix::Call(_)) = suffixes.first()
+            && self.is_reader(g)
+            && builtin_named(self.scopes, g).is_none()
+        {
+            self.loose_reader();
+        }
         // A reader taken out of the `table` library as a value.
         if let Prefix::Name(token) = prefix
             && let Some(Binding::Global(g)) = self.scopes.binding(token)
@@ -249,7 +258,7 @@ impl<'a> Round<'a> {
                     .builtin_callee(prefix, &suffixes[..2])
                     .is_some())
             && constant_key(index).is_none_or(|m| {
-                builtin_member(self.scopes, "table", &m).is_some_and(|b| library_reads(b).is_some())
+                library_member("table", &m).is_some_and(|b| library_reads(b).is_some())
             })
         {
             self.loose_reader();

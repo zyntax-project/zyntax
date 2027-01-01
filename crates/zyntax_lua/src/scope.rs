@@ -9,10 +9,12 @@
 //! how the lowering finds them again.
 
 mod expressions;
+mod libraries;
 mod names;
 mod resolve;
 mod statements;
 
+pub use libraries::Replaced;
 pub(crate) use names::*;
 pub(crate) use resolve::*;
 
@@ -185,6 +187,9 @@ pub struct Scopes {
     pub globals_initialized: HashSet<String>,
     /// Globals mentioned so far, in textual order, for the above.
     mentioned: HashSet<String>,
+    /// The library functions the program may replace: this chunk's own
+    /// doing, until the program's assembly joins its other files'.
+    pub replaced: Replaced,
     /// Whether `_G` or `_ENV` is used as a value anywhere: then the
     /// globals live in a real table and every global is dynamic.
     pub dynamic_globals: bool,
@@ -476,6 +481,11 @@ struct Walker {
     debug_aliases: HashSet<VarId>,
     /// Whether the expression being walked initializes such a local.
     requiring_debug: bool,
+    /// The locals declared as a library's table, by the library.
+    library_aliases: HashMap<VarId, String>,
+    /// The tokens, by offset, heading an expression whose value goes no
+    /// further than where it stands.
+    library_reads: HashSet<usize>,
     /// The name tokens, by offset, of `require` called by name.
     require_calls: HashSet<usize>,
     /// Whether the chunk's outermost locals are kept as any function's
@@ -588,6 +598,84 @@ mod tests {
         );
         // Assigned after its declaration: kept.
         assert_eq!(pruned("local function a() end a = nil"), none);
+    }
+
+    #[test]
+    fn stores_into_a_library_replace_what_they_name() {
+        for source in [
+            "string.upper = f",
+            "string['upper'] = f",
+            "function string.upper() end",
+            "function string:upper() end",
+            "_G.string.upper = f",
+            "function _G.string.upper() end",
+            "package.loaded.string.upper = f",
+            "require('string').upper = f",
+            "local s = string; s.upper = f",
+            "local s = require 'string'; function s.upper() end",
+            "getmetatable('').__index.upper = f",
+        ] {
+            let r = scopes(source).replaced;
+            assert!(r.member("string", "upper"), "{source}");
+            assert!(!r.member("string", "lower"), "{source}");
+            assert!(!r.member("table", "concat"), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_library_table_passed_on_may_be_replaced_whole() {
+        for source in [
+            "string[k] = f",
+            "rawset(string, 'upper', f)",
+            "setmetatable(t, {__index = string})",
+            "local p = package; p.loaded.string.upper = f",
+            "package.loaded[k].upper = f",
+            "patch(string)",
+            "local t = {string}",
+            "local s = x or string",
+            "local m = getmetatable('')",
+            "for _, l in pairs(package.loaded) do end",
+            "local s = rawget(_G, 'string')",
+        ] {
+            assert!(
+                scopes(source).replaced.member("string", "upper"),
+                "{source}"
+            );
+        }
+        assert!(
+            scopes("getmetatable('').__index = f")
+                .replaced
+                .string_methods
+        );
+        for source in [
+            "debug.setmetatable('', m)",
+            "local d = require 'debug'; d.setmetatable(s, m)",
+            "local set = debug.setmetatable",
+        ] {
+            assert!(scopes(source).replaced.string_methods, "{source}");
+        }
+    }
+
+    #[test]
+    fn reading_a_library_replaces_nothing() {
+        for source in [
+            "print(string.upper('a'), string['lower'])",
+            "local s = string; print(s.upper('a'))",
+            "local string = string",
+            "for k in pairs(string) do print(k) end",
+            "local u = string and string.upper",
+            "if string then print(type(string)) end",
+            "package.loaded[name] = nil",
+            "if package.loaded[name] then end",
+            "local string = {}; string.upper = f",
+            "string.trim.x = 1",
+            "debug.setmetatable(1, m)",
+        ] {
+            let r = scopes(source).replaced;
+            assert!(!r.member("string", "upper"), "{source}");
+            assert!(!r.string_methods, "{source}");
+        }
+        assert!(scopes("print = f").replaced.globals.contains("print"));
     }
 
     #[test]

@@ -140,7 +140,12 @@ impl Walker {
         }
     }
 
-    pub(super) fn var_expression(&mut self, v: &ast::VarExpression) {
+    /// An index chain read, or as `target` stored into.
+    pub(super) fn var_expression(&mut self, v: &ast::VarExpression, target: bool) {
+        let suffixes: Vec<&Suffix> = v.suffixes().collect();
+        if let Prefix::Name(head) = v.prefix() {
+            self.note_library(head, &suffixes, target);
+        }
         if let Some(name) = global_table_member(self, v) {
             // `_G.name` is the global `name`; the table's own name is
             // bound without being a value, under its own name so that
@@ -158,7 +163,6 @@ impl Walker {
             self.out.globals.insert(name);
             return;
         }
-        let suffixes: Vec<&Suffix> = v.suffixes().collect();
         self.note_require(v.prefix(), &suffixes);
         self.note_metatable_callee(v.prefix(), &suffixes);
         self.note_debug_call(v.prefix(), &suffixes);
@@ -203,6 +207,10 @@ impl Walker {
 
     pub(super) fn call(&mut self, c: &ast::FunctionCall) {
         let suffixes: Vec<&Suffix> = c.suffixes().collect();
+        if let Prefix::Name(head) = c.prefix() {
+            self.note_library_call(head, &suffixes);
+            self.note_library(head, &suffixes, false);
+        }
         self.note_require(c.prefix(), &suffixes);
         // `rawget(_G, "name")` and `rawset(_G, "name", v)` name the
         // global; `_G` there is not the table as a value.
@@ -223,6 +231,9 @@ impl Walker {
             self.out.names.insert(pos_of(g), binding);
             if name == "rawget" {
                 self.global_value(&member);
+                if crate::library::stdlib::LIBS.contains(&member.as_str()) {
+                    self.library_escapes(member.clone());
+                }
             }
             self.out.mentioned.insert(member.clone());
             self.out.globals.insert(member.clone());
@@ -294,12 +305,22 @@ impl Walker {
 
     pub(super) fn expr(&mut self, e: &Expression) {
         match e {
-            Expression::BinaryOperator { lhs, rhs, .. } => {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let compares = matches!(binop, ast::BinOp::TwoEqual(_) | ast::BinOp::TildeEqual(_));
+                if compares || matches!(binop, ast::BinOp::And(_)) {
+                    self.only_read(lhs);
+                }
+                if compares {
+                    self.only_read(rhs);
+                }
                 self.expr(lhs);
                 self.expr(rhs);
             }
             Expression::Parentheses { expression, .. } => self.expr(expression),
-            Expression::UnaryOperator { expression, .. } => self.expr(expression),
+            Expression::UnaryOperator { expression, .. } => {
+                self.only_read(expression);
+                self.expr(expression);
+            }
             Expression::Function(f) => {
                 self.function(f.body(), false, String::new());
             }
@@ -308,9 +329,10 @@ impl Walker {
             Expression::Number(_) | Expression::String(_) | Expression::Symbol(_) => {}
             Expression::Var(v) => match v {
                 Var::Name(token) => {
+                    self.note_library(token, &[], false);
                     self.use_name(token);
                 }
-                Var::Expression(v) => self.var_expression(v),
+                Var::Expression(v) => self.var_expression(v, false),
                 _ => {}
             },
             _ => {}

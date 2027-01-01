@@ -1,0 +1,3 @@
+<ABC>	ABC
+<XYZ>
+false	string_index_replaced.lua:8: attempt to call a nil value (method 'lower')

@@ -33,6 +33,8 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
         tables_indexed: HashSet::default(),
         debug_aliases: HashSet::default(),
         requiring_debug: false,
+        library_aliases: HashMap::default(),
+        library_reads: HashSet::default(),
         require_calls: HashSet::default(),
         no_module_vars,
     };
@@ -56,6 +58,15 @@ pub(super) fn walk(ast: &ast::Ast, no_module_vars: bool, rebinds: bool) -> Scope
     });
     w.stmts(ast.nodes(), true);
     w.frames.pop();
+    // A debug library that goes anywhere may set the strings' metatable.
+    w.out.replaced.string_methods |= w.out.replaced.libraries.contains("debug");
+    w.out.replaced.globals = w
+        .out
+        .global_writes
+        .keys()
+        .filter(|name| crate::types::preset_global(name))
+        .cloned()
+        .collect();
     // A local function capturing itself.
     let self_captures: Vec<VarId> = w
         .out

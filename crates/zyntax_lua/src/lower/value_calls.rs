@@ -206,7 +206,7 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         };
         // A string's methods are the string library's.
         if obj.ty == Ty::Str
-            && let Some(b) = types::builtin_member(self.scopes(), "string", &name)
+            && let Some(b) = types::string_method(self.scopes(), &name)
         {
             let multi = self.builtin_call(b, Some(obj), mc.args(), span)?;
             return Ok(self.prefixed(pre, multi, span));

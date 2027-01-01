@@ -52,6 +52,9 @@ pub(crate) fn loaded_types(ast: &ast::Ast) -> (Scopes, Inferred) {
     let mut scopes = crate::scope::resolve_loaded(ast, program.rebinds);
     scopes.dynamic_globals = true;
     scopes.len_meta = true;
+    // What the program replaced before loading it holds here, and what
+    // it replaces for the chunks after it.
+    join_replaced(&mut scopes.replaced);
     if !program.on && !scopes.debug {
         scopes.prune_unused_functions();
     }

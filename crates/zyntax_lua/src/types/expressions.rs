@@ -202,7 +202,7 @@ impl<'a> Typer<'a> {
     /// does; a string method's declared result.
     pub fn method_returns(&self, receiver: Ty, name: &str) -> Returns {
         match receiver {
-            Ty::Str => match builtin_member(self.scopes, "string", name) {
+            Ty::Str => match string_method(self.scopes, name) {
                 Some(b) => match b.ret {
                     Ret::Multi => Returns::Dynamic,
                     r => Returns::Fixed(vec![ret_ty(r)]),
@@ -396,7 +396,7 @@ impl<'a> Typer<'a> {
         };
         ident(m.name()) == "byte"
             && self.suffixed_ty(prefix, &suffixes[..suffixes.len() - 1]) == Ty::Str
-            && builtin_member(self.scopes, "string", "byte").is_some()
+            && string_method(self.scopes, "byte").is_some()
     }
 
     /// The type of a prefix followed by some of its suffixes.

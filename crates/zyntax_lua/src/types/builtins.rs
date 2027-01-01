@@ -15,7 +15,7 @@ pub(super) fn borrows(b: &Builtin) -> Borrows {
 
 /// The builtin a global name is, when the program never assigns it.
 pub fn builtin_named(scopes: &Scopes, name: &str) -> Option<&'static Builtin> {
-    if scopes.global_writes.contains_key(name) {
+    if scopes.global_writes.contains_key(name) || scopes.replaced.globals.contains(name) {
         return None;
     }
     builtin_global(name)
@@ -143,12 +143,34 @@ pub fn preset_global(name: &str) -> bool {
         || matches!(name, "arg" | "_VERSION")
 }
 
-/// The library function `lib.name` is, when `lib` is the untouched
-/// global of that library.
+/// The library function `lib.name` is, when nothing in the program may
+/// put another there.
 pub fn builtin_member(scopes: &Scopes, lib: &str, name: &str) -> Option<&'static Builtin> {
-    if scopes.global_writes.contains_key(lib) {
+    if scopes.global_writes.contains_key(lib) || scopes.replaced.member(lib, name) {
         return None;
     }
+    library_member(lib, name)
+}
+
+/// The library function a string's method `name` is, when nothing in the
+/// program may put another there.
+pub fn string_method(scopes: &Scopes, name: &str) -> Option<&'static Builtin> {
+    // A new `string` global leaves the strings' metatable as it is.
+    if scopes.replaced.string_methods
+        || scopes.replaced.libraries.contains("string")
+        || scopes
+            .replaced
+            .members
+            .get("string")
+            .is_some_and(|m| m.contains(name))
+    {
+        return None;
+    }
+    library_member("string", name)
+}
+
+/// The library function `lib.name` is when the program starts.
+pub(super) fn library_member(lib: &str, name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.lib == lib && b.name == name)
 }
 

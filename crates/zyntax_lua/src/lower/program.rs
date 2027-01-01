@@ -41,6 +41,16 @@ pub(crate) fn program(
             m.scopes.unseen_metatables = true;
         }
     }
+    // One file may replace what another calls.
+    let mut replaced = scopes.replaced.clone();
+    for m in &loaded {
+        replaced.join(&m.scopes.replaced);
+    }
+    for m in &mut loaded {
+        m.scopes.replaced = replaced.clone();
+    }
+    remember_replaced(&replaced);
+    scopes.replaced = replaced;
     let len_meta = len_meta_possible(source, &scopes, &loaded, all_found);
     scopes.len_meta = len_meta;
     for m in &mut loaded {
