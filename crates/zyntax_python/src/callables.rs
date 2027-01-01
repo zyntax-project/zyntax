@@ -1452,7 +1452,8 @@ impl Maker<'_> {
                     &f.name,
                 ));
             }
-            let (method, value) = decorated_method(&class, f)?;
+            let takes = self.wrapper(&f);
+            let (method, value) = decorated_method(&class, f, takes)?;
             body.extend(method);
             after.extend(value);
         }
@@ -1484,6 +1485,45 @@ impl Maker<'_> {
             out.extend(made);
         }
         Ok(out)
+    }
+
+    /// The parameters of what the decorators of `f` return, where the
+    /// program shows them.
+    fn wrapper(&self, f: &py::StmtFunctionDef) -> Option<py::Parameters> {
+        let mut takes = (*f.parameters).clone();
+        for d in f.decorator_list.iter().rev() {
+            let (head, call) = match &d.expression {
+                py::Expr::Call(c) => (&*c.func, true),
+                other => (other, false),
+            };
+            let py::Expr::Name(n) = head else { return None };
+            let mut made = self.functions.get(n.id.as_str())?;
+            if call {
+                made = returned_def(made)?;
+            }
+            if !made.decorator_list.is_empty() {
+                return None;
+            }
+            let ps = Parameters::of(&made.parameters);
+            if let [given] = &*ps.names
+                && returns_only(&made.body, given)
+                && !assigns(&made.body, given)
+            {
+                continue;
+            }
+            let w = returned_def(made)?;
+            let wraps = |d: &py::Decorator| matches!(&d.expression, py::Expr::Call(c) if is_functools(&c.func, "wraps"));
+            let constant = Parameters::of(&w.parameters)
+                .defaults
+                .iter()
+                .flatten()
+                .all(is_constant);
+            if !w.decorator_list.iter().all(wraps) || !constant {
+                return None;
+            }
+            takes = (*w.parameters).clone();
+        }
+        Some(takes)
     }
 
     /// `@d class C` with `d` returning the class it is given: a copy of
@@ -1545,6 +1585,24 @@ impl Maker<'_> {
             }),
         ])
     }
+}
+
+/// The function defined in `f` that is all it returns.
+fn returned_def(f: &py::StmtFunctionDef) -> Option<&py::StmtFunctionDef> {
+    let Some(py::Stmt::Return(r)) = f.body.last() else {
+        return None;
+    };
+    let Some(py::Expr::Name(inner)) = r.value.as_deref() else {
+        return None;
+    };
+    let id = inner.id.as_str();
+    let mut defs = f.body.iter().filter_map(|s| match s {
+        py::Stmt::FunctionDef(d) if d.name.as_str() == id => Some(d),
+        _ => None,
+    });
+    let def = defs.next()?;
+    let only = defs.next().is_none() && returns_only(&f.body, id) && !assigns(&f.body, id);
+    only.then_some(def)
 }
 
 /// Make `f`, whose one parameter is a class it returns, name `class`.
@@ -1813,10 +1871,13 @@ fn is_constant(e: &py::Expr) -> bool {
 
 /// `@d def m(self, a)` in class `C`: the method under its own name calls
 /// the variable `C$m$value`, which holds `d` of a function calling the
-/// body. The body stays a method, so `super()` in it is the class's.
+/// body. The body stays a method, so `super()` in it is the class's. The
+/// method has the parameters `takes` of what `d` returns, or passes on
+/// all it is given when those are not known.
 fn decorated_method(
     class: &str,
     mut f: py::StmtFunctionDef,
+    takes: Option<py::Parameters>,
 ) -> Result<(Vec<py::Stmt>, Vec<py::Stmt>)> {
     let own = f.name.to_string();
     let range = f.name.range;
@@ -1831,20 +1892,32 @@ fn decorated_method(
             &f.name,
         ));
     };
-    let mut passed: Vec<String> = ps.names[1..ps.positional].to_vec();
-    if let Some(rest) = &ps.rest {
-        passed.push(format!("*{rest}"));
-    }
-    passed.extend(ps.names[ps.positional..].iter().map(|n| format!("{n}={n}")));
-    if let Some(kw) = &ps.kw {
-        passed.push(format!("**{kw}"));
+    // What passes on the parameters after the first `own`.
+    let forward = |ps: &Parameters, own: usize| {
+        let mut passed: Vec<String> = ps.names[own..ps.positional].to_vec();
+        passed.extend(ps.rest.iter().map(|rest| format!("*{rest}")));
+        passed.extend(ps.names[ps.positional..].iter().map(|n| format!("{n}={n}")));
+        passed.extend(ps.kw.iter().map(|kw| format!("**{kw}")));
+        passed
+    };
+    let passed = forward(&ps, 1);
+    // A wrapper of `*args` has the instance first in them.
+    let receives =
+        |ps: &py::Parameters| ps.posonlyargs.len() + ps.args.len() > 0 || ps.vararg.is_some();
+    let takes = match takes.filter(receives) {
+        Some(takes) => takes,
+        None => parameters("*args, **kw", range),
+    };
+    let wrapped = Parameters::of(&takes);
+    let mut with_self = forward(&wrapped, 0);
+    let mut takes = takes;
+    if wrapped.positional == 0 {
+        takes.args = parameters(WRAPPED_SELF, range).args;
+        with_self.insert(0, WRAPPED_SELF.to_string());
     }
     let hidden = format!("{DECORATED}{}${own}", shown(class));
     let shim = format!("{class}$body${own}");
     let held = format!("{class}${own}$value");
-    let with_self: Vec<String> = std::iter::once(this.clone())
-        .chain(passed.iter().cloned())
-        .collect();
     let fill = HashMap::from_iter([("__v".to_string(), name(&held, range))]);
     let mut made = parse_at(
         &format!(
@@ -1855,10 +1928,14 @@ fn decorated_method(
         range,
         fill,
     );
-    for (s, id) in made.iter_mut().zip([own.as_str(), shim.as_str()]) {
+    let stands = [
+        (own.as_str(), Box::new(takes)),
+        (shim.as_str(), f.parameters.clone()),
+    ];
+    for (s, (id, parameters)) in made.iter_mut().zip(stands) {
         if let py::Stmt::FunctionDef(d) = s {
             d.name = py::Identifier::new(id, range);
-            d.parameters = f.parameters.clone();
+            d.parameters = parameters;
         }
     }
     if let Some(py::Stmt::FunctionDef(d)) = made.last_mut() {
@@ -1883,6 +1960,17 @@ fn decorated_method(
     let method = vec![py::Stmt::FunctionDef(f), made.remove(0)];
     let value = applied(calls, name(&shim, range));
     Ok((method, vec![shim_def, assign(&held, value, range)]))
+}
+
+/// The instance in a method whose wrapper takes `*args` alone.
+const WRAPPED_SELF: &str = "__self";
+
+fn parameters(source: &str, range: TextRange) -> py::Parameters {
+    let source = format!("def f({source}): pass\n");
+    let Some(py::Stmt::FunctionDef(f)) = parse_at(&source, range, HashMap::default()).pop() else {
+        unreachable!("a def")
+    };
+    *f.parameters
 }
 
 /// `@cached_property`: a property that keeps what its body returned.
