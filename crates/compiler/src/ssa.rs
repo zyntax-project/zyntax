@@ -5416,9 +5416,19 @@ impl SsaBuilder {
                     // the field type.
                 }
 
-                // Resolve the field's actual type from the struct definition.
-                // The expr.ty may be Type::Unknown if the parser didn't propagate types.
-                let result_type = if matches!(&expr.ty, Type::Unknown | Type::Any) {
+                // The value read from says what its field holds. Otherwise the
+                // struct's definition does, where the node has no type.
+                let held = match self.value_type(object_val) {
+                    Some(HirType::Struct(held)) => self
+                        .struct_body(&held)
+                        .fields
+                        .get(field_index as usize)
+                        .cloned(),
+                    _ => None,
+                };
+                let result_type = if let Some(held) = held {
+                    held
+                } else if matches!(&expr.ty, Type::Unknown | Type::Any) {
                     if let Type::Named { id, .. } = &object_type {
                         self.typed_field_index(&object_type, field_index as usize)
                             .and_then(|i| self.type_registry.get_type_by_id(*id)?.fields.get(i))

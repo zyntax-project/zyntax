@@ -48,3 +48,29 @@ fn the_second_nested_field_reads_correctly() {
     let y: i64 = rt.call_with_result("to_y").expect("call");
     assert_eq!((x, y), (3, 4));
 }
+
+#[test]
+fn a_field_keeps_its_type_when_a_loop_replaces_the_struct() {
+    const LOOPS: &str = r#"
+struct Pair { re: f64, im: f64 }
+def main(): f64 {
+    let mut i: i64 = 0
+    let mut sum: f64 = 0.0
+    while i < 2 {
+        let mut z = Pair { re: 0.5, im: 0.25 }
+        let mut k: i64 = 0
+        while k < 3 {
+            z = Pair { re: z.re + 1.0, im: z.im }
+            k = k + 1
+        }
+        sum = sum + z.re + z.im
+        i = i + 1
+    }
+    return sum
+}
+"#;
+    let mut rt = ZynML::new().expect("rt");
+    rt.load_source(LOOPS).expect("load");
+    let got: f64 = rt.call_with_result("main").expect("call");
+    assert_eq!(got, 7.5);
+}
