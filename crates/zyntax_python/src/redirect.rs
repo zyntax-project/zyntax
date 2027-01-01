@@ -60,6 +60,7 @@ const MATH_NAMES: &[&str] = &[
 /// The functions of ints, which a program with big ints has its own of.
 const WHOLE_NAMES: &[&str] = &["comb", "lcm", "prod", "isqrt"];
 const RANDOM_NAMES: &[&str] = &[
+    "Random",
     "shuffle",
     "sample",
     "choices",
