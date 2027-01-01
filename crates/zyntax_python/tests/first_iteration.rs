@@ -9,14 +9,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static STAGED: AtomicUsize = AtomicUsize::new(0);
 
 /// A directory holding the kernel and the speed harness's shims, as
-/// `benchmarks/speed/run.py` stages it.
+/// `benchmarks/speed/run.py` stages it, one for each call: the tests run
+/// at the same time and each removes its own.
 fn stage(kernel: &str) -> PathBuf {
     let speed = Path::new(env!("CARGO_MANIFEST_DIR")).join("benchmarks/speed");
     let dir = std::env::temp_dir().join(format!(
-        "zypy-first-iteration-{}-{kernel}",
-        std::process::id()
+        "zypy-first-iteration-{}-{}-{kernel}",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir_all(&dir).unwrap();
     fs::copy(speed.join("kernels").join(kernel), dir.join(kernel)).unwrap();
