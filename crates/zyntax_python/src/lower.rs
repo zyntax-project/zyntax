@@ -16310,6 +16310,30 @@ impl<'m> Lowerer<'m> {
         for s in &t.orelse {
             self.stmt(s, &mut orelse)?;
         }
+        // A body left by `return`, `break` or `continue` did not reach its
+        // end, which is what `else` follows.
+        if body_redirected && !orelse.is_empty() {
+            let ended = binary(
+                BinaryOp::Eq,
+                var(flag, Ty::Int, span),
+                int_lit(0, span),
+                Ty::Bool,
+                span,
+            );
+            orelse = vec![TypedNode::new(
+                TypedStatement::If(TypedIf {
+                    condition: Box::new(ended),
+                    then_block: TypedBlock {
+                        statements: orelse,
+                        span,
+                    },
+                    else_block: None,
+                    span,
+                }),
+                Type::Unknown,
+                span,
+            )];
+        }
         let mut clauses = Vec::new();
         if chain.is_some() || !orelse.is_empty() {
             clauses.extend(before_chain);
