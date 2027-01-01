@@ -9716,6 +9716,10 @@ impl Typer<'_> {
                     return ty;
                 }
             }
+            // The value on the right may be an instance that answers.
+            (Ty::Set(_), Ty::Object) if self.module.any_has(reflected_dunder_name(op)) => {
+                return Ty::Object;
+            }
             _ => {}
         }
         binop(op, l, r, right)

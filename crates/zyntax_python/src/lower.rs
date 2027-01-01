@@ -10537,6 +10537,7 @@ impl<'m> Lowerer<'m> {
             (Ty::Object, _) => false,
             (_, Ty::Classes(_)) => crate::protocol::declines(reflected),
             (other, Ty::Class(k)) => self.may_decline(k as usize, reflected, other),
+            (Ty::Set(_), Ty::Object) => self.module.any_has(reflected),
             _ => false,
         };
         if asks {
@@ -11055,11 +11056,10 @@ impl<'m> Lowerer<'m> {
         let (own, reflected) = match op {
             py::CmpOp::Eq => ("__eq__", "__eq__"),
             py::CmpOp::NotEq => ("__ne__", "__ne__"),
-            py::CmpOp::Lt => ("__lt__", "__gt__"),
-            py::CmpOp::LtE => ("__le__", "__ge__"),
-            py::CmpOp::Gt => ("__gt__", "__lt__"),
-            py::CmpOp::GtE => ("__ge__", "__le__"),
-            _ => return false,
+            _ => match order_methods(op) {
+                Some(names) => names,
+                None => return false,
+            },
         };
         let asks = |own: &str, reflected: &str| {
             if self.module.method_owner(k, own).is_some() {
@@ -11100,6 +11100,13 @@ impl<'m> Lowerer<'m> {
                 span,
             )
         };
+        // The value a set is compared with may be an instance that answers.
+        if let (Ty::Set(_), Ty::Object) | (Ty::Object, Ty::Set(_)) = (left.ty, right.ty)
+            && let Some((own, reflected)) = order_methods(op)
+            && (self.module.any_has(own) || self.module.any_has(reflected))
+        {
+            return Ok(self.compare_boxed(op, left, right, span));
+        }
         if let Ty::Class(k) = left.ty {
             if self.compares_boxed(op, k as usize, right.ty) {
                 return Ok(self.compare_boxed(op, left, right, span));
@@ -21394,6 +21401,17 @@ fn raw_add(value: Node, k: i64, span: Span) -> Node {
         ty,
         span,
     )
+}
+
+/// The methods an ordering asks, of its left operand and of its right.
+fn order_methods(op: py::CmpOp) -> Option<(&'static str, &'static str)> {
+    Some(match op {
+        py::CmpOp::Lt => ("__lt__", "__gt__"),
+        py::CmpOp::LtE => ("__le__", "__ge__"),
+        py::CmpOp::Gt => ("__gt__", "__lt__"),
+        py::CmpOp::GtE => ("__ge__", "__le__"),
+        _ => return None,
+    })
 }
 
 fn truth_lit(b: bool, span: Span) -> Node {

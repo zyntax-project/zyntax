@@ -1,0 +1,3 @@
+('rsub', 2) ('rsub', 2) ('rand', 1) ('radd', [1]) ('radd', (1,)) ('radd', 'a') ('radd', 1)
+True True True True
+[('rsub', 2), ('rand', 1), ('radd', [1])]
