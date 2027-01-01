@@ -790,6 +790,142 @@ pub unsafe extern "C" fn io_format_dynamic(value_ptr: *const zrtl::DynamicBox) -
 }
 
 // ============================================================================
+// Formats
+// ============================================================================
+
+/// A format as the compiler packs it: the fill in 21 bits, the alignment,
+/// the sign and the type in 7 each, the width in 12, and in 10 the precision
+/// plus one. Nothing stated is 0.
+#[derive(Clone, Copy)]
+struct Format(i64);
+
+impl Format {
+    fn bits(self, at: u32, count: u32) -> u32 {
+        ((self.0 >> at) & ((1 << count) - 1)) as u32
+    }
+
+    fn kind(self) -> u8 {
+        self.bits(35, 7) as u8
+    }
+
+    fn precision(self) -> Option<usize> {
+        self.bits(54, 10).checked_sub(1).map(|n| n as usize)
+    }
+
+    /// `digits` in its field, after `-` where `negative`. Numbers go to the
+    /// right of the field and other text to the left.
+    fn number(self, negative: bool, digits: &str) -> StringPtr {
+        let sign = match self.bits(28, 7) as u8 {
+            _ if negative => "-",
+            b'+' => "+",
+            b' ' => " ",
+            _ => "",
+        };
+        self.place(sign, digits, b'>')
+    }
+
+    fn place(self, sign: &str, text: &str, side: u8) -> StringPtr {
+        let fill = char::from_u32(self.bits(0, 21)).unwrap_or(' ');
+        let used = sign.len() + text.chars().count();
+        let room = (self.bits(42, 12) as usize).saturating_sub(used);
+        let side = match self.bits(21, 7) as u8 {
+            0 => side,
+            stated => stated,
+        };
+        let (before, inside, after) = match side {
+            b'<' => (0, 0, room),
+            b'^' => (room / 2, 0, room - room / 2),
+            b'=' => (0, room, 0),
+            _ => (room, 0, 0),
+        };
+        let pad = |count: usize| std::iter::repeat(fill).take(count);
+        let out: String = pad(before)
+            .chain(sign.chars())
+            .chain(pad(inside))
+            .chain(text.chars())
+            .chain(pad(after))
+            .collect();
+        string_new(&out)
+    }
+
+    fn integer(self, negative: bool, size: u64) -> StringPtr {
+        let digits = match self.kind() {
+            b'x' => format!("{size:x}"),
+            b'X' => format!("{size:X}"),
+            b'o' => format!("{size:o}"),
+            b'b' => format!("{size:b}"),
+            _ => size.to_string(),
+        };
+        self.number(negative, &digits)
+    }
+}
+
+/// Text of an integer in a packed format.
+#[no_mangle]
+pub extern "C" fn io_format_int_as(value: i64, format: i64) -> StringPtr {
+    Format(format).integer(value < 0, value.unsigned_abs())
+}
+
+/// Text of an unsigned integer in a packed format.
+#[no_mangle]
+pub extern "C" fn io_format_uint_as(value: u64, format: i64) -> StringPtr {
+    Format(format).integer(false, value)
+}
+
+/// Text of a float in a packed format of type `f`, `e`, `E` or `%`, with six
+/// digits after the point unless it says how many.
+#[no_mangle]
+pub extern "C" fn io_format_float_as(value: f64, format: i64) -> StringPtr {
+    let format = Format(format);
+    let digits = format.precision().unwrap_or(6);
+    let size = value.abs();
+    let text = match format.kind() {
+        _ if !size.is_finite() => size.to_string(),
+        kind @ (b'e' | b'E') => {
+            // The exponent has a sign and at least two digits.
+            let text = format!("{size:.digits$e}");
+            let (number, power) = text.split_once('e').unwrap_or((&text, "0"));
+            let (sign, power) = match power.strip_prefix('-') {
+                Some(power) => ('-', power),
+                None => ('+', power),
+            };
+            format!("{number}{}{sign}{power:0>2}", kind as char)
+        }
+        b'%' => format!("{:.digits$}%", size * 100.0),
+        _ => format!("{size:.digits$}"),
+    };
+    format.number(value.is_sign_negative() && !value.is_nan(), &text)
+}
+
+/// The text of a number, in a packed format that says only where it goes.
+///
+/// # Safety
+/// `text` must be a valid ZRTL string pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn io_format_digits_as(text: StringConstPtr, format: i64) -> StringPtr {
+    let text = zrtl::string_as_str(text).unwrap_or("");
+    match text.strip_prefix('-') {
+        Some(digits) => Format(format).number(true, digits),
+        None => Format(format).number(false, text),
+    }
+}
+
+/// Text in a packed format, cut to its precision.
+///
+/// # Safety
+/// `text` must be a valid ZRTL string pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn io_format_text_as(text: StringConstPtr, format: i64) -> StringPtr {
+    let text = zrtl::string_as_str(text).unwrap_or("");
+    let format = Format(format);
+    let end = format
+        .precision()
+        .and_then(|count| text.char_indices().nth(count))
+        .map_or(text.len(), |(at, _)| at);
+    format.place("", &text[..end], b'<')
+}
+
+// ============================================================================
 // Array Print Functions (direct, without DynamicBox wrapper)
 // ============================================================================
 
@@ -1114,8 +1250,8 @@ zrtl_plugin! {
         ("$IO$flush_stderr", io_flush_stderr),
 
         // Input (returns ZRTL strings)
-        ("$IO$read_line", io_read_line),
-        ("$IO$input", io_input),
+        ("$IO$read_line", io_read_line, () -> string),
+        ("$IO$input", io_input, (i64) -> string),
 
         // Formatting (returns ZRTL strings)
         ("$IO$format_i64", io_format_i64),
@@ -1128,6 +1264,13 @@ zrtl_plugin! {
         ("$IO$format_binary", io_format_binary),
         ("$IO$format_octal", io_format_octal),
         ("$IO$format_char", io_format_char),
+
+        // Formatting by a packed format
+        ("$IO$format_int_as", io_format_int_as, (i64, i64) -> opaque),
+        ("$IO$format_uint_as", io_format_uint_as, (u64, i64) -> opaque),
+        ("$IO$format_float_as", io_format_float_as, (f64, i64) -> opaque),
+        ("$IO$format_digits_as", io_format_digits_as, (i64, i64) -> opaque),
+        ("$IO$format_text_as", io_format_text_as, (i64, i64) -> opaque),
 
         // Memory management
         ("$IO$string_free", io_string_free),

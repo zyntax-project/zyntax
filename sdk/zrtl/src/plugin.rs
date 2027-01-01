@@ -464,6 +464,23 @@ macro_rules! zrtl_symbol_sig {
             &SIG as *const $crate::ZrtlSymbolSig,
         )
     }};
+    // Function with any params that returns a ZRTL string
+    ($name:expr, $func:ident, ($($param:tt)*) -> string) => {{
+        const PARAM_COUNT: u8 = $crate::__count_params!($($param)*);
+        const PARAM_ARRAY: [$crate::TypeTag; $crate::MAX_PARAMS] = $crate::__build_param_array!($($param)*);
+
+        static SIG: $crate::ZrtlSymbolSig = $crate::ZrtlSymbolSig {
+            param_count: PARAM_COUNT,
+            flags: $crate::ZrtlSigFlags::NONE,
+            return_type: $crate::TypeTag::STRING,
+            params: PARAM_ARRAY,
+        };
+        $crate::ZrtlSymbol::with_sig(
+            concat!($name, "\0").as_ptr() as *const ::std::ffi::c_char,
+            $func as *const u8,
+            &SIG as *const $crate::ZrtlSymbolSig,
+        )
+    }};
     // Function with any params that returns u8
     ($name:expr, $func:ident, ($($param:tt)*) -> u8) => {{
         const PARAM_COUNT: u8 = $crate::__count_params!($($param)*);
@@ -544,6 +561,10 @@ macro_rules! __zrtl_symbol_entry {
     // U64 return type
     ($sym_name:expr, $func:ident, ($($param:tt)*) -> u64) => {
         $crate::zrtl_symbol_sig!($sym_name, $func, ($($param)*) -> u64)
+    };
+    // ZRTL string return type
+    ($sym_name:expr, $func:ident, ($($param:tt)*) -> string) => {
+        $crate::zrtl_symbol_sig!($sym_name, $func, ($($param)*) -> string)
     };
     // Bool return type
     ($sym_name:expr, $func:ident, ($($param:tt)*) -> bool) => {

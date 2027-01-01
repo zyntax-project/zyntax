@@ -584,19 +584,19 @@ zrtl_plugin! {
     name: "zrtl_fs",
     symbols: [
         // File read
-        ("$FS$read_file", fs_read_file),
+        ("$FS$read_file", fs_read_file, (i64) -> string),
         ("$FS$read_bytes", fs_read_bytes),
 
         // File write
-        ("$FS$write_file", fs_write_file),
+        ("$FS$write_file", fs_write_file, (i64, i64) -> i32),
         ("$FS$write_bytes", fs_write_bytes),
         ("$FS$append_file", fs_append_file),
 
-        // File info
-        ("$FS$exists", fs_exists),
-        ("$FS$is_file", fs_is_file),
-        ("$FS$is_dir", fs_is_dir),
-        ("$FS$is_symlink", fs_is_symlink),
+        // File info. The answers are 0 or 1, which a bool holds.
+        ("$FS$exists", fs_exists, (i64) -> bool),
+        ("$FS$is_file", fs_is_file, (i64) -> bool),
+        ("$FS$is_dir", fs_is_dir, (i64) -> bool),
+        ("$FS$is_symlink", fs_is_symlink, (i64) -> bool),
         ("$FS$file_size", fs_file_size),
 
         // Directory operations
