@@ -125,27 +125,7 @@ pub(super) extern "C" fn host_dump(key: i64, strip: bool) -> StringPtr {
 pub(super) extern "C" fn host_read_file(path: zrtl::StringConstPtr) -> StringPtr {
     let path = String::from_utf8_lossy(unsafe { bytes_of(path) }).into_owned();
     match std::fs::read(&path) {
-        Ok(bytes) => {
-            // A byte order mark is skipped, then a leading `#` line, as
-            // `lua` skips a shebang; its line break stays for the lines
-            // of a text chunk, and goes before a binary one.
-            let bytes = bytes
-                .strip_prefix(b"\xEF\xBB\xBF")
-                .map_or(&bytes[..], |rest| rest)
-                .to_vec();
-            let bytes = if bytes.first() == Some(&b'#') {
-                match bytes.iter().position(|&b| b == b'\n') {
-                    Some(nl) if bytes.get(nl + 1) == Some(&crate::dump::SIGNATURE[0]) => {
-                        &bytes[nl + 1..]
-                    }
-                    Some(nl) => &bytes[nl..],
-                    None => &[][..],
-                }
-            } else {
-                &bytes[..]
-            };
-            zrtl::string::string_from_bytes(bytes)
-        }
+        Ok(bytes) => zrtl::string::string_from_bytes(crate::chunk_bytes(&bytes)),
         Err(e) => {
             let (_, reason) = host_os::c_error(&e);
             LOAD_ERROR.with(|err| *err.borrow_mut() = format!("cannot open {path}: {reason}"));

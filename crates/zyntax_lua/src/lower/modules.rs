@@ -47,11 +47,16 @@ pub(super) fn load_required(first: &[String], main_file: &str) -> Result<(Vec<Lo
         let path = dir.join(&relative);
         // A binary chunk is left to `require` at run time, which
         // reads it back.
-        let Some(bytes) = std::fs::read(&path).ok().filter(|b| !crate::is_binary(b)) else {
+        let read = std::fs::read(&path).ok();
+        let Some(bytes) = read
+            .as_deref()
+            .map(crate::chunk_bytes)
+            .filter(|b| !crate::is_binary(b))
+        else {
             all_found = false;
             continue;
         };
-        let text = crate::source_text(&bytes);
+        let text = crate::source_text(bytes);
         let file = path.display().to_string();
         // Positioned in the file it is in, not the program's.
         let (ast, source) = crate::parse_chunk(&text, crate::LOAD_LEVEL).map_err(|e| {

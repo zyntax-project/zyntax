@@ -99,23 +99,11 @@ fn run() -> ExitCode {
     zyntax_lua::set_args(argv);
     let (source, file) = match &path {
         Some(path) => match std::fs::read(path) {
-            Ok(mut bytes) => {
-                // A first line starting with `#` is skipped, as `lua` skips
-                // it; its line break stays so lines keep their numbers.
-                if bytes.first() == Some(&b'#') {
-                    let end = bytes
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .unwrap_or(bytes.len());
-                    bytes.drain(..end);
-                    // A binary chunk follows the line with nothing between.
-                    if zyntax_lua::is_binary(&bytes[bytes.len().min(1)..]) {
-                        bytes.drain(..1);
-                    }
-                }
+            Ok(bytes) => {
+                let bytes = zyntax_lua::chunk_bytes(&bytes);
                 let file = path.display().to_string();
-                let text = if zyntax_lua::is_binary(&bytes) {
-                    match zyntax_lua::binary_source(&bytes, &file) {
+                let text = if zyntax_lua::is_binary(bytes) {
+                    match zyntax_lua::binary_source(bytes, &file) {
                         Ok(text) => text,
                         Err(message) => {
                             eprintln!("zylua: {message}");
@@ -123,7 +111,7 @@ fn run() -> ExitCode {
                         }
                     }
                 } else {
-                    zyntax_lua::source_text(&bytes).into_owned()
+                    zyntax_lua::source_text(bytes).into_owned()
                 };
                 (prelude + &text, file)
             }

@@ -436,6 +436,24 @@ pub fn source_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The chunk a file holds: a byte order mark is skipped, then a first
+/// line starting with `#`. The line's break stays, so the lines of a
+/// text chunk keep their numbers, and goes before a binary one.
+pub fn chunk_bytes(file: &[u8]) -> &[u8] {
+    let bytes = file.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(file);
+    if bytes.first() != Some(&b'#') {
+        return bytes;
+    }
+    let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
+        return &[];
+    };
+    if is_binary(&bytes[end + 1..]) {
+        &bytes[end + 1..]
+    } else {
+        &bytes[end..]
+    }
+}
+
 /// Whether a file's bytes, past any `#` line, are a binary chunk.
 pub fn is_binary(bytes: &[u8]) -> bool {
     bytes.first() == Some(&dump::SIGNATURE[0])
