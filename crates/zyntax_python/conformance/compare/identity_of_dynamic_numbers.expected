@@ -1,0 +1,5 @@
+[1, 0, 'yes', 'no', 'a']
+[False, True, False, False, False, False, False] [False, False, False, False, True, False, False] [True, False, True, True, True, True, True]
+[False, False, False, False, False, True, False]
+False True True
+False True

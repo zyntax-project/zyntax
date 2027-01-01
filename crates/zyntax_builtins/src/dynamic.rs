@@ -1945,7 +1945,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
     // Identity: the singletons compare by category, heap objects by
-    // address, everything else by value.
+    // address, everything else by kind and value.
+    let nan = |x: &Local| {
+        let read = || call("zb_box_get_f64", vec![x.e()], f64());
+        ne(read(), read())
+    };
     d.push(define(
         "zb_any_is",
         &[&a, &b],
@@ -1964,11 +1968,15 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     cast(raw_any(b.e()), usize()),
                 ))],
             ),
-            // A heap object is never a value of another category.
-            when(or(is(&ca, CUSTOM), is(&cb, CUSTOM)), vec![ret(bool(false))]),
+            // Values of two categories are two objects, however they
+            // compare; an int of either sign is one category.
             when(
-                and(is(&ca, BOOL), is(&cb, BOOL)),
-                vec![ret(eq(get_bool(a.e()), get_bool(b.e())))],
+                and(ne(ca.e(), cb.e()), not(and(is_int(&ca), is_int(&cb)))),
+                vec![ret(bool(false))],
+            ),
+            when(
+                is(&ca, FLOAT),
+                vec![when(and(nan(&a), nan(&b)), vec![ret(bool(true))])],
             ),
             ret(call("zb_any_eq", vec![a.e(), b.e()], boolean())),
         ],
@@ -1984,9 +1992,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 eq(category(a.e()), int(CUSTOM)),
                 vec![ret(cast(raw_any(a.e()), i64()))],
             ),
+            ca.decl(category(a.e())),
+            when(is_int(&ca), vec![ca.set(int(0))]),
             ret(add(
-                mul(call("zb_any_hash", vec![a.e()], i64()), int(2)),
-                int(1),
+                mul(call("zb_any_hash", vec![a.e()], i64()), int(16)),
+                add(mul(ca.e(), int(2)), int(1)),
             )),
         ],
     ));
