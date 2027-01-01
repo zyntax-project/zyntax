@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1790347804,"nonce":"Bg++R5kOSgKTLW+G282eDcaG96s=","added":["bug","area:lua"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798820998,"nonce":"BIcJN/jELR1BizYjZYVPVgLJJeA=","message":"Fixed by 13149917b2fe64fce2f49203b8615c4473cb5b6c (\"Lua: ...repeat's condition...\"), which is ready on branch wave3-lua, not on main yet; close this when it lands.","files":null}]}
