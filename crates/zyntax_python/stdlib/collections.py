@@ -118,7 +118,11 @@ class defaultdict(_Dict):
         return defaultdict(self.factory, self.data)
 
     def __repr__(self):
-        return "defaultdict(" + str(self.factory) + ", " + repr(self.data) + ")"
+        # A builtin type held as a value is its name.
+        factory = str(self.factory)
+        if isinstance(self.factory, str):
+            factory = "<class '" + factory + "'>"
+        return "defaultdict(" + factory + ", " + repr(self.data) + ")"
 
 
 class OrderedDict(_Dict):

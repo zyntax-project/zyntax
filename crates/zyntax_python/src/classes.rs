@@ -1943,7 +1943,7 @@ fn signature_hook(module: &Module, span: Span) -> TypedFunction {
     }
     // A function nothing is known of still has a name. `False` for what
     // a call must give tells it from one that takes a list.
-    let made = {
+    let mut unknown = |name: &str| {
         let absent = |lowerer: &mut Lowerer<'_>| Val {
             node: none(lowerer),
             ty: Ty::Object,
@@ -1957,15 +1957,18 @@ fn signature_hook(module: &Module, span: Span) -> TypedFunction {
             ty: Ty::Bool,
         };
         let items = vec![
-            text("function"),
+            text(name),
             absent(&mut lowerer),
             unknown,
             absent(&mut lowerer),
         ];
-        boxed_list(&mut lowerer, items)
+        let made = boxed_list(&mut lowerer, items);
+        let mut then = std::mem::take(&mut lowerer.hoisted);
+        then.push(ret(made.node, span));
+        then
     };
-    arms.append(&mut lowerer.hoisted);
-    arms.push(ret(made.node, span));
+    arms.extend(per_builtin(module, &x, |name| unknown(name), span));
+    arms.append(&mut unknown("function"));
     let mut statements = vec![when(is_function(x, span), arms, span)];
     let nothing = none(&mut lowerer);
     statements.push(ret(nothing, span));
@@ -2724,6 +2727,137 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
     )
 }
 
+/// `str()` of a class named `name`: a class of the program shows the
+/// module it is in.
+fn class_shown(name: &str) -> String {
+    if crate::prelude::EXCEPTION_KINDS.contains(&name) {
+        return format!("<class '{name}'>");
+    }
+    match name.rsplit_once('$') {
+        Some((module, own)) => format!("<class '{}.{own}'>", module.replace('$', ".")),
+        None => format!("<class '__main__.{name}'>"),
+    }
+}
+
+/// `str()` of an instance whose class says nothing of it.
+pub(crate) fn default_text(class: &str, obj: Node, span: Span) -> Node {
+    let class = class_shown(class);
+    let class = class.trim_start_matches("<class '").trim_end_matches("'>");
+    let digits = call(
+        "zb_str_of_int_radix",
+        vec![lower::as_addr(obj, span), lower::int32_lit(16, span)],
+        Ty::Str,
+        span,
+    );
+    [
+        str_lit(&format!("<{class} object at 0x"), span),
+        digits,
+        str_lit(">", span),
+    ]
+    .into_iter()
+    .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
+    .expect("three parts")
+}
+
+/// `body` of the name of the builtin `x` is the record of, for each one
+/// the program holds as a value; their records have no number.
+fn per_builtin(
+    module: &Module,
+    x: &Node,
+    mut body: impl FnMut(&str) -> Vec<TypedNode<TypedStatement>>,
+    span: Span,
+) -> Option<TypedNode<TypedStatement>> {
+    let arms: Vec<TypedNode<TypedStatement>> = module
+        .held_values
+        .borrow()
+        .keys()
+        .filter_map(|held| Some((held, held.strip_prefix(lower::BUILTIN_CODE)?)))
+        .map(|(held, name)| {
+            let record = call(&lower::held_name(held), Vec::new(), Ty::Object, span);
+            let same = call("zb_any_same", vec![x.clone(), record], Ty::Bool, span);
+            when(same, body(name), span)
+        })
+        .collect();
+    if arms.is_empty() {
+        return None;
+    }
+    let unnumbered = binary(
+        BinaryOp::Eq,
+        var(intern("code"), Ty::Int, span),
+        int_lit(0, span),
+        Ty::Bool,
+        span,
+    );
+    Some(when(unnumbered, arms, span))
+}
+
+/// What a function value shows: a class or a builtin as itself, a
+/// function by its name and address.
+fn function_texts(module: &Module, x: &Node, span: Span) -> Vec<TypedNode<TypedStatement>> {
+    if crate::protocol::any_declines() {
+        lower::hold_not_implemented(module);
+    }
+    let code = || var(intern("code"), Ty::Int, span);
+    let mut arms = vec![let_(
+        "code",
+        Ty::Int,
+        call("zb_func_code", vec![x.clone()], Ty::Int, span),
+        span,
+    )];
+    let at_address = |start: &str| {
+        let address = lower::addr_call("zb_unbox_instance_raw", vec![x.clone()], span);
+        let digits = call(
+            "zb_str_of_int_radix",
+            vec![cast(address, Ty::Int, span), lower::int32_lit(16, span)],
+            Ty::Str,
+            span,
+        );
+        [
+            str_lit(&format!("<{start} at 0x"), span),
+            digits,
+            str_lit(">", span),
+        ]
+        .into_iter()
+        .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
+        .expect("three parts")
+    };
+    for (name, sig) in module.signatures.borrow().iter() {
+        let class = module
+            .classes
+            .iter()
+            .find(|c| lower::class_adapter_name(&c.name) == *name);
+        let text = match class {
+            Some(c) => str_lit(&class_shown(&c.name), span),
+            None => at_address(&format!("function {}", sig.name)),
+        };
+        arms.push(when(
+            binary(
+                BinaryOp::Eq,
+                code(),
+                int_lit(lower::code_number(module, name).into(), span),
+                Ty::Bool,
+                span,
+            ),
+            vec![ret(text, span)],
+            span,
+        ));
+    }
+    let shown = |name: &str| {
+        let text = match name {
+            "NotImplemented" => name.to_string(),
+            "range" | "zip" | "enumerate" | "reversed" | "map" | "filter" | "object" | "type"
+            | "slice" | "super" | "property" | "staticmethod" | "classmethod" | "memoryview"
+            | "bytearray" | "complex" | "int" | "float" | "str" | "bool" | "bytes" | "list"
+            | "tuple" | "dict" | "set" | "frozenset" => format!("<class '{name}'>"),
+            _ => format!("<built-in function {name}>"),
+        };
+        vec![ret(str_lit(&text, span), span)]
+    };
+    arms.extend(per_builtin(module, x, shown, span));
+    arms.push(ret(at_address("function"), span));
+    arms
+}
+
 /// What the library asks of instances it only sees boxed.
 fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     let x = var(intern("x"), Ty::Object, span);
@@ -2741,6 +2875,11 @@ fn hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
         },
         span,
     );
+    statements.push(when(
+        is_function(x.clone(), span),
+        function_texts(module, &x, span),
+        span,
+    ));
     statements.push(ret(str_lit("<object>", span), span));
     let str_hook = function(
         "zb_hook_instance_str",

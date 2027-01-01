@@ -1,0 +1,19 @@
+<function f at 0xX> [<function f at 0xX>] (<function f at 0xX>,) {'k': <function f at 0xX>} True
+<class '__main__.A'> [<class '__main__.A'>] (<class '__main__.A'>,) {'k': <class '__main__.A'>} True
+<class '__main__.E'> [<class '__main__.E'>] (<class '__main__.E'>,) {'k': <class '__main__.E'>} True
+<function g at 0xX> [<function g at 0xX>] (<function g at 0xX>,) {'k': <function g at 0xX>} True
+<class '__main__.B'> [<class '__main__.B'>] (<class '__main__.B'>,) {'k': <class '__main__.B'>} True
+<built-in function len> [<built-in function len>] (<built-in function len>,) {'k': <built-in function len>} True
+NotImplemented [NotImplemented] (NotImplemented,) {'k': NotImplemented} True
+<function <lambda> at 0xX> [<function <lambda> at 0xX>] (<function <lambda> at 0xX>,) {'k': <function <lambda> at 0xX>} True
+<built-in function print> [<built-in function print>] (<built-in function print>,) {'k': <built-in function print>} True
+<built-in function sorted> [<built-in function sorted>] (<built-in function sorted>,) {'k': <built-in function sorted>} True
+<class '__main__.A'> <class '__main__.E'> <class '__main__.B'> <class 'ValueError'>
+<class '__main__.A'> [<class '__main__.A'>] <class '__main__.A'>
+<class 'ValueError'> [<class 'ValueError'>] <class 'ValueError'>
+<class 'KeyError'> [<class 'KeyError'>] <class 'KeyError'>
+B
+len
+f
+<__main__.A object at 0xX>
+<__main__.A object at 0xX> <__main__.A object at 0xX> [<__main__.A object at 0xX>] P! P! [P!] q ValueError('q') [ValueError('q')]

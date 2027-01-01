@@ -3202,7 +3202,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             when(
                 eq(kind(x.e()), int(FUNC_TAG >> 8)),
-                vec![ret(add(add(text("<"), text(names.function)), text(">")))],
+                vec![ret(match policy.instance_hooks {
+                    // The frontend knows what each of its functions is.
+                    true => call("zb_hook_instance_str", vec![x.e()], string()),
+                    false => add(add(text("<"), text(names.function)), text(">")),
+                })],
             ),
             when(
                 kind_is(Kind::Int, x.e()),

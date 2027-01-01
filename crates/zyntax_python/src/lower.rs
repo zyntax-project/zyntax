@@ -820,13 +820,13 @@ fn constructor_sig(module: &Module, k: usize) -> Sig {
 }
 
 /// The function that gives the record of `code`, made the first time.
-fn held_name(code: &str) -> String {
+pub(crate) fn held_name(code: &str) -> String {
     format!("{code}$held")
 }
 
 /// What the name of a builtin follows where the code of its record would
 /// stand.
-const BUILTIN_CODE: &str = "builtin$";
+pub(crate) const BUILTIN_CODE: &str = "builtin$";
 
 /// Have the record of `NotImplemented` made.
 pub(crate) fn hold_not_implemented(module: &Module) {
@@ -4654,7 +4654,10 @@ impl<'m> Lowerer<'m> {
             }
             Ty::Dict(_) | Ty::Set(_) => self.table_repr(v, span),
             Ty::Gen(_) => str_lit("<generator object>", span),
-            Ty::Closure(_) => str_lit("<function>", span),
+            Ty::Closure(_) => {
+                let boxed = self.coerce(v, Ty::Object);
+                call("zb_any_str", vec![boxed], Ty::Str, span)
+            }
             Ty::Bound(_) => str_lit("<bound method>", span),
             Ty::Builtin(k) => str_lit(
                 &format!("<built-in function {}>", types::BUILTIN_VALUES[k as usize]),
@@ -4666,10 +4669,13 @@ impl<'m> Lowerer<'m> {
                 self.unless_null(v, none, Ty::Str, |this, held| {
                     match this
                         .dunder(k, "__str__", held.node.clone(), vec![], span)
-                        .or_else(|| this.dunder(k, "__repr__", held.node, vec![], span))
+                        .or_else(|| this.dunder(k, "__repr__", held.node.clone(), vec![], span))
                     {
                         Some(r) => this.coerce(r, Ty::Str),
-                        None => str_lit(&format!("<{} object>", this.module.classes[k].name), span),
+                        None => {
+                            let name = this.module.classes[k].name.to_string();
+                            crate::classes::default_text(&name, held.node, span)
+                        }
                     }
                 })
             }
