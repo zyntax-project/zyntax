@@ -2704,9 +2704,11 @@ pub enum Intrinsic {
     SizeOf,
     AlignOf,
     // Overflow checking
-    AddWithOverflow,
-    SubWithOverflow,
-    MulWithOverflow,
+    /// Whether the exact result of `a op b` on two signed 64-bit ints leaves
+    /// 64 bits: a boolean. The wrapped result is the plain instruction.
+    AddOverflows,
+    SubOverflows,
+    MulOverflows,
     // Memory management
     Malloc,  // Allocate heap memory
     Free,    // Free heap memory

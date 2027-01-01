@@ -4746,6 +4746,14 @@ impl CraneliftBackend {
                                                 continue; // Skip if wrong arity
                                             }
                                         }
+                                        Intrinsic::AddOverflows
+                                        | Intrinsic::SubOverflows
+                                        | Intrinsic::MulOverflows => {
+                                            let &[lhs, rhs] = &arg_values[..] else {
+                                                continue;
+                                            };
+                                            overflow_test(&mut builder, intrinsic, lhs, rhs)
+                                        }
                                         Intrinsic::Ctpop => {
                                             if let Some(&arg) = arg_values.first() {
                                                 builder.ins().popcnt(arg)
@@ -10694,42 +10702,14 @@ impl CraneliftBackend {
                                 }
                             }
                             // Overflow checking intrinsics
-                            crate::hir::Intrinsic::AddWithOverflow
-                            | crate::hir::Intrinsic::SubWithOverflow
-                            | crate::hir::Intrinsic::MulWithOverflow => {
+                            crate::hir::Intrinsic::AddOverflows
+                            | crate::hir::Intrinsic::SubOverflows
+                            | crate::hir::Intrinsic::MulOverflows => {
                                 if args.len() == 2 {
-                                    let lhs = arg_vals[0];
-                                    let rhs = arg_vals[1];
-
-                                    // Perform the operation
-                                    let result_val = match intrinsic {
-                                        crate::hir::Intrinsic::AddWithOverflow => {
-                                            // For overflow detection, we'd need to use specific overflow instructions
-                                            // Cranelift has iadd_overflow_trap but not a direct overflow flag
-                                            // For now, just perform the operation
-                                            builder.ins().iadd(lhs, rhs)
-                                        }
-                                        crate::hir::Intrinsic::SubWithOverflow => {
-                                            // Similar to add, just perform the operation for now
-                                            builder.ins().isub(lhs, rhs)
-                                        }
-                                        crate::hir::Intrinsic::MulWithOverflow => {
-                                            // Similar to add/sub, just perform the operation for now
-                                            builder.ins().imul(lhs, rhs)
-                                        }
-                                        _ => unreachable!(),
-                                    };
-
-                                    // NOTE: Overflow intrinsics should return (result, bool overflow_flag).
-                                    // Cranelift has overflow checking via: iadd_cout, isub_bout, etc.
-                                    // Need: (1) Use overflow-checking instructions, (2) Create tuple/struct return,
-                                    // (3) Map both values to result.
-                                    //
-                                    // WORKAROUND: Returns only result value (overflow unchecked)
-                                    // FUTURE (v2.0): Use Cranelift overflow instructions + tuple returns
-                                    // Estimated effort: 4-6 hours
+                                    let overflows =
+                                        overflow_test(builder, intrinsic, arg_vals[0], arg_vals[1]);
                                     if let Some(result_id) = result {
-                                        self.value_map.insert(*result_id, result_val);
+                                        self.value_map.insert(*result_id, overflows);
                                     }
                                 } else {
                                     return Err(CompilerError::Backend(
@@ -13388,4 +13368,20 @@ mod tests {
                 .any(|(s, code)| *s == other_site && !code.is_null())
         );
     }
+}
+
+/// Whether `lhs op rhs` on signed ints leaves their width.
+fn overflow_test(
+    builder: &mut FunctionBuilder<'_>,
+    intrinsic: &crate::hir::Intrinsic,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    use crate::hir::Intrinsic;
+    let (_, overflows) = match intrinsic {
+        Intrinsic::AddOverflows => builder.ins().sadd_overflow(lhs, rhs),
+        Intrinsic::SubOverflows => builder.ins().ssub_overflow(lhs, rhs),
+        _ => builder.ins().smul_overflow(lhs, rhs),
+    };
+    overflows
 }

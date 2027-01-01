@@ -339,6 +339,14 @@ pub type Reg = u16;
 /// Program-counter index into a `CompiledFunction::code` vector.
 pub type Pc = u32;
 
+/// The operation an [`Op::IOverflows`] asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IOverflowOp {
+    Add,
+    Sub,
+    Mul,
+}
+
 /// Compact, register-based opcode set. Every variant is ≤ 16 bytes on
 /// 64-bit; the most common variants (3-reg arithmetic) are 8 bytes,
 /// keeping the bytecode stream cache-friendly.
@@ -499,6 +507,13 @@ pub enum Op {
         dst: Reg,
         src: Reg,
         op: FUnaryOp,
+    },
+    /// `dst` is whether `a op b` on 64-bit ints overflows.
+    IOverflows {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        op: IOverflowOp,
     },
     /// `dst = pow(a, b)`, for `HirCallable::Intrinsic(Intrinsic::Pow)`.
     FPow {
@@ -2574,6 +2589,24 @@ fn lower_inst(
                         src: src_reg,
                         op,
                     });
+                }
+                HirCallable::Intrinsic(
+                    intrinsic @ (crate::hir::Intrinsic::AddOverflows
+                    | crate::hir::Intrinsic::SubOverflows
+                    | crate::hir::Intrinsic::MulOverflows),
+                ) => {
+                    let Some(&[a, b]) = cf.args_pool.get(args_idx as usize).map(Vec::as_slice)
+                    else {
+                        return Err(InterpError::UnsupportedInstruction(
+                            "an overflow test of other than two ints".to_string(),
+                        ));
+                    };
+                    let op = match intrinsic {
+                        crate::hir::Intrinsic::AddOverflows => IOverflowOp::Add,
+                        crate::hir::Intrinsic::SubOverflows => IOverflowOp::Sub,
+                        _ => IOverflowOp::Mul,
+                    };
+                    cf.code.push(Op::IOverflows { dst, a, b, op });
                 }
                 HirCallable::Intrinsic(crate::hir::Intrinsic::Pow) => {
                     let arg_regs = cf
@@ -5006,6 +5039,16 @@ impl HirInterpreter {
                         FUnaryOp::Exp => x.exp(),
                     };
                     regs[*dst as usize] = fval(&cf.reg_types[*dst as usize], y);
+                    pc += 1;
+                }
+                Op::IOverflows { dst, a, b, op } => {
+                    let (x, y) = (ireg_i64(&regs[*a as usize])?, ireg_i64(&regs[*b as usize])?);
+                    let (_, overflows) = match op {
+                        IOverflowOp::Add => x.overflowing_add(y),
+                        IOverflowOp::Sub => x.overflowing_sub(y),
+                        IOverflowOp::Mul => x.overflowing_mul(y),
+                    };
+                    regs[*dst as usize] = ZyntaxValue::Bool(overflows);
                     pc += 1;
                 }
                 Op::FPow { dst, a, b } => {

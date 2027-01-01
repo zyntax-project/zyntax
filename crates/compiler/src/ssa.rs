@@ -748,6 +748,11 @@ impl DominanceInfo {
     }
 }
 
+/// The callee names that ask whether `a op b` on two 64-bit ints overflows.
+pub const ADD_OVERFLOWS: &str = "%add_overflows";
+pub const SUB_OVERFLOWS: &str = "%sub_overflows";
+pub const MUL_OVERFLOWS: &str = "%mul_overflows";
+
 /// Build the default source-name → HIR-intrinsic alias map.
 ///
 /// Names are interned through the *global* interner — the same one
@@ -786,6 +791,15 @@ fn default_intrinsic_alias_map() -> IndexMap<InternedString, crate::hir::Intrins
         InternedString::new_global("free"),
         crate::hir::Intrinsic::Free,
     );
+    // Whether an operation on two 64-bit ints overflows. No source spells
+    // these names, so no definition of a program takes their place.
+    for (name, intrinsic) in [
+        (ADD_OVERFLOWS, crate::hir::Intrinsic::AddOverflows),
+        (SUB_OVERFLOWS, crate::hir::Intrinsic::SubOverflows),
+        (MUL_OVERFLOWS, crate::hir::Intrinsic::MulOverflows),
+    ] {
+        m.insert(InternedString::new_global(name), intrinsic);
+    }
     m
 }
 

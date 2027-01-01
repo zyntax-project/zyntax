@@ -1505,6 +1505,9 @@ pub(crate) fn is_inline_safe_intrinsic(i: crate::hir::Intrinsic) -> bool {
             | Bswap
             | SizeOf
             | AlignOf
+            | AddOverflows
+            | SubOverflows
+            | MulOverflows
     )
 }
 
@@ -1539,9 +1542,6 @@ fn is_plain_call_intrinsic(i: crate::hir::Intrinsic) -> bool {
         Memcpy
             | Memset
             | Memmove
-            | AddWithOverflow
-            | SubWithOverflow
-            | MulWithOverflow
             | Malloc
             | Free
             | Realloc

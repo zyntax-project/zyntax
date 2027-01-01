@@ -171,6 +171,9 @@ fn is_pure_intrinsic(i: &Intrinsic) -> bool {
             | Intrinsic::Bswap
             | Intrinsic::SizeOf
             | Intrinsic::AlignOf
+            | Intrinsic::AddOverflows
+            | Intrinsic::SubOverflows
+            | Intrinsic::MulOverflows
     )
 }
 

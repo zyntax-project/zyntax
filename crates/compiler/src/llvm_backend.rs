@@ -5507,9 +5507,10 @@ impl<'ctx> LLVMBackend<'ctx> {
             Malloc => {
                 // malloc(size: usize) -> *mut u8
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("malloc expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "malloc expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let size = self.get_value(args[0])?;
@@ -5533,10 +5534,8 @@ impl<'ctx> LLVMBackend<'ctx> {
                         ("allocsize", u32::MAX as u64, AttributeLoc::Function),
                     ] {
                         let kind = Attribute::get_named_enum_kind_id(name);
-                        malloc_fn.add_attribute(
-                            loc,
-                            self.context.create_enum_attribute(kind, value),
-                        );
+                        malloc_fn
+                            .add_attribute(loc, self.context.create_enum_attribute(kind, value));
                     }
                     malloc_fn.add_attribute(
                         AttributeLoc::Function,
@@ -5545,26 +5544,25 @@ impl<'ctx> LLVMBackend<'ctx> {
                     );
                 }
 
-                let call_site = self.builder.build_call(
-                    malloc_fn,
-                    &[size.into()],
-                    "malloc"
-                )?;
+                let call_site = self
+                    .builder
+                    .build_call(malloc_fn, &[size.into()], "malloc")?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(
-                        "malloc returned void".to_string()
-                    ))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("malloc returned void".to_string()))
+                    }
                 }
             }
 
             Free => {
                 // free(ptr: *mut u8)
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("free expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "free expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let ptr = self.get_value(args[0])?;
@@ -5576,11 +5574,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                     self.module.add_function("zyntax_free", fn_type, None)
                 });
 
-                self.builder.build_call(
-                    free_fn,
-                    &[ptr.into()],
-                    "free"
-                )?;
+                self.builder.build_call(free_fn, &[ptr.into()], "free")?;
 
                 // free returns void, but we need to return something
                 // Return a dummy i8 value (caller should ignore it)
@@ -5590,42 +5584,47 @@ impl<'ctx> LLVMBackend<'ctx> {
             Realloc => {
                 // realloc(ptr: *mut u8, new_size: usize) -> *mut u8
                 if args.len() != 2 {
-                    return Err(CompilerError::CodeGen(
-                        format!("realloc expects 2 arguments, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "realloc expects 2 arguments, got {}",
+                        args.len()
+                    )));
                 }
 
                 let ptr = self.get_value(args[0])?;
                 let new_size = self.get_value(args[1])?;
 
                 // Declare or get realloc function: declare ptr @realloc(ptr, i64)
-                let realloc_fn = self.module.get_function("zyntax_realloc").unwrap_or_else(|| {
-                    let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-                    let i64_type = self.context.i64_type();
-                    let fn_type = ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
-                    self.module.add_function("zyntax_realloc", fn_type, None)
-                });
+                let realloc_fn = self
+                    .module
+                    .get_function("zyntax_realloc")
+                    .unwrap_or_else(|| {
+                        let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
+                        let i64_type = self.context.i64_type();
+                        let fn_type = ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
+                        self.module.add_function("zyntax_realloc", fn_type, None)
+                    });
 
                 let call_site = self.builder.build_call(
                     realloc_fn,
                     &[ptr.into(), new_size.into()],
-                    "realloc"
+                    "realloc",
                 )?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(
-                        "realloc returned void".to_string()
-                    ))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("realloc returned void".to_string()))
+                    }
                 }
             }
 
             // ========== Math Intrinsics ==========
             Sqrt => {
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("sqrt expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "sqrt expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
@@ -5640,7 +5639,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 } else {
                     return Err(CompilerError::CodeGen(
-                        "sqrt requires float argument".to_string()
+                        "sqrt requires float argument".to_string(),
                     ));
                 };
 
@@ -5649,7 +5648,9 @@ impl<'ctx> LLVMBackend<'ctx> {
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen("sqrt returned void".to_string()))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("sqrt returned void".to_string()))
+                    }
                 }
             }
 
@@ -5661,16 +5662,17 @@ impl<'ctx> LLVMBackend<'ctx> {
                 // unsafe-fp-math, while staying correct under the
                 // default IEEE-754 model.
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("rsqrt expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "rsqrt expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
 
                 if !value.is_float_value() {
                     return Err(CompilerError::CodeGen(
-                        "rsqrt requires float argument".to_string()
+                        "rsqrt requires float argument".to_string(),
                     ));
                 }
 
@@ -5687,9 +5689,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                 let sqrt_val = match sqrt_call.try_as_basic_value() {
                     ValueKind::Basic(val) => val,
                     ValueKind::Instruction(_) => {
-                        return Err(CompilerError::CodeGen(
-                            "sqrt returned void".to_string()
-                        ));
+                        return Err(CompilerError::CodeGen("sqrt returned void".to_string()));
                     }
                 };
 
@@ -5699,19 +5699,18 @@ impl<'ctx> LLVMBackend<'ctx> {
                     self.context.f64_type().const_float(1.0)
                 };
 
-                let result = self.builder.build_float_div(
-                    one,
-                    sqrt_val.into_float_value(),
-                    "rsqrt",
-                )?;
+                let result =
+                    self.builder
+                        .build_float_div(one, sqrt_val.into_float_value(), "rsqrt")?;
                 Ok(result.into())
             }
 
             Fabs => {
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("fabs expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "fabs expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
@@ -5724,7 +5723,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 } else {
                     return Err(CompilerError::CodeGen(
-                        "fabs requires float argument".to_string()
+                        "fabs requires float argument".to_string(),
                     ));
                 };
 
@@ -5733,15 +5732,18 @@ impl<'ctx> LLVMBackend<'ctx> {
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen("fabs returned void".to_string()))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("fabs returned void".to_string()))
+                    }
                 }
             }
 
             Floor => {
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("floor expects 1 argument, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "floor expects 1 argument, got {}",
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
@@ -5753,16 +5755,20 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 } else {
                     return Err(CompilerError::CodeGen(
-                        "floor requires float argument".to_string()
+                        "floor requires float argument".to_string(),
                     ));
                 };
 
                 let floor_fn = self.get_or_declare_intrinsic(intrinsic_name, value.get_type())?;
-                let call_site = self.builder.build_call(floor_fn, &[value.into()], "floor")?;
+                let call_site = self
+                    .builder
+                    .build_call(floor_fn, &[value.into()], "floor")?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen("floor returned void".to_string()))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("floor returned void".to_string()))
+                    }
                 }
             }
 
@@ -5771,9 +5777,10 @@ impl<'ctx> LLVMBackend<'ctx> {
                 // single IEEE-754 round. Emitted by the `fma_contract`
                 // HIR pass.
                 if args.len() != 3 {
-                    return Err(CompilerError::CodeGen(
-                        format!("fma expects 3 arguments, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "fma expects 3 arguments, got {}",
+                        args.len()
+                    )));
                 }
 
                 let a = self.get_value(args[0])?;
@@ -5792,7 +5799,8 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 } else if a.is_vector_value() {
                     let vecty = a.into_vector_value().get_type();
-                    let etype = if vecty.get_element_type().into_float_type().get_bit_width() == 32 {
+                    let etype = if vecty.get_element_type().into_float_type().get_bit_width() == 32
+                    {
                         "f32"
                     } else {
                         "f64"
@@ -5800,24 +5808,31 @@ impl<'ctx> LLVMBackend<'ctx> {
                     format!("llvm.fma.v{}{}", vecty.get_size(), etype)
                 } else {
                     return Err(CompilerError::CodeGen(
-                        "fma requires float or float-vector arguments".to_string()
+                        "fma requires float or float-vector arguments".to_string(),
                     ));
                 };
 
-                let fma_fn = self.get_or_declare_intrinsic_ternary(&intrinsic_name, a.get_type())?;
-                let call_site = self.builder.build_call(fma_fn, &[a.into(), b.into(), c.into()], "fma")?;
+                let fma_fn =
+                    self.get_or_declare_intrinsic_ternary(&intrinsic_name, a.get_type())?;
+                let call_site =
+                    self.builder
+                        .build_call(fma_fn, &[a.into(), b.into(), c.into()], "fma")?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen("fma returned void".to_string()))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("fma returned void".to_string()))
+                    }
                 }
             }
 
             Sin | Cos | Log | Exp => {
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("{:?} expects 1 argument, got {}", intrinsic, args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "{:?} expects 1 argument, got {}",
+                        intrinsic,
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
@@ -5838,25 +5853,34 @@ impl<'ctx> LLVMBackend<'ctx> {
                         _ => unreachable!(),
                     }
                 } else {
-                    return Err(CompilerError::CodeGen(
-                        format!("{:?} requires float argument", intrinsic)
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "{:?} requires float argument",
+                        intrinsic
+                    )));
                 };
 
                 let math_fn = self.get_or_declare_intrinsic(&intrinsic_name, value.get_type())?;
-                let call_site = self.builder.build_call(math_fn, &[value.into()], &format!("{:?}", intrinsic).to_lowercase())?;
+                let call_site = self.builder.build_call(
+                    math_fn,
+                    &[value.into()],
+                    &format!("{:?}", intrinsic).to_lowercase(),
+                )?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(format!("{:?} returned void", intrinsic)))
+                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(format!(
+                        "{:?} returned void",
+                        intrinsic
+                    ))),
                 }
             }
 
             Pow => {
                 if args.len() != 2 {
-                    return Err(CompilerError::CodeGen(
-                        format!("pow expects 2 arguments, got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "pow expects 2 arguments, got {}",
+                        args.len()
+                    )));
                 }
 
                 let base = self.get_value(args[0])?;
@@ -5871,25 +5895,31 @@ impl<'ctx> LLVMBackend<'ctx> {
                     }
                 } else {
                     return Err(CompilerError::CodeGen(
-                        "pow requires float arguments".to_string()
+                        "pow requires float arguments".to_string(),
                     ));
                 };
 
-                let pow_fn = self.get_or_declare_intrinsic_binary(intrinsic_name, base.get_type())?;
-                let call_site = self.builder.build_call(pow_fn, &[base.into(), exponent.into()], "pow")?;
+                let pow_fn =
+                    self.get_or_declare_intrinsic_binary(intrinsic_name, base.get_type())?;
+                let call_site =
+                    self.builder
+                        .build_call(pow_fn, &[base.into(), exponent.into()], "pow")?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen("pow returned void".to_string()))
+                    ValueKind::Instruction(_) => {
+                        Err(CompilerError::CodeGen("pow returned void".to_string()))
+                    }
                 }
             }
 
             // ========== Memory Operations ==========
             Memcpy => {
                 if args.len() != 3 {
-                    return Err(CompilerError::CodeGen(
-                        format!("memcpy expects 3 arguments (dst, src, len), got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "memcpy expects 3 arguments (dst, src, len), got {}",
+                        args.len()
+                    )));
                 }
 
                 let dst = self.get_value(args[0])?;
@@ -5897,22 +5927,31 @@ impl<'ctx> LLVMBackend<'ctx> {
                 let len = self.get_value(args[2])?;
 
                 // Use LLVM's memcpy intrinsic: llvm.memcpy.p0.p0.i64(ptr dst, ptr src, i64 len, i1 isvolatile)
-                let memcpy_fn = self.module.get_function("llvm.memcpy.p0.p0.i64").unwrap_or_else(|| {
-                    let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-                    let i64_type = self.context.i64_type();
-                    let i1_type = self.context.bool_type();
-                    let fn_type = self.context.void_type().fn_type(
-                        &[ptr_type.into(), ptr_type.into(), i64_type.into(), i1_type.into()],
-                        false
-                    );
-                    self.module.add_function("llvm.memcpy.p0.p0.i64", fn_type, None)
-                });
+                let memcpy_fn = self
+                    .module
+                    .get_function("llvm.memcpy.p0.p0.i64")
+                    .unwrap_or_else(|| {
+                        let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
+                        let i64_type = self.context.i64_type();
+                        let i1_type = self.context.bool_type();
+                        let fn_type = self.context.void_type().fn_type(
+                            &[
+                                ptr_type.into(),
+                                ptr_type.into(),
+                                i64_type.into(),
+                                i1_type.into(),
+                            ],
+                            false,
+                        );
+                        self.module
+                            .add_function("llvm.memcpy.p0.p0.i64", fn_type, None)
+                    });
 
                 let is_volatile = self.context.bool_type().const_zero(); // not volatile
                 self.builder.build_call(
                     memcpy_fn,
                     &[dst.into(), src.into(), len.into(), is_volatile.into()],
-                    "memcpy"
+                    "memcpy",
                 )?;
 
                 // memcpy returns void, return dummy value
@@ -5921,9 +5960,10 @@ impl<'ctx> LLVMBackend<'ctx> {
 
             Memset => {
                 if args.len() != 3 {
-                    return Err(CompilerError::CodeGen(
-                        format!("memset expects 3 arguments (dst, val, len), got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "memset expects 3 arguments (dst, val, len), got {}",
+                        args.len()
+                    )));
                 }
 
                 let dst = self.get_value(args[0])?;
@@ -5931,23 +5971,32 @@ impl<'ctx> LLVMBackend<'ctx> {
                 let len = self.get_value(args[2])?;
 
                 // Use LLVM's memset intrinsic
-                let memset_fn = self.module.get_function("llvm.memset.p0.i64").unwrap_or_else(|| {
-                    let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-                    let i8_type = self.context.i8_type();
-                    let i64_type = self.context.i64_type();
-                    let i1_type = self.context.bool_type();
-                    let fn_type = self.context.void_type().fn_type(
-                        &[ptr_type.into(), i8_type.into(), i64_type.into(), i1_type.into()],
-                        false
-                    );
-                    self.module.add_function("llvm.memset.p0.i64", fn_type, None)
-                });
+                let memset_fn = self
+                    .module
+                    .get_function("llvm.memset.p0.i64")
+                    .unwrap_or_else(|| {
+                        let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
+                        let i8_type = self.context.i8_type();
+                        let i64_type = self.context.i64_type();
+                        let i1_type = self.context.bool_type();
+                        let fn_type = self.context.void_type().fn_type(
+                            &[
+                                ptr_type.into(),
+                                i8_type.into(),
+                                i64_type.into(),
+                                i1_type.into(),
+                            ],
+                            false,
+                        );
+                        self.module
+                            .add_function("llvm.memset.p0.i64", fn_type, None)
+                    });
 
                 let is_volatile = self.context.bool_type().const_zero();
                 self.builder.build_call(
                     memset_fn,
                     &[dst.into(), val.into(), len.into(), is_volatile.into()],
-                    "memset"
+                    "memset",
                 )?;
 
                 Ok(self.context.i8_type().const_zero().into())
@@ -5955,31 +6004,41 @@ impl<'ctx> LLVMBackend<'ctx> {
 
             Memmove => {
                 if args.len() != 3 {
-                    return Err(CompilerError::CodeGen(
-                        format!("memmove expects 3 arguments (dst, src, len), got {}", args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "memmove expects 3 arguments (dst, src, len), got {}",
+                        args.len()
+                    )));
                 }
 
                 let dst = self.get_value(args[0])?;
                 let src = self.get_value(args[1])?;
                 let len = self.get_value(args[2])?;
 
-                let memmove_fn = self.module.get_function("llvm.memmove.p0.p0.i64").unwrap_or_else(|| {
-                    let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
-                    let i64_type = self.context.i64_type();
-                    let i1_type = self.context.bool_type();
-                    let fn_type = self.context.void_type().fn_type(
-                        &[ptr_type.into(), ptr_type.into(), i64_type.into(), i1_type.into()],
-                        false
-                    );
-                    self.module.add_function("llvm.memmove.p0.p0.i64", fn_type, None)
-                });
+                let memmove_fn = self
+                    .module
+                    .get_function("llvm.memmove.p0.p0.i64")
+                    .unwrap_or_else(|| {
+                        let ptr_type = self.context.i8_type().ptr_type(AddressSpace::default());
+                        let i64_type = self.context.i64_type();
+                        let i1_type = self.context.bool_type();
+                        let fn_type = self.context.void_type().fn_type(
+                            &[
+                                ptr_type.into(),
+                                ptr_type.into(),
+                                i64_type.into(),
+                                i1_type.into(),
+                            ],
+                            false,
+                        );
+                        self.module
+                            .add_function("llvm.memmove.p0.p0.i64", fn_type, None)
+                    });
 
                 let is_volatile = self.context.bool_type().const_zero();
                 self.builder.build_call(
                     memmove_fn,
                     &[dst.into(), src.into(), len.into(), is_volatile.into()],
-                    "memmove"
+                    "memmove",
                 )?;
 
                 Ok(self.context.i8_type().const_zero().into())
@@ -5988,17 +6047,20 @@ impl<'ctx> LLVMBackend<'ctx> {
             // ========== Bit Manipulation ==========
             Ctpop | Ctlz | Cttz | Bswap => {
                 if args.len() != 1 {
-                    return Err(CompilerError::CodeGen(
-                        format!("{:?} expects 1 argument, got {}", intrinsic, args.len())
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "{:?} expects 1 argument, got {}",
+                        intrinsic,
+                        args.len()
+                    )));
                 }
 
                 let value = self.get_value(args[0])?;
 
                 if !value.is_int_value() {
-                    return Err(CompilerError::CodeGen(
-                        format!("{:?} requires integer argument", intrinsic)
-                    ));
+                    return Err(CompilerError::CodeGen(format!(
+                        "{:?} requires integer argument",
+                        intrinsic
+                    )));
                 }
 
                 let int_val = value.into_int_value();
@@ -6026,11 +6088,58 @@ impl<'ctx> LLVMBackend<'ctx> {
                     vec![value.into()]
                 };
 
-                let call_site = self.builder.build_call(bit_fn, &call_args, &format!("{:?}", intrinsic).to_lowercase())?;
+                let call_site = self.builder.build_call(
+                    bit_fn,
+                    &call_args,
+                    &format!("{:?}", intrinsic).to_lowercase(),
+                )?;
 
                 match call_site.try_as_basic_value() {
                     ValueKind::Basic(val) => Ok(val),
-                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(format!("{:?} returned void", intrinsic)))
+                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(format!(
+                        "{:?} returned void",
+                        intrinsic
+                    ))),
+                }
+            }
+
+            AddOverflows | SubOverflows | MulOverflows => {
+                let &[lhs, rhs] = args else {
+                    return Err(CompilerError::CodeGen(format!(
+                        "{:?} expects 2 arguments, got {}",
+                        intrinsic,
+                        args.len()
+                    )));
+                };
+                let lhs = self.get_value(lhs)?.into_int_value();
+                let rhs = self.get_value(rhs)?.into_int_value();
+                let int_type = lhs.get_type();
+                let op = match intrinsic {
+                    AddOverflows => "sadd",
+                    SubOverflows => "ssub",
+                    _ => "smul",
+                };
+                let name = format!("llvm.{op}.with.overflow.i{}", int_type.get_bit_width());
+                let checked = self.module.get_function(&name).unwrap_or_else(|| {
+                    let pair = self
+                        .context
+                        .struct_type(&[int_type.into(), self.context.bool_type().into()], false);
+                    let fn_type = pair.fn_type(&[int_type.into(), int_type.into()], false);
+                    self.module.add_function(&name, fn_type, None)
+                });
+                let call = self
+                    .builder
+                    .build_call(checked, &[lhs.into(), rhs.into()], op)?;
+                match call.try_as_basic_value() {
+                    ValueKind::Basic(pair) => Ok(self.builder.build_extract_value(
+                        pair.into_struct_value(),
+                        1,
+                        "overflows",
+                    )?),
+                    ValueKind::Instruction(_) => Err(CompilerError::CodeGen(format!(
+                        "{:?} returned void",
+                        intrinsic
+                    ))),
                 }
             }
 
@@ -6038,13 +6147,13 @@ impl<'ctx> LLVMBackend<'ctx> {
             SizeOf | AlignOf => {
                 // These should be resolved at compile time, not runtime
                 // For now, return error
-                Err(CompilerError::CodeGen(
-                    format!("{:?} should be resolved at compile time", intrinsic)
-                ))
+                Err(CompilerError::CodeGen(format!(
+                    "{:?} should be resolved at compile time",
+                    intrinsic
+                )))
             }
 
             // ========== Not Yet Implemented ==========
-            AddWithOverflow | SubWithOverflow | MulWithOverflow |
             // ========== Error Handling (Gap 8) ==========
             Panic => {
                 // Gap 8 Phase 3: Panic with message
@@ -6083,15 +6192,17 @@ impl<'ctx> LLVMBackend<'ctx> {
             }
 
             Drop | IncRef | DecRef | Alloca | GCSafepoint | Await | Yield => {
-                Err(CompilerError::CodeGen(
-                    format!("Intrinsic {:?} not yet implemented in LLVM backend", intrinsic)
-                ))
+                Err(CompilerError::CodeGen(format!(
+                    "Intrinsic {:?} not yet implemented in LLVM backend",
+                    intrinsic
+                )))
             }
 
             ClosureToZrtl | BoxToZrtl | PrimitiveToBox | TypeTagOf => {
-                Err(CompilerError::CodeGen(
-                    format!("Intrinsic {:?} not yet implemented in LLVM backend", intrinsic)
-                ))
+                Err(CompilerError::CodeGen(format!(
+                    "Intrinsic {:?} not yet implemented in LLVM backend",
+                    intrinsic
+                )))
             }
         }
     }
