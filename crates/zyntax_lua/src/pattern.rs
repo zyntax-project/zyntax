@@ -597,6 +597,17 @@ thread_local! {
     static ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// Use this thread's [`STATE`] in the caller's own body: a closure given to
+/// `LocalKey::with` may be compiled as a function apart from it, which a
+/// step taken once per match would pay for.
+#[inline(always)]
+fn with_state<R>(f: impl FnOnce(&RefCell<MatchState>) -> R) -> R {
+    let st = STATE.with(std::ptr::from_ref);
+    // SAFETY: the state has no destructor, so it lives as long as the
+    // thread, and the borrow ends with this call.
+    f(unsafe { &*st })
+}
+
 fn record(m: &Matcher<'_>, start: usize, end: usize) {
     STATE.with(|st| {
         let mut st = st.borrow_mut();
@@ -679,27 +690,36 @@ pub fn match_here(src: &[u8], pat: &[u8], s: usize) -> i64 {
 /// passed over): its end, -1 when none is left, or -2 for an error. One
 /// matcher serves every start the scan tries.
 pub fn gmatch_next(src: &[u8], pat: &[u8], init: usize, last: i64) -> i64 {
-    let run = STATE.with(|st| {
-        let mut st = st.borrow_mut();
-        let simple = simple_of(&mut st.kept, pat)?;
-        let found = gmatch_next_run(src, &simple.0, simple.1, init, last);
-        if let Some((start, end)) = found {
-            st.start = start;
-            st.end = end;
-            st.level = 0;
-        }
-        Some(found)
-    });
-    match run {
-        Some(Some((_, end))) => end as i64,
-        Some(None) => -1,
+    match with_state(|st| gmatch_next_simple(st, src, pat, init, last)) {
+        Some(end) => end,
         None => gmatch_next_general(src, pat, init, last),
     }
+}
+
+/// [`gmatch_next`] for a pattern [`simple_of`] reads, None for another.
+#[inline]
+fn gmatch_next_simple(
+    st: &RefCell<MatchState>,
+    src: &[u8],
+    pat: &[u8],
+    init: usize,
+    last: i64,
+) -> Option<i64> {
+    let mut st = st.borrow_mut();
+    let (set, min) = simple_of(&mut st.kept, pat)?;
+    let Some((start, end)) = gmatch_next_run(src, &set, min, init, last) else {
+        return Some(-1);
+    };
+    st.start = start;
+    st.end = end;
+    st.level = 0;
+    Some(end as i64)
 }
 
 /// The first match at or after `init` of a pattern of one item and `+`
 /// or `*` that does not end at `last`: the bytes the item takes, scanned
 /// directly.
+#[inline]
 fn gmatch_next_run(
     src: &[u8],
     set: &ByteSet,
@@ -828,24 +848,36 @@ pub enum CaptureValue {
 
 /// Capture `i` of the last match as `get_onecapture` gives it: `%0` (or
 /// the only capture of a pattern without any) is the whole match.
+///
+/// Read once per match, so it is inlined into its callers: the span then
+/// stays in registers, and the errors are made out of line.
+#[inline]
 pub fn capture_text(i: usize) -> Result<CaptureValue, String> {
-    STATE.with(|st| {
+    with_state(|st| {
         let st = st.borrow();
         if i >= st.level {
             if i == 0 {
                 return Ok(CaptureValue::Bytes(st.start, st.end));
             }
-            return Err(format!("invalid capture index %{}", i + 1));
+            return Err(no_capture(i));
         }
-        let cap = st.capture[i];
-        if cap.len == CAP_UNFINISHED {
-            return Err("unfinished capture".into());
+        let Capture { start, len } = st.capture[i];
+        match len {
+            CAP_UNFINISHED => Err(unfinished_capture()),
+            CAP_POSITION => Ok(CaptureValue::Position(start + 1)),
+            _ => Ok(CaptureValue::Bytes(start, start + len as usize)),
         }
-        if cap.len == CAP_POSITION {
-            return Ok(CaptureValue::Position(cap.start + 1));
-        }
-        Ok(CaptureValue::Bytes(cap.start, cap.start + cap.len as usize))
     })
+}
+
+#[cold]
+fn no_capture(i: usize) -> String {
+    format!("invalid capture index %{}", i + 1)
+}
+
+#[cold]
+fn unfinished_capture() -> String {
+    "unfinished capture".into()
 }
 
 #[cfg(test)]
