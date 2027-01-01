@@ -28,16 +28,20 @@
 //! or a parameter, a call result, a load or a field read of a wider aggregate
 //! (whose fields are read once where it is defined).
 //!
+//! One walk over the function finds every web with all its uses, and the
+//! webs that do not nest in one another are rewritten together. A nested
+//! one is found again in what the rewrite left.
+//!
 //! Turned off with `ZYNTAX_DISABLE_AGGREGATE_SCALARIZE=1`;
 //! `ZYNTAX_TRACE_SCALARIZE=1` prints each web found.
 
-use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
+use std::sync::OnceLock;
 
 use indexmap::IndexMap;
 
 use crate::hir::{
-    HirBlock, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule, HirPhi,
-    HirTerminator, HirType, HirValue, HirValueKind, Intrinsic,
+    HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule, HirPhi, HirTerminator,
+    HirType, HirValue, HirValueKind, IdHashMap, IdHashSet, IdHasher, Intrinsic,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -50,11 +54,21 @@ pub struct AggregateScalarizeStats {
     pub rematerialized: usize,
 }
 
+fn disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("ZYNTAX_DISABLE_AGGREGATE_SCALARIZE").is_some())
+}
+
+fn trace() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("ZYNTAX_TRACE_SCALARIZE").is_some())
+}
+
 pub fn run_module(module: &mut HirModule) -> AggregateScalarizeStats {
-    if std::env::var_os("ZYNTAX_DISABLE_AGGREGATE_SCALARIZE").is_some() {
-        return AggregateScalarizeStats::default();
-    }
     let mut stats = AggregateScalarizeStats::default();
+    if disabled() {
+        return stats;
+    }
     for func in module.functions_to_optimize() {
         if func.is_external || func.signature.is_async {
             continue;
@@ -67,514 +81,540 @@ pub fn run_module(module: &mut HirModule) -> AggregateScalarizeStats {
     stats
 }
 
+/// Rounds after which nested aggregates are left as they are.
+const MAX_ROUNDS: usize = 64;
+
 pub fn run_function(func: &mut HirFunction) -> AggregateScalarizeStats {
     let mut stats = AggregateScalarizeStats::default();
-    // Scalarizing one web can expose another (a nested aggregate's field
-    // reads become reads of the inner value), so webs are found afresh
-    // after each rewrite.
-    let mut skipped: HashSet<HirId> = HashSet::default();
-    for _ in 0..64 {
-        let Some(web) = find_web(func, &skipped) else {
+    // Members of webs with a use the pass cannot rewrite. They stay whole
+    // whatever a later round makes of their uses.
+    let mut skipped: IdHashSet<HirId> = IdHashSet::default();
+    for _ in 0..MAX_ROUNDS {
+        let Some(mut graph) = Graph::of(func, &skipped) else {
             break;
         };
-        if std::env::var_os("ZYNTAX_TRACE_SCALARIZE").is_some() {
-            eprintln!(
-                "[scalarize] {}: web of {} {:?}",
-                func.name.resolve_global().unwrap_or_default(),
-                web.members.len(),
-                web.members
-                    .iter()
-                    .map(|m| (format!("{m:?}"), describe(web.defs[m])))
-                    .collect::<Vec<_>>()
-            );
+        let webs = graph.webs();
+        let Chosen { webs, again } = graph.choose(webs, &mut skipped);
+        if webs.is_empty() {
+            break;
         }
-        match plan(func, &web) {
-            Some(p) => {
-                let (values, rebuilt) = apply(func, &web, p);
-                stats.webs += 1;
-                stats.values += values;
-                stats.rematerialized += rebuilt;
+        if trace() {
+            for web in &webs {
+                eprintln!(
+                    "[scalarize] {}: web of {} {:?}",
+                    func.name.resolve_global().unwrap_or_default(),
+                    web.members.len(),
+                    web.members
+                        .iter()
+                        .map(|m| &graph.nodes[*m as usize])
+                        .map(|n| (n.id, n.def.describe()))
+                        .collect::<Vec<_>>()
+                );
             }
-            None => skipped.extend(web.members.iter().copied()),
+        }
+        stats.webs += webs.len();
+        stats.values += webs.iter().map(|w| w.members.len()).sum::<usize>();
+        stats.rematerialized += webs.iter().map(|w| w.escapes.len()).sum::<usize>();
+        apply(func, &graph, &webs);
+        if !again {
+            break;
         }
     }
     stats
 }
 
-fn describe(def: Def) -> &'static str {
-    match def {
-        Def::Insert { .. } => "insert",
-        Def::Phi { .. } => "phi",
-        Def::Select { .. } => "select",
-        Def::Fresh { alloc: Some(_) } => "alloc",
-        Def::Fresh { alloc: None } => "undef",
-        Def::Opaque { after: Some(_) } => "opaque",
-        Def::Opaque { after: None } => "opaque-entry",
-    }
+/// Index of a [`Node`].
+type NodeId = u32;
+
+/// A block and a position in it, both by index. The position one past the
+/// last instruction is the terminator's.
+type Site = (u32, u32);
+
+/// A value of a struct type the pass takes apart.
+struct Node {
+    id: HirId,
+    /// Its type, by index in [`Graph::types`].
+    ty: u32,
+    def: Def,
+    /// Where the function defines it, counted over phis and instructions;
+    /// `u32::MAX` for a parameter, a constant or an undefined value.
+    order: u32,
+    /// Used or defined in a way the pass does not rewrite.
+    bad: bool,
+    /// Read by an `extractvalue`.
+    read: bool,
 }
 
-/// How a member of a web is defined.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How a node is defined.
+#[derive(Clone, Copy)]
 enum Def {
     /// `insertvalue aggregate, value, [field]`.
     Insert {
-        aggregate: HirId,
+        at: Site,
+        aggregate: NodeId,
         value: HirId,
         field: usize,
-        block: HirId,
     },
-    Phi {
-        block: HirId,
-    },
+    /// The phi at this index of this block.
+    Phi { block: u32, index: u32 },
     Select {
-        block: HirId,
+        at: Site,
         condition: HirId,
-        true_val: HirId,
-        false_val: HirId,
+        true_val: NodeId,
+        false_val: NodeId,
     },
-    /// Starts undefined: an `Undef` value, or an alloca or heap
-    /// allocation typed as the struct, which `alloc` names.
-    Fresh {
-        alloc: Option<HirId>,
-    },
+    /// Starts undefined: an `Undef` or null value, or the alloca or heap
+    /// allocation typed as the struct at `alloc`.
+    Fresh { alloc: Option<Site> },
     /// Defined outside the web's own operations; its fields are read
-    /// where it is defined: after the instruction at this position, or
-    /// at the entry for a parameter or a constant.
-    Opaque {
-        after: Option<(HirId, usize)>,
-    },
+    /// where it is defined: after the instruction at this site, or at the
+    /// entry for a parameter or a constant.
+    Opaque { at: Option<Site> },
+    /// No definition in sight: a value some earlier rewrite left behind,
+    /// which the pass will not build on.
+    Dangling,
 }
 
+impl Def {
+    fn describe(self) -> &'static str {
+        match self {
+            Def::Insert { .. } => "insert",
+            Def::Phi { .. } => "phi",
+            Def::Select { .. } => "select",
+            Def::Fresh { alloc: Some(_) } => "alloc",
+            Def::Fresh { alloc: None } => "undef",
+            Def::Opaque { at: Some(_) } => "opaque",
+            Def::Opaque { at: None } => "opaque-entry",
+            Def::Dangling => "dangling",
+        }
+    }
+}
+
+/// The function's nodes, what joins them into webs, and their uses.
+struct Graph {
+    types: Vec<HirType>,
+    nodes: Vec<Node>,
+    node_of: IdHashMap<HirId, NodeId>,
+    /// Union-find over nodes: a node's parent, itself at a web's root.
+    parent: Vec<NodeId>,
+    /// Field reads, by what they read.
+    extracts: Vec<(NodeId, Site)>,
+    /// Uses that need the value whole.
+    escapes: Vec<(NodeId, Site)>,
+    /// Releases of a node as an allocation.
+    frees: Vec<(NodeId, Site)>,
+    /// A node and one it is inserted into or read out of.
+    nested: Vec<(NodeId, NodeId)>,
+}
+
+/// Nodes connected through insertvalue operands and results, phi
+/// incomings and results, and select arms and results.
+#[derive(Default)]
 struct Web {
-    ty: HirType,
-    fields: Vec<HirType>,
-    /// Every member, in discovery order.
-    members: Vec<HirId>,
-    defs: HashMap<HirId, Def>,
+    /// In the order the function defines them, then parameters, constants
+    /// and undefined values.
+    members: Vec<NodeId>,
+    extracts: Vec<(NodeId, Site)>,
+    escapes: Vec<(NodeId, Site)>,
+    frees: Vec<Site>,
+    /// The webs, by index, that hold or are held by a member.
+    nested: Vec<NodeId>,
+    bad: bool,
 }
 
-/// The value's struct type, when it is one the pass takes apart. A
-/// growable list's header is not: a callee edits it in place at the
-/// caller's address, so it is a value with an identity, not fields.
-fn struct_of(func: &HirFunction, id: HirId) -> Option<(HirType, Vec<HirType>)> {
-    let ty = &func.values.get(&id)?.ty;
+struct Chosen {
+    webs: Vec<Web>,
+    /// Whether rewriting them leaves webs to look for.
+    again: bool,
+}
+
+/// Whether the pass takes values of `ty` apart. A growable list's header
+/// is not: a callee edits it in place at the caller's address, so it is a
+/// value with an identity, not fields.
+fn taken_apart(ty: &HirType) -> bool {
+    matches!(ty, HirType::Struct(st)
+        if !st.fields.is_empty() && !crate::abi::is_growable_list_header(st))
+}
+
+fn fields_of(ty: &HirType) -> &[HirType] {
     match ty {
-        HirType::Struct(st)
-            if !st.fields.is_empty() && !crate::abi::is_growable_list_header(st) =>
-        {
-            Some((ty.clone(), st.fields.to_vec()))
-        }
-        _ => None,
+        HirType::Struct(st) => &st.fields,
+        _ => &[],
     }
 }
 
-/// Where and how each value of the function is defined.
-fn definitions(func: &HirFunction) -> HashMap<HirId, Def> {
-    let mut defs = HashMap::default();
-    for (block_id, block) in &func.blocks {
-        for phi in &block.phis {
-            defs.insert(phi.result, Def::Phi { block: *block_id });
-        }
-        for (i, inst) in block.instructions.iter().enumerate() {
-            let Some(result) = inst.result_id() else {
+impl Graph {
+    /// `None` when the function has no value to take apart.
+    fn of(func: &HirFunction, skipped: &IdHashSet<HirId>) -> Option<Self> {
+        let mut types: Vec<HirType> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut node_of: IdHashMap<HirId, NodeId> = IdHashMap::default();
+        for value in func.values.values() {
+            if !taken_apart(&value.ty) {
                 continue;
-            };
-            let def = match inst {
-                HirInstruction::InsertValue {
-                    aggregate,
-                    value,
-                    indices,
-                    ..
-                } if indices.len() == 1 => Def::Insert {
-                    aggregate: *aggregate,
-                    value: *value,
-                    field: indices[0] as usize,
-                    block: *block_id,
-                },
-                HirInstruction::Select {
-                    condition,
-                    true_val,
-                    false_val,
-                    ..
-                } => Def::Select {
-                    block: *block_id,
-                    condition: *condition,
-                    true_val: *true_val,
-                    false_val: *false_val,
-                },
-                HirInstruction::Alloca { count: None, .. } => Def::Fresh {
-                    alloc: Some(result),
-                },
-                HirInstruction::Call {
-                    callee: HirCallable::Intrinsic(Intrinsic::Malloc),
-                    ..
-                } => Def::Fresh {
-                    alloc: Some(result),
-                },
-                _ => Def::Opaque {
-                    after: Some((*block_id, i)),
-                },
-            };
-            defs.insert(result, def);
-        }
-    }
-    for value in func.values.values() {
-        // A null aggregate stands in on a path that never builds the value.
-        // It has no bytes, so its fields are as undefined as an undef's.
-        let absent = match &value.kind {
-            HirValueKind::Undef => true,
-            HirValueKind::Constant(c) => {
-                matches!(value.ty, HirType::Struct(_)) && !matches!(c, HirConstant::Struct(_))
             }
-            _ => false,
-        };
-        if absent {
-            defs.insert(value.id, Def::Fresh { alloc: None });
+            let ty = types
+                .iter()
+                .position(|t| *t == value.ty)
+                .unwrap_or_else(|| {
+                    types.push(value.ty.clone());
+                    types.len() - 1
+                });
+            let def = match &value.kind {
+                // A null aggregate stands in on a path that never builds
+                // the value. It has no bytes, so its fields are as
+                // undefined as an undef's.
+                HirValueKind::Undef => Def::Fresh { alloc: None },
+                HirValueKind::Constant(c) if !matches!(c, HirConstant::Struct(_)) => {
+                    Def::Fresh { alloc: None }
+                }
+                HirValueKind::Parameter(_)
+                | HirValueKind::Constant(_)
+                | HirValueKind::Global(_) => Def::Opaque { at: None },
+                _ => Def::Dangling,
+            };
+            node_of.insert(value.id, nodes.len() as NodeId);
+            nodes.push(Node {
+                id: value.id,
+                ty: ty as u32,
+                def,
+                order: u32::MAX,
+                bad: skipped.contains(&value.id),
+                read: false,
+            });
         }
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut graph = Graph {
+            types,
+            parent: (0..nodes.len() as NodeId).collect(),
+            nodes,
+            node_of,
+            extracts: Vec::new(),
+            escapes: Vec::new(),
+            frees: Vec::new(),
+            nested: Vec::new(),
+        };
+        graph.walk(func);
+        Some(graph)
     }
-    defs
-}
 
-/// A web worth scalarizing that `skipped` does not reach: one with a
-/// field read of a built member or a phi in it, so that taking it apart
-/// removes something.
-fn find_web(func: &HirFunction, skipped: &HashSet<HirId>) -> Option<Web> {
-    let defs = definitions(func);
-    let mut seen: HashSet<HirId> = HashSet::default();
-    // Seeds in a stable order: the phis and instructions of each block.
-    let mut seeds: Vec<HirId> = Vec::new();
-    for block in func.blocks.values() {
-        seeds.extend(block.phis.iter().map(|p| p.result));
-        seeds.extend(block.instructions.iter().filter_map(|i| i.result_id()));
-    }
-    for seed in seeds {
-        if seen.contains(&seed) || skipped.contains(&seed) {
-            continue;
-        }
-        let Some((ty, fields)) = struct_of(func, seed) else {
-            continue;
-        };
-        let web = collect_web(func, &defs, seed, ty, fields);
-        seen.extend(web.members.iter().copied());
-        if web.members.iter().any(|m| skipped.contains(m)) {
-            continue;
-        }
-        if worth_it(func, &web) {
-            return Some(web);
-        }
-    }
-    None
-}
-
-/// Every value connected to `seed` through insertvalue operands and
-/// results, phi incomings and results, and select arms and results.
-fn collect_web(
-    func: &HirFunction,
-    defs: &HashMap<HirId, Def>,
-    seed: HirId,
-    ty: HirType,
-    fields: Vec<HirType>,
-) -> Web {
-    let mut members: Vec<HirId> = vec![seed];
-    let mut set: HashSet<HirId> = HashSet::from_iter([seed]);
-    loop {
-        let mut grew = false;
-        let mut add = |id: HirId, members: &mut Vec<HirId>, set: &mut HashSet<HirId>| {
-            if set.insert(id) {
-                members.push(id);
-                true
-            } else {
-                false
-            }
-        };
-        // Backwards, to what each member is built from.
-        let current: Vec<HirId> = members.clone();
-        for m in current {
-            let operands: Vec<HirId> = match defs.get(&m).copied() {
-                Some(Def::Insert { aggregate, .. }) => vec![aggregate],
-                Some(Def::Phi { block }) => func
-                    .blocks
-                    .get(&block)
-                    .and_then(|b| b.phis.iter().find(|p| p.result == m))
-                    .map(|p| p.incoming.iter().map(|(v, _)| *v).collect())
-                    .unwrap_or_default(),
-                Some(Def::Select {
-                    true_val,
-                    false_val,
-                    ..
-                }) => vec![true_val, false_val],
-                _ => Vec::new(),
-            };
-            for o in operands {
-                grew |= add(o, &mut members, &mut set);
-            }
-        }
-        // Forwards, to what is built from a member.
-        for block in func.blocks.values() {
-            for phi in &block.phis {
-                if phi.incoming.iter().any(|(v, _)| set.contains(v)) {
-                    grew |= add(phi.result, &mut members, &mut set);
+    /// Fill in definitions, webs and uses.
+    fn walk(&mut self, func: &HirFunction) {
+        let node_of = std::mem::take(&mut self.node_of);
+        let node = |id: &HirId| node_of.get(id).copied();
+        let mut order = 0u32;
+        for (b, block) in func.blocks.values().enumerate() {
+            let b = b as u32;
+            for (index, phi) in block.phis.iter().enumerate() {
+                let result = node(&phi.result);
+                let index = index as u32;
+                self.define(result, Def::Phi { block: b, index }, &mut order);
+                for (v, _) in &phi.incoming {
+                    self.join(result, node(v));
                 }
             }
-            for inst in &block.instructions {
-                let result = match inst {
+            for (i, inst) in block.instructions.iter().enumerate() {
+                let at = (b, i as u32);
+                let result = inst.result_id().and_then(|r| node(&r));
+                let mut def = Def::Opaque { at: Some(at) };
+                match inst {
+                    HirInstruction::ExtractValue {
+                        aggregate, indices, ..
+                    } => {
+                        if let Some(read) = node(aggregate) {
+                            let n = &mut self.nodes[read as usize];
+                            n.read = true;
+                            let fields = fields_of(&self.types[n.ty as usize]).len();
+                            n.bad |= indices.first().is_none_or(|f| *f as usize >= fields);
+                            self.extracts.push((read, at));
+                            if let Some(result) = result {
+                                self.nested.push((result, read));
+                            }
+                        }
+                    }
                     HirInstruction::InsertValue {
-                        result, aggregate, ..
-                    } if set.contains(aggregate) => *result,
+                        aggregate,
+                        value,
+                        indices,
+                        ..
+                    } => {
+                        let base = node(aggregate);
+                        self.join(result, base);
+                        match (result, base, indices.as_slice()) {
+                            (Some(result), Some(base), [field]) => {
+                                let n = &mut self.nodes[result as usize];
+                                let field = *field as usize;
+                                n.bad |= field >= fields_of(&self.types[n.ty as usize]).len();
+                                def = Def::Insert {
+                                    at,
+                                    aggregate: base,
+                                    value: *value,
+                                    field,
+                                };
+                            }
+                            // An insertion deeper than one field.
+                            _ => self.refuse([result, base]),
+                        }
+                        if let Some(value) = node(value) {
+                            self.escapes.push((value, at));
+                            if let Some(result) = result {
+                                self.nested.push((value, result));
+                            }
+                        }
+                    }
                     HirInstruction::Select {
-                        result,
+                        condition,
                         true_val,
                         false_val,
                         ..
-                    } if set.contains(true_val) || set.contains(false_val) => *result,
-                    _ => continue,
-                };
-                grew |= add(result, &mut members, &mut set);
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    let web_defs = members
-        .iter()
-        .map(|m| {
-            (
-                *m,
-                defs.get(m).copied().unwrap_or(Def::Opaque { after: None }),
-            )
-        })
-        .collect();
-    Web {
-        ty,
-        fields,
-        members,
-        defs: web_defs,
-    }
-}
-
-/// Whether scalarizing removes something: a phi of the aggregate, or a
-/// field read of a member built by insertion.
-fn worth_it(func: &HirFunction, web: &Web) -> bool {
-    if web
-        .members
-        .iter()
-        .any(|m| matches!(web.defs[m], Def::Phi { .. }))
-    {
-        return true;
-    }
-    let built: HashSet<HirId> = web
-        .members
-        .iter()
-        .copied()
-        .filter(|m| matches!(web.defs[m], Def::Insert { .. } | Def::Fresh { .. }))
-        .collect();
-    if built.is_empty() {
-        return false;
-    }
-    func.blocks.values().any(|b| {
-        b.instructions.iter().any(|inst| {
-            matches!(inst, HirInstruction::ExtractValue { aggregate, .. } if built.contains(aggregate))
-        })
-    })
-}
-
-/// A use of a member outside the web's own operations.
-#[derive(Clone, Copy)]
-enum Escape {
-    /// Operand of the instruction at this position.
-    Inst(HirId, usize),
-    /// Operand of this block's terminator.
-    Term(HirId),
-}
-
-struct Plan {
-    /// Field reads to rewrite, by position.
-    extracts: Vec<(HirId, usize)>,
-    /// Uses needing the value whole: the member and where.
-    escapes: Vec<(HirId, Escape)>,
-}
-
-/// Every use of every member classified; `None` when one is not a value
-/// use the pass can rewrite.
-fn plan(func: &HirFunction, web: &Web) -> Option<Plan> {
-    let members: HashSet<HirId> = web.members.iter().copied().collect();
-    // Members must agree on their type, or a field list means different
-    // things to different members.
-    for m in &web.members {
-        if func.values.get(m).map(|v| &v.ty) != Some(&web.ty) {
-            return None;
-        }
-        if let Def::Insert { field, .. } = web.defs[m]
-            && field >= web.fields.len()
-        {
-            return None;
-        }
-    }
-    // A member with no definition in sight must be a parameter, a
-    // constant or a global; anything else is a value some earlier
-    // rewrite left dangling, which this pass will not build on.
-    for m in &web.members {
-        if let Def::Opaque { after: None } = web.defs[m] {
-            let kind = func.values.get(m).map(|v| &v.kind);
-            if !matches!(
-                kind,
-                Some(
-                    HirValueKind::Parameter(_)
-                        | HirValueKind::Constant(_)
-                        | HirValueKind::Global(_)
-                )
-            ) {
-                if std::env::var_os("ZYNTAX_TRACE_SCALARIZE").is_some() {
-                    eprintln!("[scalarize] {m:?} has no definition ({kind:?}); web skipped");
-                }
-                return None;
-            }
-        }
-    }
-    let mut extracts = Vec::new();
-    let mut escapes = Vec::new();
-    for (block_id, block) in &func.blocks {
-        for phi in &block.phis {
-            // A phi reading a member is a member itself.
-            if !members.contains(&phi.result)
-                && phi.incoming.iter().any(|(v, _)| members.contains(v))
-            {
-                return None;
-            }
-        }
-        for (i, inst) in block.instructions.iter().enumerate() {
-            let uses_member = |id: HirId| members.contains(&id);
-            match inst {
-                HirInstruction::ExtractValue {
-                    aggregate, indices, ..
-                } if uses_member(*aggregate) => {
-                    if indices.is_empty() || indices[0] as usize >= web.fields.len() {
-                        return None;
+                    } => {
+                        self.refuse([node(condition)]);
+                        let (t, f) = (node(true_val), node(false_val));
+                        self.join(result, t);
+                        self.join(result, f);
+                        if let (Some(true_val), Some(false_val)) = (t, f) {
+                            def = Def::Select {
+                                at,
+                                condition: *condition,
+                                true_val,
+                                false_val,
+                            };
+                        }
                     }
-                    extracts.push((*block_id, i));
-                }
-                HirInstruction::InsertValue {
-                    result,
-                    aggregate,
-                    value,
-                    indices,
-                    ..
-                } => {
-                    // The web's own link, unless the insertion is deeper
-                    // than one field.
-                    if uses_member(*aggregate) && (indices.len() != 1 || !members.contains(result))
-                    {
-                        return None;
+                    HirInstruction::Call { callee, args, .. } => {
+                        if let HirCallable::Indirect(v) = callee {
+                            self.refuse([node(v)]);
+                        }
+                        match (callee, args.as_slice()) {
+                            (HirCallable::Intrinsic(Intrinsic::Free), [released]) => {
+                                if let Some(released) = node(released) {
+                                    self.frees.push((released, at));
+                                }
+                            }
+                            _ => self.escape(args, at, &node),
+                        }
+                        if matches!(callee, HirCallable::Intrinsic(Intrinsic::Malloc)) {
+                            def = Def::Fresh { alloc: Some(at) };
+                        }
                     }
-                    if uses_member(*value) {
-                        escapes.push((*value, Escape::Inst(*block_id, i)));
+                    HirInstruction::IndirectCall { func_ptr, args, .. } => {
+                        self.refuse([node(func_ptr)]);
+                        self.escape(args, at, &node);
                     }
-                }
-                HirInstruction::Select {
-                    result,
-                    condition,
-                    true_val,
-                    false_val,
-                    ..
-                } => {
-                    if uses_member(*condition) {
-                        return None;
+                    HirInstruction::Store { value, ptr, .. } => {
+                        self.refuse([node(ptr)]);
+                        self.escape(&[*value], at, &node);
                     }
-                    if (uses_member(*true_val) || uses_member(*false_val))
-                        && !members.contains(result)
-                    {
-                        return None;
+                    HirInstruction::AsyncSaveSlot { frame, value, .. } => {
+                        self.refuse([node(frame)]);
+                        self.escape(&[*value], at, &node);
                     }
-                }
-                HirInstruction::Call { callee, args, .. } => {
-                    if let HirCallable::Indirect(v) = callee
-                        && uses_member(*v)
-                    {
-                        return None;
-                    }
-                    // Freeing an allocation the web starts from goes with
-                    // the allocation.
-                    let frees_root = matches!(callee, HirCallable::Intrinsic(Intrinsic::Free))
-                        && args.len() == 1
-                        && matches!(web.defs.get(&args[0]), Some(Def::Fresh { alloc: Some(_) }));
-                    if frees_root {
-                        continue;
-                    }
-                    let mut here = HashSet::default();
-                    for a in args {
-                        if uses_member(*a) && here.insert(*a) {
-                            escapes.push((*a, Escape::Inst(*block_id, i)));
+                    other => {
+                        // Anything else reading a node treats it as an
+                        // address, or in a way this pass does not follow.
+                        other.for_each_operand(|id| self.refuse([node(&id)]));
+                        if matches!(other, HirInstruction::Alloca { count: None, .. }) {
+                            def = Def::Fresh { alloc: Some(at) };
                         }
                     }
                 }
-                HirInstruction::IndirectCall { func_ptr, args, .. } => {
-                    if uses_member(*func_ptr) {
-                        return None;
-                    }
-                    let mut here = HashSet::default();
-                    for a in args {
-                        if uses_member(*a) && here.insert(*a) {
-                            escapes.push((*a, Escape::Inst(*block_id, i)));
-                        }
-                    }
+                self.define(result, def, &mut order);
+            }
+            let end = (b, block.instructions.len() as u32);
+            match &block.terminator {
+                HirTerminator::Return { values } => self.escape(values, end, &node),
+                HirTerminator::Invoke { args, .. } => self.escape(args, end, &node),
+                HirTerminator::CondBranch { condition, .. } => self.refuse([node(condition)]),
+                HirTerminator::Switch { value, .. } | HirTerminator::PatternMatch { value, .. } => {
+                    self.refuse([node(value)])
                 }
-                HirInstruction::Store { value, ptr, .. } => {
-                    if uses_member(*ptr) {
-                        return None;
-                    }
-                    if uses_member(*value) {
-                        escapes.push((*value, Escape::Inst(*block_id, i)));
-                    }
-                }
-                HirInstruction::AsyncSaveSlot { frame, value, .. } => {
-                    if uses_member(*frame) {
-                        return None;
-                    }
-                    if uses_member(*value) {
-                        escapes.push((*value, Escape::Inst(*block_id, i)));
-                    }
-                }
-                other => {
-                    // Anything else reading a member treats it as an
-                    // address, or in a way this pass does not follow.
-                    let mut bad = false;
-                    other.for_each_operand(|id| bad |= members.contains(&id));
-                    if bad {
-                        return None;
-                    }
-                }
+                _ => {}
             }
         }
-        match &block.terminator {
-            HirTerminator::Return { values } => {
-                let mut here = HashSet::default();
-                for v in values {
-                    if members.contains(v) && here.insert(*v) {
-                        escapes.push((*v, Escape::Term(*block_id)));
-                    }
-                }
-            }
-            HirTerminator::Invoke { args, .. } => {
-                let mut here = HashSet::default();
-                for a in args {
-                    if members.contains(a) && here.insert(*a) {
-                        escapes.push((*a, Escape::Term(*block_id)));
-                    }
-                }
-            }
-            HirTerminator::CondBranch { condition, .. } if members.contains(condition) => {
-                return None;
-            }
-            HirTerminator::Switch { value, .. } | HirTerminator::PatternMatch { value, .. }
-                if members.contains(value) =>
-            {
-                return None;
-            }
-            _ => {}
+        self.node_of = node_of;
+    }
+
+    /// Record the definition of `result`, in the order the function's
+    /// definitions are walked.
+    fn define(&mut self, result: Option<NodeId>, def: Def, order: &mut u32) {
+        let Some(result) = result else { return };
+        let n = &mut self.nodes[result as usize];
+        if !matches!(n.def, Def::Fresh { alloc: None }) {
+            n.def = def;
+        }
+        n.order = *order;
+        *order += 1;
+    }
+
+    fn refuse<const N: usize>(&mut self, nodes: [Option<NodeId>; N]) {
+        for n in nodes.into_iter().flatten() {
+            self.nodes[n as usize].bad = true;
         }
     }
-    Some(Plan { extracts, escapes })
+
+    /// The root of the web `n` is in.
+    fn root(&mut self, mut n: NodeId) -> NodeId {
+        while self.parent[n as usize] != n {
+            let up = self.parent[self.parent[n as usize] as usize];
+            self.parent[n as usize] = up;
+            n = up;
+        }
+        n
+    }
+
+    /// Put an operation's result and one of its aggregate operands in one
+    /// web. They must agree on their type, or a field list means
+    /// different things to different members.
+    fn join(&mut self, result: Option<NodeId>, operand: Option<NodeId>) {
+        match (result, operand) {
+            (Some(a), Some(b)) if self.nodes[a as usize].ty == self.nodes[b as usize].ty => {
+                let (a, b) = (self.root(a), self.root(b));
+                self.parent[a.max(b) as usize] = a.min(b);
+            }
+            _ => self.refuse([result, operand]),
+        }
+    }
+
+    /// The nodes among `args`, each needed whole at `at`.
+    fn escape(&mut self, args: &[HirId], at: Site, node: &impl Fn(&HirId) -> Option<NodeId>) {
+        for (i, a) in args.iter().enumerate() {
+            if let Some(n) = node(a)
+                && !args[..i].contains(a)
+            {
+                self.escapes.push((n, at));
+            }
+        }
+    }
+
+    /// The webs holding a phi or an instruction's result, in the order of
+    /// their first.
+    fn webs(&mut self) -> Vec<Web> {
+        let mut members: Vec<NodeId> = (0..self.nodes.len() as NodeId).collect();
+        members.sort_by_key(|m| self.nodes[*m as usize].order);
+        const NONE: u32 = u32::MAX;
+        let mut web_of = vec![NONE; self.nodes.len()];
+        let mut webs: Vec<Web> = Vec::new();
+        for m in members {
+            let root = self.root(m);
+            let n = &self.nodes[m as usize];
+            if web_of[root as usize] == NONE {
+                if n.order == u32::MAX {
+                    continue;
+                }
+                web_of[root as usize] = webs.len() as u32;
+                webs.push(Web::default());
+            }
+            let web = &mut webs[web_of[root as usize] as usize];
+            web.members.push(m);
+            web.bad |= n.bad || matches!(n.def, Def::Dangling);
+        }
+        for (n, at) in std::mem::take(&mut self.extracts) {
+            let web = web_of[self.root(n) as usize];
+            if web != NONE {
+                webs[web as usize].extracts.push((n, at));
+            }
+        }
+        for (n, at) in std::mem::take(&mut self.escapes) {
+            let web = web_of[self.root(n) as usize];
+            if web != NONE {
+                webs[web as usize].escapes.push((n, at));
+            }
+        }
+        for (n, at) in std::mem::take(&mut self.frees) {
+            let web = web_of[self.root(n) as usize];
+            if web != NONE {
+                // Freeing an allocation the web starts from goes with the
+                // allocation.
+                if matches!(self.nodes[n as usize].def, Def::Fresh { alloc: Some(_) }) {
+                    webs[web as usize].frees.push(at);
+                } else {
+                    webs[web as usize].escapes.push((n, at));
+                }
+            }
+        }
+        for (a, b) in std::mem::take(&mut self.nested) {
+            let (a, b) = (web_of[self.root(a) as usize], web_of[self.root(b) as usize]);
+            if a != NONE && b != NONE {
+                webs[a as usize].nested.push(b);
+                webs[b as usize].nested.push(a);
+            }
+        }
+        webs
+    }
+
+    /// The webs to rewrite together: each worth it, and none nested in
+    /// another, so that no rewrite touches what another reads.
+    fn choose(&self, webs: Vec<Web>, skipped: &mut IdHashSet<HirId>) -> Chosen {
+        let mut taken = vec![false; webs.len()];
+        let mut again = false;
+        let mut chosen = Vec::new();
+        for (i, web) in webs.into_iter().enumerate() {
+            if !self.worth_it(&web) {
+                continue;
+            }
+            if web.bad || !self.insertions_end(&web) {
+                skipped.extend(web.members.iter().map(|m| self.nodes[*m as usize].id));
+                continue;
+            }
+            if web.nested.iter().any(|w| taken[*w as usize]) {
+                again = true;
+                continue;
+            }
+            taken[i] = true;
+            // A field that is itself an aggregate is read by what read
+            // the field, which can make its own web worth it.
+            again |= self.fields(&web).iter().any(taken_apart);
+            chosen.push(web);
+        }
+        Chosen {
+            webs: chosen,
+            again,
+        }
+    }
+
+    fn fields(&self, web: &Web) -> &[HirType] {
+        fields_of(self.type_of(web))
+    }
+
+    fn type_of(&self, web: &Web) -> &HirType {
+        &self.types[self.nodes[web.members[0] as usize].ty as usize]
+    }
+
+    /// Whether scalarizing removes something: a phi of the aggregate, or
+    /// a field read of a member built by insertion.
+    fn worth_it(&self, web: &Web) -> bool {
+        web.members.iter().any(|m| {
+            let n = &self.nodes[*m as usize];
+            match n.def {
+                Def::Phi { .. } => true,
+                Def::Insert { .. } | Def::Fresh { .. } => n.read,
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether every chain of insertions starts from something else. In
+    /// code nothing reaches, one can lead back to itself.
+    fn insertions_end(&self, web: &Web) -> bool {
+        let mut known: IdHashSet<NodeId> = IdHashSet::default();
+        let mut chain: Vec<NodeId> = Vec::new();
+        for m in &web.members {
+            let mut at = *m;
+            while let Def::Insert { aggregate, .. } = self.nodes[at as usize].def
+                && !known.contains(&at)
+            {
+                if chain.len() > web.members.len() {
+                    return false;
+                }
+                chain.push(at);
+                at = aggregate;
+            }
+            known.extend(chain.drain(..));
+        }
+        true
+    }
 }
 
 fn new_value(func: &mut HirFunction, ty: HirType, kind: HirValueKind) -> HirId {
@@ -591,361 +631,273 @@ fn new_value(func: &mut HirFunction, ty: HirType, kind: HirValueKind) -> HirId {
     id
 }
 
-/// Rewrite the function; returns (members scalarized, aggregates rebuilt).
-fn apply(func: &mut HirFunction, web: &Web, plan: Plan) -> (usize, usize) {
-    let n = web.fields.len();
-    // The field values of each member.
-    let mut fields: HashMap<HirId, Vec<HirId>> = HashMap::default();
-    // New instructions, each placed before the original instruction at
-    // its position; several at one position keep their order.
-    let mut inserts: Vec<(HirId, usize, HirInstruction)> = Vec::new();
-    let mut delete: HashMap<HirId, HashSet<usize>> = HashMap::default();
-    let mut deleted_phis: HashSet<HirId> = HashSet::default();
-    let mut deleted_values: Vec<HirId> = Vec::new();
-
-    // Roots, phis and selects get their field ids first; insertions
-    // follow from their operands.
-    for m in &web.members {
-        match web.defs[m] {
-            Def::Phi { .. } | Def::Select { .. } => {
-                let ids = (0..n)
-                    .map(|i| new_value(func, web.fields[i].clone(), HirValueKind::Instruction))
-                    .collect();
-                fields.insert(*m, ids);
-            }
-            Def::Fresh { .. } => {
-                let ids = (0..n)
-                    .map(|i| new_value(func, web.fields[i].clone(), HirValueKind::Undef))
-                    .collect();
-                fields.insert(*m, ids);
-            }
-            Def::Opaque { after } => {
-                let ids: Vec<HirId> = (0..n)
-                    .map(|i| new_value(func, web.fields[i].clone(), HirValueKind::Instruction))
-                    .collect();
-                let (block, at) = match after {
-                    Some((block, i)) => (block, i + 1),
-                    None => (func.entry_block, 0),
-                };
-                for (i, id) in ids.iter().enumerate() {
-                    inserts.push((
-                        block,
-                        at,
-                        HirInstruction::ExtractValue {
-                            result: *id,
-                            ty: web.fields[i].clone(),
-                            aggregate: *m,
-                            indices: vec![i as u32],
-                        },
-                    ));
-                }
-                fields.insert(*m, ids);
-            }
-            Def::Insert { .. } => {}
+/// Make every link of the chain of replacements `id` starts name its end.
+fn settle(replacements: &mut IndexMap<HirId, HirId, IdHasher>, id: HirId) {
+    let mut end = id;
+    for _ in 0..replacements.len() {
+        match replacements.get(&end) {
+            Some(&next) => end = next,
+            None => break,
         }
     }
-    let mut pending: Vec<HirId> = web
-        .members
-        .iter()
-        .copied()
-        .filter(|m| matches!(web.defs[m], Def::Insert { .. }))
-        .collect();
-    while !pending.is_empty() {
-        let before = pending.len();
-        pending.retain(|m| {
-            let Def::Insert {
+    let mut link = id;
+    while link != end {
+        let Some(next) = replacements.insert(link, end) else {
+            break;
+        };
+        link = next;
+    }
+}
+
+/// What a rewrite changes in the instruction lists.
+#[derive(Default)]
+struct Edits {
+    /// New instructions, each placed before the original instruction at
+    /// its site; several at one site keep their order.
+    added: Vec<(Site, HirInstruction)>,
+    removed: Vec<Site>,
+}
+
+impl Edits {
+    fn apply(mut self, func: &mut HirFunction) {
+        self.added.sort_by_key(|(at, _)| *at);
+        self.removed.sort_unstable();
+        self.removed.dedup();
+        let mut added = self.added.into_iter().peekable();
+        let mut removed = self.removed.into_iter().peekable();
+        for (b, block) in func.blocks.values_mut().enumerate() {
+            let b = b as u32;
+            let here = |at: &Site| at.0 == b;
+            if !added.peek().is_some_and(|(at, _)| here(at)) && !removed.peek().is_some_and(here) {
+                continue;
+            }
+            let old = std::mem::take(&mut block.instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for (i, inst) in old.into_iter().enumerate() {
+                let at = (b, i as u32);
+                while let Some((_, new)) = added.next_if(|(a, _)| *a == at) {
+                    out.push(new);
+                }
+                if removed.next_if_eq(&at).is_none() {
+                    out.push(inst);
+                }
+            }
+            while let Some((_, new)) = added.next_if(|(at, _)| here(at)) {
+                out.push(new);
+            }
+            block.instructions = out;
+        }
+    }
+}
+
+/// Rewrite the function around `webs`, none of which is nested in another.
+fn apply(func: &mut HirFunction, graph: &Graph, webs: &[Web]) {
+    let node = |m: NodeId| &graph.nodes[m as usize];
+    let mut edits = Edits::default();
+    let mut deleted_values: IdHashSet<HirId> = IdHashSet::default();
+    // The field values of each member.
+    let mut fields: Vec<Vec<HirId>> = vec![Vec::new(); graph.nodes.len()];
+
+    // Roots, phis and selects get their field ids first; insertions
+    // follow from their operands. Backwards, so that at the entry, where
+    // several webs read a parameter, the first web's reads come last.
+    for web in webs.iter().rev() {
+        let types = graph.fields(web);
+        for m in &web.members {
+            let kind = match node(*m).def {
+                Def::Insert { .. } => continue,
+                Def::Fresh { .. } => HirValueKind::Undef,
+                _ => HirValueKind::Instruction,
+            };
+            let ids: Vec<HirId> = types
+                .iter()
+                .map(|ty| new_value(func, ty.clone(), kind.clone()))
+                .collect();
+            if let Def::Opaque { at } = node(*m).def {
+                let at = match at {
+                    Some((block, i)) => (block, i + 1),
+                    None => {
+                        let entry = func.blocks.get_index_of(&func.entry_block);
+                        (entry.unwrap_or(0) as u32, 0)
+                    }
+                };
+                for (i, (id, ty)) in ids.iter().zip(types).enumerate() {
+                    let read = HirInstruction::ExtractValue {
+                        result: *id,
+                        ty: ty.clone(),
+                        aggregate: node(*m).id,
+                        indices: vec![i as u32],
+                    };
+                    edits.added.push((at, read));
+                }
+            }
+            fields[*m as usize] = ids;
+        }
+    }
+    let mut chain: Vec<(NodeId, HirId, usize)> = Vec::new();
+    for m in webs.iter().flat_map(|w| &w.members) {
+        let mut at = *m;
+        while fields[at as usize].is_empty()
+            && let Def::Insert {
                 aggregate,
                 value,
                 field,
                 ..
-            } = web.defs[m]
-            else {
-                return false;
-            };
-            let Some(base) = fields.get(&aggregate) else {
-                return true;
-            };
-            let mut ids = base.clone();
+            } = node(at).def
+        {
+            chain.push((at, value, field));
+            at = aggregate;
+        }
+        while let Some((built, value, field)) = chain.pop() {
+            let mut ids = fields[at as usize].clone();
             ids[field] = value;
-            fields.insert(*m, ids);
-            false
-        });
-        if pending.len() == before {
-            // Every aggregate operand was pulled into the web, so this
-            // does not happen; leave the function as it is if it does.
-            return (0, 0);
+            fields[built as usize] = ids;
+            at = built;
         }
     }
 
     // Field reads become the fields. A field value that is itself a
     // rewritten read follows the chain to what replaces it.
-    let mut replacements: IndexMap<HirId, HirId> = IndexMap::new();
-    let mut deeper: Vec<(HirId, usize, HirInstruction)> = Vec::new();
-    for (block, at) in &plan.extracts {
-        let Some(HirInstruction::ExtractValue {
+    let mut replacements: IndexMap<HirId, HirId, IdHasher> = IndexMap::default();
+    for (read, at) in webs.iter().flat_map(|w| &w.extracts) {
+        let inst = &mut func.blocks[at.0 as usize].instructions[at.1 as usize];
+        let HirInstruction::ExtractValue {
             result,
-            ty,
             aggregate,
             indices,
-        }) = func.blocks.get(block).and_then(|b| b.instructions.get(*at))
+            ..
+        } = inst
         else {
             continue;
         };
-        let field = fields[aggregate][indices[0] as usize];
+        let field = fields[*read as usize][indices[0] as usize];
         if indices.len() == 1 {
             replacements.insert(*result, field);
-            delete.entry(*block).or_default().insert(*at);
-            deleted_values.push(*result);
+            edits.removed.push(*at);
+            deleted_values.insert(*result);
         } else {
-            deeper.push((
-                *block,
-                *at,
-                HirInstruction::ExtractValue {
-                    result: *result,
-                    ty: ty.clone(),
-                    aggregate: field,
-                    indices: indices[1..].to_vec(),
-                },
-            ));
+            *aggregate = field;
+            indices.remove(0);
         }
     }
-    let canon = |mut id: HirId| {
-        for _ in 0..replacements.len() {
-            match replacements.get(&id) {
-                Some(&next) => id = next,
-                None => break,
-            }
-        }
-        id
-    };
-    for ids in fields.values_mut() {
-        for id in ids.iter_mut() {
-            *id = canon(*id);
-        }
+    for i in 0..replacements.len() {
+        let read = *replacements.get_index(i).expect("in range").0;
+        settle(&mut replacements, read);
     }
-    // Uses are renamed in one step, so each read names the end of its
-    // chain: what lies between is deleted too.
-    let replacements: IndexMap<HirId, HirId> = replacements
-        .keys()
-        .map(|read| (*read, canon(*read)))
-        .collect();
-    for (block, at, inst) in deeper {
-        if let Some(slot) = func
-            .blocks
-            .get_mut(&block)
-            .and_then(|b| b.instructions.get_mut(at))
-        {
-            *slot = inst;
+    for ids in &mut fields {
+        for id in ids {
+            *id = replacements.get(id).copied().unwrap_or(*id);
         }
     }
 
     // Field phis and selects, and the removal of what they replace.
-    let mut new_phis: HashMap<HirId, Vec<HirPhi>> = HashMap::default();
-    for m in &web.members {
-        match web.defs[m] {
-            Def::Phi { block } => {
-                let Some(phi) = func
-                    .blocks
-                    .get(&block)
-                    .and_then(|b| b.phis.iter().find(|p| p.result == *m))
-                    .cloned()
-                else {
-                    continue;
-                };
-                for i in 0..n {
-                    let incoming = phi
+    let mut deleted_phis: IdHashSet<HirId> = IdHashSet::default();
+    let mut new_phis: Vec<(u32, HirPhi)> = Vec::new();
+    for web in webs {
+        let types = graph.fields(web);
+        edits.removed.extend(&web.frees);
+        for m in &web.members {
+            let own = &fields[*m as usize];
+            let id = node(*m).id;
+            match node(*m).def {
+                Def::Phi { block, index } => {
+                    let phi = &func.blocks[block as usize].phis[index as usize];
+                    let incoming: Vec<(NodeId, HirId)> = phi
                         .incoming
                         .iter()
-                        .map(|(v, b)| (fields[v][i], *b))
+                        .map(|(v, b)| (graph.node_of[v], *b))
                         .collect();
-                    new_phis.entry(block).or_default().push(HirPhi {
-                        result: fields[m][i],
-                        ty: web.fields[i].clone(),
-                        incoming,
-                    });
-                }
-                deleted_phis.insert(*m);
-                deleted_values.push(*m);
-            }
-            Def::Select {
-                block,
-                condition,
-                true_val,
-                false_val,
-            } => {
-                let at = position_of(func, block, *m);
-                // Placed after the renames, so it takes the new name here.
-                let condition = replacements.get(&condition).copied().unwrap_or(condition);
-                for i in 0..n {
-                    inserts.push((
-                        block,
-                        at,
-                        HirInstruction::Select {
-                            result: fields[m][i],
-                            ty: web.fields[i].clone(),
-                            condition,
-                            true_val: fields[&true_val][i],
-                            false_val: fields[&false_val][i],
-                        },
-                    ));
-                }
-                delete.entry(block).or_default().insert(at);
-                deleted_values.push(*m);
-            }
-            Def::Insert { block, .. } => {
-                let at = position_of(func, block, *m);
-                delete.entry(block).or_default().insert(at);
-                deleted_values.push(*m);
-            }
-            Def::Fresh { alloc: Some(_) } => {
-                for (block_id, b) in &func.blocks {
-                    for (i, inst) in b.instructions.iter().enumerate() {
-                        let is_alloc = inst.result_id() == Some(*m);
-                        let is_free = matches!(inst, HirInstruction::Call {
-                            callee: HirCallable::Intrinsic(Intrinsic::Free),
-                            args,
-                            ..
-                        } if args.len() == 1 && args[0] == *m);
-                        if is_alloc || is_free {
-                            delete.entry(*block_id).or_default().insert(i);
-                        }
+                    for (i, ty) in types.iter().enumerate() {
+                        new_phis.push((
+                            block,
+                            HirPhi {
+                                result: own[i],
+                                ty: ty.clone(),
+                                incoming: incoming
+                                    .iter()
+                                    .map(|(v, b)| (fields[*v as usize][i], *b))
+                                    .collect(),
+                            },
+                        ));
                     }
+                    deleted_phis.insert(id);
                 }
-                deleted_values.push(*m);
+                Def::Select {
+                    at,
+                    condition,
+                    true_val,
+                    false_val,
+                } => {
+                    // Placed after the renames, so it takes the new name
+                    // here.
+                    let condition = replacements.get(&condition).copied().unwrap_or(condition);
+                    for (i, ty) in types.iter().enumerate() {
+                        let select = HirInstruction::Select {
+                            result: own[i],
+                            ty: ty.clone(),
+                            condition,
+                            true_val: fields[true_val as usize][i],
+                            false_val: fields[false_val as usize][i],
+                        };
+                        edits.added.push((at, select));
+                    }
+                    edits.removed.push(at);
+                }
+                Def::Insert { at, .. } | Def::Fresh { alloc: Some(at) } => edits.removed.push(at),
+                Def::Fresh { alloc: None } | Def::Opaque { .. } | Def::Dangling => continue,
             }
-            Def::Fresh { alloc: None } | Def::Opaque { .. } => {}
+            deleted_values.insert(id);
+        }
+    }
+
+    // The renames come before the rebuilt aggregates take their places.
+    if !replacements.is_empty() {
+        for block in func.blocks.values_mut() {
+            for inst in &mut block.instructions {
+                inst.replace_uses(&replacements);
+            }
+            block.terminator.replace_uses(&replacements);
+            for (v, _) in block.phis.iter_mut().flat_map(|p| &mut p.incoming) {
+                *v = replacements.get(v).copied().unwrap_or(*v);
+            }
         }
     }
 
     // Uses that need the whole value: rebuild it there.
-    let mut rebuilt = 0usize;
-    let mut at_sites: Vec<(Escape, IndexMap<HirId, HirId>)> = Vec::new();
-    for (member, site) in &plan.escapes {
-        let mut agg = new_value(func, web.ty.clone(), HirValueKind::Undef);
-        let (block, at) = match site {
-            Escape::Inst(block, at) => (*block, *at),
-            Escape::Term(block) => {
-                let len = func
-                    .blocks
-                    .get(block)
-                    .map(|b| b.instructions.len())
-                    .unwrap_or(0);
-                (*block, len)
-            }
-        };
-        for (i, field) in fields[member].iter().enumerate() {
-            let next = new_value(func, web.ty.clone(), HirValueKind::Instruction);
-            inserts.push((
-                block,
-                at,
-                HirInstruction::InsertValue {
+    for web in webs {
+        let ty = graph.type_of(web);
+        for (m, at) in &web.escapes {
+            let mut whole = new_value(func, ty.clone(), HirValueKind::Undef);
+            for (i, field) in fields[*m as usize].iter().enumerate() {
+                let next = new_value(func, ty.clone(), HirValueKind::Instruction);
+                let insert = HirInstruction::InsertValue {
                     result: next,
-                    ty: web.ty.clone(),
-                    aggregate: agg,
+                    ty: ty.clone(),
+                    aggregate: whole,
                     value: *field,
                     indices: vec![i as u32],
-                },
-            ));
-            agg = next;
-        }
-        let mut one = IndexMap::new();
-        one.insert(*member, agg);
-        at_sites.push((*site, one));
-        rebuilt += 1;
-    }
-
-    // The renames, then the phis, then the instruction lists.
-    for block in func.blocks.values_mut() {
-        for inst in &mut block.instructions {
-            inst.replace_uses(&replacements);
-        }
-        block.terminator.replace_uses(&replacements);
-        for phi in &mut block.phis {
-            for (v, _) in &mut phi.incoming {
-                if let Some(&r) = replacements.get(v) {
-                    *v = r;
-                }
+                };
+                edits.added.push((*at, insert));
+                whole = next;
+            }
+            let mut rebuilt: IndexMap<HirId, HirId, IdHasher> = IndexMap::default();
+            rebuilt.insert(node(*m).id, whole);
+            let block = &mut func.blocks[at.0 as usize];
+            match block.instructions.get_mut(at.1 as usize) {
+                Some(inst) => inst.replace_uses(&rebuilt),
+                None => block.terminator.replace_uses(&rebuilt),
             }
         }
     }
-    for (site, one) in at_sites {
-        match site {
-            Escape::Inst(block, at) => {
-                if let Some(inst) = func
-                    .blocks
-                    .get_mut(&block)
-                    .and_then(|b| b.instructions.get_mut(at))
-                {
-                    inst.replace_uses(&one);
-                }
-            }
-            Escape::Term(block) => {
-                if let Some(b) = func.blocks.get_mut(&block) {
-                    b.terminator.replace_uses(&one);
-                }
-            }
-        }
-    }
-    for block in func.blocks.values_mut() {
-        block.phis.retain(|p| !deleted_phis.contains(&p.result));
-    }
-    for (block_id, phis) in new_phis {
-        if let Some(block) = func.blocks.get_mut(&block_id) {
-            block.phis.extend(phis);
-        }
-    }
-    let mut by_block: HashMap<HirId, Vec<(usize, HirInstruction)>> = HashMap::default();
-    for (block, at, inst) in inserts {
-        by_block.entry(block).or_default().push((at, inst));
-    }
-    let blocks: Vec<HirId> = func.blocks.keys().copied().collect();
-    for block_id in blocks {
-        let dels = delete.remove(&block_id).unwrap_or_default();
-        let mut adds = by_block.remove(&block_id).unwrap_or_default();
-        if dels.is_empty() && adds.is_empty() {
-            continue;
-        }
-        if let Some(block) = func.blocks.get_mut(&block_id) {
-            rebuild_block(block, &dels, &mut adds);
-        }
-    }
-    for id in &deleted_values {
-        func.values.shift_remove(id);
-    }
-    (web.members.len(), rebuilt)
-}
 
-/// Position of the instruction defining `id` in `block`.
-fn position_of(func: &HirFunction, block: HirId, id: HirId) -> usize {
-    func.blocks
-        .get(&block)
-        .and_then(|b| {
-            b.instructions
-                .iter()
-                .position(|i| i.result_id() == Some(id))
-        })
-        .unwrap_or(0)
-}
-
-/// The block's instructions with `dels` removed and `adds` placed, each
-/// before the original instruction at its position.
-fn rebuild_block(
-    block: &mut HirBlock,
-    dels: &HashSet<usize>,
-    adds: &mut Vec<(usize, HirInstruction)>,
-) {
-    adds.sort_by_key(|(at, _)| *at);
-    let old = std::mem::take(&mut block.instructions);
-    let mut out = Vec::with_capacity(old.len() + adds.len());
-    let mut adds = adds.drain(..).peekable();
-    for (i, inst) in old.into_iter().enumerate() {
-        while adds.peek().is_some_and(|(at, _)| *at <= i) {
-            out.push(adds.next().unwrap().1);
-        }
-        if !dels.contains(&i) {
-            out.push(inst);
+    if !deleted_phis.is_empty() {
+        for block in func.blocks.values_mut() {
+            block.phis.retain(|p| !deleted_phis.contains(&p.result));
         }
     }
-    out.extend(adds.map(|(_, inst)| inst));
-    block.instructions = out;
+    for (block, phi) in new_phis {
+        func.blocks[block as usize].phis.push(phi);
+    }
+    edits.apply(func);
+    func.values.retain(|id, _| !deleted_values.contains(id));
 }

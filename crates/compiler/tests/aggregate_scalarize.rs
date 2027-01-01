@@ -432,3 +432,98 @@ fn a_null_tuple_is_never_read() {
     assert_eq!(run_cranelift(&module, id), 4);
     assert_eq!(run_interp(&module), 4);
 }
+
+/// `x = 0; for each i of 0..count: p = (x, i); [q = (p, i); p = q.0;]
+/// x = p.0 + p.1; return x`, in one block. `nested` adds the pair of a
+/// pair, whose second field is read through both at once.
+fn many_pairs(count: i64, nested: bool) -> (HirModule, HirId) {
+    let outer_ty = HirType::Struct(HirStructType {
+        name: Some(InternedString::new_global("Outer")),
+        fields: vec![pair_ty(), HirType::I64].into(),
+        packed: false,
+    });
+    let mut main = HirFunction::new(
+        InternedString::new_global("main"),
+        sig(vec![], vec![HirType::I64]),
+    );
+    let mut code = Vec::new();
+    let mut x = konst(&mut main, 0);
+    for i in 0..count {
+        let i = konst(&mut main, i);
+        let undef = add_value(&mut main, pair_ty(), HirValueKind::Undef);
+        let first = value(&mut main, pair_ty());
+        let mut pair = value(&mut main, pair_ty());
+        code.push(insert(first, undef, x, 0));
+        code.push(insert(pair, first, i, 1));
+        let right = value(&mut main, HirType::I64);
+        if nested {
+            let undef = add_value(&mut main, outer_ty.clone(), HirValueKind::Undef);
+            let held = value(&mut main, outer_ty.clone());
+            let outer = value(&mut main, outer_ty.clone());
+            let back = value(&mut main, pair_ty());
+            for (result, aggregate, value, field) in [(held, undef, pair, 0), (outer, held, i, 1)] {
+                code.push(HirInstruction::InsertValue {
+                    result,
+                    ty: outer_ty.clone(),
+                    aggregate,
+                    value,
+                    indices: vec![field],
+                });
+            }
+            code.push(HirInstruction::ExtractValue {
+                result: back,
+                ty: pair_ty(),
+                aggregate: outer,
+                indices: vec![0],
+            });
+            code.push(HirInstruction::ExtractValue {
+                result: right,
+                ty: HirType::I64,
+                aggregate: outer,
+                indices: vec![0, 1],
+            });
+            pair = back;
+        } else {
+            code.push(extract(right, pair, 1));
+        }
+        let left = value(&mut main, HirType::I64);
+        code.push(extract(left, pair, 0));
+        x = value(&mut main, HirType::I64);
+        code.push(arith(BinaryOp::Add, x, left, right));
+    }
+    let entry = main.entry_block;
+    let block = main.blocks.get_mut(&entry).unwrap();
+    block.instructions = code;
+    block.terminator = HirTerminator::Return { values: vec![x] };
+    let id = main.id;
+    let mut module = HirModule::new(InternedString::new_global("scalarize_many"));
+    module.functions.insert(id, main);
+    (module, id)
+}
+
+#[test]
+fn every_tuple_of_a_large_function_is_taken_apart() {
+    let (mut module, id) = many_pairs(300, false);
+    let stats = aggregate_scalarize::run_module(&mut module);
+    assert_eq!(stats.webs, 300, "{stats:?}");
+    assert_eq!(inserts(&module, id), 0);
+    assert_eq!(run_cranelift(&module, id), 300 * 299 / 2);
+    assert_eq!(run_interp(&module), 300 * 299 / 2);
+}
+
+#[test]
+fn a_tuple_held_in_a_tuple_is_taken_apart_too() {
+    let (mut module, id) = many_pairs(300, true);
+    assert_eq!(run_interp(&module), 300 * 299 / 2);
+    let stats = aggregate_scalarize::run_module(&mut module);
+    assert!(stats.webs >= 600, "{stats:?}");
+    let reads = module.functions[&id]
+        .blocks
+        .values()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, HirInstruction::ExtractValue { .. }))
+        .count();
+    assert_eq!(reads, 0, "every field read names the field's value");
+    assert_eq!(run_cranelift(&module, id), 300 * 299 / 2);
+    assert_eq!(run_interp(&module), 300 * 299 / 2);
+}
