@@ -5019,6 +5019,7 @@ impl LoweringContext {
             },
 
             Type::Optional(inner) => crate::hir::optional_type(self.convert_type(inner)),
+            Type::Fiber(inner) => HirType::Fiber(Box::new(self.convert_type(inner))),
             Type::Result { ok_type, err_type } => {
                 crate::hir::result_type(self.convert_type(ok_type), self.convert_type(err_type))
             }

@@ -575,6 +575,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     for attr in module.attr_probes.borrow().iter() {
         out.push(hasattr(module, attr, span));
     }
+    for with_default in module.dyn_next.borrow().iter() {
+        out.push(dynamic_next(module, *with_default, span));
+    }
     for (method, arity) in module.dyn_methods.borrow().iter() {
         out.push(dynamic_call(module, method, *arity, span));
     }
@@ -2927,14 +2930,81 @@ fn set_operation_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     ]
 }
 
-/// What the library asks of a boxed list whose elements are a tuple
-/// shape: its elements as dynamic values, one element, a store and an
-/// append. Each dispatches on the box's kind to the list functions
-/// generated for the shape; a kind no list here has is a type error.
 /// `zb_hook_gen_items(x)`: the values of a boxed generator, run to
 /// exhaustion, by the generator type its record names.
 fn gen_items_hook(module: &Module, span: Span) -> TypedFunction {
     let mut lowerer = scratch(module);
+    let objects = Ty::List(Elem::Object);
+    let mut statements = by_gen_type(&mut lowerer, span, |lowerer, fiber, k| {
+        lowerer.generator_to_list(fiber, k, span)
+    });
+    let none = lowerer.list_of(Vec::new(), Elem::Object, span);
+    statements.push(ret(none, span));
+    function(
+        "zb_hook_gen_items",
+        vec![param("x", Ty::Object, span)],
+        objects,
+        statements,
+        span,
+    )
+}
+
+/// `next(x)` of a dynamic value, or `next(x, default)`: the next value of
+/// a boxed generator, or of an instance through its `__next__`.
+fn dynamic_next(module: &Module, with_default: bool, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |c| {
+            module
+                .method_sig(c, "__next__")
+                .is_some_and(|(sig, _)| sig.params.len() == 1)
+        },
+        |lowerer, c, obj| {
+            let item = lowerer
+                .invoke(c, "__next__", obj, Vec::new(), span)
+                .expect("picked");
+            vec![ret(lowerer.coerce(item, Ty::Object), span)]
+        },
+        span,
+    );
+    let mut lowerer = scratch(module);
+    lowerer.sig.ret = Ty::Object;
+    let is_generator = binary(
+        BinaryOp::Eq,
+        call("zb_any_kind", vec![x.clone()], Ty::Int, span),
+        int_lit(zyntax_builtins::GEN_TAG >> 8, span),
+        Ty::Bool,
+        span,
+    );
+    let steps = by_gen_type(&mut lowerer, span, |lowerer, fiber, k| {
+        let default = with_default.then(|| var(intern("default"), Ty::Object, span));
+        lowerer.next_of(fiber, k, default, span).node
+    });
+    statements.push(when(is_generator, steps, span));
+    statements.push(type_error_stmt(x, " object is not an iterator", span));
+    statements.push(ret(none(span).node, span));
+    let mut params = vec![param("x", Ty::Object, span)];
+    if with_default {
+        params.push(param("default", Ty::Object, span));
+    }
+    function(
+        crate::types::dyn_next_name(with_default),
+        params,
+        Ty::Object,
+        statements,
+        span,
+    )
+}
+
+/// The statements that return `step` of the generator boxed in `x`, by
+/// the generator type its record names.
+fn by_gen_type(
+    lowerer: &mut Lowerer<'_>,
+    span: Span,
+    step: impl Fn(&mut Lowerer<'_>, Node, u16) -> Node,
+) -> Vec<TypedNode<TypedStatement>> {
     let objects = Ty::List(Elem::Object);
     let record = call(
         "zb_gen_unbox",
@@ -2962,7 +3032,7 @@ fn gen_items_hook(module: &Module, span: Span) -> TypedFunction {
     statements.append(&mut lowerer.hoisted);
     statements.push(let_("k", Ty::Int, kind, span));
     for k in 0..=crate::types::gen_type_count() {
-        let items = lowerer.generator_to_list(cast(at(0), Ty::Gen(k), span), k, span);
+        let items = step(lowerer, cast(at(0), Ty::Gen(k), span), k);
         let mut then = std::mem::take(&mut lowerer.hoisted);
         then.push(ret(items, span));
         statements.push(when(
@@ -2977,15 +3047,7 @@ fn gen_items_hook(module: &Module, span: Span) -> TypedFunction {
             span,
         ));
     }
-    let none = lowerer.list_of(Vec::new(), Elem::Object, span);
-    statements.push(ret(none, span));
-    function(
-        "zb_hook_gen_items",
-        vec![param("x", Ty::Object, span)],
-        objects,
-        statements,
-        span,
-    )
+    statements
 }
 
 /// `zb_hook_instance_items(x)`: the values an instance iterates as, from
@@ -3021,6 +3083,10 @@ fn instance_items_hook(module: &Module, span: Span) -> TypedFunction {
     )
 }
 
+/// What the library asks of a boxed list whose elements are a tuple
+/// shape: its elements as dynamic values, one element, a store and an
+/// append. Each dispatches on the box's kind to the list functions
+/// generated for the shape; a kind no list here has is a type error.
 fn shaped_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
     use crate::types::Elem;
     let x = var(intern("x"), Ty::Object, span);

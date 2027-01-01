@@ -1,0 +1,27 @@
+1 2
+[2, 4] [2, 4, 6] [4, 8]
+[1, 2] ['a', 'b'] 10
+1 2
+3 4
+[1, 2, 3]
+1 2
+1
+2
+stop
+a
+b
+stop
+1
+2
+stop
+'int' object is not an iterator
+'int' object is not an iterator
+'int' object is not an iterator
+'NoneType' object is not an iterator
+'NoneType' object is not an iterator
+'NoneType' object is not an iterator
+'str' object is not an iterator
+'str' object is not an iterator
+'str' object is not an iterator
+1
+ValueError inside

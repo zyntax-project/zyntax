@@ -1805,6 +1805,9 @@ pub(crate) struct Module {
     pub(crate) attr_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Attribute names `hasattr` asks of dynamic receivers.
     pub(crate) attr_probes: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Which forms of `next()` the lowering asked of a dynamic value:
+    /// with a default (`true`) and without.
+    pub(crate) dyn_next: std::cell::RefCell<std::collections::BTreeSet<bool>>,
     pub(crate) dyn_methods: std::cell::RefCell<std::collections::BTreeSet<(String, usize)>>,
     /// The native functions host members are bound to, by the name the
     /// program calls them: the symbol they link against, their operand
@@ -1998,6 +2001,15 @@ pub(crate) fn returning_instances(module: &Module, items: &[Item<'_>]) -> HashSe
 pub(crate) struct RaiseFact {
     pub(crate) own: bool,
     pub(crate) callees: std::collections::BTreeSet<String>,
+}
+
+/// The function stepping a dynamic value, by whether it takes a default.
+pub(crate) fn dyn_next_name(with_default: bool) -> &'static str {
+    if with_default {
+        "py$next_or"
+    } else {
+        "py$next"
+    }
 }
 
 /// The functions that never raise: the greatest fixed point over the

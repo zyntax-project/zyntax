@@ -2659,6 +2659,8 @@ impl<'m> Lowerer<'m> {
                     },
                     local,
                 );
+                // What the conversions hold runs ahead of the binding.
+                prologue.append(&mut self.hoisted);
                 prologue.push(TypedNode::new(
                     TypedStatement::Let(TypedLet {
                         name,
@@ -13299,12 +13301,30 @@ impl<'m> Lowerer<'m> {
                         };
                         return Ok(item);
                     }
-                    let Ty::Gen(k) = g.ty else {
-                        return unsupported("next() on something other than a generator", c);
-                    };
                     let default = match args.get(1) {
                         Some(d) => Some(self.expr_as(d, Ty::Object)?),
                         None => None,
+                    };
+                    // A dynamic value says at run time what it steps as.
+                    // An iterator class's StopIteration would have to be
+                    // caught for the default.
+                    let steps_with_default = || {
+                        (0..self.module.classes.len())
+                            .any(|k| self.module.method_sig(k, "__next__").is_some())
+                    };
+                    if g.ty == Ty::Object && (default.is_none() || !steps_with_default()) {
+                        self.module.dyn_next.borrow_mut().insert(default.is_some());
+                        let name = types::dyn_next_name(default.is_some());
+                        let mut passed = vec![g.node];
+                        passed.extend(default);
+                        let item = Val {
+                            node: call(name, passed, Ty::Object, span),
+                            ty: Ty::Object,
+                        };
+                        return Ok(self.guard(item, span));
+                    }
+                    let Ty::Gen(k) = g.ty else {
+                        return unsupported("next() on something other than a generator", c);
                     };
                     return Ok(self.next_of(g.node, k, default, span));
                 }
@@ -14747,7 +14767,13 @@ impl<'m> Lowerer<'m> {
     }
 
     /// `next(gen)`: the next value, or the default, or StopIteration.
-    fn next_of(&mut self, r#gen: Node, k: u16, default: Option<Node>, span: Span) -> Val {
+    pub(crate) fn next_of(
+        &mut self,
+        r#gen: Node,
+        k: u16,
+        default: Option<Node>,
+        span: Span,
+    ) -> Val {
         let mut pre = Vec::new();
         let result = self.temp();
         let initial = match &default {
@@ -14784,7 +14810,8 @@ impl<'m> Lowerer<'m> {
             Type::Unknown,
             span,
         )];
-        let mut exhausted = Vec::new();
+        // A generator also ends by raising.
+        let mut exhausted = vec![self.pending_check(span)];
         if default.is_none() {
             self.raise_named("StopIteration", str_lit("", span), span, &mut exhausted);
         }
