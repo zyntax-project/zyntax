@@ -34,6 +34,9 @@ indexmap = "2"
 rustc-hash = "2"
 # `_exit` at the end of a run: the process, not the runtime, frees.
 libc = "0.2"
+# Correctly rounded `math` functions, the same on every platform. Pinned
+# exactly: what it returns is what a program prints.
+pxfm = { version = "=0.2.5", features = ["erf"] }
 
 [build-dependencies]
 zrtl_native = { path = "../../sdk/zrtl_native" }

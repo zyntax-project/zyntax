@@ -1,6 +1,6 @@
 //! What the bundled `os`, `pathlib`, `datetime` and `math` modules ask of
 //! the system: the environment, directories, the local time zone, the
-//! clocks in whole nanoseconds and the C library's less usual functions.
+//! clocks in whole nanoseconds and the less usual functions of a number.
 //! A list of names goes over as one text with a NUL between them, and a
 //! failure as the system's error number.
 
@@ -132,33 +132,23 @@ pub(crate) extern "C" fn host_stdin_rest() -> StringPtr {
 }
 
 unsafe extern "C" {
-    fn cbrt(x: f64) -> f64;
-    fn expm1(x: f64) -> f64;
-    fn log1p(x: f64) -> f64;
-    fn asinh(x: f64) -> f64;
-    fn acosh(x: f64) -> f64;
-    fn atanh(x: f64) -> f64;
-    fn erf(x: f64) -> f64;
-    fn erfc(x: f64) -> f64;
-    fn exp2(x: f64) -> f64;
     fn ldexp(x: f64, e: libc::c_int) -> f64;
 }
 
-/// The function numbered `op` of the C library's, of `x`.
+/// The function numbered `op` of `math`'s less usual ones, of `x`. Each
+/// rounds the exact result once, so the answer is the same on every
+/// platform; the C libraries differ from one another in the last digit.
 pub(crate) extern "C" fn host_libm(op: i64, x: f64) -> f64 {
-    // SAFETY: functions of a number, with no other condition.
-    unsafe {
-        match op {
-            0 => cbrt(x),
-            1 => expm1(x),
-            2 => log1p(x),
-            3 => asinh(x),
-            4 => acosh(x),
-            5 => atanh(x),
-            6 => erf(x),
-            7 => erfc(x),
-            _ => exp2(x),
-        }
+    match op {
+        0 => pxfm::f_cbrt(x),
+        1 => pxfm::f_expm1(x),
+        2 => pxfm::f_log1p(x),
+        3 => pxfm::f_asinh(x),
+        4 => pxfm::f_acosh(x),
+        5 => pxfm::f_atanh(x),
+        6 => pxfm::f_erf(x),
+        7 => pxfm::f_erfc(x),
+        _ => pxfm::f_exp2(x),
     }
 }
 
@@ -179,6 +169,46 @@ mod tests {
             let offset = host_local_offset(t);
             assert!(offset.abs() <= 15 * 3600, "{offset}");
             assert_eq!(offset % 60, 0);
+        }
+    }
+
+    /// The expected values are the exact results, rounded to nearest.
+    #[test]
+    fn math_functions_round_the_exact_result() {
+        for (op, x, expected) in [
+            (0, -2.0, -1.2599210498948732),
+            (0, 1e300, 1e100),
+            (1, 0.5, 0.6487212707001282),
+            (1, -30.0, -0.9999999999999064),
+            (2, 1e-05, 9.999950000333332e-06),
+            (2, 1e300, 690.7755278982137),
+            (3, -0.3, -0.29567304756342244),
+            (3, 1e200, 461.2101657793691),
+            (4, 1.0000001, 0.0004472135919037347),
+            (4, 1e200, 461.2101657793691),
+            (5, 0.5, 0.5493061443340549),
+            (5, -0.999, -3.8002011672501994),
+            (6, 0.1, 0.1124629160182849),
+            (6, 3.0, 0.9999779095030014),
+            (7, 0.5, 0.4795001221869535),
+            (7, 10.0, 2.088487583762545e-45),
+            (8, 0.1, 1.0717734625362931),
+            (8, -7.3, 0.0063457218465330905),
+        ] {
+            assert_eq!(host_libm(op, x), expected, "function {op} of {x:?}");
+        }
+    }
+
+    #[test]
+    fn math_functions_keep_their_limits() {
+        assert_eq!(host_libm(2, -1.0), f64::NEG_INFINITY);
+        assert_eq!(host_libm(5, 1.0), f64::INFINITY);
+        assert_eq!(host_libm(8, 1024.0), f64::INFINITY);
+        assert!(host_libm(4, 0.5).is_nan());
+        assert!(host_libm(5, 1.5).is_nan());
+        assert!(host_libm(3, -0.0).is_sign_negative());
+        for op in 0..9 {
+            assert!(host_libm(op, f64::NAN).is_nan(), "function {op}");
         }
     }
 
