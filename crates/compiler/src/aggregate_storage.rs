@@ -16,6 +16,7 @@
 //! what is built on one stays in place. So does a growable list's header,
 //! which callees edit at the caller's address.
 
+use crate::abi::{Pass, pass_of};
 use crate::hir::{
     HirCallable, HirFunction, HirId, HirInstruction, HirType, HirValueKind, IdHashMap, IdHashSet,
     Intrinsic,
@@ -92,15 +93,21 @@ impl AggregateStorage {
         }
 
         // Values whose storage no other definition writes: what an
-        // insertion made, a load's copy and a call's result.
+        // insertion made, a load's copy, and the result of a call, except
+        // of one that can hand back the storage of an argument.
         let mut own: IdHashSet<HirId> = inserts.iter().map(|(result, _)| *result).collect();
         for block in func.blocks.values() {
             for inst in &block.instructions {
-                if matches!(
-                    inst,
-                    HirInstruction::Load { .. } | HirInstruction::Call { .. }
-                ) && let Some(result) = inst.result_id()
-                {
+                let fresh = match inst {
+                    HirInstruction::Load { .. } => true,
+                    HirInstruction::Call { args, .. } => !args.iter().any(|arg| {
+                        func.values
+                            .get(arg)
+                            .is_some_and(|v| pass_of(&v.ty) == Pass::Pointer)
+                    }),
+                    _ => false,
+                };
+                if fresh && let Some(result) = inst.result_id() {
                     own.insert(result);
                 }
             }

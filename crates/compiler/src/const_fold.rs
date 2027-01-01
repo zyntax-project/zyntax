@@ -333,12 +333,14 @@ fn fold_binary(
             And => li & ri,
             Or => li | ri,
             Xor => li ^ ri,
+            // A shift counts modulo the width of its type, as the compiled
+            // tiers shift.
             Shl => {
-                let shift = ri as u32 & 127;
+                let shift = ri as u32 & (int_bits(ty) - 1);
                 li.wrapping_shl(shift)
             }
             Shr => {
-                let shift = ri as u32 & 127;
+                let shift = ri as u32 & (int_bits(ty) - 1);
                 if is_signed_ty(ty) {
                     li.wrapping_shr(shift)
                 } else {
@@ -449,10 +451,8 @@ fn fold_unary(op: UnaryOp, v: &HirConstant, ty: &HirType) -> Option<HirConstant>
 fn fold_cast(op: CastOp, v: &HirConstant, target_ty: &HirType) -> Option<HirConstant> {
     use CastOp::*;
     match op {
-        Trunc | ZExt | SExt => {
-            let i = as_i128(v)?;
-            Some(int_constant(i, target_ty))
-        }
+        Trunc => Some(int_constant(as_i128(v)?, target_ty)),
+        ZExt | SExt => Some(int_constant(reread(v, op == SExt)?, target_ty)),
         FpTrunc => {
             if let HirConstant::F64(f) = v {
                 return Some(HirConstant::F32(*f as f32));
@@ -477,7 +477,7 @@ fn fold_cast(op: CastOp, v: &HirConstant, target_ty: &HirType) -> Option<HirCons
             ))
         }
         SiToFp => {
-            let i = as_i128(v)?;
+            let i = reread(v, true)?;
             match target_ty {
                 HirType::F32 => Some(HirConstant::F32(i as f32)),
                 HirType::F64 => Some(HirConstant::F64(i as f64)),
@@ -485,18 +485,7 @@ fn fold_cast(op: CastOp, v: &HirConstant, target_ty: &HirType) -> Option<HirCons
             }
         }
         UiToFp => {
-            // For unsigned-source we need the raw bit pattern as u128.
-            let u = match v {
-                HirConstant::U8(x) => *x as u128,
-                HirConstant::U16(x) => *x as u128,
-                HirConstant::U32(x) => *x as u128,
-                HirConstant::U64(x) => *x as u128,
-                HirConstant::U128(x) => *x,
-                // Signed -> unsigned cast happens at the front-end;
-                // here we only fold UiToFp when the operand is
-                // already unsigned to avoid sign-extension surprises.
-                _ => return None,
-            };
+            let u = reread(v, false)? as u128;
             match target_ty {
                 HirType::F32 => Some(HirConstant::F32(u as f32)),
                 HirType::F64 => Some(HirConstant::F64(u as f64)),
@@ -614,6 +603,38 @@ fn as_i128(c: &HirConstant) -> Option<i128> {
         U64(x) => *x as i128,
         U128(x) => *x as i128, // truncating, matches `as` semantics
         _ => return None,
+    })
+}
+
+/// Width in bits of the integer type `ty`.
+fn int_bits(ty: &HirType) -> u32 {
+    match ty {
+        HirType::I8 | HirType::U8 => 8,
+        HirType::I16 | HirType::U16 => 16,
+        HirType::I32 | HirType::U32 => 32,
+        HirType::I128 | HirType::U128 => 128,
+        _ => 64,
+    }
+}
+
+/// The integer `c` with its bits read as signed or unsigned: a cast says
+/// how it reads its operand, whatever sign the operand's type has.
+fn reread(c: &HirConstant, signed: bool) -> Option<i128> {
+    let bits = match c {
+        HirConstant::Bool(_) => return as_i128(c),
+        HirConstant::I8(_) | HirConstant::U8(_) => 8,
+        HirConstant::I16(_) | HirConstant::U16(_) => 16,
+        HirConstant::I32(_) | HirConstant::U32(_) => 32,
+        HirConstant::I64(_) | HirConstant::U64(_) => 64,
+        HirConstant::I128(_) | HirConstant::U128(_) => 128,
+        _ => return None,
+    };
+    let unused = 128 - bits;
+    let top = as_i128(c)? << unused;
+    Some(if signed {
+        top >> unused
+    } else {
+        (top as u128 >> unused) as i128
     })
 }
 
