@@ -566,18 +566,16 @@ impl<'ctx> LLVMJitBackend<'ctx> {
             .checked_add(1)
             .ok_or_else(|| CompilerError::Backend("MCJIT install serial exhausted".into()))?;
         let names = Self::namespace_install(backend.module(), self.install_serial);
-        if let Some(engine) = &self.engine {
+        let backend = if let Some(engine) = &self.engine {
             engine.add_module(backend.module()).map_err(|()| {
                 CompilerError::Backend("MCJIT module already belongs to an engine".into())
             })?;
+            backend
         } else {
-            self.engine = Some(
-                backend
-                    .module()
-                    .create_jit_execution_engine(self.opt_level)
-                    .map_err(|e| CompilerError::Backend(format!("MCJIT engine: {e}")))?,
-            );
-        }
+            let (backend, engine) = Self::engine_for(backend, self.opt_level)?;
+            self.engine = Some(engine);
+            backend
+        };
         let engine = self.engine.as_ref().unwrap();
         let engine_ms = started.elapsed().as_secs_f64() * 1e3 - ir_ms;
         for (func, addr) in functions {
@@ -636,6 +634,24 @@ impl<'ctx> LLVMJitBackend<'ctx> {
             started.elapsed().as_secs_f64() * 1e3
         ));
         Ok(())
+    }
+
+    /// The first engine, made for the module of `backend`, which it owns
+    /// until the module is removed.
+    fn engine_for(
+        backend: LLVMBackend<'ctx>,
+        opt_level: OptimizationLevel,
+    ) -> CompilerResult<(LLVMBackend<'ctx>, ExecutionEngine<'ctx>)> {
+        match backend.module().create_jit_execution_engine(opt_level) {
+            Ok(engine) => Ok((backend, engine)),
+            Err(error) => {
+                let error = CompilerError::Backend(format!("MCJIT engine: {error}"));
+                // LLVM frees the module it makes no engine for, and dropping
+                // `backend` would free it again.
+                std::mem::forget(backend);
+                Err(error)
+            }
+        }
     }
 
     /// Give every install its own symbols, including mapped declarations:
@@ -1694,5 +1710,17 @@ mod tests {
         let f: unsafe extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         let result = unsafe { f(7, 35) };
         assert_eq!(result, 42, "AOT-linked add(7, 35) should return 42");
+    }
+
+    /// The module of a refused engine is gone, and is freed once.
+    #[test]
+    fn a_refused_engine_is_an_error() {
+        crate::llvm_targets::run_static_initializers();
+        let context = Context::create();
+        let backend = LLVMBackend::new(&context, "refused");
+        backend
+            .module()
+            .set_triple(&inkwell::targets::TargetTriple::create("no-such-target"));
+        assert!(LLVMJitBackend::engine_for(backend, OptimizationLevel::None).is_err());
     }
 }

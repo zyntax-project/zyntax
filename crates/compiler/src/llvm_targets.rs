@@ -39,8 +39,11 @@ compile_error!("the LLVM backend links the host's LLVM target, and has none for 
 /// object emitter here needs. Safe to call more than once. Calling the
 /// wrappers from here keeps them linked whatever order a linker reads
 /// the archives in; a binary that drives inkwell itself calls this
-/// first, or it does not link.
+/// first, or it does not link. MCJIT is named here too: an engine reaches
+/// it through a pointer its own object sets when it starts, and a link
+/// that drops inkwell's unused functions has nothing else that names it.
 pub fn initialize_host() {
+    inkwell::execution_engine::ExecutionEngine::link_in_mc_jit();
     LLVM_InitializeNativeTarget();
     LLVM_InitializeNativeAsmPrinter();
     LLVM_InitializeNativeAsmParser();
