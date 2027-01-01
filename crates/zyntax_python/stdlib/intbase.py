@@ -43,5 +43,6 @@ def of_base(text, base):
             d = o - 55
         if d < 0 or d >= base:
             raise ValueError("invalid literal for int() with base " + str(base) + ": " + repr(text))
-        value = value * base + d
-    return sign * value
+        # Signed throughout: the least int has no positive twin.
+        value = value * base + sign * d
+    return value

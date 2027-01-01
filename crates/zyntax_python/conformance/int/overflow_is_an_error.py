@@ -107,7 +107,7 @@ print('text and floats')
 digits = '99999999999999999999'
 print(right(lambda: int(digits), digits), right(lambda: int('-' + digits), '-' + digits))
 print(right(lambda: int('f' * 17, 16), '295147905179352825855'), int('7' + 'f' * 15, 16))
-print(int(str(big)), int(str(low)))
+print(int(str(big)), int(str(low)), int('-8' + '0' * 15, 16))
 x = float(digits)
 print(right(lambda: int(x), '100000000000000000000'), right(lambda: round(x), '100000000000000000000'))
 print(right(lambda: math.floor(x), '100000000000000000000'), right(lambda: math.ceil(-x), '-100000000000000000000'))
