@@ -1043,6 +1043,12 @@ pub fn optimize_snapshot_hir(
         });
     }
     module.automatic_release = automatic_release;
+    // The passes below decide the module's own checks of the flag.
+    if let Some(flag) = error_flag_global {
+        for global in module.globals.values_mut() {
+            global.error_flag |= global.name.as_str() == Some(flag);
+        }
+    }
     for function in module
         .functions
         .values_mut()

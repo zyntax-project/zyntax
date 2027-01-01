@@ -14,6 +14,7 @@ pub const POLICY: zyntax_builtins::Policy = zyntax_builtins::Policy {
     // A library error goes through `zb_hook_raise`, which this frontend
     // defines.
     exceptions: true,
+    pending: None,
     // `false ~= 0` and `true ~= 1`: a boolean is a key of its own.
     bool_is_number: false,
     // `o.f` is the function `o` holds, and a file's lines are read by

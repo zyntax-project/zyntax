@@ -1718,6 +1718,24 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
     let rlo = local("rlo", i64());
     let rhi = local("rhi", i64());
     let taken = local("taken", k.list.clone());
+    // The elements from `rlo` down to above `rhi`, both within the list.
+    d.push(define(
+        &name("taken_back"),
+        &[&xs, &rlo, &rhi],
+        k.list.clone(),
+        vec![
+            out.decl(with_capacity(int(0))),
+            i.decl(rlo.e()),
+            while_(
+                gt(i.e(), rhi.e()),
+                vec![
+                    expr(mcall(out.e(), "push", vec![el(&xs, i.e())], unit())),
+                    i.set(sub(i.e(), int(1))),
+                ],
+            ),
+            ret(out.e()),
+        ],
+    ));
     d.push(define(
         &name("assign_reversed_slice"),
         &[&xs, &start, &stop, &mask, &rstart, &rstop, &rmask],
@@ -1779,14 +1797,8 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
                 ],
                 vec![
                     taken.decl(call(
-                        &name("slice"),
-                        vec![
-                            xs.e(),
-                            rstart.e(),
-                            rstop.e(),
-                            int(-1),
-                            bitor(rmask.e(), int(4)),
-                        ],
+                        &name("taken_back"),
+                        vec![xs.e(), rlo.e(), rhi.e()],
                         k.list.clone(),
                     )),
                     assign_from(taken.e(), int(0)),

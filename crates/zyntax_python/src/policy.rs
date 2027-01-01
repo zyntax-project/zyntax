@@ -10,6 +10,7 @@ pub const POLICY: zyntax_builtins::Policy = zyntax_builtins::Policy {
     float_fraction: true,
     instance_hooks: true,
     exceptions: true,
+    pending: Some(PENDING),
     bool_is_number: true,
     bound_methods: true,
     container_equality: true,

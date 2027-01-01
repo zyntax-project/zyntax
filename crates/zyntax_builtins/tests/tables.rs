@@ -21,6 +21,7 @@ fn policy() -> Policy {
         float_fraction: true,
         instance_hooks: false,
         exceptions: false,
+        pending: None,
         bool_is_number: true,
         bound_methods: true,
         container_equality: true,

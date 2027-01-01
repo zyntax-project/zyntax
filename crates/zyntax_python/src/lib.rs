@@ -1159,7 +1159,7 @@ fn parse_program_once(
         }
     }
     let mut declarations = classes::register(&mut inferred, &mut library.type_registry);
-    // The exception in flight.
+    // The exception in flight, a variable of the library's.
     declarations.push(TypedNode::new(
         TypedDeclaration::Variable(TypedVariable {
             name: intern(lower::PENDING),
@@ -1465,7 +1465,6 @@ fn parse_program_once(
         classes::bare_raiser(&inferred),
         classes::text_raiser(&inferred),
         classes::raise_hook(&inferred),
-        classes::pending_hook(),
     ] {
         declarations.push(TypedNode::new(
             TypedDeclaration::Function(hook),

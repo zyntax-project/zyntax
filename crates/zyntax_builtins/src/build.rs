@@ -583,7 +583,6 @@ fn leave_after_fatal(stmts: Vec<Stmt>, ret_ty: &Type) -> Vec<Stmt> {
 
 // ─── declarations ───────────────────────────────────────────────────
 
-/// A function with a body.
 /// A variable of the library's module: zero, or null, until written.
 pub fn global_var(name: &str, ty: Type) -> Decl {
     typed_node(
@@ -599,6 +598,12 @@ pub fn global_var(name: &str, ty: Type) -> Decl {
     )
 }
 
+/// What the variable `name` of the library's module holds.
+pub fn read_global(name: &str, ty: Type) -> Expr {
+    node(TypedExpression::Variable(intern(name)), ty)
+}
+
+/// A function with a body.
 pub fn define(name: &str, params: &[&Local], ret_ty: Type, body: Vec<Stmt>) -> Decl {
     define_with(name, params, ret_ty, body, Vec::new())
 }

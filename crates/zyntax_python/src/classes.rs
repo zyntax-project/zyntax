@@ -2029,7 +2029,7 @@ fn catches_hook(span: Span) -> TypedFunction {
         Ty::Bool,
         span,
     );
-    function(
+    let mut hook = function(
         lower::CATCHES,
         vec![param("t", Ty::Object, span)],
         Ty::Bool,
@@ -2041,7 +2041,14 @@ fn catches_hook(span: Span) -> TypedFunction {
             ret(var(intern("is_one"), Ty::Bool, span), span),
         ],
         span,
-    )
+    );
+    // Entered with the exception pending.
+    hook.annotations.push(TypedAnnotation {
+        name: intern("queries_error_flag"),
+        args: Vec::new(),
+        span,
+    });
+    hook
 }
 
 /// `py$issubclass(x, t)` of classes held in variables.
@@ -5973,40 +5980,6 @@ pub(crate) fn raise_hook(module: &Module) -> TypedFunction {
     if module.class_index.contains_key("RuntimeError") {
         hook.annotations.push(TypedAnnotation {
             name: intern("sets_error_flag"),
-            args: Vec::new(),
-            span,
-        });
-    }
-    hook.mark_generated();
-    hook
-}
-
-/// `zb_hook_pending()`: whether an exception is pending, which the
-/// library asks after each call back into the program. Entered with one
-/// pending by design, and leaves it as it found it.
-pub(crate) fn pending_hook() -> TypedFunction {
-    let span = Span::new(0, 0);
-    let pending = binary(
-        BinaryOp::Ne,
-        var(intern(lower::PENDING), Ty::Object, span),
-        node(
-            TypedExpression::Literal(TypedLiteral::Null),
-            Ty::Object,
-            span,
-        ),
-        Ty::Bool,
-        span,
-    );
-    let mut hook = function(
-        "zb_hook_pending",
-        Vec::new(),
-        Ty::Bool,
-        vec![ret(pending, span)],
-        span,
-    );
-    for mark in ["queries_error_flag", "nothrow", "inline_always"] {
-        hook.annotations.push(TypedAnnotation {
-            name: intern(mark),
             args: Vec::new(),
             span,
         });

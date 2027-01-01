@@ -55,11 +55,17 @@ pub struct Policy {
     /// turns a library error into an exception it can catch. When it
     /// does, every library function that can fail returns a placeholder
     /// after the hook, and the frontend checks for the pending exception
-    /// after calling one; see [`Library::fallible`]. The frontend then
-    /// also defines `zb_hook_pending()`, whether an exception is pending,
-    /// which the library asks after each call of its own that may raise,
-    /// returning a placeholder once one did; see [`guard`].
+    /// after calling one; see [`Library::fallible`]. The library asks
+    /// `zb_hook_pending()`, whether an exception is pending, after each
+    /// call of its own that may raise, returning a placeholder once one
+    /// did; see [`guard`].
     pub exceptions: bool,
+    /// The variable that holds the pending exception, null when none is.
+    /// The library then defines it, which the frontend names again to
+    /// reach it, and `zb_hook_pending` over it; the library's own checks
+    /// are then reads the compiler sees through. `None` when the frontend
+    /// defines both.
+    pub pending: Option<&'static str>,
     /// Whether a boolean equals the number it stands for, as in Python
     /// (`True == 1`, one dict key), or is its own kind of value that
     /// equals a boolean only, as in Lua.
@@ -326,12 +332,26 @@ pub fn library(policy: &Policy) -> Library {
         // Whether an error is pending: asked after each call back into
         // the program, so a loop runs no more of the program's code once
         // one raised.
-        declarations.push(build::extern_fn(
-            "zb_hook_pending",
-            &[],
-            build::boolean(),
-            None,
-        ));
+        match policy.pending {
+            Some(flag) => {
+                declarations.push(build::global_var(flag, build::any()));
+                declarations.push(build::define(
+                    "zb_hook_pending",
+                    &[],
+                    build::boolean(),
+                    vec![build::ret(build::ne(
+                        build::read_global(flag, build::any()),
+                        build::null(build::any()),
+                    ))],
+                ));
+            }
+            None => declarations.push(build::extern_fn(
+                "zb_hook_pending",
+                &[],
+                build::boolean(),
+                None,
+            )),
+        }
     } else {
         declarations.push(build::define(
             "zb_hook_pending",
@@ -367,6 +387,10 @@ pub fn library(policy: &Policy) -> Library {
         // path.
         if policy.exceptions && name == "zb_fatal" {
             marks.push("sets_error_flag");
+        }
+        // Asked with an exception pending.
+        if policy.pending.is_some() && name == "zb_hook_pending" {
+            marks.extend(["queries_error_flag", "inline_always"]);
         }
         marks
     });
@@ -520,6 +544,7 @@ mod tests {
             float_fraction: true,
             instance_hooks: false,
             exceptions: false,
+            pending: None,
             bool_is_number: true,
             bound_methods: true,
             container_equality: true,
@@ -609,6 +634,7 @@ mod tests {
             float_fraction: true,
             instance_hooks: true,
             exceptions: true,
+            pending: None,
             bool_is_number: true,
             bound_methods: true,
             container_equality: true,
@@ -671,6 +697,7 @@ mod tests {
                 float_fraction: true,
                 instance_hooks: true,
                 exceptions: true,
+                pending: None,
                 bool_is_number: false,
                 bound_methods: own_rules,
                 container_equality: own_rules,
