@@ -12254,6 +12254,23 @@ impl<'m> Lowerer<'m> {
             let step = bound(self, &sl.step, 4)?;
             let mask = int_lit(mask, span);
             let node = match seq.ty {
+                // The slice holds what the list does, which may be less
+                // settled than the inferred kind: a set's items come boxed.
+                Ty::List(e) if ty != seq.ty => {
+                    let sliced = Val {
+                        node: call(
+                            &list_fn("slice", e),
+                            vec![seq.node, start, stop, step, mask],
+                            seq.ty,
+                            span,
+                        ),
+                        ty: seq.ty,
+                    };
+                    if !matches!(ty, Ty::List(_)) {
+                        return Ok(sliced);
+                    }
+                    self.coerce(sliced, ty)
+                }
                 Ty::List(e) | Ty::TupleOf(e) => call(
                     &list_fn("slice", e),
                     vec![seq.node, start, stop, step, mask],
