@@ -1450,7 +1450,11 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
         &[&xs, &v],
         unit(),
         vec![
-            i.decl(call(&name("index"), vec![xs.e(), v.e()], i64())),
+            i.decl(call(&name("index_or_neg"), vec![xs.e(), v.e()], i64())),
+            when(
+                lt(i.e(), int(0)),
+                vec![fatal("ValueError", text("list.remove(x): x not in list"))],
+            ),
             expr(mcall(xs.e(), "remove_at", vec![i.e()], k.elem.clone())),
             ret_void(),
         ],
@@ -2969,9 +2973,20 @@ fn shared(_policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     }));
     let xa = local("xs", anys.clone());
     let sa = local("s", any());
-    d.push(define("zb_list_sum_any", &[&xa], any(), {
+    let first = local("start", any());
+    d.push(define("zb_list_sum_any", &[&xa, &first], any(), {
         let mut st = vec![
-            sa.decl(call("zb_box_i64", vec![int(0)], any())),
+            when(
+                eq(
+                    call("zb_any_category", vec![first.e()], i64()),
+                    int(crate::dynamic::STR),
+                ),
+                vec![fatal(
+                    "TypeError",
+                    text("sum() can't sum strings [use ''.join(seq) instead]"),
+                )],
+            ),
+            sa.decl(first.e()),
             n.decl(len(xa.e())),
         ];
         st.extend(for_range(

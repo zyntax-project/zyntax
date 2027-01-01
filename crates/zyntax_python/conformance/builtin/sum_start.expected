@@ -1,0 +1,7 @@
+[1, 2] (1, 2, 'a') 6.5 2.5 3 5 13
+sum() can't sum strings [use ''.join(seq) instead]
+unsupported operand type(s) for +: 'int' and 'str'
+unsupported operand type(s) for +: 'int' and 'str'
+6 4.0
+3
+3

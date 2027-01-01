@@ -14453,15 +14453,42 @@ impl<'m> Lowerer<'m> {
                         v
                     };
                     let (node, sum_ty) = match v.ty {
-                        Ty::List(e @ (Elem::Int | Elem::Float | Elem::Object)) => {
+                        Ty::List(e @ (Elem::Int | Elem::Float)) => {
                             (call(&list_fn("sum", e), vec![v.node], e.ty(), span), e.ty())
                         }
+                        // Added in turn to what it starts from.
                         _ => {
                             let xs = self.iterable(v, span);
-                            (
-                                call("zb_list_sum_any", vec![xs], Ty::Object, span),
-                                Ty::Object,
-                            )
+                            let xs = self.hold_ahead(
+                                Val {
+                                    node: xs,
+                                    ty: Ty::List(Elem::Object),
+                                },
+                                span,
+                            );
+                            let start = match args.get(1) {
+                                Some(start) => self.expr_as(start, Ty::Object)?,
+                                None => self.coerce(
+                                    Val {
+                                        node: int_lit(0, span),
+                                        ty: Ty::Int,
+                                    },
+                                    Ty::Object,
+                                ),
+                            };
+                            let total = Val {
+                                node: call(
+                                    "zb_list_sum_any",
+                                    vec![xs.node, start],
+                                    Ty::Object,
+                                    span,
+                                ),
+                                ty: Ty::Object,
+                            };
+                            return Ok(Val {
+                                node: self.coerce(total, ty),
+                                ty,
+                            });
                         }
                     };
                     // `sum(xs, start)` is `start + sum(xs)`.
