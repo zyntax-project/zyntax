@@ -1,0 +1,7 @@
+TypeError cannot use 'B' as a set element (unhashable type: 'B')
+TypeError cannot use 'B' as a dict key (unhashable type: 'B')
+TypeError unhashable type: 'B'
+TypeError cannot use 'E' as a set element (unhashable type: 'E')
+1
+TypeError unhashable type: 'G'
+cannot use 'B' as a dict key (unhashable type: 'B')

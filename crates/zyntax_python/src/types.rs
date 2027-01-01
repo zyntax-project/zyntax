@@ -3239,6 +3239,25 @@ impl Module {
         }
     }
 
+    /// Whether instances of class `k` hash by a method, `Some(true)`, or
+    /// not at all, `Some(false)`; `None` for those that hash by identity.
+    /// The nearest class with a say decides: `__hash__` as a method or as
+    /// None, or an `__eq__` that leaves it out.
+    pub(crate) fn hashes(&self, k: usize) -> Option<bool> {
+        let mut at = Some(k);
+        while let Some(c) = at {
+            let defines = |name: &str| self.classes[c].methods.iter().any(|m| m == name);
+            if defines("__hash__") {
+                return Some(true);
+            }
+            if defines("__eq__") || self.class_attrs.is_none(c, "__hash__") {
+                return Some(false);
+            }
+            at = self.classes[c].base;
+        }
+        None
+    }
+
     /// The class `e` names, as a call of the name would construct: a
     /// class's name is the class wherever it is written.
     pub(crate) fn class_of_expr(&self, e: &py::Expr) -> Option<usize> {

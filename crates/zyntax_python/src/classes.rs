@@ -5451,16 +5451,17 @@ fn shaped_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
 
 /// `zb_hook_instance_hash(x)`: what a dict keys an instance by. A class
 /// with `__hash__` answers through it; one with `__eq__` and no
-/// `__hash__` is unhashable, as in Python, since equal instances would
-/// land in different places; any other class hashes by identity.
+/// `__hash__` of its own, or with `__hash__ = None`, is unhashable, as in
+/// Python, since equal instances would land in different places; any other
+/// class hashes by identity.
 fn hash_hook(module: &Module, span: Span) -> TypedFunction {
     let x = var(intern("x"), Ty::Object, span);
     let mut statements = per_class(
         module,
         x.clone(),
-        |c| module.method_sig(c, "__hash__").is_some() || module.method_sig(c, "__eq__").is_some(),
+        |c| module.hashes(c).is_some(),
         |lowerer, c, obj| {
-            if module.method_sig(c, "__hash__").is_none() {
+            if module.hashes(c) == Some(false) {
                 let name = str_lit(&module.class_label(c), span);
                 return vec![
                     stmt(call("zb_unhashable", vec![name], Ty::None, span), span),
