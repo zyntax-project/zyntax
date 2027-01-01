@@ -40,6 +40,7 @@ pub(crate) fn install_sdk_allocator() {
             zyntax_compiler::pool_alloc::zyntax_hold,
             zyntax_compiler::pool_alloc::zyntax_unhold,
         );
+        zrtl::async_support::set_pending(zyntax_compiler::zrtl::zyntax_note_pending);
     });
 }
 

@@ -818,6 +818,14 @@ macro_rules! zrtl_plugin {
             $crate::heap::set_roots(attach, hold, unhold);
         }
 
+        /// The loader hands this copy of the SDK what the host learns from
+        /// a poll function that waits for something outside the program.
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "linked-into-host")))]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn _zrtl_set_pending(pending: $crate::async_support::PendingFn) {
+            $crate::async_support::set_pending(pending);
+        }
+
         /// The loader hands the host's immortal strings to this copy of
         /// the SDK, so the process has one table of them.
         #[cfg(all(not(target_arch = "wasm32"), not(feature = "linked-into-host")))]

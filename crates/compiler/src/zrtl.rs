@@ -1216,6 +1216,11 @@ impl ZrtlPlugin {
                     crate::pool_alloc::zyntax_unhold,
                 );
             }
+            // And what tells a wait for a promise to sleep.
+            type SetPending = unsafe extern "C" fn(unsafe extern "C" fn());
+            if let Ok(set) = library.get::<SetPending>(b"_zrtl_set_pending\0") {
+                set(zyntax_note_pending);
+            }
             // And hands out the host's immortal strings, which the
             // host's release recognises, rather than its own copy's.
             type SetImmortals = unsafe extern "C" fn(*const ::zrtl::string::ImmortalTable);
@@ -1498,6 +1503,23 @@ pub struct DynamicBoxRepr {
     pub data: *mut u8,
     pub dropper: Option<extern "C" fn(*mut u8)>,
     pub display_fn: Option<extern "C" fn(*const u8) -> *const u8>,
+}
+
+thread_local! {
+    /// Polls on this thread that wait for something outside the program.
+    static OUTSIDE_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A poll function on this thread returns pending because what it waits
+/// for outside the program has not come.
+pub extern "C" fn zyntax_note_pending() {
+    OUTSIDE_WAITS.with(|n| n.set(n.get().wrapping_add(1)));
+}
+
+/// How many polls on this thread called [`zyntax_note_pending`]: one that
+/// changes it ended at such a wait.
+pub fn outside_waits() -> usize {
+    OUTSIDE_WAITS.with(|n| n.get())
 }
 
 /// Convert compiler closure to ZrtlClosure

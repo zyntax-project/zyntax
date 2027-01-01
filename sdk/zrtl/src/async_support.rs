@@ -147,7 +147,10 @@ impl PollResult {
     /// - negative = Failed(code)
     pub fn to_abi(self) -> i64 {
         match self {
-            PollResult::Pending => 0,
+            PollResult::Pending => {
+                note_pending();
+                0
+            }
             PollResult::Ready(v) => v,
             PollResult::Failed(code) => code as i64,
         }
@@ -177,6 +180,27 @@ impl PollResult {
     /// Check if the result is failed
     pub fn is_failed(&self) -> bool {
         matches!(self, PollResult::Failed(_))
+    }
+}
+
+/// Told that a poll function waits for something outside the program.
+pub type PendingFn = unsafe extern "C" fn();
+
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the host's [`PendingFn`]. A compiled async function gives the
+/// thread up after each `await` too, so a host that waits for one learns
+/// here that polling it again at once gets nowhere.
+pub fn set_pending(pending: PendingFn) {
+    PENDING.store(pending as usize, Ordering::SeqCst);
+}
+
+fn note_pending() {
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending != 0 {
+        // SAFETY: `pending` came from `set_pending`.
+        let pending: PendingFn = unsafe { std::mem::transmute(pending) };
+        unsafe { pending() };
     }
 }
 

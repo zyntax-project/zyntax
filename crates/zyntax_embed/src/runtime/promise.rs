@@ -8,7 +8,8 @@ use super::types::{NativeSignature, RuntimeError, RuntimeResult};
 use super::{ZyntaxRuntime, native_call::call_with_signature};
 use crate::convert::FromZyntax;
 use crate::value::ZyntaxValue;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use zyntax_compiler::host_heap::{lock, yield_now};
 use zyntax_compiler::zrtl::DynamicValue;
 
@@ -70,6 +71,8 @@ struct PromiseInner {
     state: PromiseState,
     /// State machine pointer (for Zyntax async functions)
     state_machine: Option<*mut u8>,
+    /// The machine is a [`MachineBox`] that a poll allocated.
+    boxed: bool,
     /// Keeps the state machine for a collector, which cannot read this
     /// struct.
     held: Option<zyntax_compiler::host_heap::Hold>,
@@ -81,6 +84,9 @@ struct PromiseInner {
     poll_count: usize,
     /// Waker for Rust Future integration
     waker: Option<std::task::Waker>,
+    /// What the threads that wait for the promise sleep on, each raised
+    /// once as it settles.
+    waiters: Vec<Arc<Signal>>,
     /// Thread that ran this task. The tables that can still name the
     /// state machine are thread-local, so only this thread can tell
     /// whether the region is free to release.
@@ -114,6 +120,153 @@ impl Drop for PromiseInner {
         // SAFETY: the task is finished, nothing on this thread can reach
         // the region, and it came from the entry function's `malloc`.
         unsafe { crate::effect_runtime::free_handler_state(sm) };
+    }
+}
+
+/// The bytes [`ZyntaxPromise::poll`] allocates for the machine of a
+/// promise made with a constructor.
+type MachineBox = [u8; 64];
+
+/// Something a thread sleeps on until another raises it. Its lock is held
+/// for no longer than it takes to look, and never where a region ends.
+#[derive(Default)]
+struct Signal {
+    raised: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn raise(&self) {
+        *self.raised.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    /// Sleep until the signal is raised.
+    fn wait(&self) {
+        let raised = self.raised.lock().unwrap_or_else(|e| e.into_inner());
+        let _raised = self
+            .changed
+            .wait_while(raised, |raised| !*raised)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Sleep until the signal is raised, `limit` at most, and lower it.
+    fn wait_for(&self, limit: Duration) {
+        let raised = self.raised.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut raised, _) = self
+            .changed
+            .wait_timeout_while(raised, limit, |raised| !*raised)
+            .unwrap_or_else(|e| e.into_inner());
+        *raised = false;
+    }
+}
+
+/// Give the promise `inner` guards its last state, and wake what waits for
+/// it once the lock is free.
+fn settle(mut inner: MutexGuard<'_, PromiseInner>, state: PromiseState) {
+    inner.state = state;
+    let waiters = std::mem::take(&mut inner.waiters);
+    let waker = inner.waker.take();
+    drop(inner);
+    for waiter in waiters {
+        waiter.raise();
+    }
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// Have `signal` raised when `promise` settles; `false` if it has.
+fn notify(promise: &Mutex<PromiseInner>, signal: &Arc<Signal>) -> bool {
+    let mut inner = lock(promise).unwrap();
+    let pending = matches!(inner.state, PromiseState::Pending);
+    if pending {
+        inner.waiters.push(signal.clone());
+    }
+    pending
+}
+
+/// Where a wait that polls `promises` stands between polls.
+///
+/// A poll that advanced its machine is followed by the next at once: a
+/// compiled machine gives up the thread after each `await`, finished or
+/// not. While the polls change nothing, the wait sleeps in one region at a
+/// time, each as long as it has waited so far up to [`Pause::LONGEST`],
+/// unless another thread settles a promise.
+struct Pause<'a> {
+    promises: &'a [ZyntaxPromise],
+    deadline: Option<web_time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_since: Option<web_time::Instant>,
+    /// Made for the first sleep, and with each promise until the wait ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    signal: Option<Arc<Signal>>,
+}
+
+impl<'a> Pause<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    const SHORTEST: Duration = Duration::from_millis(1);
+    #[cfg(not(target_arch = "wasm32"))]
+    const LONGEST: Duration = Duration::from_millis(100);
+
+    fn new(promises: &'a [ZyntaxPromise], deadline: Option<web_time::Instant>) -> Self {
+        Self {
+            promises,
+            deadline,
+            #[cfg(not(target_arch = "wasm32"))]
+            idle_since: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            signal: None,
+        }
+    }
+
+    /// Between one poll of every pending promise, in which `advanced` says
+    /// whether a machine did, and the next.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn before_next(&mut self, advanced: bool) {
+        if advanced {
+            self.idle_since = None;
+            return yield_now();
+        }
+        let now = web_time::Instant::now();
+        let waited = now - *self.idle_since.get_or_insert(now);
+        if waited < Self::SHORTEST {
+            return yield_now();
+        }
+        let mut sleep = waited.min(Self::LONGEST);
+        if let Some(deadline) = self.deadline {
+            sleep = sleep.min(deadline.saturating_duration_since(now));
+        }
+        let signal = self.signal.get_or_insert_with(|| {
+            let signal = Arc::default();
+            for promise in self.promises {
+                notify(&promise.state, &signal);
+            }
+            signal
+        });
+        zyntax_compiler::host_heap::blocking(|| signal.wait_for(sleep));
+    }
+
+    /// The event loop that settles promises runs when the program returns
+    /// to it, and the thread cannot sleep.
+    #[cfg(target_arch = "wasm32")]
+    fn before_next(&mut self, _advanced: bool) {
+        let _ = (self.promises, self.deadline);
+        yield_now();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Pause<'_> {
+    fn drop(&mut self) {
+        let Some(signal) = &self.signal else {
+            return;
+        };
+        for promise in self.promises {
+            if let Ok(mut inner) = lock(&promise.state) {
+                inner.waiters.retain(|w| !Arc::ptr_eq(w, signal));
+            }
+        }
     }
 }
 
@@ -167,11 +320,13 @@ impl ZyntaxPromise {
                 args,
                 state: PromiseState::Pending,
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         }
@@ -242,12 +397,14 @@ impl ZyntaxPromise {
                 } else {
                     Some(state_machine)
                 },
+                boxed: false,
                 held: (!state_machine.is_null())
                     .then(|| zyntax_compiler::host_heap::Hold::new(state_machine)),
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         }
@@ -269,11 +426,13 @@ impl ZyntaxPromise {
                 args,
                 state: PromiseState::Pending,
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         }
@@ -299,17 +458,29 @@ impl ZyntaxPromise {
     ///
     /// The poll function advances the state machine until it yields or completes.
     pub fn poll(&self) -> PromiseState {
+        self.advance().0
+    }
+
+    /// [`Self::poll`], and whether the promise settled or its machine
+    /// advanced. A machine that `poll` allocated advanced if its bytes
+    /// changed. One that an entry made does so after each `await`, unless
+    /// the poll ended at a wait for something outside the program.
+    fn advance(&self) -> (PromiseState, bool) {
         let mut inner = lock(&self.state).unwrap();
 
         // If already complete or cancelled, return the state
         match &inner.state {
             PromiseState::Ready(_) | PromiseState::Failed(_) | PromiseState::Cancelled => {
-                return inner.state.clone();
+                return (inner.state.clone(), true);
             }
             PromiseState::Pending => {}
         }
 
         inner.poll_count += 1;
+        let settle = |inner: MutexGuard<'_, PromiseInner>, state: PromiseState| {
+            settle(inner, state.clone());
+            (state, true)
+        };
 
         // Try to advance the state machine
         if let Some(state_machine) = inner.state_machine {
@@ -327,22 +498,30 @@ impl ZyntaxPromise {
                     // inline. Completion of a parked task happens later via
                     // `resolve_future` in the executor's timer loop.
                     let f: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(poll_fn);
+                    let bytes = || (state_machine as *const MachineBox).read_unaligned();
+                    let before = inner.boxed.then(bytes);
+                    let waits = zyntax_compiler::zrtl::outside_waits();
                     let result = f(state_machine);
 
-                    if let Some(value) = crate::host_futures::polled(result) {
-                        inner.state = if result < 0 && result != crate::host_futures::SET_ASIDE {
-                            PromiseState::Failed(format!(
-                                "Async operation failed with code {result}"
-                            ))
-                        } else {
-                            PromiseState::Ready(ZyntaxValue::Int(value))
-                        };
+                    match crate::host_futures::polled(result) {
+                        None => {
+                            let advanced = match before {
+                                Some(before) => before != bytes(),
+                                None => waits == zyntax_compiler::zrtl::outside_waits(),
+                            };
+                            (PromiseState::Pending, advanced)
+                        }
+                        Some(_) if result < 0 && result != crate::host_futures::SET_ASIDE => {
+                            let why = format!("Async operation failed with code {result}");
+                            settle(inner, PromiseState::Failed(why))
+                        }
+                        Some(value) => settle(inner, PromiseState::Ready(ZyntaxValue::Int(value))),
                     }
                 }
             } else {
                 // No poll function available, mark as complete with void
                 // This handles sync functions wrapped as async
-                inner.state = PromiseState::Ready(ZyntaxValue::Void);
+                settle(inner, PromiseState::Ready(ZyntaxValue::Void))
             }
         } else {
             // Initialize the state machine on first poll
@@ -355,8 +534,8 @@ impl ZyntaxPromise {
                 // as the original async function and returns a state machine struct.
 
                 if inner.init_fn.is_null() {
-                    inner.state = PromiseState::Failed("Null async function pointer".to_string());
-                    return inner.state.clone();
+                    let why = "Null async function pointer".to_string();
+                    return settle(inner, PromiseState::Failed(why));
                 }
 
                 // Call the init function with the provided arguments
@@ -367,7 +546,7 @@ impl ZyntaxPromise {
                     0 => {
                         // No arguments - allocate state machine on stack and call init()
                         // Allocate a fixed-size buffer for the state machine (state: u32 + local_x: i32 = 8 bytes)
-                        let buffer = Box::into_raw(Box::new([0u8; 64])) as *mut u8;
+                        let buffer = Box::into_raw(Box::<MachineBox>::new([0u8; 64])) as *mut u8;
                         let f: extern "C" fn(*mut u8) = std::mem::transmute(inner.init_fn);
                         f(buffer);
                         buffer
@@ -380,38 +559,37 @@ impl ZyntaxPromise {
                             .map(|i| i as i64)
                             .or_else(|| inner.args[0].get_i64())
                             .unwrap_or(0i64);
-                        let buffer = Box::into_raw(Box::new([0u8; 64])) as *mut u8;
+                        let buffer = Box::into_raw(Box::<MachineBox>::new([0u8; 64])) as *mut u8;
                         let f: extern "C" fn(*mut u8, i64) = std::mem::transmute(inner.init_fn);
                         f(buffer, arg0);
                         buffer
                     }
                     _ => {
                         // Multiple arguments not yet supported
-                        inner.state = PromiseState::Failed(format!(
+                        let why = format!(
                             "Async functions with {} arguments not yet supported",
                             inner.args.len()
-                        ));
-                        return inner.state.clone();
+                        );
+                        return settle(inner, PromiseState::Failed(why));
                     }
                 };
 
                 if state_machine.is_null() {
-                    inner.state =
-                        PromiseState::Failed("Failed to create async state machine".to_string());
-                    return inner.state.clone();
+                    let why = "Failed to create async state machine".to_string();
+                    return settle(inner, PromiseState::Failed(why));
                 }
 
                 inner.state_machine = Some(state_machine);
                 inner.held = Some(zyntax_compiler::host_heap::Hold::new(state_machine));
+                inner.boxed = true;
 
                 // The async ABI in Zyntax generates two functions:
                 // 1. Constructor: `{fn}_new(params...) -> StateMachine` (init_fn)
                 // 2. Poll: `{fn}_poll(self: *StateMachine, cx: *Context) -> i64`
                 //    where 0 = Pending, non-zero = Ready(value)
+                (PromiseState::Pending, true)
             }
         }
-
-        inner.state.clone()
     }
 
     /// Poll with a maximum number of iterations
@@ -421,13 +599,10 @@ impl ZyntaxPromise {
     pub fn poll_with_limit(&self, max_polls: usize) -> PromiseState {
         let inner = lock(&self.state).unwrap();
         if inner.poll_count >= max_polls {
-            drop(inner);
-            let mut inner = lock(&self.state).unwrap();
-            inner.state = PromiseState::Failed(format!(
-                "Async operation timed out after {} polls",
-                max_polls
-            ));
-            return inner.state.clone();
+            let why = format!("Async operation timed out after {max_polls} polls");
+            let state = PromiseState::Failed(why);
+            settle(inner, state.clone());
+            return state;
         }
         drop(inner);
         self.poll()
@@ -435,12 +610,11 @@ impl ZyntaxPromise {
 
     /// Block until the promise completes and return the result
     pub fn await_result<T: FromZyntax>(&self) -> RuntimeResult<T> {
+        let mut pause = Pause::new(std::slice::from_ref(self), None);
         loop {
-            match self.poll() {
-                PromiseState::Pending => {
-                    // Yield to allow other work
-                    yield_now();
-                }
+            let (state, advanced) = self.advance();
+            match state {
+                PromiseState::Pending => pause.before_next(advanced),
                 PromiseState::Ready(value) => {
                     return T::from_zyntax(value).map_err(RuntimeError::from);
                 }
@@ -519,13 +693,9 @@ impl ZyntaxPromise {
     /// }
     /// ```
     pub fn cancel(&self) -> bool {
-        let mut inner = lock(&self.state).unwrap();
+        let inner = lock(&self.state).unwrap();
         if matches!(inner.state, PromiseState::Pending) {
-            inner.state = PromiseState::Cancelled;
-            // Wake any waiting futures
-            if let Some(waker) = inner.waker.take() {
-                waker.wake();
-            }
+            settle(inner, PromiseState::Cancelled);
             true
         } else {
             false
@@ -607,11 +777,13 @@ impl ZyntaxPromise {
                 args: vec![],
                 state: PromiseState::Pending,
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         };
@@ -639,11 +811,13 @@ impl ZyntaxPromise {
                 args: vec![],
                 state: PromiseState::Pending,
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         };
@@ -661,7 +835,7 @@ impl ZyntaxPromise {
 
 /// Run `f`, which runs program code, on the state `source` settles in, on a
 /// thread of its own, and give `target` the state it makes of it. The
-/// thread polls until then, holds nothing, and stays out of the heap.
+/// thread sleeps until then, holds nothing, and stays out of the heap.
 fn when_settled(
     source: Arc<Mutex<PromiseInner>>,
     target: Arc<Mutex<PromiseInner>>,
@@ -670,22 +844,23 @@ fn when_settled(
     /// Not inlined, so that all it holds lies below the top of the stack
     /// the thread gave.
     #[inline(never)]
-    fn settle(
+    fn run(
         source: Arc<Mutex<PromiseInner>>,
         target: Arc<Mutex<PromiseInner>>,
         f: impl FnOnce(PromiseState) -> PromiseState,
     ) {
         let settled = lock(&source).unwrap().state.clone();
         let state = f(settled);
-        lock(&target).unwrap().state = state;
+        settle(lock(&target).unwrap(), state);
     }
     std::thread::spawn(move || {
-        while matches!(source.lock().unwrap().state, PromiseState::Pending) {
-            std::thread::yield_now();
+        let signal = Arc::default();
+        if notify(&source, &signal) {
+            signal.wait();
         }
         let _heap = zyntax_compiler::host_heap::ThreadGuard::enter();
         zyntax_compiler::host_heap::attach();
-        settle(source, target, f);
+        run(source, target, f);
     });
 }
 
@@ -723,8 +898,9 @@ pub(crate) fn drive_until(
     let poll_task = |i: usize, p: &ZyntaxPromise| {
         set_current_task_id(i as i64);
         let baseline = crate::effect_runtime::task_handler_enter(i as i64);
-        let _ = p.poll();
+        let (_, advanced) = p.advance();
         crate::effect_runtime::task_handler_leave(i as i64, baseline);
+        advanced
     };
 
     // Mark any promise whose SM was completed by a NESTED resume (an async
@@ -734,11 +910,11 @@ pub(crate) fn drive_until(
     // finish it — and must NOT re-poll it (the finished SM would re-enter).
     let harvest = |promises: &[ZyntaxPromise]| {
         for p in promises.iter() {
-            let mut inner = lock(&p.state).unwrap();
+            let inner = lock(&p.state).unwrap();
             if matches!(inner.state, PromiseState::Pending) {
                 if let Some(sm) = inner.state_machine {
                     if let Some(v) = crate::host_futures::take_sm_completion(sm) {
-                        inner.state = PromiseState::Ready(ZyntaxValue::Int(v));
+                        settle(inner, PromiseState::Ready(ZyntaxValue::Int(v)));
                     }
                 }
             }
@@ -752,6 +928,7 @@ pub(crate) fn drive_until(
     }
     harvest(promises);
 
+    let mut pause = Pause::new(promises, deadline);
     loop {
         // Tear down the parking of any newly-cancelled tasks.
         for (i, p) in promises.iter().enumerate() {
@@ -784,27 +961,25 @@ pub(crate) fn drive_until(
                 }
                 if let Some((task_id, ResolveOutcome::Ready(v))) = drive_next_timer_with_task() {
                     if let Some(p) = promises.get(task_id as usize) {
-                        let mut inner = lock(&p.state).unwrap();
+                        let inner = lock(&p.state).unwrap();
                         if matches!(inner.state, PromiseState::Pending) {
-                            inner.state = PromiseState::Ready(ZyntaxValue::Int(v));
+                            settle(inner, PromiseState::Ready(ZyntaxValue::Int(v)));
                         }
                     }
                 }
             }
             None => {
-                // No parked timers, yet a task is unfinished. A real
-                // async SM always parks a timer, so this only happens for
-                // a task that advances purely by re-polling (e.g. a
-                // multi-poll simulated SM in tests) or one genuinely stuck
-                // waiting on an external event. Re-poll the pending ones
-                // and yield — the loop's `done`/`deadline` checks terminate
-                // it (matching the pre-cooperative spin behaviour).
+                // No parked timers, yet a task is unfinished: one that
+                // advances by re-polling, or one that waits for something
+                // outside. Re-poll the pending ones; the loop's `done` and
+                // `deadline` checks end it.
+                let mut advanced = false;
                 for (i, p) in promises.iter().enumerate() {
                     if p.is_pending() {
-                        poll_task(i, p);
+                        advanced |= poll_task(i, p);
                     }
                 }
-                yield_now();
+                pause.before_next(advanced);
             }
         }
     }
@@ -933,7 +1108,10 @@ impl HostTask {
         set_current_task_id(previous);
         if let HostTaskStep::Ready(value) = step {
             self.result = Some(value);
-            lock(&self.promise.state).unwrap().state = PromiseState::Ready(ZyntaxValue::Int(value));
+            settle(
+                lock(&self.promise.state).unwrap(),
+                PromiseState::Ready(ZyntaxValue::Int(value)),
+            );
         }
         step
     }
@@ -996,12 +1174,12 @@ impl Drop for HostTask {
         if self.result.is_some() {
             return;
         }
-        let mut inner = lock(&self.promise.state).unwrap();
+        let inner = lock(&self.promise.state).unwrap();
         if std::thread::current().id() != inner.owner_thread {
             return;
         }
         crate::host_futures::deregister_task(self.id);
-        inner.state = PromiseState::Cancelled;
+        settle(inner, PromiseState::Cancelled);
     }
 }
 
@@ -1161,7 +1339,7 @@ impl PromiseAll {
                     )));
                 }
                 match self.poll() {
-                    PromiseAllState::Pending => wait_yield(),
+                    PromiseAllState::Pending => std::thread::yield_now(),
                     PromiseAllState::AllReady(values) => return Ok(values),
                     PromiseAllState::Failed(err) => return Err(RuntimeError::Promise(err)),
                 }
@@ -1239,25 +1417,28 @@ impl PromiseRace {
     /// Poll all promises once, checking for the first completion
     pub fn poll(&mut self) -> PromiseRaceState {
         self.poll_count += 1;
+        Self::poll_each(&self.promises).0
+    }
 
-        for (index, promise) in self.promises.iter().enumerate() {
-            match promise.poll() {
-                PromiseState::Ready(value) => {
-                    return PromiseRaceState::Winner(index, value);
-                }
-                PromiseState::Failed(err) => {
-                    return PromiseRaceState::Failed(index, err);
-                }
+    /// Poll the promises up to the first that has settled, and say whether
+    /// a machine advanced.
+    fn poll_each(promises: &[ZyntaxPromise]) -> (PromiseRaceState, bool) {
+        let mut advanced = false;
+        for (index, promise) in promises.iter().enumerate() {
+            let (state, one) = promise.advance();
+            advanced |= one;
+            let settled = match state {
+                PromiseState::Ready(value) => PromiseRaceState::Winner(index, value),
+                PromiseState::Failed(err) => PromiseRaceState::Failed(index, err),
                 PromiseState::Cancelled => {
-                    return PromiseRaceState::Failed(index, "Promise was cancelled".to_string());
+                    PromiseRaceState::Failed(index, "Promise was cancelled".to_string())
                 }
-                PromiseState::Pending => {
-                    // Continue checking other promises
-                }
-            }
+                // Continue checking other promises
+                PromiseState::Pending => continue,
+            };
+            return (settled, true);
         }
-
-        PromiseRaceState::Pending
+        (PromiseRaceState::Pending, advanced)
     }
 
     /// Block until any promise completes, then cancel the losers.
@@ -1310,18 +1491,20 @@ impl PromiseRace {
         &mut self,
         timeout: std::time::Duration,
     ) -> RuntimeResult<(usize, ZyntaxValue)> {
-        let start = web_time::Instant::now();
+        // None for a timeout no clock reaches.
+        let deadline = web_time::Instant::now().checked_add(timeout);
+        let mut pause = Pause::new(&self.promises, deadline);
         loop {
-            if start.elapsed() > timeout {
+            if deadline.is_some_and(|deadline| web_time::Instant::now() > deadline) {
                 return Err(RuntimeError::Promise(format!(
                     "PromiseRace timed out after {:?}",
                     timeout
                 )));
             }
-            match self.poll() {
-                PromiseRaceState::Pending => {
-                    yield_now();
-                }
+            self.poll_count += 1;
+            let (state, advanced) = Self::poll_each(&self.promises);
+            match state {
+                PromiseRaceState::Pending => pause.before_next(advanced),
                 PromiseRaceState::Winner(index, value) => {
                     return Ok((index, value));
                 }
@@ -1403,14 +1586,22 @@ impl PromiseAllSettled {
     /// Returns None if any promise is still pending, or Some with all results.
     pub fn poll(&mut self) -> Option<Vec<SettledResult>> {
         self.poll_count += 1;
+        Self::poll_each(&self.promises).0
+    }
 
+    /// Poll the promises, and say whether a machine of a pending one
+    /// advanced.
+    fn poll_each(promises: &[ZyntaxPromise]) -> (Option<Vec<SettledResult>>, bool) {
         let mut all_settled = true;
-        let mut results = Vec::with_capacity(self.promises.len());
+        let mut advanced = false;
+        let mut results = Vec::with_capacity(promises.len());
 
-        for promise in &self.promises {
-            match promise.poll() {
+        for promise in promises {
+            let (state, one) = promise.advance();
+            match state {
                 PromiseState::Pending => {
                     all_settled = false;
+                    advanced |= one;
                     results.push(SettledResult::Rejected("pending".to_string()));
                     // Placeholder
                 }
@@ -1426,16 +1617,19 @@ impl PromiseAllSettled {
             }
         }
 
-        if all_settled { Some(results) } else { None }
+        (all_settled.then_some(results), advanced)
     }
 
     /// Block until all promises settle (complete or fail)
     pub fn await_all(&mut self) -> Vec<SettledResult> {
+        let mut pause = Pause::new(&self.promises, None);
         loop {
-            if let Some(results) = self.poll() {
+            self.poll_count += 1;
+            let (results, advanced) = Self::poll_each(&self.promises);
+            if let Some(results) = results {
                 return results;
             }
-            yield_now();
+            pause.before_next(advanced);
         }
     }
 
@@ -1444,18 +1638,22 @@ impl PromiseAllSettled {
         &mut self,
         timeout: std::time::Duration,
     ) -> RuntimeResult<Vec<SettledResult>> {
-        let start = web_time::Instant::now();
+        // None for a timeout no clock reaches.
+        let deadline = web_time::Instant::now().checked_add(timeout);
+        let mut pause = Pause::new(&self.promises, deadline);
         loop {
-            if start.elapsed() > timeout {
+            if deadline.is_some_and(|deadline| web_time::Instant::now() > deadline) {
                 return Err(RuntimeError::Promise(format!(
                     "PromiseAllSettled timed out after {:?}",
                     timeout
                 )));
             }
-            if let Some(results) = self.poll() {
+            self.poll_count += 1;
+            let (results, advanced) = Self::poll_each(&self.promises);
+            if let Some(results) = results {
                 return Ok(results);
             }
-            yield_now();
+            pause.before_next(advanced);
         }
     }
 
@@ -1487,14 +1685,14 @@ impl std::future::Future for ZyntaxPromise {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        // Store the waker for later notification
-        {
+        let mut state = ZyntaxPromise::poll(&self);
+        if matches!(state, PromiseState::Pending) {
+            // Another thread may have settled it since.
             let mut inner = lock(&self.state).unwrap();
             inner.waker = Some(cx.waker().clone());
+            state = inner.state.clone();
         }
-
-        // Poll the promise
-        match ZyntaxPromise::poll(&self) {
+        match state {
             PromiseState::Ready(value) => std::task::Poll::Ready(Ok(value)),
             PromiseState::Failed(err) => std::task::Poll::Ready(Err(RuntimeError::Promise(err))),
             PromiseState::Cancelled => std::task::Poll::Ready(Err(RuntimeError::Promise(
@@ -1518,11 +1716,13 @@ mod tests {
                 args: vec![],
                 state: PromiseState::Ready(ZyntaxValue::Int(42)),
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id: 0,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         };
@@ -1545,11 +1745,13 @@ mod tests {
                 args: vec![],
                 state: PromiseState::Ready(ZyntaxValue::Int(10)),
                 state_machine: None,
+                boxed: false,
                 held: None,
                 ready_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 task_id: 0,
                 poll_count: 0,
                 waker: None,
+                waiters: Vec::new(),
                 owner_thread: std::thread::current().id(),
             })),
         };

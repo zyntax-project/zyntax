@@ -1,15 +1,19 @@
 //! A host's collection does not wait for a thread that waits for a
-//! promise, nor for one that waits for another thread's poll of it.
+//! promise, nor for one that waits for another thread's poll of it. A wait
+//! that goes on sleeps, and one whose machine advances does not.
 
 #[path = "../../compiler/tests/stopping_host/mod.rs"]
 mod stopping_host;
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use stopping_host::{calls, chain, collect, entered, entering, intact, program, turn, until};
+use stopping_host::{
+    blocked, calls, chain, collect, entered, entering, intact, program, turn, until,
+};
 use zyntax_compiler::host_heap;
-use zyntax_embed::{ZyntaxPromise, ZyntaxValue};
+use zyntax_embed::{PromiseAllSettled, PromiseRace, ZyntaxPromise, ZyntaxValue};
 
 extern "C" fn machine(_room: *mut u8) {}
 
@@ -129,4 +133,180 @@ extern "C" fn never(_machine: *mut u8) -> i64 {
 
 extern "C" fn settles(_machine: *mut u8) -> i64 {
     9
+}
+
+/// The promise of the pair a compiled entry returns.
+fn compiled(poll: extern "C" fn(*mut u8) -> i64) -> ZyntaxPromise {
+    let words = || unsafe { zyntax_compiler::pool_alloc::zyntax_alloc(16) } as *mut usize;
+    let (made, room) = (words(), words());
+    unsafe {
+        made.write(room as usize);
+        made.add(1).write(poll as *const () as usize);
+        ZyntaxPromise::adopt(made as *mut u8)
+    }
+}
+
+/// How a thread waits for a promise, and the number it settles with.
+type Wait = fn(ZyntaxPromise) -> i64;
+
+const WAITS: [(&str, Wait); 5] = [
+    ("await_raw", |p| number(p.await_raw().unwrap())),
+    ("await_result", |p| p.await_result().unwrap()),
+    ("await_with_timeout", |p| {
+        number(p.await_with_timeout(Duration::from_secs(60)).unwrap())
+    }),
+    ("a race", |p| {
+        let first = PromiseRace::new(vec![p]).await_first_with_timeout(Duration::MAX);
+        number(first.unwrap().1)
+    }),
+    ("all settled", |p| {
+        match PromiseAllSettled::new(vec![p]).await_all().remove(0) {
+            zyntax_embed::SettledResult::Fulfilled(value) => number(value),
+            zyntax_embed::SettledResult::Rejected(why) => panic!("{why}"),
+        }
+    }),
+];
+
+fn number(value: ZyntaxValue) -> i64 {
+    match value {
+        ZyntaxValue::Int(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A host takes a thread that waits often for an active one, so a wait for
+/// something outside is a few long regions.
+#[test]
+fn a_pending_wait_is_a_few_regions() {
+    static SETTLED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn poll(_machine: *mut u8) -> i64 {
+        7 * i64::from(SETTLED.load(Ordering::Acquire))
+    }
+    /// A plugin's, which an entry made the machine for.
+    extern "C" fn plugin(_machine: *mut u8) -> i64 {
+        match SETTLED.load(Ordering::Acquire) {
+            true => zrtl::PollResult::Ready(7).to_abi(),
+            false => zrtl::PollResult::Pending.to_abi(),
+        }
+    }
+    let _turn = turn();
+    // Making a runtime tells the SDK what a wait outside is told to.
+    zyntax_embed::TieredRuntime::development().expect("a runtime");
+    let made = [(false, "its own"), (true, "a plugin's")];
+    for ((name, wait), (by_a_plugin, whose)) in WAITS
+        .iter()
+        .flat_map(|wait| made.iter().map(move |made| (wait, made)))
+    {
+        let name = format!("{name}, {whose} machine");
+        let wait = *wait;
+        SETTLED.store(false, Ordering::Release);
+        let pending = match by_a_plugin {
+            true => compiled(plugin),
+            false => promise(poll),
+        };
+        let waited = pending.clone();
+        let before = calls().block;
+        let thread = program(move || wait(waited));
+        std::thread::sleep(Duration::from_secs(1));
+        let regions = calls().block - before;
+        assert!(regions <= 20, "{name}: {regions} regions in a second");
+        until("the sleep", || blocked("program"));
+        let polls = pending.poll_count();
+        std::thread::sleep(Duration::from_secs(1));
+        let polls = pending.poll_count() - polls;
+        assert!(polls <= 20, "{name}: {polls} polls in the next second");
+        collect().expect("a thread that sleeps for a promise counts as stopped");
+        SETTLED.store(true, Ordering::Release);
+        assert_eq!(thread.join().unwrap(), 7, "{name}");
+    }
+}
+
+/// A machine that gives the thread up after each of its steps is polled
+/// again at once, whether a compiled entry made it or the promise did.
+#[test]
+fn a_machine_that_advances_is_not_slept_on() {
+    const STEPS: i64 = 20_000;
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    /// What changes lies outside the machine, which shows none of it.
+    extern "C" fn outside(_machine: *mut u8) -> i64 {
+        7 * i64::from(LEFT.fetch_sub(1, Ordering::SeqCst) == 1)
+    }
+    extern "C" fn inside(machine: *mut u8) -> i64 {
+        // SAFETY: a machine the promise allocated, of 64 bytes.
+        let step = unsafe { &mut *(machine as *mut i64) };
+        *step += 1;
+        7 * i64::from(*step == STEPS)
+    }
+    let _turn = turn();
+    for (name, wait) in WAITS {
+        for made_by_an_entry in [true, false] {
+            LEFT.store(STEPS as usize, Ordering::SeqCst);
+            let started = Instant::now();
+            let thread = program(move || {
+                wait(if made_by_an_entry {
+                    compiled(outside)
+                } else {
+                    promise(inside)
+                })
+            });
+            assert_eq!(thread.join().unwrap(), 7, "{name}");
+            // A sleep of a millisecond for each step would take longer.
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(10), "{name}: {took:?}");
+        }
+    }
+}
+
+/// A thread that sleeps for a promise wakes as another thread settles it.
+#[test]
+fn a_cancel_wakes_what_waits() {
+    let _turn = turn();
+    let pending = promise(never);
+    let thread = program({
+        let pending = pending.clone();
+        move || pending.await_raw().is_err()
+    });
+    until("the wait", || blocked("program"));
+    let caught = pending.catch(|_| ZyntaxValue::Int(3));
+    let passed = pending.then(|_| ZyntaxValue::Int(4));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(caught.is_pending() && passed.is_pending());
+    pending.cancel();
+    assert!(thread.join().unwrap());
+    until("the callback", || !caught.is_pending());
+    until("the passing on", || passed.is_cancelled());
+    assert!(
+        matches!(
+            caught.state(),
+            zyntax_embed::PromiseState::Ready(ZyntaxValue::Int(3))
+        ),
+        "{caught_state:?}",
+        caught_state = caught.state()
+    );
+}
+
+/// The threads behind `then` and `catch` use no processor while the
+/// promise is pending.
+#[cfg(unix)]
+#[test]
+fn a_callback_thread_sleeps() {
+    unsafe extern "C" {
+        /// The process's processor time, in microseconds on a Unix system.
+        fn clock() -> std::ffi::c_long;
+    }
+    let _turn = turn();
+    let pending = promise(never);
+    let after: Vec<_> = (0..4)
+        .map(|n| match n % 2 {
+            0 => pending.then(|v| v),
+            _ => pending.catch(|_| ZyntaxValue::Int(1)),
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let before = unsafe { clock() };
+    std::thread::sleep(Duration::from_millis(500));
+    let used = unsafe { clock() } - before;
+    assert!(used < 250_000, "{used} microseconds of processor time");
+    pending.cancel();
+    until("the callbacks", || after.iter().all(|p| !p.is_pending()));
 }

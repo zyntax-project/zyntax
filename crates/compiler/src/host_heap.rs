@@ -648,14 +648,11 @@ pub fn lock<T>(mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
 }
 
 /// One turn of a wait that polls: give the processor up, and stop for a
-/// collection that waits for this thread.
+/// collection that waits for this thread. No region, which would count as
+/// a wait each time; a wait that goes on sleeps in one instead.
 pub fn yield_now() {
-    if knows_waits() {
-        blocking(std::thread::yield_now);
-    } else {
-        safepoint();
-        std::thread::yield_now();
-    }
+    safepoint();
+    std::thread::yield_now();
 }
 
 /// A value whose drop waits, for threads it joins say: it drops in a
