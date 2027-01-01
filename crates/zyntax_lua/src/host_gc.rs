@@ -536,6 +536,7 @@ fn install() {
         hold,
         trace,
         settle,
+        visible: true,
     });
     collector::add_weak_sweeper(sweep);
     collector::add_after_collection(after_collection);

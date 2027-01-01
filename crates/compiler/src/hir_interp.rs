@@ -4141,7 +4141,7 @@ impl HirInterpreter {
                 cached.1 = thunk;
             }
         }
-        if crate::collector::roots_wanted() {
+        if crate::collector::stack_clear_due() {
             clear_stack_below();
         }
         self.call_native_through(entry, &sig, thunk, args, dest)

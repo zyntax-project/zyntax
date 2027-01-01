@@ -196,6 +196,8 @@ static WEAK_SWEEPERS: Mutex<Vec<fn(&dyn Fn(usize) -> bool)>> = Mutex::new(Vec::n
 static AFTER_COLLECTION: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 /// Weak hooks are registered: when a collection runs is observable.
 static CLEARS_DEAD_FRAMES: AtomicBool = AtomicBool::new(false);
+/// Whether any registered hooks are [`WeakHooks::visible`].
+static DEATHS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// What the collector keeps per thread, in one place so a request
 /// pays one thread-local access, not one per fact.
@@ -207,6 +209,9 @@ struct Local {
     spent: usize,
     /// Bytes the last collection allowed before the next.
     budget: usize,
+    /// What `spent` was when the stack was last cleared (see
+    /// [`stack_clear_due`]).
+    cleared_at: usize,
     collecting: bool,
 }
 
@@ -216,6 +221,7 @@ thread_local! {
             heap: 0,
             spent: 0,
             budget: MIN_HEAP,
+            cleared_at: 0,
             collecting: false,
         })
     };
@@ -588,6 +594,10 @@ pub struct WeakHooks {
     /// resurrected for one cycle; tracing then resumes, and this is
     /// called again until it marks nothing.
     pub settle: fn(&mut dyn Marking),
+    /// Whether the program sees when an entry dies: a finalizer runs, or
+    /// a weak entry it reads goes empty. Not so for storage the runtime
+    /// alone takes back.
+    pub visible: bool,
 }
 
 /// Register weak-reference hooks; idempotent per `hold` function.
@@ -597,6 +607,9 @@ pub fn add_weak_hooks(hooks: WeakHooks) {
         all.push(hooks);
     }
     CLEARS_DEAD_FRAMES.store(true, Ordering::Relaxed);
+    if hooks.visible {
+        DEATHS_VISIBLE.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Whether a runtime whose frames leave words behind when they return
@@ -607,6 +620,40 @@ pub fn add_weak_hooks(hooks: WeakHooks) {
 #[inline]
 pub fn clears_dead_frames() -> bool {
     CLEARS_DEAD_FRAMES.load(Ordering::Relaxed)
+}
+
+/// How many times at most the stack is cleared on one budget.
+const CLEARS_PER_BUDGET: usize = 256;
+
+/// Whether an interpreter about to call compiled code zeroes the stack
+/// that code's frames will lie in, so a slot a frame has not written yet
+/// names nothing an earlier call left there. A stale word costs only when
+/// a collection runs, so the clearing goes by what was allocated since the
+/// last: a short call that allocates little is not worth one, and a call
+/// that runs long enough to collect follows one closely. Each time where
+/// the program sees what a stale word keeps, or where a host heap
+/// collects by a budget of its own.
+#[inline]
+pub fn stack_clear_due() -> bool {
+    if crate::host_heap::is_installed() {
+        return true;
+    }
+    if !is_enabled() {
+        return false;
+    }
+    if DEATHS_VISIBLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let l = local();
+    // A collection starts the count again, below the last clearing's.
+    let due = l
+        .spent
+        .checked_sub(l.cleared_at)
+        .is_none_or(|since| since >= l.budget / CLEARS_PER_BUDGET);
+    if due {
+        update(|l| l.cleared_at = l.spent);
+    }
+    due
 }
 
 thread_local! {

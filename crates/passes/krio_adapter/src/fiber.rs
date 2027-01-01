@@ -318,6 +318,7 @@ fn watch_for_collection() {
             hold: begin_collection,
             trace: read_reached_fibers,
             settle: doom_unreached_fibers,
+            visible: false,
         });
         collector::add_after_collection(drop_doomed_fibers);
     });
