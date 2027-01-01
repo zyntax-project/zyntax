@@ -704,6 +704,8 @@ thread_local! {
     /// a shape made after is a class of its own until it is settled into
     /// one.
     static CLOSED_AT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, usize::MAX)) };
+    /// What [`settled_from_class`] is settling, outermost first.
+    static SETTLING: std::cell::RefCell<Vec<(ClassPart, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The storage kinds of the arrays the lowering used, as positions
     /// in `Kind::ALL`. A kind the library does not carry gets its list
     /// functions generated with the program; every kind gets its arms
@@ -857,6 +859,28 @@ fn set_class_holds(k: u16) -> Ty {
     set_class(k)
         .into_iter()
         .fold(Ty::Unknown, |e, i| e.join(set_shape(i).0))
+}
+
+/// A part of a dict or set class that a shape may leave undecided.
+#[derive(Clone, Copy, PartialEq)]
+enum ClassPart {
+    DictKey,
+    DictValue,
+    SetElem,
+}
+
+/// `held`, what class `root` holds in `part`, settled for a shape that
+/// leaves it undecided. A class that holds itself there has no finite
+/// type, so the innermost one holds dynamic values.
+fn settled_from_class(part: ClassPart, root: u16, held: Ty) -> Ty {
+    let at = (part, root);
+    if SETTLING.with(|s| s.borrow().contains(&at)) {
+        return Ty::Object;
+    }
+    SETTLING.with(|s| s.borrow_mut().push(at));
+    let settled = held.settled();
+    SETTLING.with(|s| s.borrow_mut().pop());
+    settled
 }
 
 /// Stop joins from merging shape classes: the lowering that keeps its
@@ -1632,11 +1656,15 @@ impl Ty {
             Ty::Dict(k) => {
                 let (key, value) = dict_shape(k);
                 let (class_key, class_value) = dict_class_holds(k);
-                let decided = |t: Ty, class: Ty| match t {
-                    Ty::Unknown => class.settled(),
+                let root = DICT_CLASSES.with(|c| class_root(c, k));
+                let decided = |t: Ty, part, class: Ty| match t {
+                    Ty::Unknown => settled_from_class(part, root, class),
                     t => t.settled(),
                 };
-                let settled = dict_of(decided(key, class_key), decided(value, class_value));
+                let settled = dict_of(
+                    decided(key, ClassPart::DictKey, class_key),
+                    decided(value, ClassPart::DictValue, class_value),
+                );
                 if let Ty::Dict(s) = settled
                     && (CLASSES_OPEN.with(|c| c.get())
                         || s as usize >= CLOSED_AT.with(|c| c.get().0))
@@ -1648,7 +1676,11 @@ impl Ty {
             Ty::Set(k) => {
                 let (elem, frozen) = set_shape(k);
                 let settled = match elem {
-                    Ty::Unknown => set_of(set_class_holds(k).settled(), frozen),
+                    Ty::Unknown => {
+                        let root = SET_CLASSES.with(|c| class_root(c, k));
+                        let held = set_class_holds(k);
+                        set_of(settled_from_class(ClassPart::SetElem, root, held), frozen)
+                    }
                     e => set_of(e.settled(), frozen),
                 };
                 if let Ty::Set(s) = settled
