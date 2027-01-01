@@ -1,0 +1,12 @@
+'Jello world\n'
+'Jello world\n'
+'Jello world\nmore'
+'ABllo world\nmore'
+'ABllo world\nmore'
+'ABllo world\nmoretwo\n'
+'ABllo world\nmoretwo\nthree\n'
+''
+['x\n', 'y\n']
+'x\ny\n'
+missing False
+'fresh'

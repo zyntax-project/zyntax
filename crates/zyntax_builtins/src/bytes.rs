@@ -26,6 +26,10 @@ const TEXT: i64 = 64;
 /// The process's own stdout and stderr: writes go straight out.
 const STDOUT: i64 = 128;
 const STDERR: i64 = 256;
+/// A mode with `+` in it, while it is read.
+const PLUS: i64 = 512;
+/// A file opened `a+`: each write goes to its end, wherever it was read.
+const AT_END: i64 = 1024;
 
 pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     let anys = list_of(list_type, any());
@@ -1188,6 +1192,9 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
     // Text written is only copied into the buffer: the caller's to free.
     let written = borrowed("data", string());
     let mode_len = local("mode_len", i64());
+    // `r+`: opened to read and write what is there.
+    let updates = local("updates", boolean());
+    let held = local("held", string());
     d.push(define(
         "zb_file_open",
         &[&path, &mode],
@@ -1215,7 +1222,7 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     ),
                     when(
                         eq(c.e(), int(43)),
-                        vec![flags.set(bitor(flags.e(), int(READ | WRITE)))],
+                        vec![flags.set(bitor(flags.e(), int(PLUS)))],
                     ),
                     when(
                         eq(c.e(), int(98)),
@@ -1224,12 +1231,31 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 ],
             )),
             when(
-                eq(bitand(flags.e(), int(!TEXT)), int(0)),
+                eq(bitand(flags.e(), int(READ | WRITE | APPEND)), int(0)),
                 vec![fatal("ValueError", text("invalid mode"))],
+            ),
+            updates.decl(eq(bitand(flags.e(), int(READ | PLUS)), int(READ | PLUS))),
+            // `a+` is rewritten whole when it closes, so it is not
+            // appended to then.
+            when(
+                eq(bitand(flags.e(), int(APPEND | PLUS)), int(APPEND | PLUS)),
+                vec![flags.set(bitor(bitand(flags.e(), int(!APPEND)), int(WRITE | AT_END)))],
+            ),
+            // `w` starts empty and `a+` is read below.
+            when(
+                ne(bitand(flags.e(), int(WRITE)), int(0)),
+                vec![flags.set(bitor(flags.e(), int(LOADED)))],
+            ),
+            when(
+                ne(bitand(flags.e(), int(PLUS)), int(0)),
+                vec![flags.set(bitor(bitand(flags.e(), int(!PLUS)), int(READ | WRITE)))],
             ),
             when(
                 and(
-                    eq(bitand(flags.e(), int(WRITE | APPEND)), int(0)),
+                    or(
+                        updates.e(),
+                        eq(bitand(flags.e(), int(WRITE | APPEND)), int(0)),
+                    ),
                     eq(call("zb_file_exists", vec![path.e()], i64()), int(0)),
                 ),
                 vec![fatal("FileNotFoundError", path.e())],
@@ -1263,6 +1289,37 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 vec![call("zb_box_i64", vec![int(0)], any())],
                 unit(),
             )),
+            // `r+` and `a+` write into what the file holds.
+            when(
+                or(
+                    updates.e(),
+                    and(
+                        ne(bitand(flags.e(), int(AT_END)), int(0)),
+                        ne(call("zb_file_exists", vec![path.e()], i64()), int(0)),
+                    ),
+                ),
+                vec![
+                    held.decl(call("zb_file_read_raw", vec![path.e()], string())),
+                    when(
+                        eq(held.e(), null(string())),
+                        vec![fatal("FileNotFoundError", path.e())],
+                    ),
+                    expr(call("zb_file_fill", vec![record.e(), held.e()], unit())),
+                    set_idx(
+                        record.e(),
+                        int(1),
+                        call("zb_box_i64", vec![bitor(flags.e(), int(LOADED))], any()),
+                    ),
+                    when(
+                        updates.e(),
+                        vec![set_idx(
+                            record.e(),
+                            int(3),
+                            call("zb_box_i64", vec![int(0)], any()),
+                        )],
+                    ),
+                ],
+            ),
             ret(record.e()),
         ],
     ));
@@ -1366,7 +1423,10 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             state.decl(file_flags()),
             if_(
                 and(
-                    eq(bitand(state.e(), int(CLOSED | STDOUT | STDERR)), int(0)),
+                    eq(
+                        bitand(state.e(), int(CLOSED | STDOUT | STDERR | AT_END)),
+                        int(0),
+                    ),
                     ne(bitand(state.e(), int(WRITE | APPEND)), int(0)),
                 ),
                 vec![expr(call("zb_file_fill", vec![f.e(), written.e()], unit()))],
@@ -1379,8 +1439,8 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
             ret_void(),
         ],
     ));
-    // A write to a closed file or one opened to read, which fail, or to
-    // one of the process's own streams.
+    // A write to a closed file or one opened to read, which fail, to one
+    // of the process's own streams, or to the end of a file.
     d.push(define_cold(
         "zb_file_write_other",
         &[&f, &written],
@@ -1393,7 +1453,14 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                 vec![if_(
                     ne(bitand(file_flags(), int(STDERR)), int(0)),
                     vec![expr(call("zb_eprint", vec![written.e()], unit()))],
-                    vec![fatal("UnsupportedOperation", text("not writable"))],
+                    vec![if_(
+                        ne(bitand(file_flags(), int(AT_END)), int(0)),
+                        vec![
+                            set_pos(mcall(file_buffer(), "len", vec![], i64())),
+                            expr(call("zb_file_fill", vec![f.e(), written.e()], unit())),
+                        ],
+                        vec![fatal("UnsupportedOperation", text("not writable"))],
+                    )],
                 )],
             ),
             ret_void(),
