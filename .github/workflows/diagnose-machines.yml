@@ -57,7 +57,7 @@ jobs:
           echo "PYPY=$(command -v pypy3)" >> "$GITHUB_ENV"
 
       - name: Build zypy
-        run: cargo build --release -p zyntax_python --features llvm-backend --bin zypy
+        run: cargo build --profile dist -p zyntax_python --features llvm-backend --bin zypy
 
       - name: Diagnose this machine
         env:
@@ -65,7 +65,7 @@ jobs:
         run: |
           mkdir -p diag-out
           python3 .github/scripts/diag_machine.py \
-            --zypy "$PWD/target/release/zypy" --pypy "$PYPY" \
+            --zypy "$PWD/target/dist/zypy" --pypy "$PYPY" \
             --repeats "${{ inputs.repeats }}" --kernels "${{ inputs.kernels }}" \
             --out diag-out/diagnose-${{ matrix.n }}.json | tee diag-out/summary.txt
           {

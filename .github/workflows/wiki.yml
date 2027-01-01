@@ -262,13 +262,14 @@ jobs:
           echo "LUA54=$lua54" >> "$GITHUB_ENV"
           echo "PYPY=$(command -v pypy3.11 || command -v pypy3)" >> "$GITHUB_ENV"
 
-      # A performance release: the llvm-backend build, so the full tier
-      # ladder runs. Both runners refuse a build without it.
+      # The build that ships: the llvm-backend build, so the full tier
+      # ladder runs, under the dist profile. Both runners refuse a build
+      # without the backend.
       - name: Build ${{ matrix.suite }}
         run: |
           case "${{ matrix.suite }}" in
-            zylua) cargo build --release -p zyntax_lua --features llvm-backend --bin zylua ;;
-            zypy) cargo build --release -p zyntax_python --features llvm-backend --bin zypy ;;
+            zylua) cargo build --profile dist -p zyntax_lua --features llvm-backend --bin zylua ;;
+            zypy) cargo build --profile dist -p zyntax_python --features llvm-backend --bin zypy ;;
           esac
 
       # A row that fails is recorded in the JSON with its error, and the
@@ -281,12 +282,12 @@ jobs:
           case "${{ matrix.suite }}" in
             zylua)
               python3 crates/zyntax_lua/benchmarks/run.py --runs 5 \
-                --zylua "$PWD/target/release/zylua" --luajit "$LUAJIT" --lua "$LUA54" \
+                --zylua "$PWD/target/dist/zylua" --luajit "$LUAJIT" --lua "$LUA54" \
                 --out bench-out/raw.json || echo "::warning::some zylua rows failed"
               ;;
             zypy)
               python3 crates/zyntax_python/benchmarks/speed/run.py --fast \
-                --zypy "$PWD/target/release/zypy" --pypy "$PYPY" --python "$(command -v python3)" \
+                --zypy "$PWD/target/dist/zypy" --pypy "$PYPY" --python "$(command -v python3)" \
                 --out bench-out/raw.json
               ;;
           esac
@@ -371,12 +372,12 @@ jobs:
           case "${{ matrix.suite }}" in
             zylua)
               python3 .github/scripts/startup_probe.py --suite zylua \
-                --bin "$PWD/target/release/zylua" --env ZYLUA_LLVM=1 \
+                --bin "$PWD/target/dist/zylua" --env ZYLUA_LLVM=1 \
                 --out bench-out/startup-zylua.json
               ;;
             zypy)
               python3 .github/scripts/startup_probe.py --suite zypy \
-                --bin "$PWD/target/release/zypy" --env ZYPY_LLVM=1 \
+                --bin "$PWD/target/dist/zypy" --env ZYPY_LLVM=1 \
                 --out bench-out/startup-zypy.json
               ;;
           esac | tee bench-out/startup-${{ matrix.suite }}.txt
