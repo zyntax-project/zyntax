@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798791298,"nonce":"jQKs1LHmKn25qpwJs+HyNrdual8=","message":"Fixed by a4f1fe66 559ac37c. The reproducer gives the output of python3.14 on macOS, and the conformance cases pass in the default, first-call and LLVM modes. A held range is still a list: b7ecb38.","files":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":4,"timestamp":1798791299,"nonce":"R2TE8hy5Sy8O1Xnz2aloNq4SBxg=","status":2}]}
