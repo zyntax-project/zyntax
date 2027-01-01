@@ -103,17 +103,33 @@ const READS_RESULT: [&str; 9] = [
     "__dict__",
 ];
 
+/// A string literal being read.
+struct Literal {
+    quote: u8,
+    /// Whether three quotes end it.
+    three: bool,
+    /// Whether it has replacement fields.
+    formatted: bool,
+    /// The braces open in the field being read, none in the text.
+    depth: u32,
+}
+
 /// The names a text uses and the operator `:=`, those in its strings with
-/// them and those in its comments without.
+/// them and those in its comments without. What may be either is taken
+/// for a string's.
 pub(crate) fn names(text: &str) -> HashSet<&str> {
     let bytes = text.as_bytes();
     let mut found = HashSet::default();
-    // The quote of the string being read, and whether three of them end it.
-    let mut quote: Option<(u8, bool)> = None;
+    // The literals around the place read, a field's own inside the one
+    // that has the field.
+    let mut open: Vec<Literal> = Vec::new();
+    // Whether the name just read is the prefix of a literal with fields.
+    let mut formatted = false;
     let mut at = 0;
     while let Some(&b) = bytes.get(at) {
         let triple = |at: usize| bytes.get(at..at + 3).is_some_and(|q| q == [b; 3]);
-        match (b, quote) {
+        let prefixed = std::mem::take(&mut formatted);
+        match (b, open.last_mut()) {
             (b'_' | b'a'..=b'z' | b'A'..=b'Z' | 0x80.., _) => {
                 let from = at;
                 while bytes
@@ -122,10 +138,13 @@ pub(crate) fn names(text: &str) -> HashSet<&str> {
                 {
                     at += 1;
                 }
-                found.insert(&text[from..at]);
+                let name = &text[from..at];
+                formatted = ["f", "t", "rf", "fr", "rt", "tr"]
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p));
+                found.insert(name);
                 continue;
             }
-            (b'\\', Some(_)) => at += 1,
             (b':', _) if bytes.get(at + 1) == Some(&b'=') => {
                 found.insert(&text[at..at + 2]);
             }
@@ -135,16 +154,33 @@ pub(crate) fn names(text: &str) -> HashSet<&str> {
                 }
                 continue;
             }
-            (b'"' | b'\'', None) => {
+            // In the text of a literal.
+            (_, Some(l)) if l.depth == 0 => match b {
+                // A field opens after a backslash too.
+                b'\\' if !(l.formatted && bytes.get(at + 1) == Some(&b'{')) => at += 1,
+                b'{' if l.formatted && bytes.get(at + 1) == Some(&b'{') => at += 1,
+                b'{' if l.formatted => l.depth = 1,
+                b'\n' if !l.three => {
+                    open.pop();
+                }
+                _ if b == l.quote && (!l.three || triple(at)) => {
+                    at += if l.three { 2 } else { 0 };
+                    open.pop();
+                }
+                _ => {}
+            },
+            (b'"' | b'\'', _) => {
                 let three = triple(at);
-                quote = Some((b, three));
                 at += if three { 2 } else { 0 };
+                open.push(Literal {
+                    quote: b,
+                    three,
+                    formatted: prefixed,
+                    depth: 0,
+                });
             }
-            (b'\n', Some((_, false))) => quote = None,
-            (_, Some((open, three))) if b == open && (!three || triple(at)) => {
-                quote = None;
-                at += if three { 2 } else { 0 };
-            }
+            (b'{', Some(l)) => l.depth += 1,
+            (b'}', Some(l)) => l.depth -= 1,
             _ => {}
         }
         at += 1;
@@ -321,6 +357,23 @@ pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_starts_outside_every_string() {
+        let has = |text: &str, name: &str| names(text).contains(name);
+        assert!(!has("x = 1  # gone", "gone"));
+        assert!(!has("x = f\"{a}\"  # gone", "gone"));
+        assert!(!has("x = f'{a:>{w}}' # gone", "gone"));
+        assert!(!has("x = f'{{' # gone", "gone"));
+        assert!(!has("x = 'it\\'s' # gone", "gone"));
+        assert!(!has("x = f\"{d[\"#\"]}\"  # gone", "gone"));
+        assert!(has("x = f\"{d[\"#\"]}\"; kept", "kept"));
+        assert!(has("x = f\"{d[\"#\"]}\"; y = (z := 4)", ":="));
+        assert!(has("x = f'{n:#x}'; kept", "kept"));
+        assert!(has("x = rf'\\{d['#']}'; kept", "kept"));
+        assert!(has("x = f\"\"\"{f'{d[\"#\"]}'}\n#\"\"\"; kept", "kept"));
+        assert!(has("x = \"\"\"\n# '\n\"\"\"; kept", "kept"));
+    }
 
     #[test]
     fn a_text_calls_for_the_classes_its_names_raise() {
