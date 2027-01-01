@@ -164,6 +164,20 @@ impl NumParts {
         )
     }
 
+    /// Whether the int is the value.
+    fn is_int(&self, span: Span) -> Node {
+        let most = int_lit(TAG_INT, span);
+        binary(BinaryOp::Le, self.tag.clone(), most, Ty::Bool, span)
+    }
+
+    /// Whether the ints are the values of both. FLOAT is the one tag with
+    /// its bit, so the two together pass INT where either is one.
+    fn both_int(&self, other: &NumParts, span: Span) -> Node {
+        let (l, r) = (self.tag.clone(), other.tag.clone());
+        let tags = binary(BinaryOp::BitOr, l, r, Ty::Int, span);
+        binary(BinaryOp::Le, tags, int_lit(TAG_INT, span), Ty::Bool, span)
+    }
+
     /// The value as a float: the float, or the int (a bool's 0 or 1)
     /// converted.
     fn as_f64(&self, span: Span) -> Node {
@@ -562,16 +576,7 @@ impl Lowerer<'_> {
         };
         let l = self.num_held(l, &mut pre, span);
         let r = self.num_held(r, &mut pre, span);
-        let is_int = |p: &NumParts| {
-            binary(
-                BinaryOp::Le,
-                p.tag.clone(),
-                int_lit(TAG_INT, span),
-                Ty::Bool,
-                span,
-            )
-        };
-        let both_int = binary(BinaryOp::And, is_int(&l), is_int(&r), Ty::Bool, span);
+        let both_int = l.both_int(&r, span);
         let node = match op {
             // Both paths are free of traps, so both are computed and the
             // tags pick one.
@@ -580,6 +585,17 @@ impl Lowerer<'_> {
                     O::Add => BinaryOp::Add,
                     O::Sub => BinaryOp::Sub,
                     _ => BinaryOp::Mul,
+                };
+                // Read once, ahead of the test and of what follows it.
+                let mut once = |node: Node, ty: Ty| self.hold(Val { node, ty }, &mut pre, span);
+                let both_int = once(both_int, Ty::Bool).node;
+                let l = NumParts {
+                    int: once(l.int, Ty::Int).node,
+                    ..l
+                };
+                let r = NumParts {
+                    int: once(r.int, Ty::Int).node,
+                    ..r
                 };
                 let tag = select(
                     both_int.clone(),
@@ -710,8 +726,9 @@ impl Lowerer<'_> {
         out: &mut Vec<Stmt>,
     ) {
         let wraps = Self::overflows(op, l, r, span);
-        let wraps = binary(BinaryOp::And, ints, wraps, Ty::Bool, span);
-        self.overflow_if(wraps, span, out);
+        let mut raise = Vec::new();
+        self.overflow_if(wraps, span, &mut raise);
+        out.push(if_stmt(ints, raise, None, span));
     }
 
     /// `-x` or `+x` of a Num as [`num_unary`] types it, on the parts: the
@@ -817,16 +834,7 @@ impl Lowerer<'_> {
         };
         let l = self.num_held(l, &mut pre, span);
         let r = self.num_held(r, &mut pre, span);
-        let is_int = |p: &NumParts| {
-            binary(
-                BinaryOp::Le,
-                p.tag.clone(),
-                int_lit(TAG_INT, span),
-                Ty::Bool,
-                span,
-            )
-        };
-        let both_int = binary(BinaryOp::And, is_int(&l), is_int(&r), Ty::Bool, span);
+        let both_int = l.both_int(&r, span);
         let plain = select(
             both_int.clone(),
             binary(bin, l.int.clone(), r.int.clone(), Ty::Bool, span),
@@ -841,7 +849,7 @@ impl Lowerer<'_> {
             let limit = 1i64 << 53;
             binary(
                 BinaryOp::And,
-                is_int(p),
+                p.is_int(span),
                 binary(
                     BinaryOp::Or,
                     binary(
@@ -901,7 +909,7 @@ impl Lowerer<'_> {
         let int_right_pre = std::mem::replace(&mut self.hoisted, saved);
         let mut exact_pre = Vec::new();
         let exact = self.conditional_value(
-            is_int(&l),
+            l.is_int(span),
             (int_left_pre, int_left),
             (int_right_pre, int_right),
             Ty::Bool,
