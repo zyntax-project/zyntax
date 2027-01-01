@@ -171,7 +171,24 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 span,
             ),
         ));
+        // Lua tests a loop's start against the limit the other way
+        // around, so one where either is not a number runs once.
+        let past = if_value(
+            binary(
+                BinaryOp::Gt,
+                float_v(sf),
+                float_lit(0.0, span),
+                bool_t.clone(),
+                span,
+            ),
+            binary(BinaryOp::Gt, float_v(cf), float_v(lf), bool_t.clone(), span),
+            binary(BinaryOp::Lt, float_v(cf), float_v(lf), bool_t.clone(), span),
+            bool_t.clone(),
+            span,
+        );
+        let (once, first, clear) = self.first_time(past, span);
         out.push(if_(ints_v(), int_prep, Some(float_prep), span));
+        out.push(once);
         // Whether the counter is within the limit, the step's sign
         // deciding which side.
         let within = |counter: Node, lim: Node, st: Node, zero: Node| {
@@ -204,7 +221,13 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let cond = if_value(
             ints_v(),
             within(int_v(ci), int_v(li), int_v(si), int_lit(0, span)),
-            within(float_v(cf), float_v(lf), float_v(sf), float_lit(0.0, span)),
+            binary(
+                BinaryOp::Or,
+                within(float_v(cf), float_v(lf), float_v(sf), float_lit(0.0, span)),
+                first,
+                bool_t.clone(),
+                span,
+            ),
             bool_t.clone(),
             span,
         );
@@ -304,11 +327,14 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 span,
             ),
         ];
-        let float_step = vec![assign(
-            float_v(cf),
-            binary(BinaryOp::Add, float_v(cf), float_v(sf), f64_t.clone(), span),
-            span,
-        )];
+        let float_step = vec![
+            clear,
+            assign(
+                float_v(cf),
+                binary(BinaryOp::Add, float_v(cf), float_v(sf), f64_t.clone(), span),
+                span,
+            ),
+        ];
         body.push(if_(ints_v(), int_step, Some(float_step), span));
         out.push(while_(cond, body, span));
         Ok(())

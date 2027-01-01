@@ -291,8 +291,9 @@ pub(super) fn append(context: &Context, _t: &Types, d: &mut Vec<Decl>) {
                     ret(int(i64::MAX)),
                 ],
             ),
+            // What is not a number counts as below them all.
             when(
-                lt(f.e(), float(-9223372036854775808.0)),
+                not(ge(f.e(), float(-9223372036854775808.0))),
                 vec![
                     when(gt(step.e(), int(0)), vec![set_global(FOR_SKIP, bool(true))]),
                     ret(int(i64::MIN)),

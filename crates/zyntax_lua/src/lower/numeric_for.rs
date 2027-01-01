@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Whether a loop's start, limit or step may be a float that is not a
+/// number: not when it is a literal or an integer.
+fn may_be_nan(v: &Val) -> bool {
+    v.ty != Ty::Int
+        && !matches!(
+            v.node.node,
+            TypedExpression::Literal(TypedLiteral::Integer(_) | TypedLiteral::Float(_))
+        )
+}
+
 impl<'m, 'a> Lowerer<'m, 'a> {
     /// A loop body. A label ending it is where a `goto` continues to,
     /// and lands ahead of whatever the loop does after the body.
@@ -59,6 +69,11 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         let num_ty = if is_float { Ty::Float } else { Ty::Int };
         let ir = self.ir(num_ty);
         let bool_t = prim(PrimitiveType::Bool);
+        let may_be_nan = is_float
+            && [Some(&start), Some(&limit), step.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(may_be_nan);
         // A limit or start of another type is converted as Lua would:
         // a float limit of an integer loop is the last integer the
         // loop may reach, which depends on the step's direction.
@@ -282,6 +297,36 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                 span,
             ),
         };
+        // Lua tests a loop's start against the limit the other way
+        // around, so one where either is not a number runs once.
+        let mut body = Vec::new();
+        let cond = if may_be_nan {
+            let above = || binary(BinaryOp::Gt, counter_v(), lim_v(), bool_t.clone(), span);
+            let below = || binary(BinaryOp::Lt, counter_v(), lim_v(), bool_t.clone(), span);
+            let past = match step_literal {
+                Some(x) if x > 0.0 => above(),
+                Some(_) => below(),
+                None => if_value(
+                    binary(
+                        BinaryOp::Gt,
+                        st_v(),
+                        float_lit(0.0, span),
+                        bool_t.clone(),
+                        span,
+                    ),
+                    above(),
+                    below(),
+                    bool_t.clone(),
+                    span,
+                ),
+            };
+            let (once, test, clear) = self.first_time(past, span);
+            out.push(once);
+            body.push(clear);
+            binary(BinaryOp::Or, cond, test, bool_t.clone(), span)
+        } else {
+            cond
+        };
         // An integer counter must not run past the limit into a wrap:
         // the loop leaves at the limit itself, unless the limit is a
         // literal the step cannot carry past the range.
@@ -292,14 +337,14 @@ impl<'m, 'a> Lowerer<'m, 'a> {
                     && (s as i64) != i64::MIN
             );
         // The body's variable is a copy of the counter each iteration.
-        let mut body = vec![self.declare_var(
+        body.push(self.declare_var(
             v,
             Val {
                 node: counter_v(),
                 ty: num_ty,
             },
             span,
-        )];
+        ));
         let states = self.numeric_states((counter_v(), lim_v(), st_v()), is_float, span);
         let mut inner = self.for_body(f.block(), states, &[v], span_of(f.end_token()))?;
         inner.extend(self.debug_loop_back(span_of(f.for_token()), false, span));
@@ -359,6 +404,17 @@ impl<'m, 'a> Lowerer<'m, 'a> {
         out.push(while_(cond, body, span));
         out.extend(self.debug_loop_exit(span_of(f.for_token()), None, span));
         Ok(())
+    }
+
+    /// A flag holding while a loop that starts unless `past` is in its
+    /// first iteration: its declaration, its test and its clearing.
+    pub(super) fn first_time(&mut self, past: Node, span: Span) -> (St, Node, St) {
+        let bool_t = prim(PrimitiveType::Bool);
+        let once = self.temp();
+        let starts = unary(UnaryOp::Not, past, bool_t.clone(), span);
+        let test = var(once, bool_t.clone(), span);
+        let clear = assign(test.clone(), bool_lit(false, span), span);
+        (let_(once, bool_t, starts, span), test, clear)
     }
 
     /// A numeric loop's hidden locals as Lua keeps them, for
