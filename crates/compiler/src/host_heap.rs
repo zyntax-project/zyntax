@@ -122,7 +122,8 @@ pub struct HostHeap {
     /// Forget the root registered at `start`, either kind.
     pub remove_root_range: unsafe extern "C" fn(cx: *mut c_void, start: *const u8),
     /// The calling thread runs program code from here until
-    /// `thread_leave`; its stack ends at `stack_top`.
+    /// `thread_leave`; its stack ends at `stack_top`. An idle thread is
+    /// out, so one thread may enter and leave many times.
     pub thread_enter: unsafe extern "C" fn(cx: *mut c_void, stack_top: *const u8),
     pub thread_leave: unsafe extern "C" fn(cx: *mut c_void),
     /// Version 2. The word every new object of the described type starts
@@ -299,30 +300,63 @@ pub(crate) fn remove_root(h: &HostHeap, start: *const u8) {
 }
 
 /// A thread the runtime started, announced to the host's heap for as
-/// long as the guard lives. Made first thing on the thread, so its
-/// stack top is above anything the thread later holds.
-pub struct ThreadGuard(bool);
+/// long as the guard lives, but for the waits [`ThreadGuard::idle`] makes.
+/// Made first thing on the thread, so its stack top is above anything the
+/// thread later holds. Holds that address, 0 while not announced.
+pub struct ThreadGuard(usize);
 
 impl ThreadGuard {
-    #[inline(never)]
+    /// Inlined, so the stack top lies in the caller's frame, above every
+    /// frame the caller then calls.
+    #[inline(always)]
     pub fn enter() -> ThreadGuard {
-        let Some(h) = installed() else {
-            return ThreadGuard(false);
-        };
+        if !is_installed() {
+            return ThreadGuard(0);
+        }
         let top = 0u8;
-        let top = std::hint::black_box(&top as *const u8);
-        unsafe { (h.thread_enter)(h.context, top) };
-        ThreadGuard(true)
+        ThreadGuard::enter_below(std::hint::black_box(&top as *const u8) as usize)
+    }
+
+    fn enter_below(top: usize) -> ThreadGuard {
+        let Some(h) = installed() else {
+            return ThreadGuard(0);
+        };
+        unsafe { (h.thread_enter)(h.context, top as *const u8) };
+        ThreadGuard(top)
+    }
+
+    fn leave(&mut self) -> usize {
+        let top = std::mem::take(&mut self.0);
+        if top != 0
+            && let Some(h) = installed()
+        {
+            unsafe { (h.thread_leave)(h.context) };
+        }
+        top
+    }
+
+    /// Run `wait` with the thread out of the host's heap, whose collector
+    /// then neither waits for the thread nor reads its stack, and enter
+    /// again, under the same stack top, if it gives something. A thread
+    /// with nothing more to do stays out.
+    ///
+    /// Only for a thread between jobs: neither its frames nor its thread
+    /// locals may hold a pointer into the heap across the call. Entering
+    /// can wait for a collection, so no announced thread may be waiting
+    /// for this one to get through it.
+    pub(crate) fn idle<R>(&mut self, wait: impl FnOnce() -> Option<R>) -> Option<R> {
+        let top = self.leave();
+        let found = wait()?;
+        if top != 0 {
+            *self = ThreadGuard::enter_below(top);
+        }
+        Some(found)
     }
 }
 
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
-        if self.0
-            && let Some(h) = installed()
-        {
-            unsafe { (h.thread_leave)(h.context) };
-        }
+        self.leave();
     }
 }
 
@@ -420,6 +454,21 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(not(unix))]
     {
         f()
+    }
+}
+
+/// Whether a collector counts a thread in [`blocking`] as running: a
+/// host's does, as its table has no slot for the wait. An idle thread then
+/// leaves the heap instead ([`ThreadGuard::idle`]).
+pub(crate) fn blocking_counts_as_running() -> bool {
+    // This crate's own heap does know a waiting thread.
+    #[cfg(unix)]
+    {
+        is_installed() && !crate::immix_heap::active()
+    }
+    #[cfg(not(unix))]
+    {
+        is_installed()
     }
 }
 
