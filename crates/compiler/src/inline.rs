@@ -2011,11 +2011,81 @@ fn finish_inlines(caller: &mut HirFunction, subs: Subs, rebuild_edges: bool) {
                 (from, to)
             })
             .collect();
+        keep_stored_by_value(caller, &resolved);
         replace_uses_across_function(caller, &resolved);
         caller.values.retain(|id, _| !resolved.contains_key(id));
     }
     if rebuild_edges {
         rebuild_cfg_edges(caller);
+    }
+}
+
+/// A call gives an aggregate by value, and its body may return the address
+/// of one. Where such a result is stored, the address is made the value
+/// again, so that the bytes are stored and not the address.
+fn keep_stored_by_value(caller: &mut HirFunction, subs: &Subs) {
+    let values = &caller.values;
+    let by_address = |from: &HirId| -> Option<(HirId, HirType)> {
+        let to = *subs.get(from)?;
+        let ty = &values.get(from)?.ty;
+        let aggregate = matches!(
+            ty,
+            HirType::Struct(_) | HirType::Union(_) | HirType::Array(..)
+        );
+        let addressed = matches!(&values.get(&to)?.ty, HirType::Ptr(inner) if **inner == *ty);
+        (aggregate && addressed).then(|| (to, ty.clone()))
+    };
+    let mut made: Vec<(HirId, HirType)> = Vec::new();
+    for block in caller.blocks.values_mut() {
+        let mut at = 0;
+        while at < block.instructions.len() {
+            let stored = match &block.instructions[at] {
+                HirInstruction::Store { value, .. } | HirInstruction::InsertValue { value, .. } => {
+                    by_address(value)
+                }
+                _ => None,
+            };
+            if let Some((address, ty)) = stored {
+                let result = HirId::new();
+                let held = if crate::ssa::is_list_header(&ty) {
+                    // A list is the header at its address, which a cast names.
+                    HirInstruction::Cast {
+                        op: crate::hir::CastOp::Bitcast,
+                        result,
+                        ty: ty.clone(),
+                        operand: address,
+                    }
+                } else {
+                    HirInstruction::Load {
+                        result,
+                        align: crate::value_layout::align_of_hir_ty(&ty).max(1) as u32,
+                        ty: ty.clone(),
+                        ptr: address,
+                        volatile: false,
+                    }
+                };
+                match &mut block.instructions[at] {
+                    HirInstruction::Store { value, .. }
+                    | HirInstruction::InsertValue { value, .. } => *value = result,
+                    _ => {}
+                }
+                block.instructions.insert(at, held);
+                made.push((result, ty));
+                at += 1;
+            }
+            at += 1;
+        }
+    }
+    for (id, ty) in made {
+        caller.values.insert(
+            id,
+            HirValue {
+                id,
+                ty,
+                kind: HirValueKind::Instruction,
+                span: None,
+            },
+        );
     }
 }
 
