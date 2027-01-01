@@ -1582,62 +1582,39 @@ tensor_type_item = @{ identifier | "?" | ASCII_DIGIT+ }
   -> text()
 
 // Primitive types must be matched BEFORE simple_type to avoid treating them as named types
-primitive_type = { ty:prim_i8 | ty:prim_i16 | ty:prim_i32 | ty:prim_i64 | ty:prim_i128
-                 | ty:prim_u8 | ty:prim_u16 | ty:prim_u32 | ty:prim_u64 | ty:prim_u128
-                 | ty:prim_f32 | ty:prim_f64 | ty:prim_bool | ty:prim_str | ty:prim_char
-                 | ty:prim_void | ty:prim_unit }
+primitive_type = { ty:prim_sized | ty:prim_int | ty:prim_float | ty:prim_text | ty:prim_unit }
   -> ty
 
-prim_i8 = { "i8" }
-  -> Type::Primitive { name: intern("i8") }
+prim_sized = { name:sized_word }
+  -> Type::Primitive { name: intern(name) }
 
-prim_i16 = { "i16" }
-  -> Type::Primitive { name: intern("i16") }
+// A name that only starts like one of these is a name of its own.
+sized_word = @{ ( "i8" | "i16" | "i32" | "i64" | "i128"
+                | "u8" | "u16" | "u32" | "u64" | "u128"
+                | "f32" | "f64" | "bool" | "String" | "char" | "void"
+                ) ~ !(ASCII_ALPHANUMERIC | "_") }
 
-prim_i32 = { "i32" }
-  -> Type::Primitive { name: intern("i32") }
-
-prim_i64 = { "i64" }
+// The unsized spellings: a whole number, a fraction and a text, each at the
+// width its literals have.
+prim_int = { int_word }
   -> Type::Primitive { name: intern("i64") }
 
-prim_i128 = { "i128" }
-  -> Type::Primitive { name: intern("i128") }
+int_word = @{ "int" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-prim_u8 = { "u8" }
-  -> Type::Primitive { name: intern("u8") }
-
-prim_u16 = { "u16" }
-  -> Type::Primitive { name: intern("u16") }
-
-prim_u32 = { "u32" }
-  -> Type::Primitive { name: intern("u32") }
-
-prim_u64 = { "u64" }
-  -> Type::Primitive { name: intern("u64") }
-
-prim_u128 = { "u128" }
-  -> Type::Primitive { name: intern("u128") }
-
-prim_f32 = { "f32" }
-  -> Type::Primitive { name: intern("f32") }
-
-prim_f64 = { "f64" }
+prim_float = { float_word }
   -> Type::Primitive { name: intern("f64") }
 
-prim_bool = { "bool" }
-  -> Type::Primitive { name: intern("bool") }
+float_word = @{ "float" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-prim_str = { "String" }
+prim_text = { text_word }
   -> Type::Primitive { name: intern("String") }
 
-prim_char = { "char" }
-  -> Type::Primitive { name: intern("char") }
+text_word = @{ "str" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-prim_void = { "void" }
+prim_unit = { "()" | unit_word }
   -> Type::Primitive { name: intern("void") }
 
-prim_unit = { "()" }
-  -> Type::Primitive { name: intern("void") }
+unit_word = @{ "Unit" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 simple_type = { name:identifier }
   -> Type::Named {

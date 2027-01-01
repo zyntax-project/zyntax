@@ -572,10 +572,10 @@ impl Instantiate {
         let mut settle = || -> Result<(), String> {
             for (_, is_self, ty) in &mut params {
                 if !*is_self {
-                    self.make_concrete(ty, &subst)?;
+                    self.make_stated(ty, &subst, own)?;
                 }
             }
-            self.make_concrete(&mut returns, &subst)
+            self.make_stated(&mut returns, &subst, own)
         };
         let settled = settle();
         let mut done = settled.map_err(|e| self.refuse(own, span, e));
@@ -653,7 +653,7 @@ impl Instantiate {
                     !is_unknown(&stated(&l.ty)) && was.as_ref().is_none_or(|was| *was != l.ty);
                 let mut want = Type::Unknown;
                 if says {
-                    self.make_concrete(&mut l.ty, &b.subst)
+                    self.make_stated(&mut l.ty, &b.subst, b.own)
                         .map_err(|e| self.refuse(b.own, span, e))?;
                     want = self.sure(&l.ty);
                 }
@@ -1744,7 +1744,7 @@ impl Instantiate {
             let says = param.ty.as_ref().is_some_and(|ty| !is_unknown(&stated(ty)));
             let ty = match (&mut param.ty, given) {
                 (Some(ty), _) if says => {
-                    self.make_concrete(ty, &b.subst)
+                    self.make_stated(ty, &b.subst, b.own)
                         .map_err(|e| self.refuse(b.own, span, e))?;
                     self.sure(ty)
                 }

@@ -556,7 +556,7 @@ impl Instantiate {
         let mut changed = false;
         for ty in &mut types {
             let before = ty.clone();
-            self.make_concrete(ty, &none)
+            self.make_stated(ty, &none, own)
                 .map_err(|e| self.refuse(own, span, e))?;
             changed |= *ty != before;
         }
@@ -647,14 +647,20 @@ impl Instantiate {
         let mut params = known.params.clone();
         let mut result = known.result.clone();
         let span = self.decls[index].span;
-        let own = matches!(&self.decls[index].node,
-            TypedDeclaration::Function(f) if f.module.is_none());
+        let (own, writes_types) = match &self.decls[index].node {
+            TypedDeclaration::Function(f) => {
+                let own = f.module.is_none();
+                // The names of an extern's parameters stand in its types.
+                (own, own && f.type_params.is_empty())
+            }
+            _ => (false, false),
+        };
         let none = Subst::new();
         for (_, ty) in &mut params {
-            self.make_concrete(ty, &none)
+            self.make_stated(ty, &none, writes_types)
                 .map_err(|e| self.refuse(own, span, e))?;
         }
-        self.make_concrete(&mut result, &none)
+        self.make_stated(&mut result, &none, writes_types)
             .map_err(|e| self.refuse(own, span, e))?;
         if let TypedDeclaration::Function(f) = &mut self.decls[index].node {
             for (param, (_, ty)) in f.params.iter_mut().zip(&params) {
@@ -707,10 +713,12 @@ impl Instantiate {
 
         let mut params = template.params;
         let mut result = template.result;
+        let own = matches!(&self.decls[template.decl].node,
+            TypedDeclaration::Function(f) if f.module.is_none());
         for (_, ty) in &mut params {
-            self.make_concrete(ty, subst)?;
+            self.make_stated(ty, subst, own)?;
         }
-        self.make_concrete(&mut result, subst)?;
+        self.make_stated(&mut result, subst, own)?;
 
         let span = self.decls[template.decl].span;
         let TypedDeclaration::Function(f) = &self.decls[template.decl].node else {

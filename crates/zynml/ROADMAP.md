@@ -59,10 +59,6 @@ test_01 through test_13   # Unit test examples (all pass)
 - `def add(a, b) { a + b }` (no explicit `return`) — the last expression value is wrapped as `Return(Some(expr))` by the CFG builder, but without explicit `return` the value may be discarded as void
 - Workaround: always use explicit `return` in functions that return values
 
-**test_06_function_call.zynml prints opaque pointers**
-- `def add(a: int, b: int): int { a + b }` — the `: int` and `: int` type annotation syntax is parsed but the grammar maps `int` to an unresolved type, so params are treated as Dynamic
-- The `a + b` implicit return doesn't propagate correctly without explicit `return`
-
 ### P1 — Missing Language Features
 
 **Type annotations in function signatures**

@@ -2,6 +2,7 @@
 //! the concrete type a generic one becomes.
 
 use super::{Instantiate, is_unknown};
+use zyntax_typed_ast::type_registry::TypeKind;
 use zyntax_typed_ast::{ConstValue, InternedString, PrimitiveType, Type, TypeId, TypedTypeParam};
 
 /// What one type parameter stands for.
@@ -375,6 +376,51 @@ impl Instantiate {
             self.make_concrete(ty, subst)?;
         }
         Ok(())
+    }
+
+    /// `make_concrete` for a type the program itself writes when `own`
+    /// says so, which has to name types there are.
+    pub(super) fn make_stated(
+        &mut self,
+        ty: &mut Type,
+        subst: &Subst,
+        own: bool,
+    ) -> Result<(), String> {
+        self.make_concrete(ty, subst)?;
+        if own { self.names_types(ty) } else { Ok(()) }
+    }
+
+    /// Refuse a concrete type that holds a name nothing declares as a type.
+    fn names_types(&self, ty: &mut Type) -> Result<(), String> {
+        let missing = match ty {
+            Type::Unresolved(name) => Some(*name),
+            // A name that is used and not declared has an entry without a
+            // kind or an alias.
+            Type::Named { id, .. } => self
+                .registry
+                .get_type_by_id(*id)
+                .filter(|def| {
+                    matches!(def.kind, TypeKind::Atomic)
+                        && def.module.is_none()
+                        && self.registry.resolve_alias(def.name).is_none()
+                })
+                .map(|def| def.name),
+            _ => None,
+        };
+        if let Some(name) = missing
+            && !super::is_built_in(name)
+            && !self.others.contains(&name)
+            // What a handler goes on with, which the effects give a type.
+            && name.as_str() != Some("Resume")
+        {
+            return Err(format!(
+                "there is no type named '{}'",
+                name.as_str().unwrap_or("?")
+            ));
+        }
+        inner(ty)
+            .into_iter()
+            .try_for_each(|ty| self.names_types(ty))
     }
 
     /// `ty` with each alias in it replaced by what it stands for. One that
