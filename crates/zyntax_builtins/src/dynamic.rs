@@ -1075,6 +1075,41 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ca.decl(category(a.e())),
             cb.decl(category(b.e())),
             when(
+                and(is(&ca, STR), is(&cb, STR)),
+                vec![ret(str_eq(get_str(a.e()), get_str(b.e())))],
+            ),
+            when(
+                if policy.bool_is_number {
+                    and(is_number(ca.e()), is_number(cb.e()))
+                } else {
+                    and(
+                        and(is_number(ca.e()), is_number(cb.e())),
+                        and(ne(ca.e(), int(BOOL)), ne(cb.e(), int(BOOL))),
+                    )
+                },
+                vec![
+                    when(
+                        or(is(&ca, FLOAT), is(&cb, FLOAT)),
+                        vec![ret(eq(
+                            number_f64(a.e(), ca.e()),
+                            number_f64(b.e(), cb.e()),
+                        ))],
+                    ),
+                    ret(eq(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
+                ],
+            ),
+            ret(call("zb_any_eq_other", vec![a.e(), b.e()], boolean())),
+        ],
+    ));
+    // `a == b` of values that are neither two numbers nor two strings.
+    d.push(define(
+        "zb_any_eq_other",
+        &[&a, &b],
+        boolean(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
                 or(is(&ca, NONE), is(&cb, NONE)),
                 vec![
                     when(eq(ca.e(), cb.e()), vec![ret(bool(true))]),
@@ -1125,19 +1160,6 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         ))],
                     ),
                     ret(mixed(a.e(), b.e())),
-                ],
-            ),
-            when(
-                and(is_number(ca.e()), is_number(cb.e())),
-                vec![
-                    when(
-                        or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                        vec![ret(eq(
-                            number_f64(a.e(), ca.e()),
-                            number_f64(b.e(), cb.e()),
-                        ))],
-                    ),
-                    ret(eq(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
                 ],
             ),
             when(
@@ -1639,6 +1661,17 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(lt(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
                 ],
             ),
+            ret(call("zb_any_lt_other", vec![a.e(), b.e()], boolean())),
+        ],
+    ));
+    // `a < b` of values that are neither two numbers nor two strings.
+    d.push(define(
+        "zb_any_lt_other",
+        &[&a, &b],
+        boolean(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
             when(
                 and(is_set(a.e()), is_set(b.e())),
                 vec![ret(and(
@@ -1769,6 +1802,8 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     // instance is asked for the operator itself first, and that an error
     // names it.
     for (name, code, reverse) in [("gt", 2, "zb_any_lt"), ("ge", 3, "zb_any_le")] {
+        let other = format!("zb_any_{name}_other");
+        let compare = |l: Expr, r: Expr| if code == 2 { lt(r, l) } else { le(r, l) };
         d.push(define(
             &format!("zb_any_{name}"),
             &[&a, &b],
@@ -1777,25 +1812,44 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 ca.decl(category(a.e())),
                 cb.decl(category(b.e())),
                 when(
-                    not(and(is_number(ca.e()), is_number(cb.e()))),
+                    and(is_number(ca.e()), is_number(cb.e())),
                     vec![
                         when(
-                            or(is_instance(a.e()), is_instance(b.e())),
-                            vec![ret(call(
-                                &format!("zb_hook_instance_{name}"),
-                                vec![a.e(), b.e()],
-                                boolean(),
+                            or(is(&ca, FLOAT), is(&cb, FLOAT)),
+                            vec![ret(compare(
+                                number_f64(a.e(), ca.e()),
+                                number_f64(b.e(), cb.e()),
                             ))],
                         ),
-                        when(
-                            not(call(
-                                "zb_any_orderable",
-                                vec![int(code), a.e(), b.e()],
-                                boolean(),
-                            )),
-                            vec![ret(bool(false))],
-                        ),
+                        ret(compare(
+                            number_i64(a.e(), ca.e()),
+                            number_i64(b.e(), cb.e()),
+                        )),
                     ],
+                ),
+                ret(call(&other, vec![a.e(), b.e()], boolean())),
+            ],
+        ));
+        d.push(define(
+            &other,
+            &[&a, &b],
+            boolean(),
+            vec![
+                when(
+                    or(is_instance(a.e()), is_instance(b.e())),
+                    vec![ret(call(
+                        &format!("zb_hook_instance_{name}"),
+                        vec![a.e(), b.e()],
+                        boolean(),
+                    ))],
+                ),
+                when(
+                    not(call(
+                        "zb_any_orderable",
+                        vec![int(code), a.e(), b.e()],
+                        boolean(),
+                    )),
+                    vec![ret(bool(false))],
                 ),
                 ret(call(reverse, vec![b.e(), a.e()], boolean())),
             ],
@@ -2422,8 +2476,50 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ))],
     ));
     let merged = local("merged", dict_ty.clone());
+    // Two numbers compute here. What any other operands do is a function
+    // of its own, so a caller that inlines this takes only the numbers.
     d.push(define(
         "zb_any_arith",
+        &[&code, &a, &b],
+        any(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
+                and(is_number(ca.e()), is_number(cb.e())),
+                vec![
+                    when(
+                        or(is(&ca, FLOAT), is(&cb, FLOAT)),
+                        vec![ret(call(
+                            "zb_arith_f64",
+                            vec![
+                                code.e(),
+                                number_f64(a.e(), ca.e()),
+                                number_f64(b.e(), cb.e()),
+                            ],
+                            any(),
+                        ))],
+                    ),
+                    ret(call(
+                        "zb_arith_i64",
+                        vec![
+                            code.e(),
+                            number_i64(a.e(), ca.e()),
+                            number_i64(b.e(), cb.e()),
+                        ],
+                        any(),
+                    )),
+                ],
+            ),
+            ret(call(
+                "zb_any_arith_other",
+                vec![code.e(), a.e(), b.e()],
+                any(),
+            )),
+        ],
+    ));
+    d.push(define(
+        "zb_any_arith_other",
         &[&code, &a, &b],
         any(),
         vec![
@@ -2638,32 +2734,6 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                             any(),
                         ))],
                     ),
-                ],
-            ),
-            when(
-                and(is_number(ca.e()), is_number(cb.e())),
-                vec![
-                    when(
-                        or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                        vec![ret(call(
-                            "zb_arith_f64",
-                            vec![
-                                code.e(),
-                                number_f64(a.e(), ca.e()),
-                                number_f64(b.e(), cb.e()),
-                            ],
-                            any(),
-                        ))],
-                    ),
-                    ret(call(
-                        "zb_arith_i64",
-                        vec![
-                            code.e(),
-                            number_i64(a.e(), ca.e()),
-                            number_i64(b.e(), cb.e()),
-                        ],
-                        any(),
-                    )),
                 ],
             ),
             when(
@@ -3266,6 +3336,24 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     );
     d.push(define(
         "zb_any_arith_inplace",
+        &[&code, &a, &b],
+        any(),
+        vec![
+            ca.decl(category(a.e())),
+            when(
+                is(&ca, CUSTOM),
+                vec![ret(call(
+                    "zb_any_arith_inplace_other",
+                    vec![code.e(), a.e(), b.e()],
+                    any(),
+                ))],
+            ),
+            ret(call("zb_any_arith", vec![code.e(), a.e(), b.e()], any())),
+        ],
+    ));
+    // A list, a dict or an instance on the left.
+    d.push(define(
+        "zb_any_arith_inplace_other",
         &[&code, &a, &b],
         any(),
         vec![
