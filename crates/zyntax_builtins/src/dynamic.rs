@@ -2458,7 +2458,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         ],
     ));
 
-    d.extend(arithmetic());
+    d.extend(arithmetic(names));
 
     // Operator codes: 0 +, 1 -, 2 *, 3 /, 4 //, 5 %, 6 **, 7 &, 8 |,
     // 9 ^, 10 <<, 11 >>.
@@ -4312,7 +4312,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
 
 /// Floor division, remainder with the divisor's sign, integer powers,
 /// and the operator-code dispatch over typed operands.
-fn arithmetic() -> Vec<Decl> {
+fn arithmetic(names: &crate::TypeNames) -> Vec<Decl> {
     let a = local("a", i64());
     let b = local("b", i64());
     let q = local("q", i64());
@@ -4583,6 +4583,17 @@ fn arithmetic() -> Vec<Decl> {
             ],
         )
     };
+    // Two numbers of the kind `of` with no operator for `code`.
+    let no_operator = |of: &str| {
+        let message = add(
+            add(
+                text("unsupported operand type(s) for "),
+                call("zb_arith_op_text", vec![code.e()], string()),
+            ),
+            text(&format!(": '{of}' and '{of}'")),
+        );
+        vec![fatal("TypeError", message), ret(null(any()))]
+    };
     let mut int_ops: Vec<Stmt> = vec![
         when(is_code(0), vec![ret(box_i64(add(a.e(), b.e())))]),
         when(is_code(1), vec![ret(box_i64(sub(a.e(), b.e())))]),
@@ -4626,7 +4637,8 @@ fn arithmetic() -> Vec<Decl> {
         when(is_code(9), vec![ret(box_i64(bitxor(a.e(), b.e())))]),
         when(is_code(10), vec![ret(box_i64(shl(a.e(), b.e())))]),
     ];
-    int_ops.push(ret(box_i64(shr(a.e(), b.e()))));
+    int_ops.push(when(is_code(11), vec![ret(box_i64(shr(a.e(), b.e())))]));
+    int_ops.extend(no_operator(names.int));
     d.push(define("zb_arith_i64", &[&code, &a, &b], any(), int_ops));
     // The operator a `zb_any_arith` code names, as Python writes it.
     let mut symbols: Vec<Stmt> = [
@@ -4641,12 +4653,13 @@ fn arithmetic() -> Vec<Decl> {
         "|",
         "^",
         "<<",
+        ">>",
     ]
     .iter()
     .enumerate()
     .map(|(c, sym)| when(is_code(c as i64), vec![ret(text(sym))]))
     .collect();
-    symbols.push(ret(text(">>")));
+    symbols.push(ret(text("@")));
     d.push(define_cold("zb_arith_op_text", &[&code], string(), symbols));
 
     d.push(define(
@@ -4678,8 +4691,14 @@ fn arithmetic() -> Vec<Decl> {
                     f64(),
                 )))],
             ),
-            ret(box_f64(call("pow", vec![fa.e(), fb.e()], f64()))),
-        ],
+            when(
+                is_code(6),
+                vec![ret(box_f64(call("pow", vec![fa.e(), fb.e()], f64())))],
+            ),
+        ]
+        .into_iter()
+        .chain(no_operator(names.float))
+        .collect(),
     ));
     d
 }

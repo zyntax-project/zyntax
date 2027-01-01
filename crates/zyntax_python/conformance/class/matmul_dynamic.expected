@@ -1,0 +1,16 @@
+at matmul
+at rmatmul
+at matmul
+at matmul
+at rmatmul
+at TypeError unsupported operand type(s) for @: 'Times' and 'int'
+at TypeError unsupported operand type(s) for @: 'int' and 'int'
+at TypeError unsupported operand type(s) for @: 'float' and 'float'
+at TypeError unsupported operand type(s) for @: 'list' and 'int'
+times mul
+times TypeError unsupported operand type(s) for *: 'Grid' and 'float'
+times times
+times 42
+times abab
+both 2
+both TypeError unsupported operand type(s) for &: 'float' and 'float'

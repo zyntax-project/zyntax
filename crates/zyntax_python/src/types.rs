@@ -9046,7 +9046,7 @@ pub(crate) fn arith_code(op: py::Operator) -> i64 {
     match op {
         py::Operator::Add => 0,
         py::Operator::Sub => 1,
-        py::Operator::Mult | py::Operator::MatMult => 2,
+        py::Operator::Mult => 2,
         py::Operator::Div => 3,
         py::Operator::FloorDiv => 4,
         py::Operator::Mod => 5,
@@ -9056,6 +9056,7 @@ pub(crate) fn arith_code(op: py::Operator) -> i64 {
         py::Operator::BitXor => 9,
         py::Operator::LShift => 10,
         py::Operator::RShift => 11,
+        py::Operator::MatMult => 12,
     }
 }
 
