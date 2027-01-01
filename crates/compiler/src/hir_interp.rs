@@ -289,6 +289,7 @@ pub(crate) fn constant_bytes(c: &HirConstant, ty: &HirType) -> Option<Vec<u8>> {
                 items.iter().all(|item| has_form(item, elem))
             }
             (HirConstant::I128(0) | HirConstant::U128(0) | HirConstant::Null(_), _) => true,
+            (HirConstant::I128(_), HirType::I128) | (HirConstant::U128(_), HirType::U128) => true,
             // A number can only stand for an aggregate of zeros.
             (c, ty) if crate::abi::pass_of(ty) == crate::abi::Pass::Pointer => {
                 constant_int(c) == Some(0)
@@ -324,6 +325,12 @@ fn write_constant(c: &HirConstant, ty: &HirType, out: &mut [u8]) {
                     write_constant(item, elem, &mut out[start..end]);
                 }
             }
+        }
+        (HirConstant::I128(v), HirType::I128) if out.len() >= 16 => {
+            out[..16].copy_from_slice(&v.to_ne_bytes());
+        }
+        (HirConstant::U128(v), HirType::U128) if out.len() >= 16 => {
+            out[..16].copy_from_slice(&v.to_ne_bytes());
         }
         (c, ty) => {
             let v = const_to_zyntax(c);

@@ -20,7 +20,7 @@ fn hash_string(s: &str) -> u64 {
 use crate::CompilerResult;
 use crate::cfg::{CfgBuilder, ControlFlowGraph};
 use crate::hir::{
-    HirEffect, HirEffectHandler, HirEffectHandlerImpl, HirEffectOp, HirFunction,
+    HirConstant, HirEffect, HirEffectHandler, HirEffectHandlerImpl, HirEffectOp, HirFunction,
     HirFunctionSignature, HirHandlerField, HirId, HirLifetime, HirModule, HirParam, HirType,
     HirTypeParam, OwnershipMode, ParamAttributes,
 };
@@ -5655,7 +5655,23 @@ impl LoweringContext {
                             self.module.globals.get(id).or_else(|| {
                                 Self::prelowered_global(&self.config.prelowered, *id)
                             })?;
-                        Some((*name, (*id, global.ty.clone())))
+                        let constant = global.initializer.as_ref().filter(|c| {
+                            global.is_const
+                                && match c {
+                                    HirConstant::String(_) => {
+                                        matches!(&global.ty, HirType::Ptr(to) if **to == HirType::I8)
+                                    }
+                                    c => crate::value_layout::is_scalar_of(c, &global.ty),
+                                }
+                        });
+                        Some((
+                            *name,
+                            crate::ssa::ModuleGlobal {
+                                id: *id,
+                                ty: global.ty.clone(),
+                                constant: constant.cloned(),
+                            },
+                        ))
                     })
                     .collect(),
             )
@@ -5693,19 +5709,29 @@ impl LoweringContext {
 
         // Evaluate initializer expression if present
         let initializer = if let Some(init_expr) = &var.initializer {
-            match self.eval_const_expression(&init_expr.node, &hir_type) {
-                Ok(constant) => Some(constant),
-                Err(e) => {
-                    self.emit_diagnostic(
-                        LoweringDiagnostic::error(format!(
-                            "Global variable '{}' has non-constant initializer: {}",
-                            var.name, e
+            let constant = self
+                .eval_const_expression(&init_expr.node, &hir_type)
+                .and_then(|constant| match constant {
+                    HirConstant::String(_) if var.mutability == Mutability::Mutable => {
+                        Err(crate::CompilerError::Analysis(
+                            "a global that changes cannot start as a string".into(),
                         ))
-                        .with_primary(init_expr.span, "non-constant expression"),
-                    );
-                    None
-                }
-            }
+                    }
+                    constant => Ok(constant),
+                });
+            let constant = constant.map_err(|e| {
+                let reason = match e {
+                    crate::CompilerError::Analysis(reason) => reason,
+                    other => other.to_string(),
+                };
+                crate::CompilerError::Lowering(format!(
+                    "global '{}' starts as something other than a constant: {reason} (at {}..{})",
+                    var.name.as_str().unwrap_or("?"),
+                    init_expr.span.start,
+                    init_expr.span.end
+                ))
+            })?;
+            Some(constant)
         } else {
             None
         };
@@ -6745,6 +6771,10 @@ impl LoweringContext {
                         crate::hir::HirType::U32 => Ok(HirConstant::U32(*i as u32)),
                         crate::hir::HirType::U64 => Ok(HirConstant::U64(*i as u64)),
                         crate::hir::HirType::U128 => Ok(HirConstant::U128(*i as u128)),
+                        crate::hir::HirType::ISize => Ok(HirConstant::ISize(*i as i64)),
+                        crate::hir::HirType::USize => Ok(HirConstant::USize(*i as u64)),
+                        crate::hir::HirType::F32 => Ok(HirConstant::F32(*i as f32)),
+                        crate::hir::HirType::F64 => Ok(HirConstant::F64(*i as f64)),
                         _ => Ok(HirConstant::I32(*i as i32)), // Default to i32
                     }
                 }
@@ -6779,7 +6809,7 @@ impl LoweringContext {
                     crate::hir::HirType::Array(elem_ty, _) => elem_ty.as_ref().clone(),
                     _ => {
                         return Err(crate::CompilerError::Analysis(
-                            "Array initializer for non-array type".into(),
+                            "a list is only made once the program runs".into(),
                         ));
                     }
                 };
@@ -6844,10 +6874,9 @@ impl LoweringContext {
                 self.eval_const_unary_op(&unary.op, &operand)
             }
 
-            _ => Err(crate::CompilerError::Analysis(format!(
-                "Expression type {:?} not supported in global initializers",
-                std::mem::discriminant(expr)
-            ))),
+            _ => Err(crate::CompilerError::Analysis(
+                "its value is only known once the program runs".into(),
+            )),
         }
     }
 
@@ -6861,34 +6890,51 @@ impl LoweringContext {
         use crate::hir::HirConstant;
         use zyntax_typed_ast::BinaryOp;
 
-        // Helper macros for arithmetic operations
+        // Integers wrap at their own width, as they do in a function.
         macro_rules! int_op {
-            ($left:expr, $right:expr, $op:tt) => {
-                match ($left, $right) {
-                    (HirConstant::I8(l), HirConstant::I8(r)) => Ok(HirConstant::I8(l $op r)),
-                    (HirConstant::I16(l), HirConstant::I16(r)) => Ok(HirConstant::I16(l $op r)),
-                    (HirConstant::I32(l), HirConstant::I32(r)) => Ok(HirConstant::I32(l $op r)),
-                    (HirConstant::I64(l), HirConstant::I64(r)) => Ok(HirConstant::I64(l $op r)),
-                    (HirConstant::U8(l), HirConstant::U8(r)) => Ok(HirConstant::U8(l $op r)),
-                    (HirConstant::U16(l), HirConstant::U16(r)) => Ok(HirConstant::U16(l $op r)),
-                    (HirConstant::U32(l), HirConstant::U32(r)) => Ok(HirConstant::U32(l $op r)),
-                    (HirConstant::U64(l), HirConstant::U64(r)) => Ok(HirConstant::U64(l $op r)),
-                    _ => Err(crate::CompilerError::Analysis("Type mismatch in const binary operation".into())),
+            ($wrapping:ident, $float:tt) => {
+                int_op!(@ |l, r| Some(l.$wrapping(*r)), |l, r| l $float r)
+            };
+            (checked $checked:ident, $wrapping:ident, $float:tt) => {
+                int_op!(@ |l, r| l.$checked(*r).or((*r != 0).then(|| l.$wrapping(*r))), |l, r| l $float r)
+            };
+            (@ |$l:ident, $r:ident| $int:expr, |$fl:ident, $fr:ident| $float:expr) => {
+                match (left, right) {
+                    (HirConstant::I8($l), HirConstant::I8($r)) => $int.map(HirConstant::I8),
+                    (HirConstant::I16($l), HirConstant::I16($r)) => $int.map(HirConstant::I16),
+                    (HirConstant::I32($l), HirConstant::I32($r)) => $int.map(HirConstant::I32),
+                    (HirConstant::I64($l), HirConstant::I64($r)) => $int.map(HirConstant::I64),
+                    (HirConstant::I128($l), HirConstant::I128($r)) => $int.map(HirConstant::I128),
+                    (HirConstant::U8($l), HirConstant::U8($r)) => $int.map(HirConstant::U8),
+                    (HirConstant::U16($l), HirConstant::U16($r)) => $int.map(HirConstant::U16),
+                    (HirConstant::U32($l), HirConstant::U32($r)) => $int.map(HirConstant::U32),
+                    (HirConstant::U64($l), HirConstant::U64($r)) => $int.map(HirConstant::U64),
+                    (HirConstant::U128($l), HirConstant::U128($r)) => $int.map(HirConstant::U128),
+                    (HirConstant::F32($fl), HirConstant::F32($fr)) => Some(HirConstant::F32($float)),
+                    (HirConstant::F64($fl), HirConstant::F64($fr)) => Some(HirConstant::F64($float)),
+                    _ => {
+                        return Err(crate::CompilerError::Analysis(
+                            "Type mismatch in const binary operation".into(),
+                        ));
+                    }
                 }
-            }
+            };
         }
 
-        match op {
-            BinaryOp::Add => int_op!(left, right, +),
-            BinaryOp::Sub => int_op!(left, right, -),
-            BinaryOp::Mul => int_op!(left, right, *),
-            BinaryOp::Div => int_op!(left, right, /),
-            BinaryOp::Rem => int_op!(left, right, %),
-            _ => Err(crate::CompilerError::Analysis(format!(
-                "Binary operator {:?} not supported in const context",
-                op
-            ))),
-        }
+        let result = match op {
+            BinaryOp::Add => int_op!(wrapping_add, +),
+            BinaryOp::Sub => int_op!(wrapping_sub, -),
+            BinaryOp::Mul => int_op!(wrapping_mul, *),
+            BinaryOp::Div => int_op!(checked checked_div, wrapping_div, /),
+            BinaryOp::Rem => int_op!(checked checked_rem, wrapping_rem, %),
+            _ => {
+                return Err(crate::CompilerError::Analysis(format!(
+                    "Binary operator {:?} not supported in const context",
+                    op
+                )));
+            }
+        };
+        result.ok_or_else(|| crate::CompilerError::Analysis("division by zero".into()))
     }
 
     /// Evaluate a unary operation on a constant
@@ -6902,10 +6948,10 @@ impl LoweringContext {
 
         match op {
             UnaryOp::Minus => match operand {
-                HirConstant::I8(v) => Ok(HirConstant::I8(-v)),
-                HirConstant::I16(v) => Ok(HirConstant::I16(-v)),
-                HirConstant::I32(v) => Ok(HirConstant::I32(-v)),
-                HirConstant::I64(v) => Ok(HirConstant::I64(-v)),
+                HirConstant::I8(v) => Ok(HirConstant::I8(v.wrapping_neg())),
+                HirConstant::I16(v) => Ok(HirConstant::I16(v.wrapping_neg())),
+                HirConstant::I32(v) => Ok(HirConstant::I32(v.wrapping_neg())),
+                HirConstant::I64(v) => Ok(HirConstant::I64(v.wrapping_neg())),
                 HirConstant::F32(v) => Ok(HirConstant::F32(-v)),
                 HirConstant::F64(v) => Ok(HirConstant::F64(-v)),
                 _ => Err(crate::CompilerError::Analysis(

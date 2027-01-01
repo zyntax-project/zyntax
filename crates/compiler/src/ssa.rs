@@ -315,7 +315,16 @@ impl TermIndex {
 }
 
 /// Named module storage available to a function during SSA construction.
-pub type ModuleGlobals = IndexMap<InternedString, (HirId, HirType)>;
+pub type ModuleGlobals = IndexMap<InternedString, ModuleGlobal>;
+
+/// A global a function can name.
+#[derive(Debug, Clone)]
+pub struct ModuleGlobal {
+    pub id: HirId,
+    pub ty: HirType,
+    /// What it holds for as long as the module runs, when that is known.
+    pub constant: Option<crate::hir::HirConstant>,
+}
 
 pub struct SsaBuilder {
     /// Current function being built
@@ -3355,6 +3364,22 @@ impl SsaBuilder {
         match &expr.node {
             TypedExpression::Variable(name) => {
                 if let Some((ptr, ty)) = self.global_slot(*name) {
+                    let constant = self
+                        .module_globals
+                        .as_ref()
+                        .and_then(|globals| globals.get(name))
+                        .and_then(|global| Some((global.id, global.constant.clone()?)));
+                    match constant {
+                        // The global is the text itself, not a place that
+                        // holds its address.
+                        Some((id, crate::hir::HirConstant::String(_))) => {
+                            return Ok(self.create_value(ty, HirValueKind::Global(id)));
+                        }
+                        Some((_, constant)) => {
+                            return Ok(self.create_value(ty, HirValueKind::Constant(constant)));
+                        }
+                        None => {}
+                    }
                     let result = self.create_value(ty.clone(), HirValueKind::Instruction);
                     self.add_instruction(
                         block_id,
@@ -8484,7 +8509,10 @@ impl SsaBuilder {
     /// The address and type of module global `name`, unless a binding
     /// in this function shadows it.
     fn global_slot(&mut self, name: InternedString) -> Option<(HirId, HirType)> {
-        let (global_id, ty) = self.module_globals.as_ref()?.get(&name).cloned()?;
+        let (global_id, ty) = {
+            let global = self.module_globals.as_ref()?.get(&name)?;
+            (global.id, global.ty.clone())
+        };
         if self.let_names.contains(&name)
             || (self.var_types.contains_key(&name) && !self.ended_bindings.contains(&name))
             || self

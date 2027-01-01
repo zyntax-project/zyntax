@@ -1,6 +1,6 @@
 //! In-memory value layouts shared by the interpreter and native backends.
 
-use crate::hir::HirType;
+use crate::hir::{HirConstant, HirType};
 
 /// Byte size of a value of `ty` in memory, laid out as the native
 /// backends lay it out: fields at their natural alignment, the total
@@ -48,6 +48,30 @@ pub fn align_of_hir_ty(ty: &HirType) -> usize {
         HirType::Vector(elem, _) => align_of_hir_ty(elem),
         _ => crate::target_pointer_size(),
     }
+}
+
+/// Whether `constant` is a single value held as `ty` holds one.
+pub(crate) fn is_scalar_of(constant: &HirConstant, ty: &HirType) -> bool {
+    use HirConstant as C;
+    matches!(
+        (constant, ty),
+        (C::Null(_), HirType::Ptr(_))
+            | (C::Bool(_), HirType::Bool)
+            | (C::I8(_), HirType::I8)
+            | (C::I16(_), HirType::I16)
+            | (C::I32(_), HirType::I32)
+            | (C::I64(_), HirType::I64)
+            | (C::I128(_), HirType::I128)
+            | (C::ISize(_), HirType::ISize)
+            | (C::U8(_), HirType::U8)
+            | (C::U16(_), HirType::U16)
+            | (C::U32(_), HirType::U32)
+            | (C::U64(_), HirType::U64)
+            | (C::U128(_), HirType::U128)
+            | (C::USize(_), HirType::USize)
+            | (C::F32(_), HirType::F32)
+            | (C::F64(_), HirType::F64)
+    )
 }
 
 /// Where a struct's fields sit.
