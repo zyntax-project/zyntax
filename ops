@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798772316,"nonce":"GGBIwVEoR5SKl4PpB7hLggQlkjg=","added":["bug","area:python","priority:high"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798808316,"nonce":"KO2Sw8uyHAAqJ58CI7BNUfvnLdc=","message":"The recursion no longer occurs at b7325362; dict/dict_that_holds_itself covers an empty dict, list and set stored in itself.","files":null}]}
