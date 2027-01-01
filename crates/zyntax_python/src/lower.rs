@@ -1170,12 +1170,22 @@ pub(crate) fn gen_item(item: InternedString, k: u16, span: Span) -> Val {
 }
 
 fn is_generator_start(r#gen: &Node) -> bool {
-    matches!(
-        &r#gen.node,
-        TypedExpression::Call(c)
-            if matches!(&c.callee.node, TypedExpression::Variable(v)
-                if v.as_str() == Some("zb_fiber_start"))
-    )
+    started_code(r#gen).is_some()
+}
+
+/// The function whose body the generator runs, when it is started there.
+fn started_code(r#gen: &Node) -> Option<String> {
+    let TypedExpression::Call(c) = &r#gen.node else {
+        return None;
+    };
+    match (&c.callee.node, &c.positional_args.first()?.node) {
+        (TypedExpression::Variable(f), TypedExpression::Variable(code))
+            if f.as_str() == Some("zb_fiber_start") =>
+        {
+            code.resolve_global()
+        }
+        _ => None,
+    }
 }
 
 /// `zb_fiber_free(gen)`: a drained generator's fiber released.
@@ -6470,7 +6480,7 @@ impl<'m> Lowerer<'m> {
                         node: self.iterable(value, span),
                         ty: Ty::List(Elem::Object),
                     },
-                    Ty::Dict(_) | Ty::Class(_) | Ty::Classes(_) => Val {
+                    Ty::Dict(_) | Ty::Gen(_) | Ty::Class(_) | Ty::Classes(_) => Val {
                         node: self.coerce(value, Ty::Object),
                         ty: Ty::Object,
                     },
@@ -16697,6 +16707,7 @@ impl<'m> Lowerer<'m> {
         if fresh {
             prologue.push(free_generator(held.node, span));
         }
+        prologue.extend(self.drained_check(&held_from, span));
         Ok(TypedStatement::Block(TypedBlock {
             statements: prologue,
             span,
@@ -16707,6 +16718,7 @@ impl<'m> Lowerer<'m> {
     pub(crate) fn generator_to_list(&mut self, r#gen: Node, k: u16, span: Span) -> Node {
         let mut pre = Vec::new();
         let fresh = is_generator_start(&r#gen);
+        let held_from = r#gen.clone();
         let held = self.hold(
             Val {
                 node: r#gen,
@@ -16750,8 +16762,28 @@ impl<'m> Lowerer<'m> {
         if fresh {
             pre.push(free_generator(held.node, span));
         }
+        pre.extend(self.drained_check(&held_from, span));
         self.hoisted.extend(pre);
         var(out, Ty::List(Elem::Object), span)
+    }
+
+    /// The check after the last item of `gen`: a body that raised ends as
+    /// one that returned does, with the exception pending.
+    fn drained_check(&mut self, r#gen: &Node, span: Span) -> Option<Stmt> {
+        if !self.guards {
+            return None;
+        }
+        let Some(code) = started_code(r#gen) else {
+            return Some(self.pending_check(span));
+        };
+        if self.module.non_raising.contains(&code) {
+            return None;
+        }
+        self.raise_callees.insert(code);
+        let own = self.may_raise_own;
+        let check = self.pending_check(span);
+        self.may_raise_own = own;
+        Some(check)
     }
 
     /// `next(gen)`: the next value, or the default, or StopIteration.
