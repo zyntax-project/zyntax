@@ -1737,6 +1737,11 @@ fn reachable_functions(body: &[py::Stmt], items: &[types::Item<'_>]) -> HashSet<
     }
     let mut reached: HashSet<String> = HashSet::default();
     while let Some(name) = pending.pop() {
+        // A class held as a value is constructed by its binder.
+        let binder = callables::binder_name(&name);
+        if functions.contains_key(binder.as_str()) && !reached.contains(&binder) {
+            pending.push(binder);
+        }
         let Some(item) = functions.get(name.as_str()) else {
             continue;
         };

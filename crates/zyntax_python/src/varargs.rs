@@ -175,12 +175,30 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
     for s in body {
         v.visit_stmt(s);
     }
+    // A class takes what its constructor takes.
+    let classes: HashSet<&str> = body
+        .iter()
+        .filter_map(|s| match s {
+            py::Stmt::ClassDef(c) => Some(c.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let taker = |name: String| match classes.contains(name.as_str()) {
+        true => "__init__".to_string(),
+        false => name,
+    };
+    for (_, _, forwards) in &mut v.0 {
+        for f in forwards.iter_mut() {
+            *f = taker(std::mem::take(f));
+        }
+    }
     let bound: HashSet<String> = body
         .iter()
         .filter_map(|s| match s {
             py::Stmt::FunctionDef(f) => crate::callables::bound_by(f.name.as_str()),
             _ => None,
         })
+        .map(taker)
         .collect();
     let takers: HashSet<&str> = v.0.iter().map(|(n, _, _)| n.as_str()).collect();
     // What a value or a function without `**kwargs` is passed is a dict,
@@ -197,6 +215,9 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
         for (name, _, forwards) in &v.0 {
             if forwards.iter().any(|f| dicts.contains(f)) {
                 dicts.insert(name.clone());
+            }
+            if dicts.contains(name) {
+                dicts.extend(forwards.iter().cloned());
             }
         }
         if dicts.len() == before {
