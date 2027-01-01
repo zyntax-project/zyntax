@@ -1,0 +1,36 @@
+False
+False
+2
+t 1
+t 2
+t 3
+t 4
+True
+t 1
+t 5
+t 3
+False
+t 1
+t 1
+t 3
+True
+t 7
+False
+t 3
+t 2
+ok
+t 0
+t 0
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+[2, 3]
+False
+True True
+t 0
+t 1
+t 9
+False True

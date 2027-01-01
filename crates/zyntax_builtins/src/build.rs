@@ -811,7 +811,9 @@ pub fn named_calls_of_stmt(
     }
 }
 
-pub(crate) fn named_calls_of_expr(
+/// The library and program functions `e` calls, by name, and whether it
+/// calls through anything else.
+pub fn named_calls_of_expr(
     e: &Expr,
     out: &mut std::collections::BTreeSet<String>,
     opaque: &mut bool,

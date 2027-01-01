@@ -49,8 +49,10 @@ pub(crate) fn strict_fp_annotation(span: Span) -> TypedAnnotation {
 
 /// Keep Python module variables separate from the built-in library's
 /// constants and globals, which share the compiler's symbol table.
+const GLOBAL_PREFIX: &str = "py$global$";
+
 pub(crate) fn global_symbol(name: &str) -> InternedString {
-    intern(&format!("py$global${name}"))
+    intern(&format!("{GLOBAL_PREFIX}{name}"))
 }
 
 thread_local! {
@@ -5996,6 +5998,43 @@ impl<'m> Lowerer<'m> {
         held
     }
 
+    /// Keeps operands in the order they are written. `earlier` were lowered
+    /// before the statements hoisted from `mark` on, which now run first: an
+    /// operand those could change is held ahead of them.
+    fn settle_before<'n>(&mut self, mark: usize, earlier: impl IntoIterator<Item = &'n mut Node>) {
+        if self.hoisted.len() == mark {
+            return;
+        }
+        let unsettled: Vec<&mut Node> = earlier.into_iter().filter(|n| reads_state(n)).collect();
+        if unsettled.is_empty() || !self.hoisted[mark..].iter().any(runs_calls) {
+            return;
+        }
+        let mut pre = Vec::with_capacity(unsettled.len());
+        for n in unsettled {
+            self.hold_node(n, &mut pre);
+        }
+        self.hoisted.splice(mark..mark, pre);
+    }
+
+    /// `n` bound to a temporary in `out`, and read from it.
+    fn hold_node(&mut self, n: &mut Node, out: &mut Vec<Stmt>) {
+        let name = self.temp();
+        let (ty, span) = (n.ty.clone(), n.span);
+        let read = TypedNode::new(TypedExpression::Variable(name), ty.clone(), span);
+        let value = std::mem::replace(n, read);
+        out.push(TypedNode::new(
+            TypedStatement::Let(TypedLet {
+                name,
+                ty,
+                mutability: Mutability::Immutable,
+                initializer: Some(Box::new(value)),
+                span,
+            }),
+            Type::Unknown,
+            span,
+        ));
+    }
+
     /// `held.update(value)` of two dicts, ahead of the statement.
     fn dict_update(&mut self, held: Val, value: Val, span: Span) {
         let other = self.coerce(value, held.ty);
@@ -10352,8 +10391,10 @@ impl<'m> Lowerer<'m> {
                 self.percent_format_bytes(&template, &b.right, span)?
             }
             py::Expr::BinOp(b) => {
-                let l = self.expr_num(&b.left)?;
+                let mut l = self.expr_num(&b.left)?;
+                let mark = self.hoisted.len();
                 let r = self.expr_num(&b.right)?;
+                self.settle_before(mark, [&mut l.node]);
                 self.arithmetic(b.op, l, r, &b.right, span)?
             }
             py::Expr::UnaryOp(u) => self.unary(u, span)?,
@@ -10420,9 +10461,12 @@ impl<'m> Lowerer<'m> {
             py::Expr::Call(c) => self.call(c, ty, span)?,
             py::Expr::List(l) => {
                 let Ty::List(elem) = ty else { unreachable!() };
-                let mut items = Vec::with_capacity(l.elts.len());
+                let mut items: Vec<Val> = Vec::with_capacity(l.elts.len());
                 for e in &l.elts {
-                    items.push(self.expr(e)?);
+                    let mark = self.hoisted.len();
+                    let v = self.expr(e)?;
+                    self.settle_before(mark, items.iter_mut().map(|v| &mut v.node));
+                    items.push(v);
                 }
                 Val {
                     node: self.list_of(items, elem, span),
@@ -10432,15 +10476,18 @@ impl<'m> Lowerer<'m> {
             // A literal of a shape is the value struct; one of no shape
             // (empty, or spreading a sequence) is a boxed tuple.
             py::Expr::Tuple(t) => {
-                let mut items = Vec::with_capacity(t.elts.len());
+                let mut items: Vec<Val> = Vec::with_capacity(t.elts.len());
                 for e in &t.elts {
                     // A field holds a run-time number as itself.
+                    let mark = self.hoisted.len();
                     let v = self.expr_num(e)?;
-                    items.push(if matches!(v.ty, Ty::Num(_)) {
+                    let v = if matches!(v.ty, Ty::Num(_)) {
                         v
                     } else {
                         self.boxed_num(v)
-                    });
+                    };
+                    self.settle_before(mark, items.iter_mut().map(|v| &mut v.node));
+                    items.push(v);
                 }
                 match ty.tuple_elems() {
                     Some(shape) if shape.len() == items.len() => Val {
@@ -12024,81 +12071,104 @@ impl<'m> Lowerer<'m> {
             .ops
             .iter()
             .all(|op| !matches!(op, py::CmpOp::In | py::CmpOp::NotIn));
-        let mut operands = vec![if parts {
-            self.expr_num(&c.left)?
-        } else {
-            self.expr(&c.left)?
-        }];
-        for x in c.comparators.iter() {
-            operands.push(if parts {
-                self.expr_num(x)?
+        let operand = |this: &mut Self, e: &py::Expr| {
+            if parts {
+                this.expr_num(e)
             } else {
-                self.expr(x)?
-            });
-        }
-        let mut bindings = Vec::new();
-        for operand in operands.iter_mut().take(c.ops.len()).skip(1) {
-            if matches!(
-                operand.node.node,
-                TypedExpression::Variable(_) | TypedExpression::Literal(_)
-            ) {
-                continue;
+                this.expr(e)
             }
-            let name = self.temp();
-            let ty = operand.ty;
-            let value = std::mem::replace(
-                operand,
-                Val {
-                    node: var(name, ty, span),
-                    ty,
-                },
-            );
-            bindings.push(TypedNode::new(
-                TypedStatement::Let(TypedLet {
-                    name,
-                    ty: ir(ty),
-                    mutability: Mutability::Immutable,
-                    initializer: Some(Box::new(value.node)),
-                    span,
-                }),
-                Type::Unknown,
-                span,
-            ));
-        }
-        // Operands are reused on both sides of a chain, so each is
-        // cloned into its comparisons.
-        let mut acc: Option<Node> = None;
-        for (i, op) in c.ops.iter().enumerate() {
-            let left = Val {
-                node: operands[i].node.clone(),
-                ty: operands[i].ty,
+        };
+        let mut left = operand(self, &c.left)?;
+        // What an operand past the second settles holds only where it is
+        // reached.
+        let mut settled = None;
+        // Each comparison with what runs ahead of it: what its right
+        // operand hoists, and the binding of one the next comparison reads
+        // again. Only the first comparison's runs regardless.
+        let mut steps: Vec<ComparisonStep> = Vec::with_capacity(c.ops.len());
+        for (i, (op, x)) in c.ops.iter().zip(c.comparators.iter()).enumerate() {
+            let outer = (i > 0).then(|| std::mem::take(&mut self.hoisted));
+            if i == 1 {
+                settled = Some((self.nonnull.clone(), self.nonnull_fields.clone()));
+            }
+            let mark = self.hoisted.len();
+            let step = operand(self, x).and_then(|mut right| {
+                self.settle_before(mark, [&mut left.node]);
+                let mut bound = Vec::new();
+                let read_again = i + 1 < c.ops.len();
+                if read_again
+                    && !matches!(
+                        right.node.node,
+                        TypedExpression::Variable(_) | TypedExpression::Literal(_)
+                    )
+                {
+                    // Held behind the left operand, which was read first.
+                    if reads_state(&left.node) {
+                        self.hold_node(&mut left.node, &mut bound);
+                    }
+                    right = self.hold(right, &mut bound, span);
+                }
+                let mark = self.hoisted.len();
+                let mut test = self.compare_one(*op, left.clone(), right.clone(), span)?;
+                // One that raised decides nothing.
+                if c.ops.len() > 1 {
+                    let ty = Ty::Bool;
+                    test = self.checked(Val { node: test, ty }).node;
+                }
+                // The comparison's own statements read what was bound.
+                if self.hoisted.len() > mark {
+                    self.hoisted.splice(mark..mark, bound.drain(..));
+                }
+                Ok((bound, test, right))
+            });
+            let hoisted = match outer {
+                Some(outer) => std::mem::replace(&mut self.hoisted, outer),
+                None => Vec::new(),
             };
-            let right = Val {
-                node: operands[i + 1].node.clone(),
-                ty: operands[i + 1].ty,
-            };
-            let cmp = self.compare_one(*op, left, right, span)?;
-            acc = Some(match acc {
-                None => cmp,
-                Some(prev) => binary(BinaryOp::And, prev, cmp, Ty::Bool, span),
+            if (step.is_err() || i + 1 == c.ops.len())
+                && let Some((vars, fields)) = settled.take()
+            {
+                self.nonnull = vars;
+                self.nonnull_fields = fields;
+            }
+            let (bound, test, right) = step?;
+            left = right;
+            steps.push(ComparisonStep {
+                hoisted,
+                bound,
+                test,
             });
         }
-        let chain = acc.expect("a comparison has at least one operator");
-        let node = if bindings.is_empty() {
-            chain
-        } else {
-            let mut statements = bindings;
-            statements.push(TypedNode::new(
-                TypedStatement::Expression(Box::new(chain)),
-                Type::Unknown,
-                span,
-            ));
-            node(
-                TypedExpression::Block(TypedBlock { statements, span }),
-                Ty::Bool,
-                span,
-            )
-        };
+        // Right to left: each comparison decides whether the rest runs.
+        let mut rest: Option<(Vec<Stmt>, Node)> = None;
+        for step in steps.into_iter().rev() {
+            let (mut statements, mut bound) = (step.hoisted, step.bound);
+            let value = match rest {
+                None => step.test,
+                Some((pre, value)) if pre.is_empty() => {
+                    binary(BinaryOp::And, step.test, value, Ty::Bool, span)
+                }
+                Some(rest) => {
+                    statements.append(&mut bound);
+                    self.conditional_value(
+                        step.test,
+                        rest,
+                        (Vec::new(), truth_lit(false, span)),
+                        Ty::Bool,
+                        span,
+                        &mut statements,
+                    )
+                }
+            };
+            let value = if bound.is_empty() {
+                value
+            } else {
+                Self::block_value(bound, value, Ty::Bool, span)
+            };
+            rest = Some((statements, value));
+        }
+        let (statements, node) = rest.expect("a comparison has at least one operator");
+        self.hoisted.extend(statements);
         Ok(Val { node, ty: Ty::Bool })
     }
 
@@ -21749,10 +21819,19 @@ impl<'m> Lowerer<'m> {
             }
             slots[i] = Some(&k.value);
         }
-        let mut lowered = Vec::with_capacity(sig.params.len());
-        for (i, ((pname, pty), slot)) in sig.params.iter().zip(&slots).enumerate() {
-            let e = match (slot, sig.defaults.get(i).and_then(|d| d.as_ref())) {
-                (Some(e), _) => *e,
+        // What the call is given is evaluated as it is written, then what
+        // it leaves to the defaults.
+        let mut order: Vec<usize> = (0..sig.params.len()).collect();
+        if !keywords.is_empty() {
+            let call = at.range();
+            order.sort_by_key(|&i| slots[i].map_or(u32::MAX, |e| written_at(e, call)));
+        }
+        let moved = !order.is_sorted();
+        let mut lowered: Vec<Option<Node>> = vec![None; sig.params.len()];
+        for i in order {
+            let (pname, pty) = &sig.params[i];
+            let e = match (slots[i], sig.defaults.get(i).and_then(|d| d.as_ref())) {
+                (Some(e), _) => e,
                 (None, Some(default)) => default,
                 (None, None) => {
                     return unsupported(
@@ -21761,15 +21840,24 @@ impl<'m> Lowerer<'m> {
                     );
                 }
             };
-            if *pty == Ty::Object && slot.is_some() && types::fresh_list(e) {
+            let mark = self.hoisted.len();
+            let mut value = if *pty == Ty::Object && slots[i].is_some() && types::fresh_list(e) {
                 let v = self.expr(e)?;
                 let v = self.dynamic_list(v);
-                lowered.push(self.coerce(v, Ty::Object));
-                continue;
+                self.coerce(v, Ty::Object)
+            } else {
+                self.expr_as(e, *pty)?
+            };
+            self.settle_before(mark, lowered.iter_mut().flatten());
+            // The call itself evaluates its operands in parameter order.
+            if moved && reads_state(&value) {
+                let mut pre = Vec::new();
+                self.hold_node(&mut value, &mut pre);
+                self.hoisted.extend(pre);
             }
-            lowered.push(self.expr_as(e, *pty)?);
+            lowered[i] = Some(value);
         }
-        Ok(lowered)
+        Ok(lowered.into_iter().flatten().collect())
     }
 
     /// `print(*values, sep=" ", end="\n")`.
@@ -21903,6 +21991,23 @@ impl<'m> Lowerer<'m> {
     }
 }
 
+/// Where the argument `e` of the call at `call` is written. What a `*rest`
+/// or `**rest` parameter gathers has the call's own range, and is where the
+/// first of it is.
+fn written_at(e: &py::Expr, call: ruff_text_size::TextRange) -> u32 {
+    let first = if e.range() == call {
+        match e {
+            py::Expr::Dict(d) => d.items.first().map(|i| i.value.range()),
+            py::Expr::List(l) => l.elts.first().map(Ranged::range),
+            py::Expr::Tuple(t) => t.elts.first().map(Ranged::range),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    first.unwrap_or(e.range()).start().to_u32()
+}
+
 /// Whether no value of `ty` is None: a primitive, a container, a
 /// function value. An instance may be the null one, and a dynamic
 /// value anything.
@@ -21965,6 +22070,63 @@ fn note_store(receiver: &py::Expr, ty: Ty, key: Ty, value: Ty) {
         Ty::Object => crate::widen::note_dynamic(receiver),
         _ => {}
     }
+}
+
+/// Whether what `n` evaluates to may change while other code runs, or its
+/// evaluation does something: a read of a module variable or of memory, or a
+/// call. A literal, a local and arithmetic on them do neither.
+fn reads_state(n: &Node) -> bool {
+    match &n.node {
+        TypedExpression::Literal(_) => false,
+        TypedExpression::Variable(name) => name
+            .as_str()
+            .is_some_and(|name| name.starts_with(GLOBAL_PREFIX)),
+        TypedExpression::Cast(c) => reads_state(&c.expr),
+        TypedExpression::Unary(u) => reads_state(&u.operand),
+        TypedExpression::Binary(b) => reads_state(&b.left) || reads_state(&b.right),
+        TypedExpression::Struct(s) => s.fields.iter().any(|f| reads_state(&f.value)),
+        TypedExpression::Tuple(items) => items.iter().any(reads_state),
+        _ => true,
+    }
+}
+
+/// Whether `s` runs a call on a path that goes on past it.
+fn runs_calls(s: &Stmt) -> bool {
+    let calls = |e: &Node| {
+        let mut named = std::collections::BTreeSet::new();
+        let mut opaque = false;
+        zyntax_builtins::build::named_calls_of_expr(e, &mut named, &mut opaque);
+        opaque || !named.is_empty()
+    };
+    match &s.node {
+        TypedStatement::Let(l) => l.initializer.as_ref().is_some_and(|e| calls(e)),
+        TypedStatement::Expression(e) => calls(e),
+        TypedStatement::If(i) => {
+            let goes_on = |b: &TypedBlock| {
+                !matches!(
+                    b.statements.last().map(|s| &s.node),
+                    Some(
+                        TypedStatement::Return(_)
+                            | TypedStatement::Break(_)
+                            | TypedStatement::Continue
+                    )
+                ) && b.statements.iter().any(runs_calls)
+            };
+            calls(&i.condition)
+                || goes_on(&i.then_block)
+                || i.else_block.as_ref().is_some_and(goes_on)
+        }
+        _ => true,
+    }
+}
+
+/// One comparison of a chain.
+struct ComparisonStep {
+    /// What runs before it, where it is reached.
+    hoisted: Vec<Stmt>,
+    /// The operands it binds for the comparison after it.
+    bound: Vec<Stmt>,
+    test: Node,
 }
 
 fn truth_lit(b: bool, span: Span) -> Node {
