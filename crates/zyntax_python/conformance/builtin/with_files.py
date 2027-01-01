@@ -1,8 +1,9 @@
 # `with` closes a file however its block ends, and one name may hold
 # files of either mode
 import os
+import tempfile
 
-path = "/tmp/zypy_with_files.txt"
+path = os.path.join(tempfile.gettempdir(), "zypy_with_files_%d.txt" % os.getpid())
 
 def write(text):
     with open(path, "w") as f:
