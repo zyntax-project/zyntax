@@ -117,6 +117,9 @@ class defaultdict(_Dict):
     def copy(self):
         return defaultdict(self.factory, self.data)
 
+    def __copy__(self):
+        return self.copy()
+
     def __repr__(self):
         # A builtin type held as a value is its name.
         factory = str(self.factory)
@@ -144,6 +147,9 @@ class OrderedDict(_Dict):
 
     def copy(self):
         return OrderedDict(self.data)
+
+    def __copy__(self):
+        return self.copy()
 
     def __repr__(self):
         if len(self.data) == 0:
@@ -208,6 +214,9 @@ class Counter(_Dict):
 
     def copy(self):
         return Counter(self.data)
+
+    def __copy__(self):
+        return self.copy()
 
     def __add__(self, other):
         out = Counter()
@@ -337,6 +346,9 @@ class deque:
 
     def copy(self):
         return deque(self.items[self.head:], self.maxlen)
+
+    def __copy__(self):
+        return self.copy()
 
     def count(self, value):
         total = 0

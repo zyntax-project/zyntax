@@ -1081,6 +1081,18 @@ impl<'a> Graph<'a> {
                     return self.fresh();
                 }
                 match name {
+                    // The copy holds what the argument of the call does.
+                    crate::builtin_calls::LIKE => {
+                        let n = self.site(e);
+                        if let Some(py::Expr::Call(made)) = c.arguments.args.first()
+                            && let Some(of) = made.arguments.args.first()
+                        {
+                            let of = self.expr(of, scope, function);
+                            let (x, y) = (self.holds(n), self.holds(of));
+                            self.join(x, y);
+                        }
+                        n
+                    }
                     _ if MAKERS.contains(&name) => {
                         let n = self.site(e);
                         for a in &args {

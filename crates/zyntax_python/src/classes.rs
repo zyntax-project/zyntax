@@ -638,6 +638,10 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     if module.class_texts.get() {
         out.push(class_text_hook(module, span));
     }
+    if module.clones.get() {
+        out.push(clone_hook(module, span));
+        out.push(deepen_hook(module, span));
+    }
     if module.signature_reads.get() {
         out.push(signature_hook(module, span));
     }
@@ -1850,6 +1854,155 @@ fn class_text_hook(module: &Module, span: Span) -> TypedFunction {
         lower::CLASS_TEXT_HOOK,
         vec![param("x", Ty::Object, span)],
         Ty::Str,
+        statements,
+        span,
+    )
+}
+
+/// Whether class `k` is an enumeration, whose members are the only
+/// instances.
+fn is_enum(module: &Module, k: usize) -> bool {
+    let name = &module.classes[k].name;
+    let (file, own) = match name.rfind('$') {
+        Some(at) => name.split_at(at + 1),
+        None => ("", name.as_str()),
+    };
+    module
+        .globals
+        .contains_key(format!("{file}__enum_members_{own}").as_str())
+}
+
+/// `__clone__(x)`; see [`crate::builtin_calls::CLONE`].
+fn clone_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |_| true,
+        |lowerer, c, obj| {
+            if is_enum(module, c) {
+                return vec![ret(var(intern("x"), Ty::Object, span), span)];
+            }
+            let class = &module.classes[c];
+            let mut out = Vec::new();
+            let mut fields = Vec::new();
+            for (i, (name, ty)) in class.fields.iter().enumerate() {
+                let stored = field_storage(*ty);
+                let held = format!("f{i}");
+                out.push(let_(
+                    &held,
+                    stored,
+                    field(obj.clone(), name, *ty, span),
+                    span,
+                ));
+                fields.push(TypedFieldInit {
+                    name: name.interned(),
+                    value: Box::new(var(intern(&held), stored, span)),
+                });
+            }
+            let made = Val {
+                node: node(
+                    TypedExpression::Struct(TypedStructLiteral {
+                        name: intern(&class.name),
+                        fields,
+                    }),
+                    Ty::Class(c as u16),
+                    span,
+                ),
+                ty: Ty::Class(c as u16),
+            };
+            let made = lowerer.hold(made, &mut out, span);
+            out.push(ret(lowerer.coerce(made, Ty::Object), span));
+            out
+        },
+        span,
+    );
+    statements.push(ret(call("zb_missing_arg", vec![], Ty::Object, span), span));
+    function(
+        crate::builtin_calls::CLONE,
+        vec![param("x", Ty::Object, span)],
+        Ty::Object,
+        statements,
+        span,
+    )
+}
+
+/// `__deepen__(x, memo)`; see [`crate::builtin_calls::CLONE`].
+fn deepen_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let memo = var(intern("memo"), Ty::Object, span);
+    let holds = |ty: Ty| !matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Num(_));
+    let mut statements = per_class(
+        module,
+        x,
+        |c| !is_enum(module, c) && module.classes[c].fields.iter().any(|(_, t)| holds(*t)),
+        |lowerer, c, obj| {
+            let mut out = Vec::new();
+            for (name, ty) in module.classes[c].fields.iter().filter(|(_, t)| holds(*t)) {
+                let read = Val {
+                    node: lowerer.field_out(field(obj.clone(), name, *ty, span), *ty, span),
+                    ty: *ty,
+                };
+                let boxed = Val {
+                    node: lowerer.coerce(read, Ty::Object),
+                    ty: Ty::Object,
+                };
+                let held = lowerer.hold(boxed, &mut out, span);
+                let copied = Val {
+                    node: call(
+                        crate::builtin_calls::DEEP,
+                        vec![held.node.clone(), memo.clone()],
+                        Ty::Object,
+                        span,
+                    ),
+                    ty: Ty::Object,
+                };
+                let copied = lowerer.guard(copied, span);
+                let typed = lowerer.field_in(copied, *ty);
+                let mut then = std::mem::take(&mut lowerer.hoisted);
+                then.push(stmt(
+                    binary(
+                        BinaryOp::Assign,
+                        field(obj.clone(), name, *ty, span),
+                        typed,
+                        Ty::None,
+                        span,
+                    ),
+                    span,
+                ));
+                // A field nothing was given yet is left so.
+                out.push(when(
+                    binary(
+                        BinaryOp::Ne,
+                        held.node,
+                        node(
+                            TypedExpression::Literal(TypedLiteral::Null),
+                            Ty::Object,
+                            span,
+                        ),
+                        Ty::Bool,
+                        span,
+                    ),
+                    then,
+                    span,
+                ));
+            }
+            out
+        },
+        span,
+    );
+    statements.push(TypedNode::new(
+        TypedStatement::Return(None),
+        Type::Unknown,
+        span,
+    ));
+    function(
+        crate::builtin_calls::DEEPEN,
+        vec![
+            param("x", Ty::Object, span),
+            param("memo", Ty::Object, span),
+        ],
+        Ty::None,
         statements,
         span,
     )

@@ -14483,6 +14483,43 @@ impl<'m> Lowerer<'m> {
                     };
                     return Ok(self.guard(v, span));
                 }
+                name @ (crate::builtin_calls::CLONE | crate::builtin_calls::DEEPEN) => {
+                    self.module.clones.set(true);
+                    let given = args
+                        .iter()
+                        .map(|a| self.expr_as(a, Ty::Object))
+                        .collect::<Result<Vec<_>>>()?;
+                    let ty = if given.len() == 1 {
+                        Ty::Object
+                    } else {
+                        Ty::None
+                    };
+                    let v = Val {
+                        node: call(name, given, ty, span),
+                        ty,
+                    };
+                    return Ok(self.guard(v, span));
+                }
+                crate::builtin_calls::LIKE => {
+                    let py::Expr::Call(made) = &args[0] else {
+                        unreachable!("made of a call");
+                    };
+                    let ty = self.typer().copied(made);
+                    // An array's items have no kind of their own once boxed,
+                    // and none holds anything.
+                    if let Ty::List(elem @ Elem::Array(_)) = ty {
+                        let v = self.expr_as(&made.arguments.args[0], ty)?;
+                        return Ok(Val {
+                            node: call(&list_fn("copy", elem), vec![v], ty, span),
+                            ty,
+                        });
+                    }
+                    let v = self.expr(&args[0])?;
+                    return Ok(Val {
+                        node: self.coerce(v, ty),
+                        ty,
+                    });
+                }
                 "__variadic__" => {
                     let v = self.expr_as(&args[0], Ty::Object)?;
                     return Ok(Val {

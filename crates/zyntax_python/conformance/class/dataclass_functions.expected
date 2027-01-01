@@ -1,0 +1,10 @@
+{'x': 1, 'y': 2} (1, 2) Point(x=1, y=9) Point(x=1, y=2) 2
+{'name': 's', 'points': [{'x': 3, 'y': 4}, {'k': {'x': 5, 'y': 0}}, (1, 2)], 'home': {'x': 1, 'y': 2}, 'area': 0.0}
+3 ('s', [(3, 4), {'k': (5, 0)}, (1, 2)], (1, 2), 0.0)
+['name', 'points', 'home', 'area'] ['x', 'y'] True False
+1 t
+Fixed(a=2, b='b') True {'a': 2, 'b': 'b'} True
+TypeError Point.__init__() got an unexpected keyword argument 'z'
+TypeError asdict() should be called on dataclass instances
+TypeError field area is declared with init=False, it cannot be specified with replace()
+{'x': 1, 'y': 2} [('x', 1), ('y', 2)]

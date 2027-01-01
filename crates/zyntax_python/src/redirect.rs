@@ -24,6 +24,8 @@ pub(crate) const BYTEARRAY: &str = "__bytearray";
 pub(crate) const FUNCTOOLS: &str = "__functools";
 pub(crate) const CONTEXTLIB: &str = "__contextlib";
 pub(crate) const OPERATOR: &str = "__operator";
+/// The module for the functions of `dataclasses`.
+pub(crate) const DATACLASSES: &str = "__dataclasses";
 
 /// The modules for what `math`, `random` and `os` have beside the host's.
 pub(crate) const MATH: &str = "__math";
@@ -49,6 +51,7 @@ const FUNCTOOLS_NAMES: &[&str] = &["partial", "wraps", "update_wrapper", "cmp_to
 const CACHE_NAMES: &[&str] = &["lru_cache", "cache"];
 const CONTEXTLIB_NAMES: &[&str] = &["suppress", "nullcontext", "closing"];
 const MANAGER_NAMES: &[&str] = &["contextmanager"];
+const DATACLASSES_NAMES: &[&str] = &["asdict", "astuple", "replace", "fields", "is_dataclass"];
 const OPERATOR_NAMES: &[&str] = &["itemgetter", "attrgetter"];
 const MATH_NAMES: &[&str] = &[
     "perm", "fsum", "dist", "sumprod", "modf", "frexp", "ldexp", "cbrt", "expm1", "log1p", "asinh",
@@ -123,7 +126,8 @@ fn needs_value(main: &[py::Stmt], names: &[&str]) -> bool {
 }
 
 /// The host modules that have names here.
-const HOSTS: [&str; 7] = [
+const HOSTS: [&str; 8] = [
+    "dataclasses",
     "functools",
     "contextlib",
     "operator",
@@ -158,6 +162,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
     add("os.path", OSPATH, OSPATH_NAMES);
     add("os", OS, OS_NAMES);
     add("json", JSON, JSON_NAMES);
+    add("dataclasses", DATACLASSES, DATACLASSES_NAMES);
     add("operator", OPERATOR, OPERATOR_NAMES);
     add("math", MATH, MATH_NAMES);
     if !big_ints {

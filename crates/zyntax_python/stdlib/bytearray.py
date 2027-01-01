@@ -82,6 +82,9 @@ class bytearray:
     def copy(self):
         return bytearray(self.data)
 
+    def __copy__(self):
+        return self.copy()
+
     def reverse(self):
         self.data.reverse()
 

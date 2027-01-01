@@ -144,6 +144,9 @@ fn reached(
     }
 }
 
+/// The special methods only the module `copy` calls.
+const COPIES: [&str; 2] = ["__copy__", "__deepcopy__"];
+
 /// A property's accessors are reached by the property's name.
 fn attribute_of(method: &str) -> &str {
     method
@@ -154,7 +157,7 @@ fn attribute_of(method: &str) -> &str {
 
 fn wanted(method: &str, attributes: &HashSet<String>) -> bool {
     let name = attribute_of(method);
-    (name.starts_with("__") && name.ends_with("__"))
+    (name.starts_with("__") && name.ends_with("__") && !COPIES.contains(&name))
         || PROTOCOL.contains(&name)
         || attributes.contains(name)
 }

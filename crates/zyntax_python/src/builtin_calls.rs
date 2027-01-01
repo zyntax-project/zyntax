@@ -10,6 +10,9 @@
 //! - `str.maketrans(a, b, z)` is the dict `str.translate` reads: the
 //!   ordinal of each character of `a` mapped to the ordinal of the one of
 //!   `b` at its place, and each one of `z` to None.
+//! - `copy.copy(x)`, like `dataclasses.replace(x)`, gives a value of the kind `x` is, which its own
+//!   function, typed for any value, does not say: the call goes in
+//!   [`LIKE`].
 //!
 //! A builtin type name that the program binds itself is left alone.
 
@@ -19,6 +22,18 @@ use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::Cell;
+
+/// The module `copy`.
+pub(crate) const COPY: &str = "copy";
+/// `LIKE(f(x))`: the value of the call, as the type of its first argument.
+pub(crate) const LIKE: &str = "__like__";
+/// `CLONE(x)`: a new instance with the fields `x` has, `x` itself when it
+/// is the one of its kind, the missing-argument marker when it is no
+/// instance. `DEEPEN(x, memo)` puts copies of what they hold in them.
+pub(crate) const CLONE: &str = "__clone__";
+pub(crate) const DEEPEN: &str = "__deepen__";
+/// The function a field's value is copied by.
+pub(crate) const DEEP: &str = "copy$_deep";
 
 /// The types whose methods can be called through the type's name.
 const TYPES: [&str; 6] = ["str", "bytes", "list", "dict", "set", "tuple"];
@@ -32,6 +47,13 @@ pub(crate) fn rewrite(body: &mut [py::Stmt]) {
     let rewriter = Rewriter {
         shadowed,
         made: Cell::new(0),
+        classes: body
+            .iter()
+            .filter_map(|s| match s {
+                py::Stmt::ClassDef(c) => Some(c.name.to_string()),
+                _ => None,
+            })
+            .collect(),
     };
     for s in body.iter_mut() {
         rewriter.visit_stmt(s);
@@ -42,6 +64,8 @@ struct Rewriter {
     shadowed: HashSet<&'static str>,
     /// How many names have been made, for the next to differ.
     made: Cell<usize>,
+    /// The classes of the program.
+    classes: HashSet<String>,
 }
 
 fn name_expr(id: &str, range: ruff_text_size::TextRange, ctx: py::ExprContext) -> py::Expr {
@@ -162,6 +186,39 @@ impl Transformer for Rewriter {
         let py::Expr::Call(c) = e else {
             return;
         };
+        if let py::Expr::Name(f) = &*c.func
+            && matches!(
+                f.id.as_str(),
+                "copy$copy" | "copy$deepcopy" | "__dataclasses$replace"
+            )
+            && matches!(c.arguments.args.first(), Some(a) if !a.is_starred_expr())
+        {
+            let range = c.range();
+            let made = std::mem::replace(e, name_expr(LIKE, range, py::ExprContext::Load));
+            *e = crate::spreads::call(LIKE, vec![made], range);
+            return;
+        }
+        // `fields(x)` of a class or an instance: the class says.
+        if let py::Expr::Name(f) = &*c.func
+            && f.id.as_str() == "__dataclasses$fields"
+            && let [_] = &*c.arguments.args
+        {
+            let of = std::mem::take(&mut c.arguments.args).into_vec().remove(0);
+            let of_class = matches!(&of, py::Expr::Name(n) if self.classes.contains(n.id.as_str()));
+            let method = if of_class {
+                "__fields__"
+            } else {
+                "__own_fields__"
+            };
+            *c.func = py::Expr::Attribute(py::ExprAttribute {
+                node_index: Default::default(),
+                range: c.range(),
+                value: Box::new(of),
+                attr: py::Identifier::new(method, c.range()),
+                ctx: py::ExprContext::Load,
+            });
+            return;
+        }
         let Some((ty, method)) = self.through_type(&c.func) else {
             return;
         };

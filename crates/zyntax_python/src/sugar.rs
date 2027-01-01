@@ -62,12 +62,18 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             _ => None,
         })
         .collect();
+    let inspected = body.iter().any(|s| {
+        matches!(s, py::Stmt::FunctionDef(f)
+            if f.name.strip_prefix(crate::redirect::DATACLASSES).is_some_and(|n| n.starts_with('$')))
+    });
     for (i, s) in body.iter_mut().enumerate() {
         let py::Stmt::ClassDef(c) = s else {
             continue;
         };
         let derived = extended.contains(c.name.as_str());
-        if let Some(fields) = crate::dataclass::rewrite_class(c, &dataclass_fields, derived) {
+        if let Some(fields) =
+            crate::dataclass::rewrite_class(c, &dataclass_fields, derived, inspected)
+        {
             dataclass_fields.insert(c.name.to_string(), fields);
         }
         let origin = origins.get(i).cloned().flatten();

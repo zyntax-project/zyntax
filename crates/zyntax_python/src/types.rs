@@ -1830,6 +1830,8 @@ pub(crate) struct Module {
     /// name known when it runs.
     pub(crate) raw_writes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) raw_named: std::cell::Cell<bool>,
+    /// Whether instances are copied field by field.
+    pub(crate) clones: std::cell::Cell<bool>,
     /// Attribute names `hasattr` asks of dynamic receivers.
     pub(crate) attr_probes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) dyn_methods: std::cell::RefCell<std::collections::BTreeSet<(String, usize)>>,
@@ -10551,6 +10553,33 @@ impl Typer<'_> {
             .unwrap_or(Ty::Object)
     }
 
+    /// The type of a copy `made` by a function of the module `copy`: its
+    /// argument's, unless a class says what its own copy is.
+    pub(crate) fn copied(&self, made: &py::ExprCall) -> Ty {
+        let own = |k: usize| {
+            self.module.class_range(k).any(|c| {
+                ["__copy__", "__deepcopy__"]
+                    .iter()
+                    .any(|m| self.module.method_sig(c, m).is_some())
+            })
+        };
+        match self.expr(&made.arguments.args[0]) {
+            Ty::Class(k) if own(k as usize) => Ty::Object,
+            ty @ (Ty::Unknown
+            | Ty::List(_)
+            | Ty::Dict(_)
+            | Ty::Set(_)
+            | Ty::Tuple(_)
+            | Ty::Class(_)
+            | Ty::Int
+            | Ty::Float
+            | Ty::Str
+            | Ty::Bool
+            | Ty::Bytes) => ty,
+            _ => Ty::Object,
+        }
+    }
+
     /// What a call of the builtin `name` returns.
     fn builtin_call(&self, name: &str, c: &py::ExprCall) -> Ty {
         let args = &c.arguments.args;
@@ -10569,7 +10598,12 @@ impl Typer<'_> {
                 Ty::Int | Ty::Float | Ty::Bool | Ty::None => Ty::Object,
                 ty => ty,
             },
-            crate::protocol::RAW_SET => Ty::None,
+            crate::protocol::RAW_SET | crate::builtin_calls::DEEPEN => Ty::None,
+            crate::builtin_calls::CLONE => Ty::Object,
+            crate::builtin_calls::LIKE => match args.first() {
+                Some(py::Expr::Call(made)) => self.copied(made),
+                _ => Ty::Object,
+            },
             "__missing__" | "__variadic__" | "__signature__" | "__call_packed__"
             | "__class_of__" | "__type_of__" => Ty::Object,
             "__class_text__" => Ty::Str,

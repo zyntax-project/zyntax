@@ -130,11 +130,13 @@ impl Transformer for Fill {
 /// drop its decorator and field declarations. `known` has the fields of
 /// the dataclasses defined before it, which a derived one starts with.
 /// The fields are returned for the classes derived from this one.
-/// `extended` says whether another class derives from it.
+/// `extended` says whether another class derives from it, and `inspected`
+/// whether the program uses the functions of the module `dataclasses`.
 pub(crate) fn rewrite_class(
     c: &mut py::StmtClassDef,
     known: &HashMap<String, Vec<Field>>,
     extended: bool,
+    inspected: bool,
 ) -> Option<Vec<Field>> {
     let options = options(c)?;
     let class = c.name.to_string();
@@ -315,6 +317,47 @@ pub(crate) fn rewrite_class(
             }
         }
     }
+    if inspected {
+        let pairs: Vec<String> = fields
+            .iter()
+            .map(|f| format!("({:?}, self.{})", f.name, f.name))
+            .collect();
+        methods.push(parse(&format!(
+            "def __astuple__(self) -> list:\n    pairs: list = [{}]\n    return pairs\n",
+            pairs.join(", ")
+        )));
+        let described: Vec<String> = fields
+            .iter()
+            .map(|f| {
+                let shown = |b: bool| if b { "True" } else { "False" };
+                format!(
+                    "__dc_field({:?}, {}, {}, {})",
+                    f.name,
+                    shown(f.init),
+                    shown(f.repr),
+                    shown(f.compare)
+                )
+            })
+            .collect();
+        methods.push(parse(&format!(
+            "@staticmethod\ndef __fields__():\n    return ({}{})\n",
+            described.join(", "),
+            if described.len() == 1 { "," } else { "" }
+        )));
+        methods.push(parse(&format!(
+            "def __own_fields__(self):\n    return {class}.__fields__()\n"
+        )));
+        fill.insert(
+            "__dc_field".to_string(),
+            py::Expr::Name(py::ExprName {
+                node_index: Default::default(),
+                range: c.range,
+                id: py::name::Name::new(format!("{}$Field", crate::redirect::DATACLASSES)),
+                ctx: py::ExprContext::Load,
+            }),
+        );
+        methods.push(parse(&replace_method(&class, &fields, extended)));
+    }
     let fill = Fill(fill);
     for m in &mut methods {
         fill.visit_stmt_in(m);
@@ -332,6 +375,39 @@ pub(crate) fn rewrite_class(
     body.extend(methods);
     c.body = body.into_iter().collect();
     Some(fields)
+}
+
+/// `__replace__(self, changes)`: an instance with the fields `changes`
+/// gives and the others of this one.
+fn replace_method(class: &str, fields: &[Field], extended: bool) -> String {
+    let mut body = String::from("def __replace__(self, changes: dict):\n");
+    if extended {
+        body.push_str(&format!(
+            "    if type(self) is not {class}:\n        raise TypeError(\"replace() of an instance of a class derived from a dataclass and not one itself\")\n"
+        ));
+    }
+    for f in fields.iter().filter(|f| !f.init) {
+        body.push_str(&format!(
+            "    if {n:?} in changes:\n        raise TypeError(\"field {n} is declared with init=False, it cannot be specified with replace()\")\n",
+            n = f.name
+        ));
+    }
+    let taken: Vec<&Field> = fields.iter().filter(|f| f.init).collect();
+    let names: String = taken.iter().map(|f| format!("{:?}, ", f.name)).collect();
+    body.push_str(&format!(
+        "    for name in changes:\n        if name not in ({names}):\n            raise TypeError(\"{class}.__init__() got an unexpected keyword argument \" + repr(name))\n"
+    ));
+    let given: Vec<String> = taken
+        .iter()
+        .map(|f| {
+            format!(
+                "changes[{n:?}] if {n:?} in changes else self.{n}",
+                n = f.name
+            )
+        })
+        .collect();
+    body.push_str(&format!("    return {class}({})\n", given.join(", ")));
+    body
 }
 
 impl Fill {
