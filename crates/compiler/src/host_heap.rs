@@ -613,6 +613,20 @@ pub fn safepoint() {
     }
 }
 
+/// Whether the installed heap is this crate's own, which reads the fibers
+/// of each thread from where that thread stopped. Any other is given each
+/// fiber's stack as a root.
+pub fn reads_fibers_itself() -> bool {
+    #[cfg(unix)]
+    {
+        crate::immix_heap::active()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Count the calling thread among those a collection reads. A thread
 /// that runs program code calls it before it takes a pointer.
 pub fn attach() {

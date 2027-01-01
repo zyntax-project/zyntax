@@ -252,9 +252,7 @@ impl KrioFiberBackend {
         TASK_FIBERS.with(|m| {
             m.borrow_mut().entry(task).or_default().insert(ptr as usize);
         });
-        // A host's collector reads the stack from whatever thread it
-        // runs on; this one's own windows are read in `stack_windows`.
-        if zyntax_compiler::host_heap::is_installed() {
+        if is_a_root() {
             zyntax_compiler::collector::add_root_range_with(ptr as *const u8, 1, fiber_spans);
         }
         ptr
@@ -279,7 +277,7 @@ impl KrioFiberBackend {
         });
         HELD.with(|m| m.borrow_mut().remove(&key));
         BODIES.with(|m| m.borrow_mut().remove(&key));
-        if zyntax_compiler::host_heap::is_installed() {
+        if is_a_root() {
             zyntax_compiler::collector::remove_root_range(fiber as *const u8);
         }
         // Drop the fiber from its owning task's set so a later
@@ -499,8 +497,17 @@ fn hold_for(fiber: usize, address: *const u8) {
     });
 }
 
-/// The stack a live fiber may hold pointers on, read from any thread: the
-/// whole of it, since whether it is running is known only on its own.
+/// Whether a fiber's stack is registered as a root: a host's collector
+/// reads it from whatever thread it runs on. The runtime's own heaps read
+/// the windows of `stack_windows` instead.
+fn is_a_root() -> bool {
+    use zyntax_compiler::host_heap;
+    host_heap::is_installed() && !host_heap::reads_fibers_itself()
+}
+
+/// The stack a live fiber may hold pointers on, read from any thread. The
+/// whole of it: where the fiber stopped is known only on its own thread.
+/// A running fiber's state reads `Suspended` as well.
 fn fiber_spans(start: *const u8, _len: usize, visit: &mut dyn FnMut(usize, usize)) {
     // SAFETY: registered by `make_fiber` for a live handle and removed
     // by `fiber_free` before it goes.
