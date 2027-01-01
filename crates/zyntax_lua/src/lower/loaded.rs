@@ -20,7 +20,11 @@ pub(crate) fn loaded_program(
     let lowered = loaded_declarations(
         &scopes, &inferred, ast, source, chunk_name, index, stripped, library,
     );
-    let named = references.finish();
+    let mut named = references.finish();
+    // The running program has the entries for these, or gets them.
+    for meta in SHARED_METAS {
+        named.remove(&intern(meta.make));
+    }
     let (mut declarations, registry) = lowered?;
     // The library's functions the chunk names, and no others: the rest
     // are already where the chunk will run.
@@ -150,6 +154,60 @@ pub(super) fn loaded_declarations(
         span,
     ));
     Ok((declarations, registry))
+}
+
+/// The program's entries for the metatables its values share: one for
+/// each that `named`, the library names the program refers to, says it
+/// may look a method up through. What they call is added to `named`.
+pub(super) fn shared_meta_entries(
+    named: &mut HashSet<InternedString>,
+) -> Vec<TypedNode<TypedDeclaration>> {
+    let has = |name: &str| named.contains(&intern(name));
+    let globals = has("zl_globals_table") || has("zl_globals_value");
+    let wanted: Vec<&SharedMeta> = SHARED_METAS
+        .iter()
+        .filter(|m| globals || has(m.make) || has(&crate::library::stdlib::lib_table_fn(m.library)))
+        .collect();
+    wanted
+        .into_iter()
+        .map(|meta| {
+            named.insert(intern(meta.make));
+            shared_meta_entry(meta)
+        })
+        .collect()
+}
+
+/// `meta.entry() -> Any`: the metatable made.
+fn shared_meta_entry(meta: &SharedMeta) -> TypedNode<TypedDeclaration> {
+    let span = Span::new(0, 0);
+    let entry = typed_function(
+        meta.entry,
+        Vec::new(),
+        Type::Any,
+        vec![ret(Some(call(meta.make, vec![], Type::Any, span)), span)],
+        span,
+    );
+    TypedNode::new(TypedDeclaration::Function(entry), Type::Unknown, span)
+}
+
+/// A program of the one function that makes `meta`, which the host
+/// joins to a program without it.
+pub(crate) fn shared_meta_program(meta: &SharedMeta, library: &Library) -> TypedProgram {
+    let mut import = library_import();
+    if let TypedDeclaration::Import(i) = &mut import.node {
+        i.items = vec![zyntax_typed_ast::typed_ast::TypedImportItem::Named {
+            name: intern(meta.make),
+            alias: None,
+        }];
+    }
+    TypedProgram {
+        checker_interface: None,
+        declarations: vec![shared_meta_entry(meta), import],
+        language: Some(intern("lua")),
+        span: Span::new(0, 0),
+        source_files: Vec::new(),
+        type_registry: library.type_registry.clone(),
+    }
 }
 
 /// A program of one function, `lua$error_text(err) -> Any`, entering

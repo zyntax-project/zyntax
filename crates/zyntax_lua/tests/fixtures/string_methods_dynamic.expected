@@ -1,0 +1,6 @@
+ABC	3	bc	abc-abc
+2	a;b;c	2
+a b c 
+7	120
+x
+false	string_methods_dynamic.lua:13: attempt to call a nil value (method 'nothing')

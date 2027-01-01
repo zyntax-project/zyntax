@@ -461,6 +461,8 @@ pub(crate) fn program(
             span,
         ));
     }
+    let mut named = references.finish();
+    declarations.extend(shared_meta_entries(&mut named));
     // The library itself arrives by import: its declarations for
     // typing, its HIR to link against.
     declarations.push(library_import());
@@ -482,7 +484,6 @@ pub(crate) fn program(
         source_files,
         type_registry: registry,
     };
-    let named = references.finish();
     let TypedDeclaration::Import(import) = &mut program
         .declarations
         .last_mut()

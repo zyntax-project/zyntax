@@ -322,6 +322,33 @@ pub(crate) fn load_chunk(
     Ok(chunk)
 }
 
+/// The metatable `SHARED_METAS[which]`, made through the program's entry
+/// for it. A program that has none gets one compiled into it, which
+/// brings in the library functions the metatable reaches.
+pub(crate) fn shared_meta(which: usize) -> std::result::Result<*const zrtl::DynamicBox, String> {
+    let meta = library::stdlib::SHARED_METAS
+        .get(which)
+        .ok_or("no such metatable")?;
+    let runtime = runtime().ok_or("no runtime to compile into")?;
+    let entry = match runtime.function_pointer(meta.entry) {
+        Some(entry) => entry,
+        None => {
+            let started = std::time::Instant::now();
+            let library = library().map_err(|e| e.to_string())?;
+            runtime
+                .join_typed_program(lower::shared_meta_program(meta, library), &[meta.entry])
+                .map_err(|e| e.to_string())?;
+            trace_phase(meta.methods, started);
+            runtime
+                .function_pointer(meta.entry)
+                .ok_or("the compiled program has no entry")?
+        }
+    };
+    // SAFETY: the entry was compiled with this signature.
+    let make: extern "C" fn() -> *const zrtl::DynamicBox = unsafe { std::mem::transmute(entry) };
+    Ok(make())
+}
+
 pub fn register_runtime(
     runtime: &mut zyntax_embed::TieredRuntime,
 ) -> std::result::Result<(), zyntax_embed::RuntimeError> {
@@ -348,7 +375,10 @@ pub fn register_runtime(
     runtime.set_function_environments(false);
     let snapshot = snapshot().map_err(|e| zyntax_embed::RuntimeError::Execution(e.to_string()))?;
     runtime.install_snapshot(snapshot)?;
-    runtime.declare_entry_points([ENTRY]);
+    // A program has the metatable entries it may need, or none.
+    runtime.declare_entry_points(
+        std::iter::once(ENTRY).chain(library::stdlib::SHARED_METAS.iter().map(|m| m.entry)),
+    );
     runtime.register_static_plugins([
         zrtl_io::static_plugin(),
         zrtl_string::static_plugin(),
