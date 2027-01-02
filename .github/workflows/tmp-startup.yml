@@ -12,7 +12,7 @@ jobs:
     env: {GH_TOKEN: "${{ github.token }}"}
     steps:
       - uses: actions/checkout@v4
-      - run: gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zylua -D bins && gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zypy -D bins && chmod +x bins/* && sudo apt-get install -y gdb >/dev/null
+      - run: gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zylua -D bins && gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zypy -D bins && chmod +x bins/*; (sudo apt-get update && sudo apt-get install -y gdb) >/dev/null 2>&1 || echo no gdb; ls bins
       - run: |
           ulimit -c unlimited; sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p
           python3 .github/tmp-adv/crash.py bins 400
