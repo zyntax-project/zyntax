@@ -111,7 +111,7 @@ fn automatic_release_for(module: &HirModule) -> bool {
 
 /// Runtime symbols whose result is what the box they were given holds: a
 /// name for storage the box owns, good for as long as the box is.
-fn symbol_result_aliases_arg(symbol: &str) -> bool {
+pub(crate) fn symbol_result_aliases_arg(symbol: &str) -> bool {
     matches!(
         symbol,
         "zyntax_box_get_str" | "zyntax_box_get_opaque" | "zyntax_box_data"
@@ -1737,7 +1737,7 @@ fn returns_owned_storage(func: &HirFunction, index: &FnIndex, facts: &ModuleFact
 /// Whether a value of `ty` can be storage a caller releases: anything
 /// but a scalar. An aggregate travels by address here and a pointer is
 /// one, so both count.
-fn may_be_storage(ty: &HirType) -> bool {
+pub(crate) fn may_be_storage(ty: &HirType) -> bool {
     !matches!(
         ty,
         HirType::Void

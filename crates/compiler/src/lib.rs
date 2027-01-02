@@ -79,6 +79,7 @@ pub mod inline;
 pub mod instantiate; // Concrete copies of generic declarations, before lowering
 pub mod interned; // The boxes every program shares
 pub mod jump_thread; // Branches on a phi of constants, taken by the predecessors
+pub mod kept_params; // Which borrowed parameters a body keeps
 mod known_bits;
 pub mod late_symbols; // Symbols an embedder supplies after the code generators were set up
 pub mod licm;

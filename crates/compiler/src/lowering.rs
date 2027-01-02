@@ -1503,6 +1503,20 @@ impl AstLowering for LoweringContext {
         }
         self.lower_until_nothing_is_owed(program)?;
 
+        // A caller releases what it passed to a parameter that is only
+        // borrowed, which takes every body to know.
+        let stated = program.declarations.iter().filter_map(|d| match &d.node {
+            TypedDeclaration::Function(f)
+                if f.params
+                    .iter()
+                    .any(|p| p.ownership == crate::hir::ParamOwnership::Borrowed) =>
+            {
+                self.symbols.functions.get(&f.name).copied()
+            }
+            _ => None,
+        });
+        crate::kept_params::settle(&mut self.module, &stated.collect());
+
         // `with H { }` post-pass: now that every function (including
         // synthesised handler op fns) is in the module, emit
         // push_handler/pop_handler for each recorded scope. The
@@ -3860,8 +3874,9 @@ impl LoweringContext {
     /// does not, the type decides: anything held behind a pointer is
     /// borrowed, because the caller still has it afterwards and is still
     /// the one that has to release it, and anything held by value is
-    /// copied. Only an explicit statement produces `Owned`, so adding
-    /// this changes the meaning of no existing program.
+    /// copied. Only an explicit statement produces `Owned`.
+    /// [`crate::kept_params`] corrects this for a body that keeps what it
+    /// was passed.
     fn param_ownership(
         param: &zyntax_typed_ast::TypedParameter,
         hir_type: &HirType,
@@ -3871,7 +3886,7 @@ impl LoweringContext {
             return param.ownership;
         }
         match hir_type {
-            HirType::Ptr(_) | HirType::Ref { .. } => ParamOwnership::Borrowed,
+            HirType::Ptr(_) | HirType::Ref { .. } | HirType::Fiber(_) => ParamOwnership::Borrowed,
             _ => ParamOwnership::Copied,
         }
     }
@@ -3973,10 +3988,6 @@ impl LoweringContext {
         let mut ssa = ssa;
         let nested_with_scopes = std::mem::take(&mut ssa.with_scopes);
         let mut hir_func = ssa.function;
-
-        // Fiber drop-site insertion: free fibers created (and not
-        // moved out) in this function before it returns.
-        Self::emit_fiber_drops(&mut hir_func);
 
         // `with H { }` handler scoping: record the scopes now, emit
         // push/pop in a post-pass after ALL functions are lowered — a
@@ -4261,70 +4272,6 @@ impl LoweringContext {
         for ((name, _, _), built) in queue.iter().zip(done) {
             if let Some(built) = built.into_inner().unwrap() {
                 self.prebuilt.insert(*name, built);
-            }
-        }
-    }
-
-    /// Insert `FiberDrop` before every `Return` for each fiber this
-    /// function creates and does NOT move out. Fibers are heap-backed
-    /// (a `Box<Fiber>` + an mmap'd stack); without a drop they leak.
-    ///
-    /// Conservative + safe for the first cut:
-    ///   * Only fibers created by a `FiberNew` in the ENTRY block are
-    ///     considered — those are created unconditionally and dominate
-    ///     every return, so dropping them at each return can't free an
-    ///     uninitialised handle.
-    ///   * A fiber that ESCAPES — appears in any `Return`'s values, or
-    ///     flows through any phi (so it may be returned on some path) —
-    ///     is never dropped here (it becomes the caller's obligation).
-    ///     That trades a possible leak on conditional-return paths for
-    ///     a guarantee of no double-free.
-    /// Fibers created in inner (conditional/loop) blocks are left to a
-    /// later, liveness-based drop pass; they leak for now. Runs before
-    /// `apply_krio_fiber_lowering`, which rewrites `FiberDrop` into a
-    /// `krio_fiber_free` call.
-    fn emit_fiber_drops(func: &mut crate::hir::HirFunction) {
-        use crate::hir::{HirInstruction, HirTerminator};
-
-        let entry = func.entry_block;
-        let mut fiber_vals: Vec<HirId> = Vec::new();
-        if let Some(eb) = func.blocks.get(&entry) {
-            for inst in &eb.instructions {
-                if let HirInstruction::FiberNew { result, .. } = inst {
-                    fiber_vals.push(*result);
-                }
-            }
-        }
-        if fiber_vals.is_empty() {
-            return;
-        }
-
-        // Escape set: any value returned, or fed into a phi.
-        let mut escapes: std::collections::HashSet<HirId> = std::collections::HashSet::new();
-        for block in func.blocks.values() {
-            if let HirTerminator::Return { values } = &block.terminator {
-                escapes.extend(values.iter().copied());
-            }
-            for phi in &block.phis {
-                for (val, _blk) in &phi.incoming {
-                    escapes.insert(*val);
-                }
-            }
-        }
-
-        let droppable: Vec<HirId> = fiber_vals
-            .into_iter()
-            .filter(|v| !escapes.contains(v))
-            .collect();
-        if droppable.is_empty() {
-            return;
-        }
-
-        for block in func.blocks.values_mut() {
-            if matches!(block.terminator, HirTerminator::Return { .. }) {
-                for &fiber in &droppable {
-                    block.instructions.push(HirInstruction::FiberDrop { fiber });
-                }
             }
         }
     }
