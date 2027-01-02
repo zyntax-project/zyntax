@@ -11283,6 +11283,28 @@ impl CraneliftBackend {
                                 }
                             }
 
+                            crate::hir::Intrinsic::IntExit => {
+                                if let Some((&target, rest)) = arg_vals.split_first() {
+                                    let mut sig = self.module.make_signature();
+                                    for v in rest {
+                                        sig.params.push(cranelift_codegen::ir::AbiParam::new(
+                                            builder.func.dfg.value_type(*v),
+                                        ));
+                                    }
+                                    if result.is_some() {
+                                        sig.returns
+                                            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+                                    }
+                                    let sig = builder.import_signature(sig);
+                                    let call = builder.ins().call_indirect(sig, target, rest);
+                                    if let (Some(id), Some(&v)) =
+                                        (result, builder.inst_results(call).first())
+                                    {
+                                        self.value_map.insert(*id, v);
+                                    }
+                                }
+                            }
+
                             crate::hir::Intrinsic::TypeTagOf => {
                                 // Get TypeTag constant for a type
                                 // This is resolved at compile time based on the type argument
