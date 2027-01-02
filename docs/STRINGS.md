@@ -45,8 +45,9 @@ def count(s: String, wanted: char): i64 {
 }
 ```
 
-There are no string slices. [Lists and loops](SEQUENCES.md) has the rules of a
-loop.
+`s[a..b]` is a new string with the characters from `a` up to `b`. [Lists,
+loops and slices](SEQUENCES.md) has the forms a slice can take and the rules of
+a loop.
 
 `s[i]` makes no new string, and its cost does not grow with the string. ASCII
 text is read at the position. A string of 64 bytes or more with other
@@ -90,9 +91,14 @@ import only when the program needs it.
 | --- | --- |
 | `zrtl_string_index_error` | the index and the length, as `i64` |
 | `zrtl_char_number_error` | the number, as `i64` |
-| `zrtl_list_index_error` | the index, as `i64`, an `i32` that is 1 when its type has a sign and 0 when not, and the length, as `i64` |
+| `zrtl_list_index_error` | the index, 1 when its type has a sign and 0 when not, and the length |
+| `zrtl_slice_error` | the start, the end, flags, and the length |
+| `zrtl_slice_step_error` | the step, and 1 when its type has a sign and 0 when not |
 
-`zrtl_list_index_error` gives back an `i32` that is not read.
+In the last three, a position is an `i64`, a sign or the flags are an `i32`,
+and the import gives back an `i32` that is not read. The flags of a slice add
+up: 1 when the type of the start has a sign, 2 when that of the end has one, 4
+for `a..=b`, and 8 for a slice of text.
 
 Text made at run time, such as `c as String`, needs the runtime and is not
 available in such a module or in a native executable built ahead of time.

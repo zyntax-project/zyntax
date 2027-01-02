@@ -1,10 +1,11 @@
-# Lists and loops in ZynML
+# Lists, loops and slices in ZynML
 
 ```zynml
 def main() {
     let xs: List<i64> = [10, 20, 30]
     for x in xs { println(x) }      // 10, 20, 30
     println(xs[1])                  // 20
+    println(xs[1..3].len())         // 2
     for c in "hé" { println(c) }    // h, é
 }
 ```
@@ -60,3 +61,40 @@ the position reaches the length:
 - When the list gets shorter, the loop ends where the list now ends.
 
 It never reads outside the list.
+
+## Slices
+
+`xs[a..b]` is a new list with the elements from `a` up to `b`, without `b`.
+`s[a..b]` is a new string, and its positions count characters.
+
+| Form | Gives |
+| --- | --- |
+| `xs[a..b]`, `xs[a:b]` | from `a` up to `b` |
+| `xs[a..=b]` | from `a` to `b`, with `b` |
+| `xs[a:]`, `xs[:b]` | from `a` to the end, from the start up to `b` |
+| `xs[a:b:n]`, `xs[a::n]`, `xs[:b:n]`, `xs[::n]` | every `n`th of them |
+
+In the forms with `:`, a bound is a name, a literal or an expression in
+parentheses. The forms with `..` take any expression, and need both bounds.
+
+Both bounds have to be from 0 to the length, and the start not past the end.
+Anything else ends the program with an error. A step has to be above zero.
+
+```
+list slice 2..9 is out of range: the list has 5 elements
+string slice 3..2 ends before it starts: the string has 5 characters
+```
+
+A slice of a list is a list of its own. Writing to it, or adding to it, leaves
+the first list as it was. The elements are copied as an assignment copies
+them: two lists that hold the same inner list share that inner list. A slice
+cannot be assigned to.
+
+A slice of a tensor is a tensor, by the rules of the tensor library.
+
+## In an executable built ahead of time
+
+`zyntax compile --backend wasm` builds all of the above. With `--backend llvm`
+a list has to be a literal without a declared type, held in a local: one
+declared `List<T>`, one that grows, a slice of a list, and a list passed to a
+function do not build. Loops over text and slices of text do.

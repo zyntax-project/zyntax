@@ -1,4 +1,4 @@
-//! String comparison and characters for a module that brings its own
+//! String comparison, characters and slices for a module that brings its own
 //! runtime, with the answers of [`crate::string_intrinsics`].
 //!
 //! A string is the address of its header, which begins with the length of
@@ -14,6 +14,11 @@ const LENGTH: MemArg = at(0);
 const COUNT: MemArg = at(4);
 const FLAGS: MemArg = at(12);
 const BYTES: MemArg = at(::zrtl::string::STRING_HEADER_SIZE as u32);
+
+const HEADER: i32 = ::zrtl::string::STRING_HEADER_SIZE as i32;
+const INDEXED: i32 = ::zrtl::string::INDEXED as i32;
+/// Bytes from which a string with a wider character has an index of them.
+const INDEX_MIN: i32 = ::zrtl::string::INDEX_MIN_BYTES as i32;
 
 /// `equals(a, b)`: one when the strings have the same bytes, else zero.
 /// `compare` is the function index of [`compare`].
@@ -369,5 +374,282 @@ pub(super) fn char_from_int() -> Routine {
             I32And,
             Select,
         ],
+    }
+}
+
+/// The bytes of the character at the address in `at`, which are one each
+/// where `single` is set.
+fn char_width(at: u32, single: u32) -> Vec<WasmInst<'static>> {
+    use WasmInst::*;
+    let mut code = vec![I32Const(0)];
+    for (n, lead) in [0xc0, 0xe0, 0xf0].into_iter().enumerate() {
+        code.extend([LocalGet(at), I32Load8U(self::at(0)), I32Const(lead), I32GeU]);
+        if n > 0 {
+            code.push(I32Add);
+        }
+    }
+    code.extend([LocalGet(single), Select, I32Const(1), I32Add]);
+    code
+}
+
+/// `slice(s, start, end, step)`: a string of the characters of `s` from
+/// `start` up to `end`, every `step` of them. `malloc` is the function index
+/// of the allocator, whose memory is zero.
+pub(super) fn slice(malloc: u32) -> Routine {
+    use WasmInst::*;
+    let (s, start, end, step) = (0, 1, 2, 3);
+    let (from, single, flags, width, byte) = (4, 5, 6, 7, 8);
+    let (size, taken, new, index, record) = (9, 10, 11, 12, 13);
+    let (at_char, wait) = (14, 15);
+    let mut code = vec![
+        LocalGet(s),
+        If(BlockType::Empty),
+        LocalGet(s),
+        I32Load(LENGTH),
+        LocalTee(width),
+        LocalGet(s),
+        I32Load(COUNT),
+        I32Eq,
+        LocalSet(single),
+        LocalGet(s),
+        I32Load(FLAGS),
+        LocalSet(flags),
+        LocalGet(s),
+        I32Const(HEADER),
+        I32Add,
+        LocalSet(from),
+        // The index has the place of each block of 64 characters.
+        LocalGet(flags),
+        I32Const(INDEXED),
+        I32And,
+        LocalGet(start),
+        LocalGet(end),
+        I64LtS,
+        I32And,
+        If(BlockType::Empty),
+        LocalGet(from),
+        LocalGet(from),
+        LocalGet(width),
+        I32Add,
+        I32Const(3),
+        I32Add,
+        I32Const(-4),
+        I32And,
+        LocalGet(start),
+        I64Const(6),
+        I64ShrU,
+        I32WrapI64,
+        I32Const(12),
+        I32Mul,
+        I32Add,
+        I32Load(at(0)),
+        I32Add,
+        LocalSet(from),
+        LocalGet(start),
+        I64Const(-64),
+        I64And,
+        LocalSet(at_char),
+        End,
+        // Step over the characters before the first.
+        Loop(BlockType::Empty),
+        LocalGet(at_char),
+        LocalGet(start),
+        I64LtS,
+        If(BlockType::Empty),
+        LocalGet(from),
+    ];
+    code.extend(char_width(from, single));
+    code.extend([
+        I32Add,
+        LocalSet(from),
+        LocalGet(at_char),
+        I64Const(1),
+        I64Add,
+        LocalSet(at_char),
+        Br(1),
+        End,
+        End,
+        End,
+        // Once to measure, and once more to copy.
+        Loop(BlockType::Empty),
+        LocalGet(from),
+        LocalSet(byte),
+        LocalGet(start),
+        LocalSet(at_char),
+        I64Const(0),
+        LocalSet(wait),
+        I32Const(0),
+        LocalSet(size),
+        I32Const(0),
+        LocalSet(taken),
+        Loop(BlockType::Empty),
+        LocalGet(at_char),
+        LocalGet(end),
+        I64LtS,
+        If(BlockType::Empty),
+    ]);
+    code.extend(char_width(byte, single));
+    code.extend([
+        LocalSet(width),
+        LocalGet(wait),
+        I64Eqz,
+        If(BlockType::Empty),
+        LocalGet(new),
+        If(BlockType::Empty),
+        LocalGet(index),
+        If(BlockType::Empty),
+        // A block of characters has its place, and every eighth one in it has
+        // its own from there.
+        LocalGet(index),
+        LocalGet(taken),
+        I32Const(6),
+        I32ShrU,
+        I32Const(12),
+        I32Mul,
+        I32Add,
+        LocalSet(record),
+        LocalGet(taken),
+        I32Const(63),
+        I32And,
+        I32Eqz,
+        If(BlockType::Empty),
+        LocalGet(record),
+        LocalGet(size),
+        I32Store(at(0)),
+        Else,
+        LocalGet(taken),
+        I32Const(7),
+        I32And,
+        I32Eqz,
+        If(BlockType::Empty),
+        LocalGet(record),
+        LocalGet(taken),
+        I32Const(3),
+        I32ShrU,
+        I32Const(7),
+        I32And,
+        I32Add,
+        LocalGet(size),
+        LocalGet(record),
+        I32Load(at(0)),
+        I32Sub,
+        I32Store8(at(3)),
+        End,
+        End,
+        End,
+        LocalGet(new),
+        LocalGet(size),
+        I32Add,
+        I32Const(HEADER),
+        I32Add,
+        LocalGet(byte),
+        LocalGet(width),
+        MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        },
+        End,
+        LocalGet(size),
+        LocalGet(width),
+        I32Add,
+        LocalSet(size),
+        LocalGet(taken),
+        I32Const(1),
+        I32Add,
+        LocalSet(taken),
+        LocalGet(step),
+        LocalSet(wait),
+        End,
+        LocalGet(wait),
+        I64Const(1),
+        I64Sub,
+        LocalSet(wait),
+        LocalGet(byte),
+        LocalGet(width),
+        I32Add,
+        LocalSet(byte),
+        LocalGet(at_char),
+        I64Const(1),
+        I64Add,
+        LocalSet(at_char),
+        Br(1),
+        End,
+        End,
+        LocalGet(new),
+        If(BlockType::Empty),
+        LocalGet(new),
+        Return,
+        End,
+        // byte = the bytes to ask for, index = where in them the index goes
+        LocalGet(size),
+        I32Const(HEADER),
+        I32Add,
+        LocalSet(byte),
+        LocalGet(taken),
+        LocalGet(size),
+        I32LtU,
+        LocalGet(size),
+        I32Const(INDEX_MIN),
+        I32GeU,
+        I32And,
+        If(BlockType::Empty),
+        LocalGet(byte),
+        I32Const(3),
+        I32Add,
+        I32Const(-4),
+        I32And,
+        LocalTee(index),
+        LocalGet(taken),
+        I32Const(63),
+        I32Add,
+        I32Const(6),
+        I32ShrU,
+        I32Const(12),
+        I32Mul,
+        I32Add,
+        LocalSet(byte),
+        End,
+        LocalGet(byte),
+        Call(malloc),
+        LocalTee(new),
+        LocalGet(size),
+        I32Store(LENGTH),
+        LocalGet(new),
+        LocalGet(taken),
+        I32Store(COUNT),
+        LocalGet(new),
+        LocalGet(flags),
+        I32Const(::zrtl::string::TEXT as i32),
+        LocalGet(s),
+        Select,
+        I32Const(::zrtl::string::TEXT as i32),
+        I32And,
+        I32Const(INDEXED),
+        I32Const(0),
+        LocalGet(index),
+        Select,
+        I32Or,
+        I32Const(::zrtl::string::MAGIC as i32),
+        I32Or,
+        I32Store(FLAGS),
+        LocalGet(index),
+        If(BlockType::Empty),
+        LocalGet(index),
+        LocalGet(new),
+        I32Add,
+        LocalSet(index),
+        End,
+        Br(0),
+        End,
+        Unreachable,
+    ]);
+
+    let mut locals = vec![ValType::I32; 10];
+    locals.extend([ValType::I64; 2]);
+    Routine {
+        params: vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+        results: vec![ValType::I32],
+        locals,
+        code,
     }
 }

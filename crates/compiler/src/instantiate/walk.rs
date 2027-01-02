@@ -1201,6 +1201,25 @@ impl Instantiate {
         }))
     }
 
+    /// The type of a slice of a `ty`: a new list, or new text.
+    fn part_of(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Primitive(PrimitiveType::String) => Some(ty.clone()),
+            Type::Fiber(_) => None,
+            ty => self.item_of(ty).map(|element| array(element, None)),
+        }
+    }
+
+    /// Read a bound of a slice, or the step it takes.
+    fn bound(&mut self, b: &mut Body, bound: &mut Option<Box<Expr>>) -> CompilerResult<()> {
+        let Some(bound) = bound else {
+            return Ok(());
+        };
+        let known = self.expr(b, bound, &Type::Unknown)?;
+        self.positions(&known.ty, "a bound of a slice")
+            .map_err(|why| self.refuse(b.own, bound.span, why))
+    }
+
     /// The type of an element of a list, an array or a fiber.
     pub(super) fn item_of(&self, ty: &Type) -> Option<Type> {
         match ty {
@@ -1564,6 +1583,17 @@ impl Instantiate {
                         format!("a value of type {} has no elements", self.spell(&object.ty));
                     return Err(self.refuse(b.own, i.object.span, message));
                 }
+                if let TypedExpression::Range(range) = &mut i.index.node
+                    && let Some(part) = self.part_of(&object.ty)
+                {
+                    self.bound(b, &mut range.start)?;
+                    self.bound(b, &mut range.end)?;
+                    if part == Type::Primitive(PrimitiveType::String) {
+                        i.object.ty = part.clone();
+                    }
+                    e.ty = part.clone();
+                    return Ok(Known::of(part));
+                }
                 let index = self.expr(b, &mut i.index, &anything)?;
                 match &object.ty {
                     Type::Primitive(PrimitiveType::String) => {
@@ -1760,13 +1790,20 @@ impl Instantiate {
             }
             TypedExpression::Slice(s) => {
                 let object = self.expr(b, &mut s.object, &anything)?;
-                self.maybe(b, &mut s.start, &anything)?;
-                self.maybe(b, &mut s.end, &anything)?;
-                self.maybe(b, &mut s.step, &anything)?;
-                match object.ty {
-                    Type::Array { element_type, .. } => Known::of(array(*element_type, None)),
-                    ty => Known::of(ty),
+                let Some(part) = self.part_of(&object.ty) else {
+                    self.maybe(b, &mut s.start, &anything)?;
+                    self.maybe(b, &mut s.end, &anything)?;
+                    self.maybe(b, &mut s.step, &anything)?;
+                    return Ok(Known::of(object.ty));
+                };
+                self.bound(b, &mut s.start)?;
+                self.bound(b, &mut s.end)?;
+                self.bound(b, &mut s.step)?;
+                if part == Type::Primitive(PrimitiveType::String) {
+                    s.object.ty = part.clone();
                 }
+                e.ty = part.clone();
+                return Ok(Known::of(part));
             }
             TypedExpression::Path(path) => match path.segments.as_slice() {
                 [owner, variant] => self

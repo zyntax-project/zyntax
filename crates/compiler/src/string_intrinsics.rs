@@ -32,12 +32,37 @@ pub const CHAR_TEXT: &str = "zrtl_char_text";
 /// The character with a number.
 pub const CHAR_FROM_INT: &str = "zrtl_char_from_int";
 
+/// The characters of a string from one position up to another, every so
+/// many: both are positions in it or its length, in order.
+pub const STRING_SLICE: &str = "zrtl_string_slice";
 /// Says that a list has nothing at an index.
 pub const LIST_INDEX_ERROR: &str = "zrtl_list_index_error";
+/// Says that a list or a string does not have the part asked for.
+pub const SLICE_ERROR: &str = "zrtl_slice_error";
+/// Says that a slice cannot go on by what it was told to.
+pub const SLICE_STEP_ERROR: &str = "zrtl_slice_step_error";
 
 /// What a call gives in place of a character when there is none, and what
 /// one that only says what was wrong gives always. The caller stops there.
 const NO_CHAR: i32 = -1;
+
+const START_SIGNED: i32 = 1;
+const END_SIGNED: i32 = 2;
+const INCLUSIVE: i32 = 4;
+const TEXT: i32 = 8;
+
+/// What [`SLICE_ERROR`] is told of the bounds it is given.
+pub fn slice_flags(start_signed: bool, end_signed: bool, inclusive: bool, text: bool) -> i32 {
+    [
+        (start_signed, START_SIGNED),
+        (end_signed, END_SIGNED),
+        (inclusive, INCLUSIVE),
+        (text, TEXT),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .sum()
+}
 
 /// Compare two ZRTL strings for equality. Returns `1` for equal, `0`
 /// otherwise.
@@ -129,12 +154,98 @@ fn list_index_error(index: i64, signed: bool, len: i64) -> String {
     )
 }
 
+fn slice_error(start: i64, end: i64, flags: i32, len: i64) -> String {
+    let (what, one) = if flags & TEXT != 0 {
+        ("string", "character")
+    } else {
+        ("list", "element")
+    };
+    let (start_signed, end_signed) = (flags & START_SIGNED != 0, flags & END_SIGNED != 0);
+    let dots = if flags & INCLUSIVE != 0 { "..=" } else { ".." };
+    // Two bounds that are both there are in the wrong order.
+    let there = |bound: i64| (0..=len).contains(&bound);
+    let why = if there(start) && there(end) && start > end {
+        "ends before it starts"
+    } else {
+        "is out of range"
+    };
+    format!(
+        "{what} slice {}{dots}{} {why}: the {what} has {}",
+        spelled(start, start_signed),
+        spelled(end, end_signed),
+        counted(len, one)
+    )
+}
+
+fn slice_step_error(step: i64, signed: bool) -> String {
+    format!(
+        "slice step {} is not a positive number",
+        spelled(step, signed)
+    )
+}
+
+/// The characters of `s` from `start` up to `end`, every `step` of them.
+///
+/// # Safety
+///
+/// `s` must be null or point at a valid ZRTL string, and the numbers be as
+/// [`STRING_SLICE`] says, with a positive `step`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zrtl_string_slice(
+    s: *const i32,
+    start: i64,
+    end: i64,
+    step: i64,
+) -> *mut i32 {
+    use ::zrtl::string::{
+        string_as_bytes, string_char_offset, string_char_range, string_flags, string_slice,
+    };
+    if s.is_null() || start >= end {
+        return ::zrtl::string::string_new("");
+    }
+    if step == 1 {
+        let at = |index: i64| unsafe { string_char_offset(s, index as usize) };
+        return match (at(start), at(end)) {
+            (Some(start), Some(end)) => unsafe { string_slice(s, start, end) },
+            _ => ::zrtl::string::string_new(""),
+        };
+    }
+    let (bytes, flags) = unsafe { (string_as_bytes(s), string_flags(s)) };
+    let mut taken = Vec::new();
+    let mut at = Some(start);
+    while let Some(index) = at.filter(|at| *at < end) {
+        if let Some(range) = unsafe { string_char_range(s, index as usize) } {
+            taken.extend_from_slice(&bytes[range]);
+        }
+        at = index.checked_add(step);
+    }
+    if flags & ::zrtl::string::TEXT == 0 {
+        return ::zrtl::string::bytes_new(&taken);
+    }
+    ::zrtl::string::string_from_bytes(&taken)
+}
+
 /// Stop: a list of `len` elements has none at `index`. `signed` is as
 /// [`zrtl_string_char`] has it.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn zrtl_list_index_error(index: i64, signed: i32, len: i64) -> i32 {
     stop(&list_index_error(index, signed != 0, len))
+}
+
+/// Stop: what has `len` elements has no part from `start` to `end`.
+/// `flags` are those of [`slice_flags`].
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn zrtl_slice_error(start: i64, end: i64, flags: i32, len: i64) -> i32 {
+    stop(&slice_error(start, end, flags, len))
+}
+
+/// Stop: a slice takes every `step` elements.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn zrtl_slice_step_error(step: i64, signed: i32) -> i32 {
+    stop(&slice_step_error(step, signed != 0))
 }
 
 fn spelled(value: i64, signed: bool) -> String {
@@ -230,7 +341,7 @@ fn held(found: Result<char, String>) -> i32 {
 
 /// `(name, function pointer)` of each intrinsic, for compiled code.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn string_runtime_symbols() -> [(&'static str, *const u8); 7] {
+pub fn string_runtime_symbols() -> [(&'static str, *const u8); 10] {
     [
         (STRING_EQUALS, zrtl_string_equals as *const u8),
         (STRING_COMPARE, zrtl_string_compare as *const u8),
@@ -238,14 +349,17 @@ pub fn string_runtime_symbols() -> [(&'static str, *const u8); 7] {
         (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8),
         (CHAR_TEXT, zrtl_char_text as *const u8),
         (CHAR_FROM_INT, zrtl_char_from_int as *const u8),
+        (STRING_SLICE, zrtl_string_slice as *const u8),
         (LIST_INDEX_ERROR, zrtl_list_index_error as *const u8),
+        (SLICE_ERROR, zrtl_slice_error as *const u8),
+        (SLICE_STEP_ERROR, zrtl_slice_step_error as *const u8),
     ]
 }
 
 /// `(name, function pointer, parameters)` of each intrinsic, for an
 /// interpreter.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 10] {
     unsafe extern "C" fn char(s: *const i32, index: i64, signed: i32) -> i32 {
         held(unsafe { char_at(s, index, signed != 0) })
     }
@@ -255,6 +369,12 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
     extern "C" fn index_error(index: i64, signed: i32, len: i64) -> i32 {
         held(Err(list_index_error(index, signed != 0, len)))
     }
+    extern "C" fn part_error(start: i64, end: i64, flags: i32, len: i64) -> i32 {
+        held(Err(slice_error(start, end, flags, len)))
+    }
+    extern "C" fn step_error(step: i64, signed: i32) -> i32 {
+        held(Err(slice_step_error(step, signed != 0)))
+    }
     [
         (STRING_EQUALS, zrtl_string_equals as *const u8, 2),
         (STRING_COMPARE, zrtl_string_compare as *const u8, 2),
@@ -262,7 +382,10 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
         (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8, 1),
         (CHAR_TEXT, zrtl_char_text as *const u8, 1),
         (CHAR_FROM_INT, from_int as *const u8, 2),
+        (STRING_SLICE, zrtl_string_slice as *const u8, 4),
         (LIST_INDEX_ERROR, index_error as *const u8, 3),
+        (SLICE_ERROR, part_error as *const u8, 4),
+        (SLICE_STEP_ERROR, step_error as *const u8, 2),
     ]
 }
 
@@ -270,7 +393,7 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
 /// call checks its callee's type here, and the callers of these pass and
 /// take `i64`.
 #[cfg(target_arch = "wasm32")]
-pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 10] {
     fn at(s: i64) -> *const i32 {
         s as usize as *const i32
     }
@@ -292,8 +415,17 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
     extern "C" fn from_int(value: i64, signed: i64) -> i64 {
         held(char_from_int(value, signed != 0)) as i64
     }
+    extern "C" fn slice(s: i64, start: i64, end: i64, step: i64) -> i64 {
+        unsafe { zrtl_string_slice(at(s), start, end, step) as usize as i64 }
+    }
     extern "C" fn index_error(index: i64, signed: i64, len: i64) -> i64 {
         held(Err(list_index_error(index, signed != 0, len))) as i64
+    }
+    extern "C" fn part_error(start: i64, end: i64, flags: i64, len: i64) -> i64 {
+        held(Err(slice_error(start, end, flags as i32, len))) as i64
+    }
+    extern "C" fn step_error(step: i64, signed: i64) -> i64 {
+        held(Err(slice_step_error(step, signed != 0))) as i64
     }
     [
         (STRING_EQUALS, equals as *const u8, 2),
@@ -302,7 +434,10 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
         (STRING_CHAR_COUNT, count as *const u8, 1),
         (CHAR_TEXT, text as *const u8, 1),
         (CHAR_FROM_INT, from_int as *const u8, 2),
+        (STRING_SLICE, slice as *const u8, 4),
         (LIST_INDEX_ERROR, index_error as *const u8, 3),
+        (SLICE_ERROR, part_error as *const u8, 4),
+        (SLICE_STEP_ERROR, step_error as *const u8, 2),
     ]
 }
 
@@ -319,7 +454,7 @@ pub fn can_fail(symbol: &str) -> bool {
 
 /// Whether `symbol` does nothing but say why the program stops.
 fn only_fails(symbol: &str) -> bool {
-    matches!(symbol, LIST_INDEX_ERROR)
+    matches!(symbol, LIST_INDEX_ERROR | SLICE_ERROR | SLICE_STEP_ERROR)
 }
 
 /// Whether `symbol` is one of these: it reads its arguments, keeps none and
@@ -327,7 +462,7 @@ fn only_fails(symbol: &str) -> bool {
 pub fn is_string_intrinsic(symbol: &str) -> bool {
     is_string_comparison(symbol)
         || can_fail(symbol)
-        || matches!(symbol, STRING_CHAR_COUNT | CHAR_TEXT)
+        || matches!(symbol, STRING_CHAR_COUNT | CHAR_TEXT | STRING_SLICE)
 }
 
 #[cfg(test)]
@@ -404,6 +539,41 @@ mod tests {
     }
 
     #[test]
+    fn a_slice_takes_characters() {
+        for text in ["", "a", "hello", "h\u{e9}l\u{20ac}\u{1f600}o"] {
+            for text in [text.to_string(), text.repeat(40)] {
+                let s = string_new(&text);
+                let chars: Vec<char> = text.chars().collect();
+                let len = chars.len();
+                for start in (0..=len).filter(|at| *at < 7 || at + 3 > len) {
+                    for end in (start..=len).filter(|at| *at < 9 || at + 3 > len) {
+                        for step in [1, 2, 7, i64::MAX] {
+                            let want: String = chars[start..end]
+                                .iter()
+                                .step_by(usize::try_from(step).unwrap_or(usize::MAX))
+                                .collect();
+                            unsafe {
+                                let part = zrtl_string_slice(s, start as i64, end as i64, step);
+                                assert_eq!(
+                                    ::zrtl::string::string_as_str(part),
+                                    Some(want.as_str()),
+                                    "{start}..{end} by {step} of {text}"
+                                );
+                                assert_eq!(
+                                    zrtl_string_char_count(part),
+                                    want.chars().count() as i64
+                                );
+                                string_free(part);
+                            }
+                        }
+                    }
+                }
+                unsafe { string_free(s) };
+            }
+        }
+    }
+
+    #[test]
     fn what_is_said_of_a_position_in_a_list() {
         assert_eq!(
             list_index_error(5, true, 5),
@@ -411,6 +581,29 @@ mod tests {
         );
         assert!(
             list_index_error(-1, true, 1).ends_with("-1 is out of range: the list has 1 element")
+        );
+        let error = |start, end, inclusive, text, len| {
+            slice_error(start, end, slice_flags(true, true, inclusive, text), len)
+        };
+        assert_eq!(
+            error(2, 9, false, false, 5),
+            "list slice 2..9 is out of range: the list has 5 elements"
+        );
+        assert_eq!(
+            error(-1, 5, true, true, 5),
+            "string slice -1..=5 is out of range: the string has 5 characters"
+        );
+        assert_eq!(
+            error(3, 2, false, false, 5),
+            "list slice 3..2 ends before it starts: the list has 5 elements"
+        );
+        assert!(
+            slice_error(-1, 0, slice_flags(false, true, false, false), 1)
+                .contains("18446744073709551615..0 is out of range")
+        );
+        assert_eq!(
+            slice_step_error(0, true),
+            "slice step 0 is not a positive number"
         );
     }
 

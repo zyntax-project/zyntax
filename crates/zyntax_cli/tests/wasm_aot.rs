@@ -35,6 +35,9 @@ let text = '';
 const env = {
     putchar: (c) => { text += String.fromCharCode(c); return c; },
     zrtl_string_index_error: (index, length) => { text += `index ${index} of ${length}\n`; },
+    zrtl_list_index_error: (index, signed, length) => { text += `list index ${index} of ${length}\n`; return 0; },
+    zrtl_slice_error: (start, end, flags, length) => { text += `slice ${start} ${end} ${flags} of ${length}\n`; return 0; },
+    zrtl_slice_step_error: (step) => { text += `step ${step}\n`; return 0; },
     zrtl_char_number_error: (number) => { text += `number ${number}\n`; },
 };
 const compiled = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
@@ -236,4 +239,108 @@ fn a_native_library_is_refused() {
     let text = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(!output.status.success() && !wasm.exists(), "{text}");
     assert!(text.contains("native librar"), "{text}");
+}
+
+const PRINT_I64: &str = "
+extern def putchar(c: i32): i32
+
+def digits(n: i64) {
+    if n >= 10 { digits(n / 10) }
+    putchar((48 + n % 10) as i32)
+}
+
+def print_i64(n: i64) {
+    digits(n)
+    putchar(10)
+}
+";
+
+#[test]
+fn loops_and_slices_run() {
+    let program = r#"
+def letters(text: String): i64 {
+    let mut h: i64 = 7
+    for c in text { h = (h * 31 + (c as i64)) % 1000003 }
+    return h
+}
+
+def total(xs: List<i64>): i64 {
+    let mut n: i64 = 0
+    for x in xs {
+        if x == 2 { continue }
+        if x == 90 { break }
+        n = n * 10 + x
+    }
+    return n
+}
+
+def main(): i64 {
+    let text = "aé€😀z"
+    print_i64(letters(text))
+    print_i64(letters(text[1..4]))
+    print_i64(letters(text[2:]))
+    print_i64(letters(text[0:5:2]))
+    print_i64(text[1..=3].len())
+    if text[1..2] == "é" { print_i64(1) }
+    let xs: List<i64> = [1, 2, 3, 4, 90, 5]
+    print_i64(total(xs))
+    print_i64(total(xs[0..3]))
+    print_i64(total(xs[1:4:2]))
+    xs[1] = 7
+    print_i64(total(xs[1..=2]))
+    print_i64(xs[xs.len() - 1])
+    return 0
+}
+"#;
+    if let Some(text) = build_and_run("sequences", &format!("{PRINT_I64}{program}")) {
+        assert_eq!(
+            text,
+            "947771\n820246\n230299\n561160\n3\n1\n134\n13\n4\n73\n5\nmain: 0\n"
+        );
+    }
+}
+
+#[test]
+fn a_list_position_or_slice_out_of_range_is_reported() {
+    for (name, body, why) in [
+        (
+            "list_past_the_end",
+            "print_i64(xs[i + 3])",
+            "list index 3 of 3",
+        ),
+        (
+            "list_written_below_zero",
+            "xs[i - 1] = 5",
+            "list index -1 of 3",
+        ),
+        (
+            "list_slice",
+            "print_i64(xs[i + 2..9].len())",
+            "slice 2 9 3 of 3",
+        ),
+        (
+            "text_slice",
+            "print_i64(\"é€\"[i - 1..=5].len())",
+            "slice -1 5 15 of 2",
+        ),
+        ("slice_step", "print_i64(xs[0:3:i].len())", "step 0"),
+    ] {
+        let program = format!(
+            "{PRINT_I64}
+def act(xs: List<i64>, i: i64) {{
+    {body}
+}}
+
+def main(): i64 {{
+    print_i64(1)
+    act([1, 2, 3], 0)
+    print_i64(2)
+    return 0
+}}
+"
+        );
+        if let Some(text) = build_and_run(name, &program) {
+            assert_eq!(text, format!("1\n{why}\nstopped\n"), "{name}");
+        }
+    }
 }

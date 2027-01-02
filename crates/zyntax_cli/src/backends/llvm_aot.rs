@@ -36,14 +36,13 @@ const LIBRARY_SEARCH_PATHS: &[&str] = &["C:\\Windows\\System32", "C:\\Program Fi
 ))]
 const LIBRARY_SEARCH_PATHS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 
-/// The runtime's string comparisons and characters, and what it says of a
-/// position that is not there, which lowering calls by name. An executable
-/// links no runtime, so it carries them. A string's byte length is at its
-/// start, its count of characters after that and its flags at 12. Its bytes
-/// follow a header of `zrtl::string::STRING_HEADER_SIZE`, and the index of
-/// its characters follows those in one that has it. A null one sorts first
-/// and has no characters. What cannot be answered ends the program with a
-/// message.
+/// The runtime's string comparisons, characters and slices, and what it says
+/// of a position that is not there, which lowering calls by name. An
+/// executable links no runtime, so it carries them. A string's byte length
+/// is at its start, its count of characters after that and its flags at 12.
+/// Its bytes follow a header of `zrtl::string::STRING_HEADER_SIZE`, and the
+/// index of its characters follows those in one that has it. A null one
+/// sorts first and has no characters. What cannot be answered ends the program with a message.
 #[cfg(feature = "llvm-backend")]
 const STRING_INTRINSICS_IR: &str = r#"
 @zrtl.index_signed = private unnamed_addr constant [75 x i8] c"runtime error: string index %lld is out of range: the string has %u %s\0A\00\00\00\00"
@@ -53,10 +52,23 @@ const STRING_INTRINSICS_IR: &str = r#"
 @zrtl.number_signed = private unnamed_addr constant [56 x i8] c"runtime error: %lld is not the number of a character\0A\00\00\00"
 @zrtl.number_unsigned = private unnamed_addr constant [56 x i8] c"runtime error: %llu is not the number of a character\0A\00\00\00"
 @zrtl.list_index_signed = private unnamed_addr constant [70 x i8] c"runtime error: list index %lld is out of range: the list has %lld %s\0A\00"
+@zrtl.step_signed = private unnamed_addr constant [57 x i8] c"runtime error: slice step %lld is not a positive number\0A\00"
+@zrtl.slice_signed_signed = private unnamed_addr constant [59 x i8] c"runtime error: %s slice %lld%s%lld %s: the %s has %lld %s\0A\00"
+@zrtl.slice_signed_unsigned = private unnamed_addr constant [59 x i8] c"runtime error: %s slice %lld%s%llu %s: the %s has %lld %s\0A\00"
 @zrtl.list_index_unsigned = private unnamed_addr constant [70 x i8] c"runtime error: list index %llu is out of range: the list has %lld %s\0A\00"
+@zrtl.step_unsigned = private unnamed_addr constant [57 x i8] c"runtime error: slice step %llu is not a positive number\0A\00"
+@zrtl.slice_unsigned_signed = private unnamed_addr constant [59 x i8] c"runtime error: %s slice %llu%s%lld %s: the %s has %lld %s\0A\00"
+@zrtl.slice_unsigned_unsigned = private unnamed_addr constant [59 x i8] c"runtime error: %s slice %llu%s%llu %s: the %s has %lld %s\0A\00"
 @zrtl.one_element = private unnamed_addr constant [8 x i8] c"element\00"
 @zrtl.elements = private unnamed_addr constant [9 x i8] c"elements\00"
+@zrtl.list = private unnamed_addr constant [5 x i8] c"list\00"
+@zrtl.string = private unnamed_addr constant [7 x i8] c"string\00"
+@zrtl.dots = private unnamed_addr constant [3 x i8] c"..\00"
+@zrtl.dots_last = private unnamed_addr constant [4 x i8] c"..=\00"
+@zrtl.outside = private unnamed_addr constant [16 x i8] c"is out of range\00"
+@zrtl.backwards = private unnamed_addr constant [22 x i8] c"ends before it starts\00"
 
+declare ptr @malloc(i64)
 declare i32 @memcmp(ptr, ptr, i64)
 declare i32 @fflush(ptr)
 declare i32 @dprintf(i32, ptr, ...)
@@ -198,6 +210,192 @@ refused:
   unreachable
 }
 
+define linkonce_odr i64 @zrtl.char_width(ptr %at, i1 %single) nounwind {
+entry:
+  br i1 %single, label %one, label %wide
+one:
+  ret i64 1
+wide:
+  %lead = load i8, ptr %at, align 1
+  %two = icmp uge i8 %lead, 192
+  %three = icmp uge i8 %lead, 224
+  %four = icmp uge i8 %lead, 240
+  %two64 = zext i1 %two to i64
+  %three64 = zext i1 %three to i64
+  %four64 = zext i1 %four to i64
+  %a = add i64 %two64, %three64
+  %b = add i64 %a, %four64
+  %width = add i64 %b, 1
+  ret i64 %width
+}
+
+define linkonce_odr ptr @zrtl_string_slice(ptr %s, i64 %start, i64 %end, i64 %step) nounwind {
+entry:
+  %none = icmp eq ptr %s, null
+  br i1 %none, label %measured, label %find
+find:
+  %len32 = load i32, ptr %s, align 4
+  %len = zext i32 %len32 to i64
+  %count = call i64 @zrtl_string_char_count(ptr %s)
+  %single = icmp eq i64 %len, %count
+  %flags_at = getelementptr i8, ptr %s, i64 12
+  %flags = load i32, ptr %flags_at, align 4
+  %bytes = getelementptr i8, ptr %s, i64 16
+  br label %seek
+seek:
+  ; The first character is found from the index when there is one.
+  %index_flag = and i32 %flags, 8
+  %indexed = icmp ne i32 %index_flag, 0
+  %within = icmp slt i64 %start, %end
+  %jump = and i1 %indexed, %within
+  br i1 %jump, label %record, label %walk
+record:
+  %padded = add i64 %len, 3
+  %records_at = and i64 %padded, -4
+  %records = getelementptr i8, ptr %bytes, i64 %records_at
+  %block = lshr i64 %start, 6
+  %block_at = mul i64 %block, 12
+  %rec = getelementptr i8, ptr %records, i64 %block_at
+  %rec_off32 = load i32, ptr %rec, align 1
+  %rec_off = zext i32 %rec_off32 to i64
+  %from_record = getelementptr i8, ptr %bytes, i64 %rec_off
+  %rec_first = and i64 %start, -64
+  br label %walk
+walk:
+  %at = phi ptr [ %bytes, %seek ], [ %from_record, %record ], [ %at_next, %walk_on ]
+  %i = phi i64 [ 0, %seek ], [ %rec_first, %record ], [ %i_next, %walk_on ]
+  %there = icmp uge i64 %i, %start
+  br i1 %there, label %measured, label %walk_on
+walk_on:
+  %walk_width = call i64 @zrtl.char_width(ptr %at, i1 %single)
+  %at_next = getelementptr i8, ptr %at, i64 %walk_width
+  %i_next = add i64 %i, 1
+  br label %walk
+
+measured:
+  %first = phi ptr [ null, %entry ], [ %at, %walk ]
+  %narrow = phi i1 [ true, %entry ], [ %single, %walk ]
+  %kind = phi i32 [ 1, %entry ], [ %flags, %walk ]
+  ; The bytes and the characters taken.
+  br label %measure
+measure:
+  %m_at = phi ptr [ %first, %measured ], [ %m_at_next, %measure_on ]
+  %m_i = phi i64 [ %start, %measured ], [ %m_i_next, %measure_on ]
+  %m_wait = phi i64 [ 0, %measured ], [ %m_wait_next, %measure_on ]
+  %size = phi i64 [ 0, %measured ], [ %size_next, %measure_on ]
+  %taken = phi i64 [ 0, %measured ], [ %taken_next, %measure_on ]
+  %m_more = icmp slt i64 %m_i, %end
+  br i1 %m_more, label %measure_on, label %make
+measure_on:
+  %m_width = call i64 @zrtl.char_width(ptr %m_at, i1 %narrow)
+  %m_take = icmp eq i64 %m_wait, 0
+  %m_bytes = select i1 %m_take, i64 %m_width, i64 0
+  %m_one = zext i1 %m_take to i64
+  %size_next = add i64 %size, %m_bytes
+  %taken_next = add i64 %taken, %m_one
+  %m_left = select i1 %m_take, i64 %step, i64 %m_wait
+  %m_wait_next = sub i64 %m_left, 1
+  %m_at_next = getelementptr i8, ptr %m_at, i64 %m_width
+  %m_i_next = add i64 %m_i, 1
+  br label %measure
+
+make:
+  %wide = icmp ult i64 %taken, %size
+  %long = icmp uge i64 %size, 64
+  %has_index = and i1 %wide, %long
+  %data_end = add i64 %size, 16
+  %data_padded = add i64 %data_end, 3
+  %index_at = and i64 %data_padded, -4
+  %blocks_up = add i64 %taken, 63
+  %blocks = lshr i64 %blocks_up, 6
+  %index_size = mul i64 %blocks, 12
+  %with_index = add i64 %index_at, %index_size
+  %total = select i1 %has_index, i64 %with_index, i64 %data_end
+  %new = call ptr @malloc(i64 %total)
+  %size32 = trunc i64 %size to i32
+  %taken32 = trunc i64 %taken to i32
+  store i32 %size32, ptr %new, align 4
+  %new_count = getelementptr i8, ptr %new, i64 4
+  store i32 %taken32, ptr %new_count, align 4
+  %new_aux = getelementptr i8, ptr %new, i64 8
+  store i32 0, ptr %new_aux, align 4
+  %text = and i32 %kind, 1
+  %index_bit = select i1 %has_index, i32 8, i32 0
+  %new_bits = or i32 %text, %index_bit
+  %new_flags = or i32 %new_bits, -2147483648
+  %new_flags_at = getelementptr i8, ptr %new, i64 12
+  store i32 %new_flags, ptr %new_flags_at, align 4
+  %data = getelementptr i8, ptr %new, i64 16
+  %index = getelementptr i8, ptr %new, i64 %index_at
+  br label %copy
+
+copy:
+  %c_at = phi ptr [ %first, %make ], [ %c_at_next, %copy_next ]
+  %c_i = phi i64 [ %start, %make ], [ %c_i_next, %copy_next ]
+  %c_wait = phi i64 [ 0, %make ], [ %c_wait_next, %copy_next ]
+  %off = phi i64 [ 0, %make ], [ %off_next, %copy_next ]
+  %k = phi i64 [ 0, %make ], [ %k_next, %copy_next ]
+  %c_more = icmp slt i64 %c_i, %end
+  br i1 %c_more, label %copy_on, label %made
+copy_on:
+  %c_width = call i64 @zrtl.char_width(ptr %c_at, i1 %narrow)
+  %c_take = icmp eq i64 %c_wait, 0
+  br i1 %c_take, label %take, label %copy_next
+take:
+  br i1 %has_index, label %note, label %move
+note:
+  ; Each block of 64 characters has its offset, and then those of every
+  ; eighth character in it from there.
+  %k_block = lshr i64 %k, 6
+  %k_rec_at = mul i64 %k_block, 12
+  %k_rec = getelementptr i8, ptr %index, i64 %k_rec_at
+  %k_in = and i64 %k, 63
+  %k_first = icmp eq i64 %k_in, 0
+  br i1 %k_first, label %note_block, label %note_within
+note_block:
+  %off32 = trunc i64 %off to i32
+  store i32 %off32, ptr %k_rec, align 1
+  %subs = getelementptr i8, ptr %k_rec, i64 4
+  store i64 0, ptr %subs, align 1
+  br label %move
+note_within:
+  %k_low = and i64 %k, 7
+  %k_eighth = icmp eq i64 %k_low, 0
+  br i1 %k_eighth, label %note_sub, label %move
+note_sub:
+  %block_off32 = load i32, ptr %k_rec, align 1
+  %block_off = zext i32 %block_off32 to i64
+  %sub_off = sub i64 %off, %block_off
+  %sub8 = trunc i64 %sub_off to i8
+  %k_sub = lshr i64 %k_in, 3
+  %k_sub_at = add i64 %k_sub, 3
+  %sub_ptr = getelementptr i8, ptr %k_rec, i64 %k_sub_at
+  store i8 %sub8, ptr %sub_ptr, align 1
+  br label %move
+move:
+  %moved = phi i64 [ 0, %take ], [ 0, %note_block ], [ 0, %note_within ], [ 0, %note_sub ], [ %moved_next, %move ]
+  %from_at = getelementptr i8, ptr %c_at, i64 %moved
+  %byte = load i8, ptr %from_at, align 1
+  %to_off = add i64 %off, %moved
+  %to_at = getelementptr i8, ptr %data, i64 %to_off
+  store i8 %byte, ptr %to_at, align 1
+  %moved_next = add i64 %moved, 1
+  %moved_all = icmp eq i64 %moved_next, %c_width
+  br i1 %moved_all, label %copy_next, label %move
+copy_next:
+  %grown = phi i64 [ 0, %copy_on ], [ %c_width, %move ]
+  %one = phi i64 [ 0, %copy_on ], [ 1, %move ]
+  %left = phi i64 [ %c_wait, %copy_on ], [ %step, %move ]
+  %off_next = add i64 %off, %grown
+  %k_next = add i64 %k, %one
+  %c_wait_next = sub i64 %left, 1
+  %c_at_next = getelementptr i8, ptr %c_at, i64 %c_width
+  %c_i_next = add i64 %c_i, 1
+  br label %copy
+made:
+  ret ptr %new
+}
+
 define linkonce_odr i32 @zrtl_list_index_error(i64 %index, i32 %signed, i64 %len) nounwind {
 entry:
   %is_signed = icmp ne i32 %signed, 0
@@ -206,6 +404,47 @@ entry:
   %noun = select i1 %single, ptr @zrtl.one_element, ptr @zrtl.elements
   %flushed = call i32 @fflush(ptr null)
   %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, i64 %index, i64 %len, ptr %noun)
+  call void @exit(i32 1)
+  unreachable
+}
+
+define linkonce_odr i32 @zrtl_slice_step_error(i64 %step, i32 %signed) nounwind {
+entry:
+  %is_signed = icmp ne i32 %signed, 0
+  %format = select i1 %is_signed, ptr @zrtl.step_signed, ptr @zrtl.step_unsigned
+  %flushed = call i32 @fflush(ptr null)
+  %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, i64 %step)
+  call void @exit(i32 1)
+  unreachable
+}
+
+define linkonce_odr i32 @zrtl_slice_error(i64 %start, i64 %end, i32 %flags, i64 %len) nounwind {
+entry:
+  %start_bit = and i32 %flags, 1
+  %end_bit = and i32 %flags, 2
+  %last_bit = and i32 %flags, 4
+  %text_bit = and i32 %flags, 8
+  %start_signed = icmp ne i32 %start_bit, 0
+  %end_signed = icmp ne i32 %end_bit, 0
+  %last = icmp ne i32 %last_bit, 0
+  %text = icmp ne i32 %text_bit, 0
+  %both = select i1 %end_signed, ptr @zrtl.slice_signed_signed, ptr @zrtl.slice_signed_unsigned
+  %neither = select i1 %end_signed, ptr @zrtl.slice_unsigned_signed, ptr @zrtl.slice_unsigned_unsigned
+  %format = select i1 %start_signed, ptr %both, ptr %neither
+  %what = select i1 %text, ptr @zrtl.string, ptr @zrtl.list
+  %dots = select i1 %last, ptr @zrtl.dots_last, ptr @zrtl.dots
+  %start_there = icmp ule i64 %start, %len
+  %end_there = icmp ule i64 %end, %len
+  %there = and i1 %start_there, %end_there
+  %after = icmp ugt i64 %start, %end
+  %turned = and i1 %there, %after
+  %why = select i1 %turned, ptr @zrtl.backwards, ptr @zrtl.outside
+  %single = icmp eq i64 %len, 1
+  %one = select i1 %text, ptr @zrtl.one_character, ptr @zrtl.one_element
+  %many = select i1 %text, ptr @zrtl.characters, ptr @zrtl.elements
+  %noun = select i1 %single, ptr %one, ptr %many
+  %flushed = call i32 @fflush(ptr null)
+  %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, ptr %what, i64 %start, ptr %dots, i64 %end, ptr %why, ptr %what, i64 %len, ptr %noun)
   call void @exit(i32 1)
   unreachable
 }
@@ -258,8 +497,8 @@ define linkonce_odr i32 @zrtl_string_equals(ptr %a, ptr %b) nounwind {
 #[cfg(feature = "llvm-backend")]
 fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), String> {
     use zyntax_compiler::string_intrinsics::{
-        CHAR_FROM_INT, LIST_INDEX_ERROR, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE,
-        STRING_EQUALS,
+        CHAR_FROM_INT, LIST_INDEX_ERROR, SLICE_ERROR, SLICE_STEP_ERROR, STRING_CHAR,
+        STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS, STRING_SLICE,
     };
     let called = [
         STRING_COMPARE,
@@ -267,7 +506,10 @@ fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), Stri
         STRING_CHAR,
         STRING_CHAR_COUNT,
         CHAR_FROM_INT,
+        STRING_SLICE,
         LIST_INDEX_ERROR,
+        SLICE_ERROR,
+        SLICE_STEP_ERROR,
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());

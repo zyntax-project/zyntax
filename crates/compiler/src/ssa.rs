@@ -5458,6 +5458,11 @@ impl SsaBuilder {
                 let mut block_id = block_id;
                 let object = &index_expr.object;
                 let index = &index_expr.index;
+                if let Some(part) = positions::Part::of_index(index)
+                    && self.part_type(&self.resolve_expr_type(object)).is_some()
+                {
+                    return self.emit_slice(block_id, object, part, expr.span);
+                }
                 let object_val = self.translate_operand(&mut block_id, object)?;
                 let index_val = self.translate_operand(&mut block_id, index)?;
 
@@ -7194,10 +7199,15 @@ impl SsaBuilder {
                 expr.span,
                 "a list comprehension is not supported; fill the list in a loop",
             )),
-            TypedExpression::Slice(_) => Err(patterns::refuse(
-                expr.span,
-                "a slice expression is not supported; copy the elements in a loop",
-            )),
+            TypedExpression::Slice(slice) => {
+                let part = positions::Part {
+                    start: slice.start.as_deref(),
+                    end: slice.end.as_deref(),
+                    inclusive: false,
+                    step: slice.step.as_deref(),
+                };
+                self.emit_slice(block_id, &slice.object, part, expr.span)
+            }
             TypedExpression::ImportModifier(_) => Err(patterns::refuse(
                 expr.span,
                 "an import used as a value is not supported",
@@ -13513,6 +13523,11 @@ impl SsaBuilder {
                 // whole function gets silently dropped by the
                 // analysis-error swallow in `lower_declaration`.
                 let object_ty = self.resolve_expr_type(&index_expr.object);
+                if matches!(index_expr.index.node, TypedExpression::Range(_))
+                    && let Some(part) = self.part_type(&object_ty)
+                {
+                    return part;
+                }
                 match &object_ty {
                     Type::Primitive(zyntax_typed_ast::PrimitiveType::String) => {
                         Type::Primitive(zyntax_typed_ast::PrimitiveType::Char)
@@ -13538,6 +13553,9 @@ impl SsaBuilder {
                     _ => node.ty.clone(),
                 }
             }
+            TypedExpression::Slice(slice) => self
+                .part_type(&self.resolve_expr_type(&slice.object))
+                .unwrap_or_else(|| node.ty.clone()),
             TypedExpression::If(branches) if matches!(node.ty, Type::Unknown) => {
                 let then_ty = self.resolve_expr_type(&branches.then_branch);
                 if then_ty == self.resolve_expr_type(&branches.else_branch) {
@@ -14084,6 +14102,11 @@ impl SsaBuilder {
                 Ok(value)
             }
 
+            TypedExpression::Slice(_) => Err(patterns::refuse(
+                target.span,
+                "a slice cannot be assigned to: it is a copy",
+            )),
+
             // Invalid assignment target
             _ => Err(crate::CompilerError::Analysis(format!(
                 "Invalid assignment target: {:?}",
@@ -14238,6 +14261,16 @@ impl SsaBuilder {
                 if characters::is_text(&self.resolve_expr_type(&index_expr.object)) {
                     return Err(crate::CompilerError::Lowering(
                         characters::UNCHANGING.to_string(),
+                    ));
+                }
+                if positions::Part::of_index(&index_expr.index).is_some()
+                    && self
+                        .part_type(&self.resolve_expr_type(&index_expr.object))
+                        .is_some()
+                {
+                    return Err(patterns::refuse(
+                        target.span,
+                        "a slice cannot be assigned to: it is a copy",
                     ));
                 }
 

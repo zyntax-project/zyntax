@@ -16,6 +16,7 @@ mod lists;
 mod loops;
 mod names;
 mod shared_lists;
+mod slices;
 mod text;
 mod type_arguments;
 

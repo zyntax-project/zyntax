@@ -102,6 +102,11 @@ async function main() {
             "34745725805430",
         ],
         [
+            "loops and slices",
+            "def letters(text: String): i64 {\n    let mut h: i64 = 7\n    for c in text { h = (h * 31 + (c as i64)) % 1000003 }\n    return h\n}\n\ndef total(xs: List<i64>): i64 {\n    let mut n: i64 = 0\n    for x in xs {\n        if x == 2 { continue }\n        if x == 90 { break }\n        n = n * 10 + x\n    }\n    return n\n}\n\ndef main(): i64 {\n    let text = \"aé€😀z\"\n    let xs: List<i64> = [1, 2, 3, 4, 90, 5]\n    let mut h = letters(text) + letters(text[1..4]) + letters(text[0:5:2])\n    h = h * 1000 + total(xs)\n    h = h * 100 + total(xs[1:4:2]) + total(xs[0..=2])\n    return h\n}\n",
+            "232917713417",
+        ],
+        [
             "the text of a character",
             "def main(): i64 {\n    let a = \"hé\"[1] as String\n    let b = 'x' as String\n    return a.len() + b.len() + ((a == \"é\") as i64)\n}\n",
             "3",
@@ -134,6 +139,21 @@ async function main() {
             /string index 5 is out of range: the string has 5 characters/.test(r.output),
             `got '${r.output}'`,
         );
+    }
+
+    for (const [body, says] of [
+        ["return xs[i]", "list index 3 is out of range: the list has 3 elements"],
+        ["xs[0 - i] = 1\n    return 0", "list index -3 is out of range: the list has 3 elements"],
+        ["return xs[1..i + 1].len()", "list slice 1..4 is out of range: the list has 3 elements"],
+        ["return \"é€\"[i..1].len()", "string slice 3..1 is out of range: the string has 2 characters"],
+    ]) {
+        const r = await run(
+            `def act(xs: List<i64>, i: i64): i64 {\n    ${body}\n}\n` +
+                "def main(): i64 { return act([1, 2, 3], 3) }\n",
+        );
+        check(`${says} is not ok`, r.ok === false, `output=${r.output}`);
+        check("it is a RuntimeError", r.errorKind === ErrorKind.RuntimeError, `(got ${r.errorKind})`);
+        check("its message says why", r.output.includes(says), `got '${r.output}'`);
     }
 
     // A task that fails after it was parked reports its error.

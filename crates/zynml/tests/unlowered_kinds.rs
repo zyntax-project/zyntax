@@ -64,11 +64,3 @@ fn a_list_comprehension_is_refused() {
         "a list comprehension is not supported",
     );
 }
-
-#[test]
-fn a_slice_is_refused() {
-    refused(
-        "def main(): i64 {\n let xs = [1, 2, 3]\n let ys = xs[0:2]\n return 0\n}",
-        "a slice expression is not supported",
-    );
-}

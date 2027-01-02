@@ -18,7 +18,9 @@ use crate::hir::{
     HirTerminator, HirType, HirValueKind, IdHashMap, IdHashSet, Intrinsic, UnaryOp,
     VectorMinMaxKind, VectorUnaryKind,
 };
-use crate::string_intrinsics::{STRING_CHAR, STRING_CHAR_COUNT, can_fail, is_string_intrinsic};
+use crate::string_intrinsics::{
+    STRING_CHAR, STRING_CHAR_COUNT, STRING_SLICE, can_fail, is_string_intrinsic,
+};
 use crate::value_layout::{align_of_hir_ty, size_of_hir_ty, struct_layout, union_layout};
 use wasm_encoder::{Instruction as WasmInst, ValType};
 
@@ -1674,8 +1676,14 @@ impl<'l, 'm> Body<'l, 'm> {
         gives: Repr,
     ) -> Result<()> {
         if !can_fail(name) {
-            for arg in args {
-                self.push_address(out, *arg)?;
+            // The positions of a slice follow its string.
+            let strings = if name == STRING_SLICE { 1 } else { args.len() };
+            for (at, arg) in args.iter().enumerate() {
+                if at < strings {
+                    self.push_address(out, *arg)?;
+                } else {
+                    self.push_as(out, *arg, I64)?;
+                }
             }
             out.push(WasmInst::Call(slot));
             return self.finish_call(out, result, Some(gives));

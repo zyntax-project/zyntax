@@ -349,3 +349,96 @@ def main(): i64 {{
         );
     }
 }
+
+/// Loops over text and a list, and slices of text. A list on the heap does
+/// not link; git-bug 72dcb7af9eb9643752086caf052284d19d7e740e587b74b09395b79c30657d3a
+#[test]
+fn loops_and_slices_run() {
+    let program = r#"
+def letters(text: String): i64 {
+    let mut h: i64 = 7
+    for c in text { h = (h * 31 + (c as i64)) % 1000003 }
+    return h
+}
+
+def main(): i64 {
+    let text = "aé€😀z"
+    print_i64(letters(text))
+    print_i64(letters(text[1..4]))
+    print_i64(letters(text[2:]))
+    print_i64(letters(text[0:5:2]))
+    print_i64(text[1..=3].len())
+    if text[1..2] == "é" { print_i64(1) }
+    let xs = [1, 2, 3, 4, 90, 5]
+    let mut n: i64 = 0
+    for x in xs {
+        if x == 2 { continue }
+        if x == 90 { break }
+        n = n * 10 + x
+    }
+    print_i64(n)
+    xs[1] = 7
+    print_i64(xs[1])
+    print_i64(xs[xs.len() - 1])
+    return 0
+}
+"#;
+    let (printed, status) = build_and_run("sequences", &format!("{PRINT_I64}{program}"));
+    assert_eq!(
+        (printed.as_str(), status),
+        ("947771\n820246\n230299\n561160\n3\n1\n134\n7\n5\n", 0)
+    );
+}
+
+#[test]
+fn a_list_position_or_slice_out_of_range_ends_the_program() {
+    for (name, body, why) in [
+        (
+            "list_past_the_end",
+            "print_i64(xs[i + 3])",
+            "list index 3 is out of range: the list has 3 elements",
+        ),
+        (
+            "list_written_below_zero",
+            "xs[i - 1] = 5",
+            "list index -1 is out of range: the list has 3 elements",
+        ),
+        (
+            "text_slice",
+            "print_i64(\"é€\"[i - 1..=5].len())",
+            "string slice -1..=5 is out of range: the string has 2 characters",
+        ),
+        (
+            "backward_slice",
+            "print_i64(\"abc\"[i + 3..2].len())",
+            "string slice 3..2 ends before it starts: the string has 3 characters",
+        ),
+        (
+            "slice_step",
+            "print_i64(\"abc\"[0:3:i].len())",
+            "slice step 0 is not a positive number",
+        ),
+    ] {
+        let program = format!(
+            "{PRINT_I64}
+def act(i: i64) {{
+    let xs = [1, 2, 3]
+    {body}
+}}
+
+def main(): i64 {{
+    print_i64(1)
+    act(0)
+    print_i64(2)
+    return 0
+}}
+"
+        );
+        let (printed, error, status) = build_and_run_all(name, &program);
+        assert_eq!(
+            (printed.as_str(), error.as_str(), status),
+            ("1\n", format!("runtime error: {why}\n").as_str(), 1),
+            "{name}"
+        );
+    }
+}

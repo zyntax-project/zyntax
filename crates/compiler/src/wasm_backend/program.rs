@@ -44,7 +44,7 @@ use crate::hir::{
     IdHashMap, IdHashSet,
 };
 use crate::string_intrinsics::{
-    CHAR_FROM_INT, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS,
+    CHAR_FROM_INT, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS, STRING_SLICE,
 };
 use crate::value_layout::{size_of_hir_ty, struct_layout};
 use indexmap::IndexSet;
@@ -237,6 +237,7 @@ enum Callee {
     StringChar,
     StringCharCount,
     CharFromInt,
+    StringSlice,
     /// Runs the module's initializers.
     Start,
 }
@@ -450,6 +451,7 @@ impl<'m> Linker<'m> {
             STRING_CHAR => (Callee::StringChar, repr::I32),
             STRING_CHAR_COUNT => (Callee::StringCharCount, repr::I64),
             CHAR_FROM_INT => (Callee::CharFromInt, repr::I32),
+            STRING_SLICE => (Callee::StringSlice, repr::I32),
             _ => return None,
         };
         Some((self.slot(callee), result))
@@ -1002,6 +1004,11 @@ impl<'m> Linker<'m> {
             }
         }
 
+        let slice = self.slot(Callee::StringSlice);
+        if called.contains(&slice) {
+            called.insert(self.slot(Callee::Malloc));
+        }
+
         // A host that is handed or gives addresses allocates with the same
         // heap.
         let heap = match &self.link {
@@ -1051,6 +1058,10 @@ impl<'m> Linker<'m> {
             if called.contains(&slot) {
                 runtime.push((slot, name, routine()));
             }
+        }
+        if called.contains(&slice) {
+            let malloc = self.slot(Callee::Malloc);
+            runtime.push((slice, "string slice", strings::slice(malloc)));
         }
         for (slot, name, routine) in runtime {
             let Routine {

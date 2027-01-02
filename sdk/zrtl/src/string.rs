@@ -66,7 +66,7 @@ pub const BOXED_PREFIX_SIZE: usize = 48;
 
 /// A TEXT string at least this long, with a character wider than a
 /// byte, is built with a character index.
-const INDEX_MIN_BYTES: usize = 64;
+pub const INDEX_MIN_BYTES: usize = 64;
 /// Characters per index record, and per sub-offset within one.
 const BLOCK_CHARS: usize = 64;
 const SUB_CHARS: usize = 8;
