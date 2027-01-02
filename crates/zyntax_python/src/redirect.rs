@@ -444,14 +444,25 @@ impl Redirect {
         out
     }
 
-    /// Whether `func` is `x.format` of a str that is not written out.
+    /// Whether `func` is `x.format` of what may be a str that is not
+    /// written out. The module for those keeps every attribute of the
+    /// program, so what is no str stays away from it.
     fn is_template(&self, func: &py::Expr) -> bool {
         let (py::Expr::Attribute(a), Some(others)) = (func, &self.not_text) else {
             return false;
         };
         a.attr.as_str() == "format"
             && match &*a.value {
-                py::Expr::StringLiteral(_) => false,
+                e if e.is_literal_expr() => false,
+                py::Expr::Dict(_)
+                | py::Expr::List(_)
+                | py::Expr::Set(_)
+                | py::Expr::Tuple(_)
+                | py::Expr::DictComp(_)
+                | py::Expr::ListComp(_)
+                | py::Expr::SetComp(_)
+                | py::Expr::Generator(_)
+                | py::Expr::Lambda(_) => false,
                 py::Expr::Name(n) => !others.contains(n.id.as_str()),
                 _ => true,
             }
