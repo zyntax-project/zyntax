@@ -402,7 +402,7 @@ pub(crate) fn general_call(
         })
     };
     let args = if args.iter().any(|a| matches!(a, py::Expr::Starred(_))) {
-        crate::spreads::display_of(crate::spreads::Wrap::List, args)
+        crate::spreads::display_of(crate::spreads::Wrap::List, args, range)
     } else {
         list(args)
     };

@@ -648,7 +648,7 @@ fn pack(extras: Vec<py::Expr>, range: TextRange) -> py::Expr {
             parenthesized: true,
         });
     }
-    crate::spreads::display_of(crate::spreads::Wrap::Tuple, extras)
+    crate::spreads::display_of(crate::spreads::Wrap::Tuple, extras, range)
 }
 
 impl Transformer for Rewriter<'_> {

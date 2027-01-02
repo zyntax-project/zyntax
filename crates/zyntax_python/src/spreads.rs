@@ -177,8 +177,8 @@ pub(crate) enum Wrap {
 }
 
 /// The display `elts`, some of them `*xs`, as the list of its parts
-/// added together: `tuple([a] + list(xs) + [b])`.
-pub(crate) fn display_of(wrap: Wrap, elts: Vec<py::Expr>) -> py::Expr {
+/// added together, `tuple([a] + list(xs) + [b])`, written at `range`.
+pub(crate) fn display_of(wrap: Wrap, elts: Vec<py::Expr>, range: TextRange) -> py::Expr {
     let mut fill: HashMap<String, py::Expr> = HashMap::default();
     let mut parts: Vec<String> = Vec::new();
     let mut run: Vec<String> = Vec::new();
@@ -215,6 +215,7 @@ pub(crate) fn display_of(wrap: Wrap, elts: Vec<py::Expr>) -> py::Expr {
         .expect("a spread display parses")
         .into_syntax()
         .body;
+    ruff_python_ast::relocate::relocate_expr(&mut e, range);
     Fill(fill).visit_expr(&mut e);
     e
 }
@@ -269,13 +270,13 @@ impl Transformer for Rewriter {
         let range = e.range();
         match e {
             py::Expr::List(l) if l.ctx == py::ExprContext::Load && has_star(&l.elts) => {
-                *e = display_of(Wrap::List, std::mem::take(&mut l.elts));
+                *e = display_of(Wrap::List, std::mem::take(&mut l.elts), l.range);
             }
             py::Expr::Tuple(t) if t.ctx == py::ExprContext::Load && has_star(&t.elts) => {
-                *e = display_of(Wrap::Tuple, std::mem::take(&mut t.elts));
+                *e = display_of(Wrap::Tuple, std::mem::take(&mut t.elts), t.range);
             }
             py::Expr::Set(s) if has_star(&s.elts) => {
-                *e = display_of(Wrap::Set, std::mem::take(&mut s.elts));
+                *e = display_of(Wrap::Set, std::mem::take(&mut s.elts), s.range);
             }
             py::Expr::Dict(d) if d.items.iter().any(|i| i.key.is_none()) => {
                 let parts = parts_of_items(std::mem::take(&mut d.items));

@@ -13,6 +13,7 @@ use crate::stdlib;
 use crate::types::{self, Elem, Locals, Module, Sig, Ty, Typer};
 use crate::{Error, Result, intern, prim, span_of};
 use ruff_python_ast as py;
+use ruff_python_ast::visitor::transformer::{Transformer, walk_expr};
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -19763,17 +19764,7 @@ impl<'m> Lowerer<'m> {
         };
         let callee = self.hold(callee, &mut pre, span);
         self.hoisted.extend(pre);
-        let TypedExpression::Variable(name) = callee.node.node else {
-            unreachable!("a held value is a variable");
-        };
-        let id = name.resolve_global().expect("a temporary's name");
-        self.locals.vars.insert(id.clone(), Ty::Object);
-        let held = py::Expr::Name(py::ExprName {
-            node_index: Default::default(),
-            range: c.func.range(),
-            id: py::name::Name::new(id),
-            ctx: py::ExprContext::Load,
-        });
+        let held = self.name_of(&callee, c.func.range());
         let general =
             crate::callables::general_call(held, args.to_vec(), keywords.to_vec(), c.range());
         self.expr(&general)
@@ -21907,10 +21898,34 @@ impl<'m> Lowerer<'m> {
         }
         // What the call is given is evaluated as it is written, then what
         // it leaves to the defaults.
+        let call = at.range();
         let mut order: Vec<usize> = (0..sig.params.len()).collect();
         if !keywords.is_empty() {
-            let call = at.range();
             order.sort_by_key(|&i| slots[i].map_or(u32::MAX, |e| written_at(e, call)));
+        }
+        // What one parameter gathers may be written between the arguments
+        // of others: each of it is then held where it is written, and the
+        // parameter gathers the held values.
+        let gathered: Vec<(usize, Vec<&py::Expr>)> = order
+            .iter()
+            .filter_map(|&i| Some((i, gathers(slots[i]?, call)?)))
+            .collect();
+        if !gathered.is_empty() {
+            let mut parts: Vec<&py::Expr> = Vec::new();
+            for &i in &order {
+                match gathered.iter().find(|(at, _)| *at == i) {
+                    Some((_, held)) => parts.extend(held),
+                    None => parts.extend(slots[i].filter(|e| e.range() != call)),
+                }
+            }
+            let runs: Vec<u32> = parts
+                .iter()
+                .filter(|e| !runs_nothing(e))
+                .map(|e| e.range().start().to_u32())
+                .collect();
+            if !runs.is_sorted() {
+                return self.arguments_held(name, sig, slots, parts, call);
+            }
         }
         let moved = !order.is_sorted();
         let mut lowered: Vec<Option<Node>> = vec![None; sig.params.len()];
@@ -21944,6 +21959,66 @@ impl<'m> Lowerer<'m> {
             lowered[i] = Some(value);
         }
         Ok(lowered.into_iter().flatten().collect())
+    }
+
+    /// [`Self::arguments`] where one parameter gathers what is written
+    /// between the others': `parts` are all the arguments.
+    fn arguments_held(
+        &mut self,
+        name: &str,
+        sig: &Sig,
+        slots: Vec<Option<&py::Expr>>,
+        mut parts: Vec<&py::Expr>,
+        call: ruff_text_size::TextRange,
+    ) -> Result<Vec<Node>> {
+        parts.sort_by_key(|e| e.range().start());
+        let mut held: HashMap<ruff_text_size::TextRange, py::Expr> = HashMap::default();
+        for e in parts {
+            if !runs_nothing(e) {
+                held.insert(e.range(), self.held_name(e, call)?);
+            }
+        }
+        let args: Vec<py::Keyword> = slots
+            .iter()
+            .zip(&sig.params)
+            .filter_map(|(e, (p, _))| {
+                let mut value = (*e)?.clone();
+                Held(&held).visit_expr(&mut value);
+                Some(py::Keyword {
+                    node_index: Default::default(),
+                    range: call,
+                    arg: Some(py::Identifier::new(p.as_str(), call)),
+                    value,
+                })
+            })
+            .collect();
+        self.arguments(name, sig, &[], &args, &call)
+    }
+
+    /// `e` evaluated into a temporary ahead of the statement, as the name
+    /// that reads it, written at `at`.
+    fn held_name(&mut self, e: &py::Expr, at: ruff_text_size::TextRange) -> Result<py::Expr> {
+        let span = span_of(e);
+        let v = self.expr(e)?;
+        let mut pre = Vec::new();
+        let v = self.hold(v, &mut pre, span);
+        self.hoisted.extend(pre);
+        Ok(self.name_of(&v, at))
+    }
+
+    /// The name that reads the held value `v`.
+    fn name_of(&mut self, v: &Val, range: ruff_text_size::TextRange) -> py::Expr {
+        let TypedExpression::Variable(name) = v.node.node else {
+            unreachable!("a held value is a variable");
+        };
+        let id = name.resolve_global().expect("a temporary's name");
+        self.locals.vars.insert(id.clone(), v.ty);
+        py::Expr::Name(py::ExprName {
+            node_index: Default::default(),
+            range,
+            id: py::name::Name::new(id),
+            ctx: py::ExprContext::Load,
+        })
     }
 
     /// `print(*values, sep=" ", end="\n")`.
@@ -22075,6 +22150,48 @@ impl<'m> Lowerer<'m> {
         };
         Ok(Val { node, ty: Ty::None })
     }
+}
+
+/// Puts the held values where the expressions they are of stand.
+struct Held<'h>(&'h HashMap<ruff_text_size::TextRange, py::Expr>);
+
+impl Transformer for Held<'_> {
+    fn visit_expr(&self, e: &mut py::Expr) {
+        match self.0.get(&e.range()) {
+            Some(held) => *e = held.clone(),
+            None => walk_expr(self, e),
+        }
+    }
+}
+
+/// Whether evaluating `e` does nothing another evaluation can tell.
+fn runs_nothing(e: &py::Expr) -> bool {
+    e.is_literal_expr() || matches!(e, py::Expr::Lambda(_))
+}
+
+/// The arguments a `*rest` or `**rest` parameter gathers into `e`, which
+/// then has the range of its call.
+fn gathers(e: &py::Expr, call: ruff_text_size::TextRange) -> Option<Vec<&py::Expr>> {
+    fn into<'e>(e: &'e py::Expr, call: ruff_text_size::TextRange, out: &mut Vec<&'e py::Expr>) {
+        match e {
+            _ if e.range() != call => out.push(e),
+            py::Expr::Dict(d) => d.items.iter().for_each(|i| into(&i.value, call, out)),
+            py::Expr::List(l) => l.elts.iter().for_each(|e| into(e, call, out)),
+            py::Expr::Tuple(t) => t.elts.iter().for_each(|e| into(e, call, out)),
+            py::Expr::BinOp(b) => {
+                into(&b.left, call, out);
+                into(&b.right, call, out);
+            }
+            py::Expr::Call(c) => c.arguments.args.iter().for_each(|e| into(e, call, out)),
+            _ => {}
+        }
+    }
+    if e.range() != call {
+        return None;
+    }
+    let mut out = Vec::new();
+    into(e, call, &mut out);
+    (!out.is_empty()).then_some(out)
 }
 
 /// Where the argument `e` of the call at `call` is written. What a `*rest`
