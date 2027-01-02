@@ -10,7 +10,7 @@ use crate::{Error, Result};
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
 use ruff_text_size::Ranged;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
 
 /// A function that takes `**kwargs`: a module function by name, or a
@@ -37,8 +37,12 @@ struct Uses {
 
 /// What the body of `f` does with its `**kwargs`: whether it reads it
 /// as a dict (any way other than a key with a constant default, or
-/// passing it on), and the functions it passes it on to, by name.
-pub(crate) fn kwarg_use(f: &py::StmtFunctionDef) -> Option<(bool, Vec<String>)> {
+/// passing it on), and the functions it passes it on to, by name. A call
+/// in `given` with a keyword nothing here reads leaves it in the dict.
+pub(crate) fn kwarg_use(
+    f: &py::StmtFunctionDef,
+    given: &HashMap<String, HashSet<String>>,
+) -> Option<(bool, Vec<String>)> {
     let kw = f.parameters.kwarg.as_ref()?;
     let found = Finder {
         kw: kw.name.to_string(),
@@ -48,9 +52,18 @@ pub(crate) fn kwarg_use(f: &py::StmtFunctionDef) -> Option<(bool, Vec<String>)> 
     for s in &f.body {
         found.stmt(s);
     }
-    let forwards = found
-        .uses
-        .borrow()
+    let uses = found.uses.borrow();
+    let unread = uses.forwards.is_empty()
+        && given.get(f.name.as_str()).is_some_and(|given| {
+            given.iter().any(|k| {
+                !uses.keys.iter().any(|key| key.name == *k)
+                    && !f
+                        .parameters
+                        .iter_non_variadic_params()
+                        .any(|p| p.parameter.name.as_str() == k)
+            })
+        });
+    let forwards = uses
         .forwards
         .iter()
         .map(|(t, _)| match t {
@@ -58,7 +71,7 @@ pub(crate) fn kwarg_use(f: &py::StmtFunctionDef) -> Option<(bool, Vec<String>)> 
             Target::Method(_, m) => m.clone(),
         })
         .collect();
-    Some((found.error.into_inner().is_some(), forwards))
+    Some((found.error.borrow().is_some() || unread, forwards))
 }
 
 /// Rewrite every `**kwargs` function in `body`.

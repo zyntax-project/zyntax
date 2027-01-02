@@ -160,20 +160,42 @@ fn variadic(
 /// The names of the functions whose `**kwargs` is a dict: those that
 /// read it as one, and those that pass it on to one.
 fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
-    struct V(Vec<(String, bool, Vec<String>)>);
-    impl<'a> Visitor<'a> for V {
+    /// The keywords every function is given, by name.
+    struct Given(HashMap<String, HashSet<String>>);
+    impl<'a> Visitor<'a> for Given {
+        fn visit_expr(&mut self, e: &'a py::Expr) {
+            if let py::Expr::Call(c) = e
+                && !c.arguments.keywords.is_empty()
+                && let Some(name) = match &*c.func {
+                    py::Expr::Name(n) => Some(n.id.as_str()),
+                    py::Expr::Attribute(a) => Some(a.attr.as_str()),
+                    _ => None,
+                }
+            {
+                let given = self.0.entry(name.to_string()).or_default();
+                let names = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref());
+                given.extend(names.map(|k| k.to_string()));
+            }
+            read_expr(self, e);
+        }
+    }
+    struct Takers<'a>(Vec<&'a py::StmtFunctionDef>);
+    impl<'a> Visitor<'a> for Takers<'a> {
         fn visit_stmt(&mut self, s: &'a py::Stmt) {
             if let py::Stmt::FunctionDef(f) = s
-                && let Some((needs, forwards)) = crate::kwargs::kwarg_use(f)
+                && f.parameters.kwarg.is_some()
             {
-                self.0.push((f.name.to_string(), needs, forwards));
+                self.0.push(f);
             }
             read_stmt(self, s);
         }
     }
-    let mut v = V(Vec::new());
+    let mut takers = Takers(Vec::new());
     for s in body {
-        v.visit_stmt(s);
+        takers.visit_stmt(s);
+    }
+    if takers.0.is_empty() {
+        return HashSet::default();
     }
     // A class takes what its constructor takes.
     let classes: HashSet<&str> = body
@@ -187,7 +209,22 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
         true => "__init__".to_string(),
         false => name,
     };
-    for (_, _, forwards) in &mut v.0 {
+    let mut given = Given(HashMap::default());
+    for s in body {
+        given.visit_stmt(s);
+    }
+    for (name, keywords) in std::mem::take(&mut given.0) {
+        given.0.entry(taker(name)).or_default().extend(keywords);
+    }
+    let mut uses: Vec<(String, bool, Vec<String>)> = takers
+        .0
+        .into_iter()
+        .filter_map(|f| {
+            let (needs, forwards) = crate::kwargs::kwarg_use(f, &given.0)?;
+            Some((f.name.to_string(), needs, forwards))
+        })
+        .collect();
+    for (_, _, forwards) in &mut uses {
         for f in forwards.iter_mut() {
             *f = taker(std::mem::take(f));
         }
@@ -200,19 +237,19 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
         })
         .map(taker)
         .collect();
-    let takers: HashSet<&str> = v.0.iter().map(|(n, _, _)| n.as_str()).collect();
+    let takers: HashSet<&str> = uses.iter().map(|(n, _, _)| n.as_str()).collect();
     // What a value or a function without `**kwargs` is passed is a dict,
     // and so is what a binder passes on.
-    let mut dicts: HashSet<String> =
-        v.0.iter()
-            .filter(|(n, needs, forwards)| {
-                *needs || bound.contains(n) || forwards.iter().any(|f| !takers.contains(f.as_str()))
-            })
-            .map(|(n, _, _)| n.clone())
-            .collect();
+    let mut dicts: HashSet<String> = uses
+        .iter()
+        .filter(|(n, needs, forwards)| {
+            *needs || bound.contains(n) || forwards.iter().any(|f| !takers.contains(f.as_str()))
+        })
+        .map(|(n, _, _)| n.clone())
+        .collect();
     loop {
         let before = dicts.len();
-        for (name, _, forwards) in &v.0 {
+        for (name, _, forwards) in &uses {
             if forwards.iter().any(|f| dicts.contains(f)) {
                 dicts.insert(name.clone());
             }
