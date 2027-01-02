@@ -208,10 +208,21 @@ fn splitting_a_release_edge_invalidates_the_cached_graph() {
         Some(points.clone())
     );
     assert_eq!(cached, users.flow.get().unwrap() as *const ReleaseGraph);
-    assert_eq!(apply_points(&mut f, points, ptr, Release::Intrinsic), 2);
-    assert!(users.stale(&f));
+    let mut touched = Vec::new();
+    assert_eq!(
+        apply_points(&mut f, points, ptr, Release::Intrinsic, &mut touched),
+        2
+    );
     assert_eq!(f.blocks.len(), 4);
-    let fresh = Users::of(&f);
+    let mut fresh = users;
+    fresh.renew(&f, &touched);
+    let built = Users::of(&f);
+    let sorted = |u: &Users| {
+        let mut uses: Vec<_> = u.by_value[&ptr].clone();
+        uses.sort();
+        uses
+    };
+    assert_eq!(sorted(&fresh), sorted(&built));
     assert!(fresh.flow.get().is_none());
     assert!(drop_points(&f, &site, &derived, &facts, &fresh).is_none());
     let graph = fresh.flow.get().unwrap();

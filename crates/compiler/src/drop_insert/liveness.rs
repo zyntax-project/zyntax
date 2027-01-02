@@ -45,16 +45,10 @@ impl ReleaseGraph {
         let mut live_in = IdSet::default();
         let mut live_out = IdSet::default();
         let mut work = Vec::new();
-        for &block in self.successors.keys() {
-            if !self.reachable.contains(&block) {
-                continue;
-            }
-            let transfer = transfers.contains(&block);
-            if transfer {
-                live_out.insert(block);
-            }
-            if block != allocation && (transfer || uses.contains(&block)) {
-                live_in.insert(block);
+        let reached = |b: &&HirId| self.reachable.contains(*b);
+        live_out.extend(transfers.iter().filter(reached).copied());
+        for &block in transfers.iter().chain(uses).filter(reached) {
+            if block != allocation && live_in.insert(block) {
                 work.push(block);
             }
         }

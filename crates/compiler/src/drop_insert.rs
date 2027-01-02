@@ -1039,8 +1039,14 @@ fn release_owned_phis(func: &mut HirFunction, facts: &ModuleFacts) -> usize {
         .filter_map(|(b, p)| releases.get(&p).map(|r| (b, p, *r)))
         .collect();
     let mut inserted = 0;
+    if owned_phis.is_empty() {
+        return inserted;
+    }
+    let mut users = Users::of(func);
+    let mut touched: Vec<HirId> = Vec::new();
     for (block_id, phi_result, release) in owned_phis {
-        let users = Users::of(func);
+        users.renew(func, &touched);
+        touched.clear();
         let derived = derived_values_using(func, phi_result, false, Some(facts), &users);
         // Leaving a block along an edge into an owning phi hands the
         // value on.
@@ -1096,7 +1102,7 @@ fn release_owned_phis(func: &mut HirFunction, facts: &ModuleFacts) -> usize {
             &implicit_uses,
             &users,
         ) {
-            inserted += apply_points(func, points, phi_result, release);
+            inserted += apply_points(func, points, phi_result, release, &mut touched);
         }
     }
     inserted
@@ -2008,14 +2014,16 @@ fn run_function(func: &mut HirFunction, facts: &ModuleFacts) -> DropStats {
     let mut analyzing = std::time::Duration::ZERO;
     let mut applying = std::time::Duration::ZERO;
     let mut rebuilds = 0usize;
-    // The use index every site's analysis walks, rebuilt when a release
-    // inserted for one site has moved the instructions.
+    // The use index every site's analysis walks, kept in step with the
+    // releases inserted for the sites before.
     let mut users = Users::of(func);
+    let mut touched: Vec<HirId> = Vec::new();
     for site in mallocs {
         stats.mallocs_scanned += 1;
         let at = web_time::Instant::now();
-        if users.stale(func) {
-            users = Users::of(func);
+        if !touched.is_empty() {
+            users.renew(func, &touched);
+            touched.clear();
             rebuilds += 1;
         }
         rebuilding += at.elapsed();
@@ -2041,6 +2049,7 @@ fn run_function(func: &mut HirFunction, facts: &ModuleFacts) -> DropStats {
             SiteOutcome::SingleBlockDrop { block, after_idx } => {
                 if !adopt_into_box(func, facts, block, after_idx, site.result, site.release) {
                     insert_free_after(func, block, after_idx, site.result, site.release);
+                    touched.push(block);
                 }
                 stats.frees_inserted += 1;
             }
@@ -2055,7 +2064,8 @@ fn run_function(func: &mut HirFunction, facts: &ModuleFacts) -> DropStats {
                         continue;
                     }
                 }
-                stats.frees_inserted += apply_points(func, points, site.result, site.release);
+                stats.frees_inserted +=
+                    apply_points(func, points, site.result, site.release, &mut touched);
             }
             SiteOutcome::Escaped => stats.escapes_skipped += 1,
             SiteOutcome::MultiBlock => stats.multi_block_skipped += 1,
@@ -2233,12 +2243,14 @@ enum Point {
 
 /// Insert releases of `value` at `points`. Insertions after an index go
 /// back to front so earlier indices stay valid; edges are done last,
-/// since an entry insertion shifts the block's indices.
+/// since an entry insertion shifts the block's indices. `touched` gets
+/// each block whose instructions moved or which is new.
 fn apply_points(
     func: &mut HirFunction,
     points: Vec<Point>,
     value: HirId,
     release: Release,
+    touched: &mut Vec<HirId>,
 ) -> usize {
     let mut after: Vec<(HirId, usize)> = Vec::new();
     let mut edges: Vec<(HirId, HirId)> = Vec::new();
@@ -2252,9 +2264,10 @@ fn apply_points(
     after.sort_by(|a, b| b.1.cmp(&a.1));
     for (block, idx) in after {
         insert_free_after(func, block, idx, value, release);
+        touched.push(block);
     }
     for (from, to) in edges {
-        insert_free_on_edge(func, from, to, value, release);
+        touched.push(insert_free_on_edge(func, from, to, value, release));
     }
     count
 }
@@ -2294,26 +2307,25 @@ fn adopt_into_box(
     true
 }
 
-/// Release `value` on the edge `from -> to`.
+/// Release `value` on the edge `from -> to`, in the block returned.
 fn insert_free_on_edge(
     func: &mut HirFunction,
     from: HirId,
     to: HirId,
     value: HirId,
     release: Release,
-) {
+) -> HirId {
     let insts = release_instructions(func, value, release);
-    let predecessors: Vec<HirId> = func
-        .blocks
-        .iter()
-        .filter(|(_, b)| successors_of(b).contains(&to))
-        .map(|(id, _)| *id)
-        .collect();
-    if predecessors.len() == 1 && predecessors[0] == from {
+    let only_from = func.blocks.iter().all(|(id, b)| {
+        let mut elsewhere = true;
+        b.terminator.for_each_target(|t| elsewhere &= t != to);
+        elsewhere || *id == from
+    });
+    if only_from {
         if let Some(block) = func.blocks.get_mut(&to) {
             block.instructions.splice(0..0, insts);
         }
-        return;
+        return to;
     }
     // A block of its own on the edge, so no other way into `to` runs the
     // release.
@@ -2351,6 +2363,7 @@ fn insert_free_on_edge(
             }
         }
     }
+    middle
 }
 
 /// Point every edge of `term` that went to `from` at `to`.
@@ -2729,7 +2742,8 @@ fn derived_values_with(
 pub(crate) struct Users {
     by_value: HashMap<HirId, Vec<(HirId, usize)>>,
     phi_users: HashMap<HirId, Vec<(HirId, usize)>>,
-    instructions: usize,
+    /// How many blocks `flow` covers.
+    blocks: usize,
     flow: std::cell::OnceCell<ReleaseGraph>,
 }
 
@@ -2772,41 +2786,62 @@ impl Users {
     }
 
     pub(crate) fn of(func: &HirFunction) -> Self {
-        let mut by_value: HashMap<HirId, Vec<(HirId, usize)>> = HashMap::default();
-        let mut phi_users: HashMap<HirId, Vec<(HirId, usize)>> = HashMap::default();
-        let mut instructions = 0;
+        let mut users = Users {
+            by_value: HashMap::default(),
+            phi_users: HashMap::default(),
+            blocks: func.blocks.len(),
+            flow: std::cell::OnceCell::new(),
+        };
         for (&bid, block) in &func.blocks {
-            instructions += block.instructions.len();
-            for (i, inst) in block.instructions.iter().enumerate() {
-                let mut seen: smallvec::SmallVec<[HirId; 4]> = smallvec::SmallVec::new();
-                inst.for_each_operand(|v| {
-                    if !seen.contains(&v) {
-                        seen.push(v);
-                        by_value.entry(v).or_default().push((bid, i));
-                    }
-                });
-            }
+            users.index_block(bid, block);
             for (i, phi) in block.phis.iter().enumerate() {
                 for (v, _) in &phi.incoming {
-                    phi_users.entry(*v).or_default().push((bid, i));
+                    users.phi_users.entry(*v).or_default().push((bid, i));
                 }
             }
         }
-        Users {
-            by_value,
-            phi_users,
-            instructions,
-            flow: std::cell::OnceCell::new(),
+        users
+    }
+
+    /// Record the operands of the instructions of `block`.
+    fn index_block(&mut self, bid: HirId, block: &crate::hir::HirBlock) {
+        for (i, inst) in block.instructions.iter().enumerate() {
+            inst.for_each_operand(|v| {
+                let uses = self.by_value.entry(v).or_default();
+                if uses.last() != Some(&(bid, i)) {
+                    uses.push((bid, i));
+                }
+            });
         }
     }
 
-    /// Whether `func` has changed shape since this was built.
-    pub(crate) fn stale(&self, func: &HirFunction) -> bool {
-        func.blocks
-            .values()
-            .map(|b| b.instructions.len())
-            .sum::<usize>()
-            != self.instructions
+    /// Bring the index up to date with releases inserted in `touched`:
+    /// instructions moved in those blocks or came with one that is new,
+    /// and no phi changed what it reads.
+    fn renew(&mut self, func: &HirFunction, touched: &[HirId]) {
+        for (at, bid) in touched.iter().enumerate() {
+            if touched[..at].contains(bid) {
+                continue;
+            }
+            let Some(block) = func.blocks.get(bid) else {
+                continue;
+            };
+            let mut dropped = IdSet::default();
+            for inst in &block.instructions {
+                inst.for_each_operand(|v| {
+                    if dropped.insert(v)
+                        && let Some(uses) = self.by_value.get_mut(&v)
+                    {
+                        uses.retain(|(b, _)| b != bid);
+                    }
+                });
+            }
+            self.index_block(*bid, block);
+        }
+        if self.blocks != func.blocks.len() {
+            self.blocks = func.blocks.len();
+            self.flow = std::cell::OnceCell::new();
+        }
     }
 }
 
