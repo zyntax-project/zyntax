@@ -12467,11 +12467,12 @@ impl<'m> Lowerer<'m> {
     }
 
     /// Refuses the slice `sub` of an instance in a program read without
-    /// slice objects, and has it read again with them.
+    /// slice objects, and has it read again with them. A dynamic value does
+    /// not ask for that: nearly every one is a sequence, and the builtins
+    /// refuse an instance when it runs.
     fn wants_slices(&self, seq: Ty, sub: &py::ExprSubscript) -> Result<()> {
         let taken = match seq {
             Ty::Class(k) => !crate::records::is_record(k as usize),
-            Ty::Object => self.module.own_has("__getitem__"),
             _ => false,
         };
         if taken && self.module.slice_class.is_none() {
@@ -12524,12 +12525,13 @@ impl<'m> Lowerer<'m> {
         }
         let seq = self.ty_of(&sub.value);
         if matches!(&*sub.slice, py::Expr::Slice(_)) {
+            let sliced = self.module.slice_class.is_some();
             let taken = match seq {
                 Ty::Class(k) => !crate::records::is_record(k as usize),
-                Ty::Object => self.module.own_has(method),
+                Ty::Object => sliced && self.module.own_has(method),
                 _ => false,
             };
-            if taken && self.module.slice_class.is_none() {
+            if taken && !sliced {
                 crate::slices::note_wanted();
                 return unsupported("slicing an instance", sub);
             }
