@@ -56,7 +56,10 @@ class G:
             n=s.node(e); return ([(n,'c',0,e.lineno)] if n else []),False
         if isinstance(e,ast.BinOp):
             l,lf=s.ev(e.left); r,rf=s.ev(e.right); o=e.op; s.op+=1; k=s.op; f=lf or rf
-            seq=lambda x:isinstance(x,(ast.List,ast.Constant,ast.Tuple,ast.ListComp)) and lit(x) is None
+            def seq(x):
+                if isinstance(x,ast.BinOp): return isinstance(x.op,ast.Add) and (seq(x.left) or seq(x.right))
+                if isinstance(x,ast.Subscript): return isinstance(x.slice,ast.Slice)
+                return isinstance(x,(ast.List,ast.Constant,ast.Tuple,ast.ListComp)) and lit(x) is None
             if seq(e.left) or seq(e.right):
                 if isinstance(o,ast.Mult): s.size|={n for n,*_ in l+r}
                 elif FLAT: return l+r,f
@@ -210,7 +213,7 @@ class G:
 
 def decide(path):
     g=G(ast.parse(open(path).read())); r=g.report()
-    hit=[x for x in r if x[0].split()[0] in('WIDE','field') and 'GUARDED' not in x[0]]
+    hit=[x for x in r if x[0] in('WIDE GEO','WIDE PAIR','field GEO')]
     return hit,[x for x in r if x not in hit],g.shl
 if __name__=='__main__':
     for p in sys.argv[1:]:
