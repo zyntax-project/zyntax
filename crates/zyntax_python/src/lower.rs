@@ -10688,8 +10688,8 @@ impl<'m> Lowerer<'m> {
             py::Expr::Compare(c) => self.compare(c, span)?,
             py::Expr::BoolOp(b) => self.bool_op(b, ty, span)?,
             py::Expr::If(i) => {
-                // A parameter only ever passed None takes one branch.
-                if let Some(holds) = self.typer().none_fold(&i.test) {
+                // The branch never taken may hold what its type cannot do.
+                if let Some(holds) = self.typer().taken(&i.test) {
                     let taken = if holds { &i.body } else { &i.orelse };
                     return Ok(Val {
                         node: self.expr_as(taken, ty)?,
@@ -17966,21 +17966,7 @@ impl<'m> Lowerer<'m> {
     /// and builtin kinds for a value of any other type.
     fn presence(&mut self, object: Val, attr: &str, span: Span) -> Result<(Val, Presence)> {
         let mut pre = Vec::new();
-        let builtin = matches!(
-            object.ty,
-            Ty::Int
-                | Ty::Bool
-                | Ty::Float
-                | Ty::Str
-                | Ty::Bytes
-                | Ty::List(_)
-                | Ty::Dict(_)
-                | Ty::Set(_)
-                | Ty::Tuple(_)
-                | Ty::File(_)
-                | Ty::Gen(_)
-        );
-        if builtin {
+        if types::is_builtin_value(object.ty) {
             let known = types::builtin_presence(self.module, object.ty, attr);
             let held = self.hold(object, &mut pre, span);
             self.hoisted.extend(pre);

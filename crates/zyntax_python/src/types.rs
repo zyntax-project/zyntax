@@ -2340,6 +2340,37 @@ pub(crate) fn builtin_presence(module: &Module, ty: Ty, attr: &str) -> bool {
     }
 }
 
+/// A type whose values have the attributes `builtin_presence` says.
+pub(crate) fn is_builtin_value(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int
+            | Ty::Bool
+            | Ty::Float
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::List(_)
+            | Ty::Dict(_)
+            | Ty::Set(_)
+            | Ty::Tuple(_)
+            | Ty::File(_)
+            | Ty::Gen(_)
+    )
+}
+
+/// The name and the attribute of a test `hasattr(x, "name")`.
+fn presence_tested(test: &py::Expr) -> Option<(&py::Expr, &str)> {
+    let py::Expr::Call(c) = test else { return None };
+    match (&*c.func, &*c.arguments.args) {
+        (py::Expr::Name(f), [of @ py::Expr::Name(_), py::Expr::StringLiteral(attr)])
+            if f.id.as_str() == "hasattr" && c.arguments.keywords.is_empty() =>
+        {
+            Some((of, attr.value.to_str()))
+        }
+        _ => None,
+    }
+}
+
 /// The arity of a method a list or an instance value can be bound to,
 /// which is what the lowering makes a record for; `None` is any other
 /// attribute.
@@ -10035,6 +10066,18 @@ impl Typer<'_> {
         self.none_params?.contains(name).then_some(holds_means_none)
     }
 
+    /// Which branch of a conditional expression on `test` is ever taken:
+    /// of a None test as above, and of `hasattr(x, "name")` where `x` is a
+    /// value of one builtin type.
+    pub(crate) fn taken(&self, test: &py::Expr) -> Option<bool> {
+        if let Some(holds) = self.none_fold(test) {
+            return Some(holds);
+        }
+        let (of, attr) = presence_tested(test)?;
+        let ty = self.expr(of);
+        is_builtin_value(ty).then(|| builtin_presence(self.module, ty, attr))
+    }
+
     /// What `l op= r` gives: what the instance's method in place returns,
     /// or what `l op r` does. Where that method may decline, or only a
     /// derived class has it, any value.
@@ -10222,9 +10265,16 @@ impl Typer<'_> {
                 acc
             }
             py::Expr::If(i) => {
-                if let Some(holds) = self.none_fold(&i.test) {
+                if let Some(holds) = self.taken(&i.test) {
                     let taken = if holds { &i.body } else { &i.orelse };
                     return self.expr_num(taken).stored_view();
+                }
+                // Not yet known to be a builtin value, whose branch may
+                // give a narrower type than both do.
+                if let Some((of, _)) = presence_tested(&i.test)
+                    && self.expr(of) == Ty::Unknown
+                {
+                    return Ty::Unknown;
                 }
                 // `e if x is None else x`: the second `x` is not None.
                 let arm = |branch: &py::Expr, when: bool| match (none_tested(&i.test), branch) {
