@@ -1,0 +1,62 @@
+a3
+ax 3
+ax  3.00 'q' ff c %|
+a1 007
+a3 x x 2 1 1.5
+1!
+2?
+2!
+2?
+1
+hi x 3 plain éöü    ßñ
+ab      |      cd|0003.142|+5| 7|1.234568e+04|1E-10|3|4|0xff|0o10|FF|    z|he|    42|2.72|3    |
+not enough arguments for format string
+not all arguments converted during string formatting
+not enough arguments for format string
+not enough arguments for format string
+not enough arguments for format string
+%d format: a real number is required, not str
+%d format: a real number is required, not NoneType
+%d format: a real number is required, not list
+3
+1
+TypeError %x format: an integer is required, not str
+TypeError %x format: an integer is required, not float
+TypeError %x format: an integer is required, not dict
+TypeError must be real number, not str
+1.500000
+TypeError must be real number, not dict
+TypeError %c requires an int or a unicode character, not a string of length 2
+TypeError %c requires an int or a unicode character, not float
+TypeError %c requires an int or a unicode character, not dict
+ValueError unsupported format character 'y' (0x79) at index 1
+ValueError unsupported format character 'y' (0x79) at index 1
+ValueError unsupported format character 'y' (0x79) at index 1
+ValueError incomplete format
+ValueError incomplete format
+ValueError incomplete format
+TypeError format requires a mapping
+TypeError format requires a mapping
+KeyError 'a'
+TypeError not all arguments converted during string formatting
+TypeError not all arguments converted during string formatting
+plain
+TypeError format requires a mapping
+TypeError format requires a mapping
+ValueError incomplete format key
+ValueError unsupported format character 'q' (0x71) at index 3
+ValueError unsupported format character 'q' (0x71) at index 3
+ValueError unsupported format character 'q' (0x71) at index 3
+no no no
+P13! <P13> P13!
+    3     3     a|     3
+    3 a   | 2.50 1,234,567 1_234.5 -0003 0xff ééééé 25.0% True [1]
+ValueError Unknown format code 'q' for object of type 'int'
+ValueError Unknown format code 'd' for object of type 'str'
+TypeError unsupported format string passed to list.__format__
+ValueError Format specifier missing precision
+    3.14|       x|00000005|***t****|
+         x|      3.50|0000000007
+ab       2.2| c  10.0|
+5
+6 1.5

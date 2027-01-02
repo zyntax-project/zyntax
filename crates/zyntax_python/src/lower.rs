@@ -6098,7 +6098,7 @@ impl<'m> Lowerer<'m> {
     /// `v` held in a temporary bound ahead of the statement, after
     /// whatever `v` itself hoisted, so it is evaluated once and before
     /// anything the statement hoists later.
-    fn hold_ahead(&mut self, v: Val, span: Span) -> Val {
+    pub(crate) fn hold_ahead(&mut self, v: Val, span: Span) -> Val {
         let mut pre = Vec::new();
         let held = self.hold(v, &mut pre, span);
         self.hoisted.extend(pre);
@@ -11219,6 +11219,15 @@ impl<'m> Lowerer<'m> {
                 _ => {}
             }
         }
+        // A format known only at run time.
+        if op == py::Operator::Mod && left.ty == Ty::Str {
+            let values = self.coerce(right, Ty::Object);
+            let made = Val {
+                node: call("zb_str_percent", vec![left.node, values], Ty::Str, span),
+                ty: Ty::Str,
+            };
+            return Ok(self.checked(made));
+        }
         // Bytes concatenate, repeat and format.
         if left.ty == Ty::Bytes || right.ty == Ty::Bytes {
             match (op, left.ty, right.ty) {
@@ -15225,34 +15234,15 @@ impl<'m> Lowerer<'m> {
                             ty: Ty::Str,
                         });
                     }
-                    let spec = match args.get(1) {
-                        None => {
-                            return Ok(Val {
-                                node: self.str_of(v),
-                                ty: Ty::Str,
-                            });
-                        }
-                        Some(py::Expr::StringLiteral(s)) => s.value.to_str().to_string(),
-                        Some(_) => {
-                            return unsupported(
-                                "format() with a spec that is not a string literal",
-                                c,
-                            );
-                        }
+                    let Some(spec) = args.get(1) else {
+                        return Ok(Val {
+                            node: self.str_of(v),
+                            ty: Ty::Str,
+                        });
                     };
-                    // A spec that is not one raises when the call runs.
-                    let Ok(spec) = crate::format::parse_spec(&spec) else {
-                        let node = self.raised_value(
-                            vec![v.node],
-                            "ValueError",
-                            "Invalid format specifier",
-                            Ty::Str,
-                            span,
-                        );
-                        return Ok(Val { node, ty: Ty::Str });
-                    };
+                    let parts = [crate::format::SpecPart::Field(spec)];
                     return Ok(Val {
-                        node: self.format(v, &spec, span),
+                        node: self.formatted(v, &parts, span)?,
                         ty: Ty::Str,
                     });
                 }

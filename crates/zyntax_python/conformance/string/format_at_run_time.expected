@@ -1,0 +1,17 @@
+1-   x
+Hello Bob, you are 007   'z'|{}
+3 2      3
+3 4 1 2.50
+ValueError Single '{' encountered in format string
+ValueError Single '}' encountered in format string
+IndexError Replacement index 1 out of range for positional args tuple
+ValueError cannot switch from manual field specification to automatic field numbering
+ValueError cannot switch from automatic field numbering to manual field specification
+KeyError 'z'
+ValueError Unknown conversion specifier q
+ValueError Format specifier missing precision
+ValueError expected '}' before end of string
+IndexError Replacement index 1 out of range for positional args tuple
+ab        |       3|  c    1,234,567
+None [1, 'a'] 2.0 x1 a5
+qb ñöü

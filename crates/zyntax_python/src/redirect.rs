@@ -16,6 +16,8 @@ pub(crate) const OSPATH: &str = "__ospath";
 pub(crate) const JSON: &str = "__json";
 /// The module for `int(text, base)`.
 pub(crate) const INTBASE: &str = "__intbase";
+/// The module for `format` of a template that is not written out.
+pub(crate) const TEMPLATES: &str = "__templates";
 /// The module for `bytearray`.
 pub(crate) const BYTEARRAY: &str = "__bytearray";
 
@@ -180,6 +182,40 @@ struct Redirect {
     big_ints: bool,
     /// The local name of `functools.partial`.
     partial: Option<String>,
+    /// What a `.format` in the program is not the one of str on, `None`
+    /// where the program defines its own.
+    not_text: Option<HashSet<String>>,
+}
+
+/// The names `body` imports, and `str`, or `None` if it has a `format` of
+/// its own.
+fn without_format(body: &[py::Stmt]) -> Option<HashSet<String>> {
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+    struct V(HashSet<String>, bool);
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            let bound = match s {
+                py::Stmt::Import(i) => &i.names,
+                py::Stmt::ImportFrom(i) => &i.names,
+                py::Stmt::FunctionDef(f) => {
+                    self.1 |= f.name.as_str() == "format";
+                    return walk_stmt(self, s);
+                }
+                _ => return walk_stmt(self, s),
+            };
+            self.0.extend(bound.iter().map(|a| {
+                let name = a.asname.as_ref().unwrap_or(&a.name).as_str();
+                name.split('.').next().expect("one part").to_string()
+            }));
+        }
+        fn visit_expr(&mut self, _: &'a py::Expr) {}
+    }
+    let mut v = V(HashSet::default(), false);
+    v.0.insert("str".to_string());
+    for s in body {
+        v.visit_stmt(s);
+    }
+    (!v.1).then_some(v.0)
 }
 
 /// Redirect the calls of `body`, and import the modules that were used.
@@ -215,6 +251,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
         add("contextlib", CONTEXTLIB, MANAGER_NAMES);
     }
     let mut rewriter = Redirect {
+        not_text: without_format(body),
         names,
         modules: HOSTS.iter().map(|m| (m.to_string(), *m)).collect(),
         paths: HashSet::default(),
@@ -333,6 +370,20 @@ fn collect_aliases(
     }
 }
 
+/// The text `value` written out.
+fn text(value: &str, range: ruff_text_size::TextRange) -> py::Expr {
+    py::Expr::StringLiteral(py::ExprStringLiteral {
+        node_index: Default::default(),
+        range,
+        value: py::StringLiteralValue::single(py::StringLiteral {
+            range,
+            node_index: Default::default(),
+            value: value.into(),
+            flags: py::StringLiteralFlags::empty(),
+        }),
+    })
+}
+
 /// `parts` as one statement.
 fn both(parts: Vec<py::Stmt>, range: ruff_text_size::TextRange) -> py::Stmt {
     py::Stmt::If(py::StmtIf {
@@ -391,6 +442,19 @@ impl Redirect {
             out.push(py::Stmt::ImportFrom(kept));
         }
         out
+    }
+
+    /// Whether `func` is `x.format` of a str that is not written out.
+    fn is_template(&self, func: &py::Expr) -> bool {
+        let (py::Expr::Attribute(a), Some(others)) = (func, &self.not_text) else {
+            return false;
+        };
+        a.attr.as_str() == "format"
+            && match &*a.value {
+                py::Expr::StringLiteral(_) => false,
+                py::Expr::Name(n) => !others.contains(n.id.as_str()),
+                _ => true,
+            }
     }
 
     /// The host module `e` names, `os.path` included.
@@ -502,6 +566,37 @@ impl Transformer for Redirect {
                     let name = a.attr.to_string();
                     *e = self.named(ours, &name, a.range);
                 }
+            }
+            // `template.format(...)`, unless it is read where it stands.
+            py::Expr::Call(c) if self.is_template(&c.func) => {
+                let py::Expr::Attribute(a) = &mut *c.func else {
+                    unreachable!("a template's method");
+                };
+                let range = a.range;
+                let template = (*a.value).clone();
+                *c.func = self.named(TEMPLATES, "fill", range);
+                let args = std::mem::take(&mut c.arguments.args);
+                let named = std::mem::take(&mut c.arguments.keywords);
+                c.arguments.args = Box::new([
+                    template,
+                    py::Expr::List(py::ExprList {
+                        node_index: Default::default(),
+                        range,
+                        elts: args.into_vec(),
+                        ctx: py::ExprContext::Load,
+                    }),
+                    py::Expr::Dict(py::ExprDict {
+                        node_index: Default::default(),
+                        range,
+                        items: named
+                            .into_iter()
+                            .map(|k| py::DictItem {
+                                key: k.arg.map(|n| text(n.as_str(), range)),
+                                value: k.value,
+                            })
+                            .collect(),
+                    }),
+                ]);
             }
             // `int(text, base)`.
             py::Expr::Call(c)

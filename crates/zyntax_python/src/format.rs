@@ -95,6 +95,7 @@ pub(crate) fn split_nested<T>(
 }
 
 /// A piece of a spec: literal text, or a nested field.
+#[derive(Clone)]
 pub(crate) enum SpecPart<T> {
     Text(String),
     Field(T),
@@ -477,7 +478,12 @@ impl Lowerer<'_> {
 
     /// `value` formatted with the spec `parts` make, as itself. A spec
     /// that is not one raises when it runs.
-    fn formatted(&mut self, value: Val, parts: &[SpecPart<&py::Expr>], span: Span) -> Result<Node> {
+    pub(crate) fn formatted(
+        &mut self,
+        value: Val,
+        parts: &[SpecPart<&py::Expr>],
+        span: Span,
+    ) -> Result<Node> {
         let parts: Vec<SpecPart<&py::Expr>> = parts
             .iter()
             .filter(|p| !matches!(p, SpecPart::Text(t) if t.is_empty()))
@@ -493,27 +499,59 @@ impl Lowerer<'_> {
         if parts.is_empty() {
             return Ok(self.str_of(value));
         }
-        let (text, fields) =
-            split_nested(parts).map_err(|message| Error::unsupported_span(message, span))?;
-        let Ok(parsed) = parse_spec(&text) else {
-            return Ok(self.raised_value(
-                vec![value.node],
-                "ValueError",
-                "Invalid format specifier",
+        // A value is read before the fields of its spec.
+        let value = match parts.iter().any(|p| matches!(p, SpecPart::Field(_))) {
+            true => self.hold_ahead(value, span),
+            false => value,
+        };
+        let mut texts = Vec::new();
+        let mut fields = Vec::new();
+        for part in parts {
+            texts.push(match part {
+                SpecPart::Text(t) => SpecPart::Text(t),
+                SpecPart::Field(e) => {
+                    let v = self.expr(e)?;
+                    fields.push(self.hold_ahead(v, span));
+                    SpecPart::Field(fields.len() - 1)
+                }
+            });
+        }
+        // Whole numbers for the width and the precision leave a spec to
+        // read here. Any other field is text that makes the spec.
+        let numbers = fields.iter().all(|f| matches!(f.ty, Ty::Int | Ty::Bool));
+        if numbers
+            && let Ok((text, nested_fields)) = split_nested(texts.clone())
+            && let Ok(parsed) = parse_spec(&text)
+        {
+            let mut nested = Nested::default();
+            for (is_precision, k) in nested_fields {
+                let n = self.coerce(fields[k].clone(), Ty::Int);
+                if is_precision {
+                    nested.precision = Some(n);
+                } else {
+                    nested.width = Some(n);
+                }
+            }
+            return Ok(self.format_with(value, &parsed, &nested, span));
+        }
+        let spec = texts
+            .into_iter()
+            .map(|p| match p {
+                SpecPart::Text(t) => crate::lower::str_lit(&t, span),
+                SpecPart::Field(k) => self.str_of(fields[k].clone()),
+            })
+            .collect();
+        let spec = concat_pieces(spec, Ty::Str, span).expect("a part");
+        let made = Val {
+            node: crate::lower::call(
+                "zb_any_fmt_spec",
+                vec![self.coerce(value, Ty::Object), spec],
                 Ty::Str,
                 span,
-            ));
+            ),
+            ty: Ty::Str,
         };
-        let mut nested = Nested::default();
-        for (is_precision, e) in fields {
-            let n = self.expr_as(e, Ty::Int)?;
-            if is_precision {
-                nested.precision = Some(n);
-            } else {
-                nested.width = Some(n);
-            }
-        }
-        Ok(self.format_with(value, &parsed, &nested, span))
+        Ok(self.checked(made).node)
     }
 
     /// `"...{}...".format(args)` with a literal template: each field is
@@ -680,21 +718,7 @@ impl Lowerer<'_> {
                     pieces.push(self.format_asking(value, &parts, span)?);
                     continue;
                 }
-                let (text, fields) = split_nested(parts)
-                    .map_err(|message| Error::unsupported_span(message, span))?;
-                let parsed = parse_spec(&text).map_err(|message| {
-                    Error::unsupported_span(format!("format spec `{text}` ({message})"), span)
-                })?;
-                let mut nested = Nested::default();
-                for (is_precision, e) in fields {
-                    let n = self.expr_as(e, Ty::Int)?;
-                    if is_precision {
-                        nested.precision = Some(n);
-                    } else {
-                        nested.width = Some(n);
-                    }
-                }
-                pieces.push(self.format_with(value, &parsed, &nested, span));
+                pieces.push(self.formatted(value, &parts, span)?);
             }
         }
         if !literal.is_empty() {
@@ -770,21 +794,7 @@ impl Lowerer<'_> {
                 if self.asks_format(value.ty) {
                     return self.format_asking(value, &parts, span);
                 }
-                let (text, fields) = split_nested(parts)
-                    .map_err(|message| Error::unsupported_span(message, span))?;
-                let parsed = parse_spec(&text).map_err(|message| {
-                    Error::unsupported_span(format!("format spec `{text}` ({message})"), span)
-                })?;
-                let mut nested = Nested::default();
-                for (is_precision, e) in fields {
-                    let n = self.expr_as(e, Ty::Int)?;
-                    if is_precision {
-                        nested.precision = Some(n);
-                    } else {
-                        nested.width = Some(n);
-                    }
-                }
-                Ok(self.format_with(value, &parsed, &nested, span))
+                self.formatted(value, &parts, span)
             }
         }
     }

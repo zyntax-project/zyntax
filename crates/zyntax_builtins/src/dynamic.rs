@@ -2779,6 +2779,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 },
             ),
             when(
+                and(is(&ca, STR), eq(code.e(), int(5))),
+                vec![ret(box_str(call(
+                    "zb_str_percent",
+                    vec![get_str(a.e()), b.e()],
+                    string(),
+                )))],
+            ),
+            when(
                 and(and(is(&ca, STR), eq(code.e(), int(2))), is_integral(&cb)),
                 vec![ret(box_str(call(
                     "zb_str_repeat",

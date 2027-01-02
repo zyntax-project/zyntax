@@ -27,6 +27,7 @@ pub mod overflow;
 mod raising;
 mod random;
 mod strings;
+mod templates;
 
 use zyntax_typed_ast::typed_builder::TypedASTBuilder;
 use zyntax_typed_ast::{TypeId, TypeRegistry};
@@ -305,6 +306,7 @@ pub fn library(policy: &Policy) -> Library {
     declarations.extend(io::declarations(policy, list_type));
     declarations.extend(strings::declarations(policy, list_type));
     declarations.extend(format::declarations());
+    declarations.extend(templates::declarations(list_type));
     declarations.extend(dynamic::declarations(policy, list_type));
     declarations.extend(lists::declarations(policy, list_type));
     declarations.extend(functions::declarations(list_type));
