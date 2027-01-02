@@ -1,0 +1,10 @@
+bytearray(b'el') bytearray 104 100 bytearray(b'hlowrd') bytearray(b'dlrow olleh')
+bytearray(b'hello world') bytearray(b'Zlo world') 9
+bytearray(b'HE world')
+bytearray(b'Hxyz world')
+bytearray(b'z world')
+bytearray(b' world') True bytearray(b' w!')
+bytearray(b'world') b'bc' [2]
+bytearray(b'wor')
+584
+[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]

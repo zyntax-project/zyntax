@@ -6484,6 +6484,8 @@ impl<'m> Lowerer<'m> {
             }
             // `xs[i] = v`
             py::Expr::Subscript(sub) if self.changes_by_slice(sub, "__setitem__")? => {
+                // What the value reads is made ahead of it.
+                out.append(&mut self.hoisted);
                 let value = self.hold(value, out, span);
                 let value = self.name_of(&value, target.range());
                 self.change_by_slice(sub, Some(value), span, out)?;

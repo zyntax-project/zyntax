@@ -27,10 +27,18 @@ class bytearray:
             yield b
 
     def __getitem__(self, i):
+        if isinstance(i, slice):
+            return bytearray(self.data[i])
         return self.data[i]
 
     def __setitem__(self, i, value):
-        self.data[i] = value
+        if isinstance(i, slice):
+            self.data[i] = list(value)
+        else:
+            self.data[i] = value
+
+    def __delitem__(self, i):
+        del self.data[i]
 
     def __contains__(self, value):
         return value in self.data

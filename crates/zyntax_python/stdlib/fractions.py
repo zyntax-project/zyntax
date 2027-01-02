@@ -249,7 +249,6 @@ class Fraction:
     def __abs__(self):
         return Fraction(abs(self.numerator), self.denominator)
 
-    # Below zero, zero or above it as this is below, equal to or above `b`.
     def _whole(self) -> int:
         n = self.numerator
         d = self.denominator
@@ -267,6 +266,7 @@ class Fraction:
             return Fraction((self * shift)._whole(), shift)
         return Fraction(Fraction(self.numerator, self.denominator * shift)._whole() * shift)
 
+    # Below zero, zero or above it as this is below, equal to or above `b`.
     def _against(self, b) -> int:
         return self.numerator * b.denominator - b.numerator * self.denominator
 
