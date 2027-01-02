@@ -18,6 +18,17 @@ use zyntax_typed_ast::{BinaryOp, Span, Type, UnaryOp};
 const LEAST: i128 = i64::MIN as i128;
 const MOST: i128 = i64::MAX as i128;
 
+/// The digits of an int literal as the program spells it, and their base.
+pub(crate) fn spelled(i: &py::Int) -> (String, u32) {
+    let text = i.to_string().to_ascii_lowercase().replace('_', "");
+    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if let Some(digits) = text.strip_prefix(prefix) {
+            return (digits.to_string(), radix);
+        }
+    }
+    (text, 10)
+}
+
 /// An expression of int literals: its value, `None` past 127 bits, and
 /// whether a step on the way is no machine int.
 struct Constant {
@@ -37,7 +48,10 @@ fn constant(e: &py::Expr) -> Option<Constant> {
         py::Expr::NumberLiteral(n) => match &n.value {
             py::Number::Int(i) => match i.as_i64() {
                 Some(v) => made(Some(v.into()), false),
-                None => made(i.to_string().parse().ok(), false),
+                None => {
+                    let (digits, radix) = spelled(i);
+                    made(i128::from_str_radix(&digits, radix).ok(), false)
+                }
             },
             _ => None,
         },
@@ -101,6 +115,16 @@ fn constant(e: &py::Expr) -> Option<Constant> {
             };
             made(value, wide)
         }
+        _ => None,
+    }
+}
+
+/// Whether `e`, an operation on int literals, has a value, or one on the
+/// way to it, that no word holds; none for any other expression.
+pub(crate) fn constant_is_wide(e: &py::Expr) -> Option<bool> {
+    // A literal on the right first, which most operations do not have.
+    match e {
+        py::Expr::BinOp(b) if constant(&b.right).is_some() => constant(e).map(|c| c.wide),
         _ => None,
     }
 }
@@ -266,12 +290,17 @@ impl Lowerer<'_> {
     /// Notes the operators under `l op r` that may wrap, `op` a mask that
     /// is not negative or a remainder by a power of two.
     pub(crate) fn note_masked(&mut self, b: &py::ExprBinOp) {
-        let value = |e: &py::Expr| constant(e).filter(|c| !c.wide).and_then(|c| c.value);
+        // The low 64 bits are all that is read under a mask no longer.
+        let value = |e: &py::Expr| {
+            let value = constant(e).and_then(|c| c.value);
+            value.filter(|&v| v <= 1 << 64)
+        };
+        let mask = |m: i128| (0..1 << 64).contains(&m);
         match b.op {
             py::Operator::BitAnd => {
-                if value(&b.right).is_some_and(|m| m >= 0) {
+                if value(&b.right).is_some_and(mask) {
                     self.note_modular(&b.left, true);
-                } else if value(&b.left).is_some_and(|m| m >= 0) {
+                } else if value(&b.left).is_some_and(mask) {
                     self.note_modular(&b.right, true);
                 }
             }

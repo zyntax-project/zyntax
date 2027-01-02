@@ -4,6 +4,7 @@
 //! the kind sits in the byte above. Every operation switches on the
 //! category and then does what the typed code does.
 
+use crate::bigval::{self, BIG, is_big};
 use crate::build::*;
 use crate::bytes::BYTES;
 use crate::foreign::is_foreign;
@@ -90,6 +91,19 @@ fn is(cat: &Local, c: i64) -> Expr {
 }
 fn is_int(cat: &Local) -> Expr {
     or(is(cat, INT), is(cat, UINT))
+}
+/// `then` where `cond`, which asks about an int past 64 bits, in a language
+/// that has them.
+fn when_big(policy: &Policy, cond: Expr, then: Vec<Stmt>) -> Stmt {
+    if policy.int_overflow.is_some() {
+        when(cond, then)
+    } else {
+        when(bool(false), vec![])
+    }
+}
+/// The OverflowError of an int past 64 bits read as a machine int.
+fn past_word() -> Stmt {
+    expr(call("zb_int_overflow", Vec::new(), unit()))
 }
 fn is_integral(cat: &Local) -> Expr {
     or(is(cat, BOOL), is_int(cat))
@@ -351,6 +365,53 @@ pub(crate) fn default_instance_hooks(policy: &Policy) -> Vec<Decl> {
             ))],
         ),
     ]
+}
+
+/// The whole part of a float as a dynamic int.
+fn whole_any(policy: &Policy, x: Expr) -> Expr {
+    if policy.int_overflow.is_some() {
+        bigval::of_f64(x)
+    } else {
+        box_i64(crate::math::whole(policy, x))
+    }
+}
+
+/// `a op b` of two numbers, each with its category, one of them a float:
+/// an int beside a float exactly, where ints have no width.
+fn float_order(policy: &Policy, op: &str, a: (&Local, &Local), b: (&Local, &Local)) -> Expr {
+    let of = |(x, c): (&Local, &Local)| number_f64(x.e(), c.e());
+    let (l, r) = (of(a), of(b));
+    let plain = match op {
+        "eq" => eq(l, r),
+        "lt" => lt(l, r),
+        "le" => le(l, r),
+        "gt" => lt(r, l),
+        _ => le(r, l),
+    };
+    if policy.int_overflow.is_none() {
+        return plain;
+    }
+    let word = |(x, c): (&Local, &Local)| number_i64(x.e(), c.e());
+    let mixed = |int_first: bool| {
+        let (i, f) = if int_first { (a, b) } else { (b, a) };
+        let (i, f) = (word(i), get_f64(f.0.e()));
+        let (name, flip) = match op {
+            "eq" => return call("zb_eq_if", vec![i, f], boolean()),
+            "gt" => ("lt", true),
+            "ge" => ("le", true),
+            op => (op, false),
+        };
+        if int_first != flip {
+            call(&format!("zb_{name}_if"), vec![i, f], boolean())
+        } else {
+            call(&format!("zb_{name}_fi"), vec![f, i], boolean())
+        }
+    };
+    if_expr(
+        eq(a.1.e(), b.1.e()),
+        plain,
+        if_expr(eq(a.1.e(), int(FLOAT)), mixed(false), mixed(true)),
+    )
 }
 
 fn repr_of(x: Expr) -> Expr {
@@ -641,6 +702,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             &[&x, &mask],
             i64(),
             vec![
+                when_big(policy, is_big(x.e()), vec![past_word(), ret(int(0))]),
                 t.decl(call("zb_num_tag", vec![x.e()], i64())),
                 when(
                     and(
@@ -674,9 +736,10 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     d.push(define(
         "zb_any_pct_integer",
         &[&x, &conversion],
-        i64(),
+        any(),
         vec![
             cat.decl(category(x.e())),
+            when_big(policy, is(&cat, BIG), vec![ret(x.e())]),
             when(
                 not(is_integral(&cat)),
                 vec![type_error(add(
@@ -687,7 +750,31 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     type_name(x.e()),
                 ))],
             ),
-            ret(number_i64(x.e(), cat.e())),
+            ret(box_i64(number_i64(x.e(), cat.e()))),
+        ],
+    ));
+    // The digits of an int in a base, its sign first.
+    let radix = local("radix", i64());
+    d.push(define(
+        "zb_any_digits",
+        &[&x, &radix],
+        string(),
+        vec![
+            cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call(
+                    "zb_wide_digits",
+                    vec![x.e(), radix.e()],
+                    string(),
+                ))],
+            ),
+            ret(call(
+                "zb_str_of_int_radix",
+                vec![number_i64(x.e(), cat.e()), cast(radix.e(), i32())],
+                string(),
+            )),
         ],
     ));
     // What `%d` formats: an int or a bool as it is, a float truncated,
@@ -700,9 +787,10 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cat.decl(category(x.e())),
             when(
                 is(&cat, FLOAT),
-                vec![ret(box_i64(crate::math::whole(policy, get_f64(x.e()))))],
+                vec![ret(whole_any(policy, get_f64(x.e())))],
             ),
             when(is_integral(&cat), vec![ret(x.e())]),
+            when_big(policy, is(&cat, BIG), vec![ret(x.e())]),
             type_error(add(
                 text("%d format: a real number is required, not "),
                 type_name(x.e()),
@@ -940,6 +1028,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(text(names.list)),
                 ],
             ),
+            when_big(policy, is(&cat, BIG), vec![ret(text(names.int))]),
             ret(text(names.object)),
         ],
     ));
@@ -1014,6 +1103,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             when(
                 is(&cat, CUSTOM),
                 vec![ret(call("zb_seq_repr_any", vec![x.e()], string()))],
+            ),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call("zb_wide_str", vec![x.e()], string()))],
             ),
             ret(call("zb_format_dynamic", vec![x.e()], string())),
         ],
@@ -1090,10 +1184,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![
                     when(
                         or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                        vec![ret(eq(
-                            number_f64(a.e(), ca.e()),
-                            number_f64(b.e(), cb.e()),
-                        ))],
+                        vec![ret(float_order(policy, "eq", (&a, &ca), (&b, &cb)))],
                     ),
                     ret(eq(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
                 ],
@@ -1109,6 +1200,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         vec![
             ca.decl(category(a.e())),
             cb.decl(category(b.e())),
+            when_big(
+                policy,
+                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                vec![ret(eq(
+                    call("zb_wide_order", vec![a.e(), b.e()], i64()),
+                    int(0),
+                ))],
+            ),
             when(
                 or(is(&ca, NONE), is(&cb, NONE)),
                 vec![
@@ -1359,18 +1458,81 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     // where it fits, since the conversion traps otherwise.
     let fv = local("f", f64());
     let within = |bound: f64| and(gt(fv.e(), float(-bound)), lt(fv.e(), float(bound)));
+    // A float that equals a machine int, converted without a trap.
+    let past = 9_223_372_036_854_775_808.0;
+    let whole_word = || {
+        and(
+            and(ge(fv.e(), float(-past)), lt(fv.e(), float(past))),
+            eq(fv.e(), cast(cast(fv.e(), i64()), f64())),
+        )
+    };
+    if policy.int_overflow.is_some() {
+        // Whether `x` equals some machine int or some float, and which.
+        d.push(define(
+            "zb_any_same_i64",
+            &[&x],
+            boolean(),
+            vec![
+                cat.decl(category(x.e())),
+                when(is_integral(&cat), vec![ret(bool(true))]),
+                when(
+                    is(&cat, FLOAT),
+                    vec![fv.decl(get_f64(x.e())), ret(whole_word())],
+                ),
+                ret(bool(false)),
+            ],
+        ));
+        d.push(define(
+            "zb_any_word_i64",
+            &[&x],
+            i64(),
+            vec![
+                cat.decl(category(x.e())),
+                when(is(&cat, FLOAT), vec![ret(cast(get_f64(x.e()), i64()))]),
+                ret(number_i64(x.e(), cat.e())),
+            ],
+        ));
+        d.push(define(
+            "zb_any_same_f64",
+            &[&x],
+            boolean(),
+            vec![
+                cat.decl(category(x.e())),
+                when(is(&cat, FLOAT), vec![ret(bool(true))]),
+                when(
+                    is_integral(&cat),
+                    vec![
+                        fv.decl(number_f64(x.e(), cat.e())),
+                        ret(call(
+                            "zb_eq_if",
+                            vec![number_i64(x.e(), cat.e()), fv.e()],
+                            boolean(),
+                        )),
+                    ],
+                ),
+                when(
+                    is(&cat, BIG),
+                    vec![
+                        fv.decl(call("zb_wide_f64_raw", vec![x.e()], f64())),
+                        ret(eq(
+                            call("zb_wide_cmp_f64", vec![x.e(), fv.e()], i64()),
+                            int(0),
+                        )),
+                    ],
+                ),
+                ret(bool(false)),
+            ],
+        ));
+    }
     d.push(define(
         "zb_hash_of_f64",
         &[&fv],
         i64(),
         vec![
+            when(whole_word(), vec![ret(cast(fv.e(), i64()))]),
             when(
-                within(9.2e18),
+                within(past),
                 vec![
-                    when(
-                        eq(fv.e(), cast(cast(fv.e(), i64()), f64())),
-                        vec![ret(cast(fv.e(), i64()))],
-                    ),
                     when(
                         within(8.0e12),
                         vec![ret(cast(mul(fv.e(), float(1_048_576.0)), i64()))],
@@ -1432,6 +1594,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             when(
                 is(&cat, BYTES),
                 vec![ret(call("zb_bytes_hash", vec![get_str(x.e())], i64()))],
+            ),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call("zb_wide_key_hash", vec![x.e()], i64()))],
             ),
             when(
                 is_foreign(x.e()),
@@ -1539,6 +1706,15 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     vec![number_i64(x.e(), cat.e())],
                     i64(),
                 ))],
+            ),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call("zb_wide_hash", vec![x.e()], i64()))],
+            ),
+            when(
+                is(&cat, FLOAT),
+                vec![ret(call("zb_float_hash", vec![get_f64(x.e())], i64()))],
             ),
             h.decl(call("zb_any_hash", vec![x.e()], i64())),
             when(eq(h.e(), int(-1)), vec![ret(int(-2))]),
@@ -1653,10 +1829,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![
                     when(
                         or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                        vec![ret(lt(
-                            number_f64(a.e(), ca.e()),
-                            number_f64(b.e(), cb.e()),
-                        ))],
+                        vec![ret(float_order(policy, "lt", (&a, &ca), (&b, &cb)))],
                     ),
                     ret(lt(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
                 ],
@@ -1672,6 +1845,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         vec![
             ca.decl(category(a.e())),
             cb.decl(category(b.e())),
+            when_big(
+                policy,
+                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                vec![ret(lt(
+                    call("zb_wide_order", vec![a.e(), b.e()], i64()),
+                    int(0),
+                ))],
+            ),
             when(
                 and(is_set(a.e()), is_set(b.e())),
                 vec![ret(and(
@@ -1749,13 +1930,18 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 vec![
                     when(
                         or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                        vec![ret(le(
-                            number_f64(a.e(), ca.e()),
-                            number_f64(b.e(), cb.e()),
-                        ))],
+                        vec![ret(float_order(policy, "le", (&a, &ca), (&b, &cb)))],
                     ),
                     ret(le(number_i64(a.e(), ca.e()), number_i64(b.e(), cb.e()))),
                 ],
+            ),
+            when_big(
+                policy,
+                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                vec![ret(le(
+                    call("zb_wide_order", vec![a.e(), b.e()], i64()),
+                    int(0),
+                ))],
             ),
             when(
                 and(is_set(a.e()), is_set(b.e())),
@@ -1816,10 +2002,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     vec![
                         when(
                             or(is(&ca, FLOAT), is(&cb, FLOAT)),
-                            vec![ret(compare(
-                                number_f64(a.e(), ca.e()),
-                                number_f64(b.e(), cb.e()),
-                            ))],
+                            vec![ret(float_order(policy, name, (&a, &ca), (&b, &cb)))],
                         ),
                         ret(compare(
                             number_i64(a.e(), ca.e()),
@@ -1835,6 +2018,20 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             &[&a, &b],
             boolean(),
             vec![
+                when_big(
+                    policy,
+                    call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                    // The order with the operands exchanged, which has no
+                    // answer that a NaN satisfies.
+                    {
+                        let order = call("zb_wide_order", vec![b.e(), a.e()], i64());
+                        vec![ret(if code == 2 {
+                            lt(order, int(0))
+                        } else {
+                            le(order, int(0))
+                        })]
+                    },
+                ),
                 when(
                     or(is_instance(a.e()), is_instance(b.e())),
                     vec![ret(call(
@@ -2139,6 +2336,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         i64(),
         vec![
             cat.decl(category(x.e())),
+            when_big(policy, is(&cat, BIG), vec![past_word(), ret(int(0))]),
             when(
                 not(is_integral(&cat)),
                 vec![type_error(add(
@@ -2155,6 +2353,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         f64(),
         vec![
             cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call("zb_wide_f64", vec![x.e()], f64()))],
+            ),
             when(
                 not(is_number(cat.e())),
                 vec![type_error(add(
@@ -2187,6 +2390,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         boolean(),
         vec![
             cat.decl(category(x.e())),
+            when_big(policy, is(&cat, BIG), vec![ret(bool(true))]),
             when(
                 not(is_integral(&cat)),
                 vec![type_error(add(
@@ -2205,6 +2409,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         i64(),
         vec![
             cat.decl(category(x.e())),
+            when_big(policy, is(&cat, BIG), vec![past_word(), ret(int(0))]),
             when(
                 is(&cat, FLOAT),
                 vec![ret(crate::math::whole(policy, get_f64(x.e())))],
@@ -2259,6 +2464,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         f64(),
         vec![
             cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(call("zb_wide_f64", vec![x.e()], f64()))],
+            ),
             when(
                 is(&cat, STR),
                 vec![ret(call("zb_float_of_str", vec![get_str(x.e())], f64()))],
@@ -2327,6 +2537,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         vec![
             cat.decl(category(at.e())),
             when(is_integral(&cat), vec![ret(number_i64(at.e(), cat.e()))]),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![bigval::not_index_sized("IndexError"), ret(int(0))],
+            ),
             when(
                 and(is(&cat, CUSTOM), is_instance(at.e())),
                 vec![ret(call(
@@ -2353,6 +2568,22 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(int(0)),
         ],
     ));
+    // A subscript of a typed sequence.
+    d.push(define(
+        "zb_any_position",
+        &[&at],
+        i64(),
+        vec![
+            cat.decl(category(at.e())),
+            when(is_integral(&cat), vec![ret(number_i64(at.e(), cat.e()))]),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![bigval::not_index_sized("IndexError"), ret(int(0))],
+            ),
+            ret(call("zb_any_as_i64", vec![at.e()], i64())),
+        ],
+    ));
     // A slice's bound that may be None, as the position and as its bit in
     // the mask of those given.
     d.push(define(
@@ -2362,6 +2593,19 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         vec![
             cat.decl(category(at.e())),
             when(is(&cat, NONE), vec![ret(int(0))]),
+            // Past either end of anything there is.
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(if_expr(
+                    lt(
+                        call("zb_wide_cmp_f64", vec![at.e(), float(0.0)], i64()),
+                        int(0),
+                    ),
+                    int(-(1 << 62)),
+                    int(1 << 62),
+                ))],
+            ),
             when(
                 or(
                     is_integral(&cat),
@@ -2386,12 +2630,23 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             bit.e(),
         ))],
     ));
-    let negated = |v: Expr| {
-        if policy.int_overflow.is_some() {
-            call("zb_sub_i64", vec![int(0), v], i64())
-        } else {
-            sub(int(0), v)
-        }
+    // The least int negated has no machine int.
+    let least_negated = |x: &Local, cat: &Local| {
+        when_big(
+            policy,
+            and(
+                is_integral(cat),
+                eq(number_i64(x.e(), cat.e()), int(i64::MIN)),
+            ),
+            vec![ret(bigval::of_words(bigval::SUB, int(0), int(i64::MIN)))],
+        )
+    };
+    let wide_from = |code: i64, from: i64, x: &Local| {
+        call(
+            "zb_wide_arith",
+            vec![int(code), box_i64(int(from)), x.e()],
+            any(),
+        )
     };
     d.push(define(
         "zb_any_neg",
@@ -2399,6 +2654,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         any(),
         vec![
             cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(wide_from(bigval::SUB, 0, &x))],
+            ),
             // Times -1, so that zero changes sign.
             when(
                 is(&cat, FLOAT),
@@ -2422,7 +2682,8 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(null(any())),
                 ],
             ),
-            ret(box_i64(negated(number_i64(x.e(), cat.e())))),
+            least_negated(&x, &cat),
+            ret(box_i64(sub(int(0), number_i64(x.e(), cat.e())))),
         ],
     ));
     d.push(define(
@@ -2431,6 +2692,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         any(),
         vec![
             cat.decl(category(x.e())),
+            when_big(policy, is(&cat, BIG), vec![ret(x.e())]),
             when(is(&cat, FLOAT), vec![ret(box_f64(get_f64(x.e())))]),
             when(
                 and(is(&cat, CUSTOM), is_instance(x.e())),
@@ -2458,6 +2720,18 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         any(),
         vec![
             cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(if_expr(
+                    lt(
+                        call("zb_wide_cmp_f64", vec![x.e(), float(0.0)], i64()),
+                        int(0),
+                    ),
+                    wide_from(bigval::SUB, 0, &x),
+                    x.e(),
+                ))],
+            ),
             when(
                 is(&cat, FLOAT),
                 vec![
@@ -2481,8 +2755,9 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     quoted(type_name(x.e())),
                 ))],
             ),
+            least_negated(&x, &cat),
             n.decl(number_i64(x.e(), cat.e())),
-            when(lt(n.e(), int(0)), vec![n.set(negated(n.e()))]),
+            when(lt(n.e(), int(0)), vec![n.set(sub(int(0), n.e()))]),
             ret(box_i64(n.e())),
         ],
     ));
@@ -2492,6 +2767,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         any(),
         vec![
             cat.decl(category(x.e())),
+            when_big(
+                policy,
+                is(&cat, BIG),
+                vec![ret(wide_from(bigval::SUB, -1, &x))],
+            ),
             when(
                 and(is(&cat, CUSTOM), is_instance(x.e())),
                 vec![ret(call(
@@ -2694,6 +2974,23 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
         vec![
             ca.decl(category(a.e())),
             cb.decl(category(b.e())),
+            when_big(
+                policy,
+                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                vec![ret(call(
+                    "zb_wide_numbers",
+                    vec![code.e(), a.e(), b.e()],
+                    any(),
+                ))],
+            ),
+            when_big(
+                policy,
+                and(
+                    eq(code.e(), int(2)),
+                    call("zb_wide_repeats", vec![a.e(), b.e()], boolean()),
+                ),
+                vec![bigval::not_index_sized("OverflowError"), ret(null(any()))],
+            ),
             when(
                 and(and(is(&ca, STR), is(&cb, STR)), eq(code.e(), int(0))),
                 vec![ret(box_str(add(get_str(a.e()), get_str(b.e()))))],
@@ -4742,18 +5039,26 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
         );
         vec![fatal("TypeError", message), ret(null(any()))]
     };
+    // `a op b` boxed, after the box of the exact int where `past` says that
+    // no word holds it.
+    let exact = |code: i64, past: Expr, value: Expr| {
+        let wide = bigval::of_words(code, a.e(), b.e());
+        vec![when_big(policy, past, vec![ret(wide)]), ret(box_i64(value))]
+    };
+    let overflows = |test: &str| call(test, vec![a.e(), b.e()], boolean());
+    use crate::overflow::{ADD_OVERFLOWS, MUL_OVERFLOWS, SUB_OVERFLOWS};
     let mut int_ops: Vec<Stmt> = vec![
         when(
             is_code(0),
-            vec![ret(box_i64(checked("zb_add_i64", a.e(), b.e(), add)))],
+            exact(bigval::ADD, overflows(ADD_OVERFLOWS), add(a.e(), b.e())),
         ),
         when(
             is_code(1),
-            vec![ret(box_i64(checked("zb_sub_i64", a.e(), b.e(), sub)))],
+            exact(bigval::SUB, overflows(SUB_OVERFLOWS), sub(a.e(), b.e())),
         ),
         when(
             is_code(2),
-            vec![ret(box_i64(checked("zb_mul_i64", a.e(), b.e(), mul)))],
+            exact(bigval::MUL, overflows(MUL_OVERFLOWS), mul(a.e(), b.e())),
         ),
         zero_division(3, eq(b.e(), int(0)), "division by zero"),
         zero_division(4, eq(b.e(), int(0)), "division by zero"),
@@ -4761,16 +5066,27 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
         negative_power(eq(a.e(), int(0)), lt(b.e(), int(0))),
         when(
             is_code(3),
-            vec![ret(box_f64(div(cast(a.e(), f64()), cast(b.e(), f64()))))],
+            vec![
+                // Rounded once, where an operand is no float itself.
+                when_big(
+                    policy,
+                    or(bigval::past_f64(a.e()), bigval::past_f64(b.e())),
+                    vec![ret(box_f64(call(
+                        "zb_wide_truediv",
+                        vec![box_i64(a.e()), box_i64(b.e())],
+                        f64(),
+                    )))],
+                ),
+                ret(box_f64(div(cast(a.e(), f64()), cast(b.e(), f64())))),
+            ],
         ),
         when(
             is_code(4),
-            vec![ret(box_i64(checked(
-                "zb_floordiv_checked",
-                a.e(),
-                b.e(),
-                |a, b| call("zb_floordiv_i64", vec![a, b], i64()),
-            )))],
+            exact(
+                bigval::FLOORDIV,
+                and(eq(b.e(), int(-1)), eq(a.e(), int(i64::MIN))),
+                call("zb_floordiv_i64", vec![a.e(), b.e()], i64()),
+            ),
         ),
         when(
             is_code(5),
@@ -4791,7 +5107,11 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
                         f64(),
                     )))],
                 ),
-                ret(box_i64(call("zb_pow_i64", vec![a.e(), b.e()], i64()))),
+                ret(if checks {
+                    call("zb_wide_pow", vec![a.e(), b.e()], any())
+                } else {
+                    box_i64(call("zb_pow_i64", vec![a.e(), b.e()], i64()))
+                }),
             ],
         ),
         when(is_code(7), vec![ret(box_i64(bitand(a.e(), b.e())))]),
@@ -4799,7 +5119,28 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
         when(is_code(9), vec![ret(box_i64(bitxor(a.e(), b.e())))]),
         when(
             is_code(10),
-            vec![ret(box_i64(checked("zb_shl_i64", a.e(), b.e(), shl)))],
+            if checks {
+                let moved = shl(a.e(), b.e());
+                vec![
+                    when(
+                        and(
+                            and(ge(b.e(), int(0)), lt(b.e(), int(63))),
+                            eq(shr(moved.clone(), b.e()), a.e()),
+                        ),
+                        vec![ret(box_i64(moved))],
+                    ),
+                    when(
+                        lt(b.e(), int(0)),
+                        vec![
+                            fatal("ValueError", text("negative shift count")),
+                            ret(null(any())),
+                        ],
+                    ),
+                    ret(bigval::of_words(bigval::SHL, a.e(), b.e())),
+                ]
+            } else {
+                vec![ret(box_i64(shl(a.e(), b.e())))]
+            },
         ),
     ];
     int_ops.push(when(
@@ -4981,11 +5322,22 @@ fn rounding(policy: &Policy) -> Vec<Decl> {
             cat.decl(category(v.e())),
             when(
                 is(&cat, FLOAT),
-                vec![ret(box_i64(call(
-                    "zb_round_half_even",
-                    vec![get_f64(v.e())],
-                    i64(),
-                )))],
+                vec![
+                    // A float this large is whole.
+                    when_big(
+                        policy,
+                        or(
+                            ge(get_f64(v.e()), float(9007199254740992.0)),
+                            le(get_f64(v.e()), float(-9007199254740992.0)),
+                        ),
+                        vec![ret(bigval::of_f64(get_f64(v.e())))],
+                    ),
+                    ret(box_i64(call(
+                        "zb_round_half_even",
+                        vec![get_f64(v.e())],
+                        i64(),
+                    ))),
+                ],
             ),
             when(
                 and(is(&cat, CUSTOM), is_instance(v.e())),
@@ -4995,6 +5347,7 @@ fn rounding(policy: &Policy) -> Vec<Decl> {
                     any(),
                 ))],
             ),
+            when_big(policy, is(&cat, BIG), vec![ret(v.e())]),
             when(not(is_integral(&cat)), vec![no_round(v.e())]),
             ret(box_i64(number_i64(v.e(), cat.e()))),
         ],
@@ -5072,6 +5425,31 @@ fn rounding(policy: &Policy) -> Vec<Decl> {
                     vec![get_f64(v.e()), digits.e()],
                     f64(),
                 )))],
+            ),
+            // By the host where rounding up may leave 64 bits.
+            when_big(
+                policy,
+                or(
+                    is(&cat, BIG),
+                    and(
+                        is_integral(&cat),
+                        or(
+                            lt(digits.e(), int(-17)),
+                            and(
+                                lt(digits.e(), int(0)),
+                                or(
+                                    gt(number_i64(v.e(), cat.e()), int(1 << 62)),
+                                    lt(number_i64(v.e(), cat.e()), int(-(1 << 62))),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                vec![ret(if_expr(
+                    ge(digits.e(), int(0)),
+                    v.e(),
+                    call("zb_wide_round", vec![v.e(), neg(digits.e())], any()),
+                ))],
             ),
             when(not(is_integral(&cat)), vec![no_round(v.e())]),
             ret(box_i64(call(

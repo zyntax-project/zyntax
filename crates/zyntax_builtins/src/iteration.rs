@@ -840,6 +840,30 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                 sub(int(0), m.e()),
             )
         };
+    let boxed = |v: &Local| call("zb_box_i64", vec![v.e()], any());
+    let rare = if policy.int_overflow.is_some() {
+        // An inverse, or a modulus whose magnitude no word holds.
+        when(
+            or(lt(exp.e(), int(0)), eq(m.e(), int(i64::MIN))),
+            vec![ret(call(
+                "zb_any_as_i64",
+                vec![call(
+                    "zb_wide_powmod",
+                    vec![boxed(&base), boxed(&exp), boxed(&m)],
+                    any(),
+                )],
+                i64(),
+            ))],
+        )
+    } else {
+        when(
+            lt(exp.e(), int(0)),
+            vec![fatal(
+                "ValueError",
+                text("pow() with a negative exponent and a modulus is not supported"),
+            )],
+        )
+    };
     d.push(define(
         "zb_int_pow_mod",
         &[&base, &exp, &m],
@@ -849,13 +873,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                 eq(m.e(), int(0)),
                 vec![fatal("ValueError", text("pow() 3rd argument cannot be 0"))],
             ),
-            when(
-                lt(exp.e(), int(0)),
-                vec![fatal(
-                    "ValueError",
-                    text("pow() with a negative exponent and a modulus is not supported"),
-                )],
-            ),
+            rare,
             // By the magnitude of the modulus; the result takes its sign.
             below.decl(lt(m.e(), int(0))),
             when(below.e(), vec![m.set(magnitude)]),

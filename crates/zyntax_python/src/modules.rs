@@ -45,7 +45,6 @@ pub(crate) fn bundled(module: &str) -> Option<&'static str> {
         crate::redirect::INTBASE => Some(include_str!("../stdlib/intbase.py")),
         crate::redirect::TEMPLATES => Some(include_str!("../stdlib/templates.py")),
         crate::redirect::BYTEARRAY => Some(include_str!("../stdlib/bytearray.py")),
-        crate::bigint::MODULE => Some(include_str!("../stdlib/bigint.py")),
         _ => None,
     }
 }
@@ -137,7 +136,6 @@ pub(crate) struct Linked {
 /// Imported modules come first, each once, in the order first reached.
 pub(crate) fn link(
     main: Vec<py::Stmt>,
-    big_ints: bool,
     resolve: &Resolver<'_>,
     host: &crate::HostResolver<'_>,
 ) -> Result<Linked> {
@@ -150,7 +148,6 @@ pub(crate) fn link(
         hosts: Vec::new(),
         host,
         reads: names_read(&main),
-        big_ints,
     };
     let mut main = main;
     let mut imports = linker.link_imports(&mut main)?;
@@ -177,7 +174,6 @@ struct Linker<'r> {
     /// Every name the body being linked reads anywhere, so an import
     /// nothing reads is known to be one.
     reads: HashSet<String>,
-    big_ints: bool,
 }
 
 impl Linker<'_> {
@@ -425,7 +421,7 @@ impl Linker<'_> {
         let mut body: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
         if (self.resolve)(module).is_some() {
             crate::typing::rewrite(&mut body, true);
-            crate::redirect::rewrite(&mut body, self.big_ints);
+            crate::redirect::rewrite(&mut body);
         }
         // What goes wrong inside the module is reported against it.
         let outer_reads = std::mem::replace(&mut self.reads, names_read(&body));

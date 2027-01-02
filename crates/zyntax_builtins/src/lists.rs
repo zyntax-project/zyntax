@@ -1263,9 +1263,83 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     let mut out = vec![list_class()];
     for kind in Kind::LIBRARY {
         out.extend(kind_declarations(&ops(kind, list_type)));
+        if policy.int_overflow.is_some() {
+            out.extend(dynamic_searches(&ops(kind, list_type), kind));
+        }
     }
     out.extend(shared(policy, list_type));
     out
+}
+
+/// The searches of a list of numbers or strings for a dynamic value, which
+/// is absent where it equals nothing of the kind.
+fn dynamic_searches(k: &KindOps, kind: Kind) -> Vec<Decl> {
+    let name = |op: &str| format!("zb_list_{op}_{}", k.suffix);
+    let xs = borrowed("xs", k.list.clone());
+    let x = local("x", any());
+    let (may, value) = match kind {
+        Kind::Int => (
+            call("zb_any_same_i64", vec![x.e()], boolean()),
+            call("zb_any_word_i64", vec![x.e()], i64()),
+        ),
+        Kind::Float => (
+            call("zb_any_same_f64", vec![x.e()], boolean()),
+            call("zb_any_as_f64", vec![x.e()], f64()),
+        ),
+        Kind::Str => (
+            eq(crate::dynamic::category(x.e()), int(crate::dynamic::STR)),
+            call("zb_box_get_str", vec![x.e()], string()),
+        ),
+        _ => return Vec::new(),
+    };
+    let absent = |op: &str| {
+        let message = format!("list.{op}(x): x not in list");
+        fatal("ValueError", text(&message))
+    };
+    let search = |op: &str, ty: Type| call(&name(op), vec![xs.e(), value.clone()], ty);
+    vec![
+        define(
+            &name("contains_dyn"),
+            &[&xs, &x],
+            boolean(),
+            vec![
+                when(may.clone(), vec![ret(search("contains", boolean()))]),
+                ret(bool(false)),
+            ],
+        ),
+        define(
+            &name("count_dyn"),
+            &[&xs, &x],
+            i64(),
+            vec![
+                when(may.clone(), vec![ret(search("count", i64()))]),
+                ret(int(0)),
+            ],
+        ),
+        define(
+            &name("index_dyn"),
+            &[&xs, &x],
+            i64(),
+            vec![
+                when(may.clone(), vec![ret(search("index", i64()))]),
+                absent("index"),
+                ret(int(0)),
+            ],
+        ),
+        define(
+            &name("remove_dyn"),
+            &[&xs, &x],
+            unit(),
+            vec![
+                when(
+                    may.clone(),
+                    vec![expr(search("remove", unit())), ret_void()],
+                ),
+                absent("remove"),
+                ret_void(),
+            ],
+        ),
+    ]
 }
 
 /// The list functions of an array storage kind, for a frontend to

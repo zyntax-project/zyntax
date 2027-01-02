@@ -248,6 +248,10 @@ enum WarmUp {
 }
 
 fn ours_for(case: &Path, warm_up: WarmUp) -> Outcome {
+    ours_with(case, warm_up, &[])
+}
+
+fn ours_with(case: &Path, warm_up: WarmUp, env: &[(&str, &str)]) -> Outcome {
     // A binary run the moment it was linked can die before its first
     // instruction (the loader refusing it, a spawn failing under load);
     // that says nothing about the program, so it is tried again.
@@ -257,6 +261,7 @@ fn ours_for(case: &Path, warm_up: WarmUp) -> Outcome {
             WarmUp::Off => cmd.env("ZYNTAX_DISABLE_WARM_UP", "1"),
             WarmUp::On => cmd.env_remove("ZYNTAX_DISABLE_WARM_UP"),
         };
+        cmd.envs(env.iter().copied());
         cmd.arg("run").arg(case);
         let got = run_bounded(cmd, Duration::from_secs(60));
         let died_before_running =
@@ -403,6 +408,72 @@ macro_rules! categories {
     };
 }
 
+/// The int programs again under settings that move the work between tiers,
+/// collect often, or make every int a dynamic value.
+mod int_modes {
+    use super::*;
+
+    fn run(env: &[(&str, &str)]) {
+        let mut cases: Vec<PathBuf> = fs::read_dir(root().join("int_unbounded"))
+            .expect("the int programs")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "py"))
+            .collect();
+        cases.sort();
+        assert!(!cases.is_empty());
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let want = expected_for(case).expect("a pinned output");
+            let got = ours_with(case, WarmUp::On, env);
+            if got.stdout != want.stdout || got.status != want.status {
+                wrong.push(format!(
+                    "{} exited {} under {env:?}\n{}",
+                    case.display(),
+                    got.status,
+                    indent(&got.stderr_tail)
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n\n"));
+    }
+
+    #[test]
+    fn interpreted() {
+        run(&[
+            ("ZYNTAX_BASELINE_THRESHOLD", "100000000"),
+            ("ZYNTAX_DISABLE_OSR", "1"),
+            ("ZYNTAX_DISABLE_STATIC_HOT", "1"),
+            ("ZYNTAX_DISABLE_WARM_UP", "1"),
+        ]);
+    }
+
+    #[test]
+    fn compiled_at_the_first_call() {
+        run(&[("ZYNTAX_BASELINE_THRESHOLD", "1")]);
+    }
+
+    #[cfg(feature = "llvm-backend")]
+    #[test]
+    fn llvm() {
+        run(&[("ZYPY_LLVM", "1")]);
+    }
+
+    #[test]
+    fn small_collector_floor() {
+        run(&[("ZYNTAX_GC_FLOOR_KB", "64")]);
+    }
+
+    #[test]
+    fn every_int_dynamic() {
+        run(&[("ZYPY_BIGINT", "1")]);
+    }
+
+    #[test]
+    fn every_int_dynamic_with_a_small_collector_floor() {
+        run(&[("ZYPY_BIGINT", "1"), ("ZYNTAX_GC_FLOOR_KB", "64")]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_spinning_child_ends_at_its_cpu_cap() {
@@ -469,4 +540,5 @@ categories! {
     json,
     matching,
     bigint,
+    int_unbounded,
 }

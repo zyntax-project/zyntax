@@ -1,9 +1,8 @@
 # The functions of the standard `statistics` module. The sums are exact: a
-# number is an int over a power of two, held in big ints, and is rounded once,
+# number is an int over a power of two, held as an int of any size, and is rounded once,
 # when the result is made.
 
 import math
-import __bigint
 import __math
 
 
@@ -55,27 +54,30 @@ class _Sums:
         self.total: Any = 0
         self.squares: Any = 0
         for top, power in pairs:
-            whole: Any = __bigint.lshift(top, self.power - power)
-            self.total = __bigint.add(self.total, whole)
+            whole: Any = _shifted(top, self.power - power)
+            self.total = self.total + whole
             if squares:
-                self.squares = __bigint.add(self.squares, __bigint.mul(whole, whole))
+                self.squares = self.squares + whole * whole
+
+
+def _shifted(x: Any, n: int) -> Any:
+    return x << n
 
 
 def _quotient(top: Any, bottom: Any) -> float:
-    return __bigint._truediv(top, bottom)
+    return top / bottom
 
 
 def _power(n: int) -> Any:
-    return __bigint.lshift(1, n)
+    return 2 ** n
 
 
 # `top / bottom` as the kind of number the data has: whole results of ints
 # are ints.
 def _converted(top: Any, bottom: Any, ints: bool) -> Any:
     if ints:
-        pair = __bigint.divmod_(top, bottom)
-        if pair[1] == 0:
-            return pair[0]
+        if top % bottom == 0:
+            return top // bottom
     return _quotient(top, bottom)
 
 
@@ -83,7 +85,7 @@ def mean(data) -> Any:
     sums = _Sums(data, False)
     if sums.n < 1:
         raise StatisticsError("mean requires at least one data point")
-    return _converted(sums.total, __bigint.mul(_power(sums.power), sums.n), sums.ints)
+    return _converted(sums.total, _power(sums.power) * sums.n, sums.ints)
 
 
 def fmean(data, weights=None) -> float:
@@ -162,8 +164,8 @@ def _spread(data: Any, less: int, what: str) -> tuple[Any, Any, bool]:
         if less == 1:
             raise StatisticsError(what + " requires at least two data points")
         raise StatisticsError(what + " requires at least one data point")
-    top: Any = __bigint.sub(__bigint.mul(sums.squares, sums.n), __bigint.mul(sums.total, sums.total))
-    bottom: Any = __bigint.mul(_power(2 * sums.power), __bigint.mul(sums.n, sums.n - less))
+    top: Any = sums.squares * sums.n - sums.total * sums.total
+    bottom: Any = _power(2 * sums.power) * (sums.n * (sums.n - less))
     return top, bottom, sums.ints
 
 
@@ -181,18 +183,18 @@ def pvariance(data) -> Any:
 def _root(top: Any, bottom: Any) -> float:
     if top == 0:
         return 0.0
-    size = (__bigint._bits_of(__bigint._parts(top)[1]) - __bigint._bits_of(__bigint._parts(bottom)[1]) - 109) // 2
+    size = (top.bit_length() - bottom.bit_length() - 109) // 2
     if size >= 0:
-        whole: Any = _odd_root(top, __bigint.lshift(bottom, 2 * size))
-        return _quotient(__bigint.lshift(whole, size), 1)
-    whole = _odd_root(__bigint.lshift(top, -2 * size), bottom)
-    return _quotient(whole, __bigint.lshift(1, -size))
+        whole: Any = _odd_root(top, _shifted(bottom, 2 * size))
+        return _quotient(_shifted(whole, size), 1)
+    whole = _odd_root(_shifted(top, -2 * size), bottom)
+    return _quotient(whole, _power(-size))
 
 
 # The whole square root of a quotient, its last bit set when it is not exact.
 def _odd_root(n: Any, m: Any) -> Any:
-    a: Any = __bigint.isqrt(__bigint.floordiv(n, m))
-    if __bigint._compare(__bigint.mul(__bigint.mul(a, a), m), n) != 0:
+    a: Any = math.isqrt(n // m)
+    if a * a * m != n:
         return a | 1
     return a
 

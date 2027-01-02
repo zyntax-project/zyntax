@@ -96,7 +96,7 @@ impl Analyzer<'_> {
     fn expr(&mut self, expr: &py::Expr) -> Shape {
         match expr {
             py::Expr::NumberLiteral(n) => match &n.value {
-                py::Number::Int(_) => Shape::Scalar(Ty::Int),
+                py::Number::Int(i) if i.as_i64().is_some() => Shape::Scalar(Ty::Int),
                 py::Number::Float(_) => Shape::Scalar(Ty::Float),
                 _ => Shape::Dynamic,
             },

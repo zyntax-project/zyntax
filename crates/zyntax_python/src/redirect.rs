@@ -59,7 +59,7 @@ const MATH_NAMES: &[&str] = &[
     "perm", "fsum", "dist", "sumprod", "modf", "frexp", "ldexp", "cbrt", "expm1", "log1p", "asinh",
     "acosh", "atanh", "erf", "erfc", "exp2",
 ];
-/// The functions of ints, which a program with big ints has its own of.
+/// The functions of ints of any size.
 const WHOLE_NAMES: &[&str] = &["comb", "lcm", "prod", "isqrt"];
 const RANDOM_NAMES: &[&str] = &[
     "Random",
@@ -178,8 +178,6 @@ struct Redirect {
     /// Local names for `os.path`.
     paths: HashSet<String>,
     used: RefCell<Vec<&'static str>>,
-    /// The program has big ints, whose `int(text, base)` is the module's.
-    big_ints: bool,
     /// The local name of `functools.partial`.
     partial: Option<String>,
     /// What a `.format` in the program is not the one of str on, `None`
@@ -220,7 +218,7 @@ fn without_format(body: &[py::Stmt]) -> Option<HashSet<String>> {
 
 /// Redirect the calls of `body`, and import the modules that were used.
 /// The bundled modules name what they are made of themselves.
-pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
+pub(crate) fn rewrite(body: &mut Vec<py::Stmt>) {
     let mut names: HashMap<(&'static str, &'static str), &'static str> = HashMap::default();
     let mut add = |host: &'static str, ours: &'static str, all: &[&'static str]| {
         for name in all {
@@ -233,9 +231,7 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
     add("dataclasses", DATACLASSES, DATACLASSES_NAMES);
     add("operator", OPERATOR, OPERATOR_NAMES);
     add("math", MATH, MATH_NAMES);
-    if !big_ints {
-        add("math", MATH, WHOLE_NAMES);
-    }
+    add("math", MATH, WHOLE_NAMES);
     let imports = imported(body);
     add("random", RANDOM, RANDOM_NAMES);
     // The value `gauss` keeps for its next call goes when a seed is set.
@@ -256,7 +252,6 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
         modules: HOSTS.iter().map(|m| (m.to_string(), *m)).collect(),
         paths: HashSet::default(),
         used: RefCell::new(Vec::new()),
-        big_ints,
         partial: body.iter().find_map(|s| match s {
             py::Stmt::ImportFrom(i) if i.module.as_deref() == Some("functools") => i
                 .names
@@ -521,7 +516,7 @@ impl Redirect {
         match (host, name) {
             ("os.path", "join") if plain && !pair => Some(OSPATH),
             ("json", "dumps") if !plain => Some(JSON),
-            ("math", "gcd") if plain && !pair && !self.big_ints => Some(MATH),
+            ("math", "gcd") if plain && !pair => Some(MATH),
             ("math", "hypot") if plain && !pair => Some(MATH),
             _ => None,
         }
@@ -610,10 +605,7 @@ impl Transformer for Redirect {
                 ]);
             }
             // `int(text, base)`.
-            py::Expr::Call(c)
-                if !self.big_ints
-                    && matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "int") =>
-            {
+            py::Expr::Call(c) if matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "int") => {
                 crate::builtin_calls::by_position("int", c);
                 if c.arguments.args.len() == 2 && c.arguments.keywords.is_empty() {
                     *c.func = self.named(INTBASE, "of_base", c.arguments.range);

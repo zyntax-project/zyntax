@@ -357,16 +357,10 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
             "$Host$int_to_bytes",
         ),
         (
-            "zb_int_from_bytes_fits",
-            vec![("b", string()), ("big", i64()), ("signed", i64())],
+            "zb_float_hash",
+            vec![("v", f64())],
             i64(),
-            "$Host$int_from_bytes_fits",
-        ),
-        (
-            "zb_int_from_bytes_raw",
-            vec![("b", string()), ("big", i64()), ("signed", i64())],
-            i64(),
-            "$Host$int_from_bytes",
+            "$Host$float_hash",
         ),
         (
             "zb_float_is_integer",
@@ -928,65 +922,67 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
             )]
         };
         let is_big = |order: &Local| call("zb_str_eq", vec![order.e(), text("big")], boolean());
-        let mut to = order_check(&order);
-        to.push(big.decl(cast(is_big(&order), i64())));
-        to.push(when(
-            lt(length.e(), int(0)),
-            vec![fatal(
-                "ValueError",
-                text("length argument must be non-negative"),
-            )],
-        ));
-        to.push(when(
-            and(lt(value.e(), int(0)), eq(signed.e(), int(0))),
-            vec![fatal(
-                "OverflowError",
-                text("can't convert negative int to unsigned"),
-            )],
-        ));
-        to.push(made.decl(call(
-            "zb_int_to_bytes_raw",
-            vec![value.e(), length.e(), big.e(), signed.e()],
-            string(),
-        )));
-        to.push(when(
-            eq(made.e(), null(string())),
-            vec![fatal("OverflowError", text("int too big to convert"))],
-        ));
-        to.push(ret(made.e()));
-        d.push(define(
+        let to_bytes = |name: &str, raw: &str, value: &Local, negative: Expr| {
+            let mut to = order_check(&order);
+            to.push(big.decl(cast(is_big(&order), i64())));
+            to.push(when(
+                lt(length.e(), int(0)),
+                vec![fatal(
+                    "ValueError",
+                    text("length argument must be non-negative"),
+                )],
+            ));
+            to.push(when(
+                and(negative, eq(signed.e(), int(0))),
+                vec![fatal(
+                    "OverflowError",
+                    text("can't convert negative int to unsigned"),
+                )],
+            ));
+            to.push(made.decl(call(
+                raw,
+                vec![value.e(), length.e(), big.e(), signed.e()],
+                string(),
+            )));
+            to.push(when(
+                eq(made.e(), null(string())),
+                vec![fatal("OverflowError", text("int too big to convert"))],
+            ));
+            to.push(ret(made.e()));
+            define(name, &[value, &length, &order, &signed], string(), to)
+        };
+        d.push(to_bytes(
             "zb_int_to_bytes",
-            &[&value, &length, &order, &signed],
-            string(),
-            to,
+            "zb_int_to_bytes_raw",
+            &value,
+            lt(value.e(), int(0)),
         ));
-        let mut from = order_check(&order);
-        from.push(big.decl(cast(is_big(&order), i64())));
-        from.push(when(
-            eq(
-                call(
-                    "zb_int_from_bytes_fits",
-                    vec![hs.e(), big.e(), signed.e()],
-                    i64(),
-                ),
-                int(0),
-            ),
-            vec![fatal(
-                "OverflowError",
-                text("Python int too large to convert to C long"),
-            )],
-        ));
-        from.push(ret(call(
-            "zb_int_from_bytes_raw",
-            vec![hs.e(), big.e(), signed.e()],
-            i64(),
-        )));
-        d.push(define(
-            "zb_int_from_bytes",
-            &[&hs, &order, &signed],
-            i64(),
-            from,
-        ));
+        if policy.int_overflow.is_some() {
+            let wide = local("x", any());
+            let order_of_zero = call(
+                "zb_wide_cmp",
+                vec![wide.e(), call("zb_box_i64", vec![int(0)], any())],
+                i64(),
+            );
+            d.push(to_bytes(
+                "zb_wide_to_bytes",
+                "zb_wide_bytes",
+                &wide,
+                lt(order_of_zero, int(0)),
+            ));
+            let mut from = order_check(&order);
+            from.push(ret(call(
+                "zb_wide_of_bytes",
+                vec![hs.e(), cast(is_big(&order), i64()), signed.e()],
+                any(),
+            )));
+            d.push(define(
+                "zb_wide_from_bytes",
+                &[&hs, &order, &signed],
+                any(),
+                from,
+            ));
+        }
     }
 
     // b % args: %d %i %c %s %x %X %o %% with an optional `-`, `0` and a
@@ -1062,15 +1058,17 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
         ));
         s
     };
-    let int_of_arg = || {
+    let decimal_arg = || {
         call(
-            "zb_any_as_i64",
-            vec![call("zb_any_pct_int", vec![arg.e()], any())],
-            i64(),
+            "zb_any_digits",
+            vec![call("zb_any_pct_int", vec![arg.e()], any()), int(10)],
+            string(),
         )
     };
-    let integer_arg =
-        |conversion: &str| call("zb_any_pct_integer", vec![arg.e(), text(conversion)], i64());
+    let digits_arg = |conversion: &str, radix: i64| {
+        let whole = call("zb_any_pct_integer", vec![arg.e(), text(conversion)], any());
+        call("zb_any_digits", vec![whole, int(radix)], string())
+    };
     d.push(define(
         "zb_bytes_format",
         &[&fmt, &args],
@@ -1121,11 +1119,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                                     or(eq(c.e(), int(100)), eq(c.e(), int(105))),
                                     {
                                         let mut s = next_arg();
-                                        s.extend(padded(vec![piece.set(call(
-                                            "zb_str_of_int",
-                                            vec![int_of_arg()],
-                                            string(),
-                                        ))]));
+                                        s.extend(padded(vec![piece.set(decimal_arg())]));
                                         s
                                     },
                                     vec![if_(
@@ -1151,22 +1145,18 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                                             or(eq(c.e(), int(120)), eq(c.e(), int(88))),
                                             {
                                                 let mut s = next_arg();
-                                                s.extend(padded(vec![piece.set(call(
-                                                    "zb_str_of_int_radix",
-                                                    vec![integer_arg("%x"), int32(16)],
-                                                    string(),
-                                                ))]));
+                                                s.extend(padded(vec![
+                                                    piece.set(digits_arg("%x", 16)),
+                                                ]));
                                                 s
                                             },
                                             vec![if_(
                                                 eq(c.e(), int(111)),
                                                 {
                                                     let mut s = next_arg();
-                                                    s.extend(padded(vec![piece.set(call(
-                                                        "zb_str_of_int_radix",
-                                                        vec![integer_arg("%o"), int32(8)],
-                                                        string(),
-                                                    ))]));
+                                                    s.extend(padded(vec![
+                                                        piece.set(digits_arg("%o", 8)),
+                                                    ]));
                                                     s
                                                 },
                                                 vec![if_(

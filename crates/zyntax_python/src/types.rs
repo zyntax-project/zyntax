@@ -293,7 +293,7 @@ impl Elem {
     /// address.
     pub(crate) fn of(ty: Ty) -> Elem {
         match ty {
-            Ty::Int if crate::bigint::boxes_ints() => Elem::Object,
+            Ty::Int if crate::bigint::on() => Elem::Object,
             Ty::Int => Elem::Int,
             Ty::Float => Elem::Float,
             Ty::Str => Elem::Str,
@@ -3946,7 +3946,7 @@ pub(crate) fn is_dynamic_annotation(e: &py::Expr) -> bool {
 pub(crate) fn annotation_in(classes: &HashMap<String, usize>, e: &py::Expr) -> Ty {
     match e {
         py::Expr::Name(n) => match n.id.as_str() {
-            "int" => Ty::Int,
+            "int" => crate::bigint::int(),
             "float" => Ty::Float,
             "bool" => Ty::Bool,
             "str" => Ty::Str,
@@ -8215,7 +8215,7 @@ fn is_true_literal(e: &py::Expr) -> bool {
     match e {
         py::Expr::BooleanLiteral(b) => b.value,
         py::Expr::NumberLiteral(n) => match &n.value {
-            py::Number::Int(i) => i.as_i64().is_some_and(|v| v != 0),
+            py::Number::Int(i) => i.as_i64() != Some(0),
             _ => false,
         },
         _ => false,
@@ -9705,7 +9705,12 @@ pub(crate) fn binop(op: py::Operator, l: Ty, r: Ty, right: &py::Expr) -> Ty {
             if l == Ty::Float || r == Ty::Float {
                 Ty::Float
             } else if nonnegative_literal(right) {
-                Ty::Int
+                // Few ints to a power this high fit a word.
+                if int_literal(right).is_none_or(|n| n >= 16) {
+                    Ty::Object
+                } else {
+                    crate::bigint::int()
+                }
             } else if l == Ty::Unknown || r == Ty::Unknown {
                 Ty::Unknown
             } else {
@@ -9772,6 +9777,18 @@ pub(crate) fn binop(op: py::Operator, l: Ty, r: Ty, right: &py::Expr) -> Ty {
                 || (matches!(l, Ty::Int | Ty::Bool) && r == Ty::Str) =>
         {
             Ty::Str
+        }
+        py::Operator::Add | py::Operator::Sub | py::Operator::Mult | py::Operator::LShift
+            if matches!((l, r), (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool)) =>
+        {
+            crate::bigint::int()
+        }
+        // Only the least int divided by -1 leaves the word.
+        py::Operator::FloorDiv
+            if matches!((l, r), (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool))
+                && int_literal(right).is_none_or(|n| n == -1) =>
+        {
+            crate::bigint::int()
         }
         _ if matches!(l, Ty::Str | Ty::Bytes) || matches!(r, Ty::Str | Ty::Bytes) => {
             if l == Ty::Unknown || r == Ty::Unknown {
@@ -10186,6 +10203,7 @@ impl Typer<'_> {
     pub(crate) fn expr_num(&self, e: &py::Expr) -> Ty {
         match e {
             py::Expr::NumberLiteral(n) => match &n.value {
+                py::Number::Int(i) if i.as_i64().is_none() => Ty::Object,
                 py::Number::Int(_) => Ty::Int,
                 py::Number::Float(_) => Ty::Float,
                 py::Number::Complex { .. } => Ty::Object,
@@ -10239,6 +10257,11 @@ impl Typer<'_> {
                 Ty::Object
             }
             py::Expr::BinOp(b) => {
+                match crate::overflow::constant_is_wide(e) {
+                    Some(true) => return Ty::Object,
+                    Some(false) => return Ty::Int,
+                    None => {}
+                }
                 let l = self.expr_num(&b.left);
                 let r = self.expr_num(&b.right);
                 self.operation(b.op, l, r, &b.right)
@@ -10252,6 +10275,9 @@ impl Typer<'_> {
                 },
                 py::UnaryOp::UAdd | py::UnaryOp::USub => match self.expr_num(&u.operand) {
                     Ty::Bool => Ty::Int,
+                    Ty::Int if u.op == py::UnaryOp::USub && int_literal(&u.operand).is_none() => {
+                        crate::bigint::int()
+                    }
                     t @ Ty::Num(_) => crate::lower::num::num_unary(t).unwrap_or(t.boxed_view()),
                     t => t.boxed_view(),
                 },
@@ -10615,7 +10641,8 @@ impl Typer<'_> {
         {
             return tuple_of(fields.iter().map(|(_, f)| f.ty()).collect());
         }
-        match m {
+        let ints = |a: &py::Expr| matches!(self.expr(a), Ty::Int | Ty::Bool | Ty::Unknown);
+        match crate::stdlib::of_any_size(m, c.arguments.args.iter().all(ints)) {
             crate::stdlib::Member::ArrayType => array_call_ty(&c.arguments.args),
             crate::stdlib::Member::Binary(op) if c.arguments.args.len() == 2 => {
                 let l = self.expr(&c.arguments.args[0]);
@@ -10631,7 +10658,7 @@ impl Typer<'_> {
             && is_name(&a.value, "int")
             && a.attr.as_str() == "from_bytes"
         {
-            return Ty::Int;
+            return Ty::Object;
         }
         if let py::Expr::Attribute(a) = &*c.func
             && is_name(&a.value, "bytes")
@@ -11046,7 +11073,14 @@ impl Typer<'_> {
                 .unwrap_or(Ty::Object),
             // A range is iterated as ints.
             "range" => Ty::List(Elem::Int),
-            "len" | "int" | "ord" | "hash" | "id" => Ty::Int,
+            "int" if args.is_empty() => Ty::Int,
+            "int" => match &args[0] {
+                // A text with more digits than a word has.
+                py::Expr::StringLiteral(s) if s.value.len() > 18 => Ty::Object,
+                _ if matches!(arg(0), Ty::Int | Ty::Bool) => Ty::Int,
+                _ => crate::bigint::int(),
+            },
+            "len" | "ord" | "hash" | "id" => Ty::Int,
             "next" => Ty::Object,
             // Of an operand not yet typed, undecided: what it is made of
             // is decided by the round that types the operand.
@@ -11061,9 +11095,11 @@ impl Typer<'_> {
             {
                 // An array's elements make a list of what they read as.
                 Ty::List(Elem::Array(c)) => Ty::List(Elem::of(c.item())),
+                // The ints of a range or a byte string in a list of ints.
+                Ty::List(Elem::Int) => Ty::List(Elem::of(Ty::Int)),
                 Ty::List(e) => Ty::List(e),
                 Ty::Str => Ty::List(Elem::Str),
-                Ty::Bytes => Ty::List(Elem::Int),
+                Ty::Bytes => Ty::List(Elem::of(Ty::Int)),
                 Ty::Tuple(_) => Ty::List(Elem::of(arg(0).element().unwrap_or(Ty::Object))),
                 // A list of a dict is its keys.
                 Ty::Dict(k) => Ty::List(Elem::of(dict_shape(k).0)),
@@ -11074,7 +11110,9 @@ impl Typer<'_> {
                 Ty::Gen(_) => Ty::List(Elem::Object),
                 Ty::Unknown if !args.is_empty() => Ty::Unknown,
                 _ => match args.first() {
-                    Some(py::Expr::Call(c)) if is_name(&c.func, "range") => Ty::List(Elem::Int),
+                    Some(py::Expr::Call(c)) if is_name(&c.func, "range") => {
+                        Ty::List(Elem::of(Ty::Int))
+                    }
                     _ => Ty::List(Elem::Object),
                 },
             },
@@ -11162,8 +11200,14 @@ impl Typer<'_> {
                 }
             }
             "divmod" => {
-                let q = arg(0).arith(arg(1));
-                tuple_of(vec![q, q])
+                let of = |op| match arg(0).arith(arg(1)) {
+                    Ty::Int => binop(op, arg(0), arg(1), &args[1]),
+                    ty => ty,
+                };
+                if args.len() != 2 {
+                    return Ty::Object;
+                }
+                tuple_of(vec![of(py::Operator::FloorDiv), of(py::Operator::Mod)])
             }
             "type" => Ty::Str,
             "str" | "repr" | "input" | "chr" | "hex" | "oct" | "bin" | "format" => Ty::Str,
@@ -11182,7 +11226,8 @@ impl Typer<'_> {
                     .module
                     .method_sig(k as usize, "__abs__")
                     .map_or(Ty::Object, |(sig, _)| sig.ret),
-                Ty::Int | Ty::Bool => Ty::Int,
+                Ty::Bool => Ty::Int,
+                Ty::Int => crate::bigint::int(),
                 Ty::Float => Ty::Float,
                 Ty::Unknown => Ty::Unknown,
                 _ => Ty::Object,
@@ -11194,18 +11239,26 @@ impl Typer<'_> {
                 sig.ret
             }
             "round" if args.len() == 1 => match arg(0) {
-                Ty::Int | Ty::Float | Ty::Bool => Ty::Int,
+                Ty::Int | Ty::Bool => Ty::Int,
+                Ty::Float => crate::bigint::int(),
                 Ty::Unknown => Ty::Unknown,
                 _ => Ty::Object,
             },
             // With digits, the result keeps the argument's type.
             "round" if args.len() == 2 => match arg(0) {
-                Ty::Int | Ty::Bool => Ty::Int,
+                Ty::Int | Ty::Bool => crate::bigint::int(),
                 Ty::Float => Ty::Float,
                 Ty::Unknown => Ty::Unknown,
                 _ => Ty::Object,
             },
-            "pow" if args.len() == 3 => Ty::Int,
+            // The result is as long as the modulus.
+            "pow" if args.len() == 3 => {
+                if (0..3).all(|i| matches!(arg(i), Ty::Int | Ty::Bool | Ty::Unknown)) {
+                    Ty::Int
+                } else {
+                    Ty::Object
+                }
+            }
             "min" | "max" if args.len() >= 2 => {
                 let mut acc = Ty::Unknown;
                 for a in args.iter() {

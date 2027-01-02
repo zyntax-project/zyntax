@@ -42,12 +42,12 @@ fn an_int_past_64_bits_says_how_to_have_wider_ones() {
             "n = 1\nfor i in range(100):\n    n *= 2\nprint(n)\n",
             "OverflowError",
         ),
-        ("constant", "print(2**100)\n", "OverflowError"),
         (
-            "literal",
-            "print(18446744073709551616)\n",
-            "int literal wider than 64 bits",
+            "constant",
+            "x = 2**62\nfor i in range(3):\n    x = x + x\nprint(x)\n",
+            "OverflowError",
         ),
+        ("text", "print(int(\"1\" + \"0\" * 30))\n", "OverflowError"),
     ] {
         past_64_bits(name, source, said);
     }

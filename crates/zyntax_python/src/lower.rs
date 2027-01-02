@@ -2498,7 +2498,7 @@ impl<'m> Lowerer<'m> {
     /// A divisor checked against zero ahead of its division: a zero
     /// raises ZeroDivisionError(`message`). A non-zero literal needs no
     /// check. `ty` is the divisor's type, Int or Float.
-    fn nonzero(&mut self, divisor: Node, ty: Ty, message: &str, span: Span) -> Node {
+    pub(crate) fn nonzero(&mut self, divisor: Node, ty: Ty, message: &str, span: Span) -> Node {
         if nonzero_literal(&divisor) {
             return divisor;
         }
@@ -4475,6 +4475,15 @@ impl<'m> Lowerer<'m> {
         let check = self.pending_check(span);
         self.hoisted.push(check);
         TypedNode::new(TypedExpression::Variable(name), stored, span)
+    }
+
+    /// The list function that looks for `v` among elements of kind `e` as
+    /// `op` does, and `v` as it takes it: a dynamic value may equal none.
+    fn searched(&mut self, op: &str, v: Val, e: Elem) -> (String, Node) {
+        if v.ty == Ty::Object && matches!(e, Elem::Int | Elem::Float | Elem::Str) {
+            return (format!("{op}_dyn"), v.node);
+        }
+        (op.to_string(), self.elem_arg(v, e))
     }
 
     fn expr_as_elem(&mut self, expr: &py::Expr, e: Elem) -> Result<Node> {
@@ -8706,6 +8715,8 @@ impl<'m> Lowerer<'m> {
             let r = self.expr(&args[1])?;
             return self.arithmetic(op, l, r, &args[1], span);
         }
+        let ints = |a: &py::Expr| matches!(self.ty_of(a), Ty::Int | Ty::Bool | Ty::Unknown);
+        let member = stdlib::of_any_size(member, args.iter().all(ints));
         let stdlib::Member::Func { params, ret, zb } = member else {
             return unsupported(format!("calling `{name}`, which is not a function"), c);
         };
@@ -8956,10 +8967,20 @@ impl<'m> Lowerer<'m> {
                 if let Some(refused) = self.refused_index(container, slice) {
                     return Ok(refused);
                 }
-                Ok(Val {
-                    node: self.expr_as(slice, Ty::Int)?,
-                    ty: Ty::Int,
-                })
+                let at = self.expr_num(slice)?;
+                let node = if at.ty == Ty::Object {
+                    let span = at.node.span;
+                    let node = call("zb_any_position", vec![at.node], Ty::Int, span);
+                    let checked = Val { node, ty: Ty::Int };
+                    if self.guards {
+                        self.guard(checked, span).node
+                    } else {
+                        checked.node
+                    }
+                } else {
+                    self.coerce(at, Ty::Int)
+                };
+                Ok(Val { node, ty: Ty::Int })
             }
             // A typed dict's key as it is, for the probe rule to take;
             // the library dict's as a string, a shape, or a box.
@@ -10452,11 +10473,7 @@ impl<'m> Lowerer<'m> {
             py::Expr::NumberLiteral(n) => match &n.value {
                 py::Number::Int(i) => {
                     let Some(v) = i.as_i64() else {
-                        return unsupported(
-                            "an int literal wider than 64 bits, without the comment \
-                             '# zypy: bigint' at the top of the program,",
-                            n,
-                        );
+                        return Ok(self.wide_literal(i, span));
                     };
                     lit(
                         TypedExpression::Literal(TypedLiteral::Integer(v as i128)),
@@ -10684,9 +10701,16 @@ impl<'m> Lowerer<'m> {
                 let r = self.expr_num(&b.right)?;
                 self.settle_before(mark, [&mut l.node]);
                 self.wrapping = self.may_wrap(b);
-                self.arithmetic(b.op, l, r, &b.right, span)?
+                if ty == Ty::Object
+                    && matches!((l.ty, r.ty), (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool))
+                {
+                    self.wrapping = false;
+                    self.exact_int(b.op, l, r, span)
+                } else {
+                    self.arithmetic(b.op, l, r, &b.right, span)?
+                }
             }
-            py::Expr::UnaryOp(u) => self.unary(u, span)?,
+            py::Expr::UnaryOp(u) => self.unary(u, ty, span)?,
             py::Expr::Compare(c) => self.compare(c, span)?,
             py::Expr::BoolOp(b) => self.bool_op(b, ty, span)?,
             py::Expr::If(i) => {
@@ -10841,7 +10865,7 @@ impl<'m> Lowerer<'m> {
         })
     }
 
-    fn unary(&mut self, u: &py::ExprUnaryOp, span: Span) -> Result<Val> {
+    fn unary(&mut self, u: &py::ExprUnaryOp, ty: Ty, span: Span) -> Result<Val> {
         // `not` reads a run-time number's parts; the others its box.
         let operand = if matches!(
             u.op,
@@ -10869,6 +10893,13 @@ impl<'m> Lowerer<'m> {
             };
             let node = self.num_negate(operand, u.op == py::UnaryOp::USub, ty, span);
             return Ok(Val { node, ty });
+        }
+        if u.op == py::UnaryOp::USub && ty == Ty::Object && operand.ty == Ty::Int {
+            let zero = Val {
+                node: int_lit(0, span),
+                ty: Ty::Int,
+            };
+            return Ok(self.exact_int(py::Operator::Sub, zero, operand, span));
         }
         Ok(match u.op {
             py::UnaryOp::Not => {
@@ -11454,6 +11485,9 @@ impl<'m> Lowerer<'m> {
                     let r = self.coerce(right, Ty::Object);
                     call("zb_any_arith_word", vec![code, l, r], Ty::Object, span)
                 }
+                (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool) => {
+                    return Ok(self.exact_int(op, left, right, span));
+                }
                 (Ty::Object, Ty::Int | Ty::Bool) => {
                     let r = self.coerce(right, Ty::Int);
                     call(
@@ -11559,7 +11593,7 @@ impl<'m> Lowerer<'m> {
             call("zb_floordiv_f64", vec![l, r], Ty::Float, span)
         } else if operand_ty == Ty::Float && op == py::Operator::Mod {
             call("zb_rem_f64", vec![l, r], Ty::Float, span)
-        } else if operand_ty == Ty::Int && !wrapping && !crate::bigint::implementing() {
+        } else if operand_ty == Ty::Int && !wrapping {
             match op {
                 py::Operator::Add | py::Operator::Sub | py::Operator::Mult => {
                     self.checked_int(bin, l, r, span)
@@ -11583,6 +11617,39 @@ impl<'m> Lowerer<'m> {
             result
         };
         Ok(Val { node: result, ty })
+    }
+
+    /// An int literal no word holds.
+    fn wide_literal(&mut self, i: &py::Int, span: Span) -> Val {
+        let (digits, radix) = crate::overflow::spelled(i);
+        let node = match i128::from_str_radix(&digits, radix) {
+            Ok(v) => {
+                let halves = [(v >> 64) as i64, v as i64];
+                let halves = halves.map(|h| int_lit(h, span)).to_vec();
+                call("zb_wide_of_halves", halves, Ty::Object, span)
+            }
+            Err(_) => call(
+                "zb_wide_parse",
+                vec![str_lit(&digits, span), int_lit(radix.into(), span)],
+                Ty::Object,
+                span,
+            ),
+        };
+        Val {
+            node,
+            ty: Ty::Object,
+        }
+    }
+
+    /// `left op right` of two ints as an int of any size.
+    pub(crate) fn exact_int(&mut self, op: py::Operator, left: Val, right: Val, span: Span) -> Val {
+        let l = self.coerce(left, Ty::Int);
+        let r = self.coerce(right, Ty::Int);
+        let code = int_lit(types::arith_code(op), span);
+        Val {
+            node: call("zb_arith_i64", vec![code, l, r], Ty::Object, span),
+            ty: Ty::Object,
+        }
     }
 
     /// Whether `method` of class `k`, given an argument of type `arg`, may
@@ -11861,13 +11928,8 @@ impl<'m> Lowerer<'m> {
                     && Self::may_be_element(left.ty, e)
                     && !self.calls_eq(e)
                 {
-                    let item = self.elem_arg(left, e);
-                    call(
-                        &list_fn("contains", e),
-                        vec![right.node, item],
-                        Ty::Bool,
-                        span,
-                    )
+                    let (search, item) = self.searched("contains", left, e);
+                    call(&list_fn(&search, e), vec![right.node, item], Ty::Bool, span)
                 } else if matches!(right.ty, Ty::List(_)) {
                     // A value of a kind the list does not hold compares
                     // as boxes do: never equal to an element, not a
@@ -13540,8 +13602,9 @@ impl<'m> Lowerer<'m> {
                     }
                     "remove" | "index" | "count" => {
                         expect(1, self)?;
-                        let v = self.expr_as_elem(&args[0], e)?;
-                        call(&list_fn(name, e), vec![list, v], ty, span)
+                        let v = self.expr(&args[0])?;
+                        let (name, v) = self.searched(name, v, e);
+                        call(&list_fn(&name, e), vec![list, v], ty, span)
                     }
                     // An array extends from a list as a list does.
                     "extend" | "fromlist" => {
@@ -14660,15 +14723,15 @@ impl<'m> Lowerer<'m> {
             let order = self.expr_as(&positional[1], Ty::Str)?;
             let signed = self.expr_as(&positional[2], Ty::Int)?;
             let made = call(
-                "zb_int_from_bytes",
+                "zb_wide_from_bytes",
                 vec![data, order, signed],
-                Ty::Int,
+                Ty::Object,
                 span,
             );
             return Ok(self.guard(
                 Val {
                     node: made,
-                    ty: Ty::Int,
+                    ty: Ty::Object,
                 },
                 span,
             ));
@@ -15129,6 +15192,14 @@ impl<'m> Lowerer<'m> {
                 let callee = self.attribute(receiver, a.attr.as_str(), span)?;
                 return self.call_bound_late(callee, args, keywords, c, span);
             }
+            // Only an int has the method, in a program no class of which does.
+            if receiver.ty == Ty::Object
+                && a.attr.as_str() == "to_bytes"
+                && !keywords.is_empty()
+                && let Some(all) = types::str_keywords_positional("to_bytes", args, keywords)
+            {
+                return self.dynamic_method(receiver, "to_bytes", &all, span);
+            }
             if receiver.ty == Ty::Object && !keywords.is_empty() {
                 return Err(Error::unsupported(
                     "keyword arguments in a call through a variable that holds a function",
@@ -15471,9 +15542,14 @@ impl<'m> Lowerer<'m> {
                 // `hex`, `oct`, `bin`: the alternate form of the base.
                 "hex" | "oct" | "bin" if args.len() == 1 => {
                     let v = self.expr(&args[0])?;
-                    let v = Val {
-                        node: self.coerce(v, Ty::Int),
-                        ty: Ty::Int,
+                    let v = if v.ty == Ty::Object {
+                        let node = call("zb_wide_whole", vec![v.node], Ty::Object, span);
+                        self.guard(Val { node, ty: v.ty }, span)
+                    } else {
+                        Val {
+                            node: self.coerce(v, Ty::Int),
+                            ty: Ty::Int,
+                        }
                     };
                     let spec = crate::format::parse_spec(match name {
                         "hex" => "#x",
@@ -15491,6 +15567,13 @@ impl<'m> Lowerer<'m> {
                 "eval" => return self.eval_call(args, c, span),
                 "int" => {
                     let v = self.expr_num(&args[0])?;
+                    if ty == Ty::Object && !matches!(v.ty, Ty::Class(_)) {
+                        let v = self.coerce(v, Ty::Object);
+                        return Ok(Val {
+                            node: call("zb_wide_int", vec![v], Ty::Object, span),
+                            ty,
+                        });
+                    }
                     if let Ty::Num(_) = v.ty
                         && let Some(node) = self.num_int(v.clone(), span)
                     {
@@ -15506,6 +15589,10 @@ impl<'m> Lowerer<'m> {
                         Ty::Class(k) => {
                             let method = self.number_method(k as usize, "__int__");
                             match self.dunder(k as usize, method, v.node, vec![], span) {
+                                Some(r) if ty == Ty::Object => {
+                                    let node = self.coerce(r, ty);
+                                    return Ok(Val { node, ty });
+                                }
                                 Some(r) => self.coerce(r, Ty::Int),
                                 None => {
                                     return Err(crate::diagnostics::no_protocol(
@@ -16316,7 +16403,9 @@ impl<'m> Lowerer<'m> {
                     };
                     // A tuple holds dynamic values: a typed source is
                     // boxed into a fresh list first.
-                    let source = if name == "tuple" && source.ty != Ty::List(Elem::Object) {
+                    let boxes = name == "tuple"
+                        || source.ty == Ty::List(Elem::Int) && Elem::of(Ty::Int) != Elem::Int;
+                    let source = if boxes && source.ty != Ty::List(Elem::Object) {
                         let node = self.coerce(source, Ty::List(Elem::Object));
                         Val {
                             node,
@@ -16414,6 +16503,15 @@ impl<'m> Lowerer<'m> {
                     };
                     return Ok(pair);
                 }
+                "pow" if args.len() == 3 && ty == Ty::Object => {
+                    let a = self.expr_as(&args[0], Ty::Object)?;
+                    let b = self.expr_as(&args[1], Ty::Object)?;
+                    let m = self.expr_as(&args[2], Ty::Object)?;
+                    return Ok(Val {
+                        node: call("zb_wide_powmod", vec![a, b, m], ty, span),
+                        ty,
+                    });
+                }
                 "pow" if args.len() == 3 => {
                     let a = self.expr_as(&args[0], Ty::Int)?;
                     let b = self.expr_as(&args[1], Ty::Int)?;
@@ -16460,7 +16558,7 @@ impl<'m> Lowerer<'m> {
                     let v = self.expr(&args[0])?;
                     let node = match (v.ty, args.len()) {
                         (Ty::Int, 1) => v.node,
-                        (Ty::Float | Ty::Bool, 1) => {
+                        (Ty::Float | Ty::Bool, 1) if ty != Ty::Object => {
                             let f = self.coerce(v, Ty::Float);
                             call("zb_round_half_even", vec![f], Ty::Int, span)
                         }
@@ -16472,7 +16570,7 @@ impl<'m> Lowerer<'m> {
                             let node = call("zb_round_int_digits", vec![v, n], ty, span);
                             return Ok(Val { node, ty });
                         }
-                        (Ty::Int | Ty::Float | Ty::Bool, 2) => {
+                        (Ty::Int | Ty::Float | Ty::Bool, 2) if ty != Ty::Object => {
                             let f = self.coerce(v, Ty::Float);
                             let n = self.expr_as(&args[1], Ty::Int)?;
                             let r = call("zb_round_digits", vec![f, n], Ty::Float, span);

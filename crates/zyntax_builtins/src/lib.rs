@@ -10,7 +10,7 @@
 //! runtime boundary except the string plugin's primitives, which are the
 //! same primitives every frontend's strings rest on.
 
-mod bignum;
+mod bigval;
 pub mod build;
 mod bytes;
 pub mod dicts;
@@ -269,6 +269,8 @@ pub fn array_tag(storage: Kind, letter: u8) -> i64 {
 pub const NONE_CATEGORY: i64 = dynamic::NONE;
 /// The box category of a bytes value.
 pub const BYTES_CATEGORY: i64 = bytes::BYTES;
+/// The box category of an int past 64 bits.
+pub const BIG_INT_CATEGORY: i64 = bigval::BIG;
 
 /// The box tag of an instance of the frontend's class `index`.
 pub fn instance_tag(index: usize) -> i64 {
@@ -305,7 +307,7 @@ pub fn library(policy: &Policy) -> Library {
     let mut declarations = Vec::new();
     declarations.extend(io::declarations(policy, list_type));
     declarations.extend(strings::declarations(policy, list_type));
-    declarations.extend(format::declarations());
+    declarations.extend(format::declarations(policy));
     declarations.extend(templates::declarations(list_type));
     declarations.extend(dynamic::declarations(policy, list_type));
     declarations.extend(lists::declarations(policy, list_type));
@@ -315,11 +317,11 @@ pub fn library(policy: &Policy) -> Library {
     declarations.extend(math::declarations(policy));
     if let Some(message) = policy.int_overflow {
         declarations.extend(overflow::declarations(message));
+        declarations.extend(bigval::declarations());
     }
     declarations.extend(random::declarations(list_type));
     declarations.extend(bytes::declarations(policy, list_type));
-    declarations.extend(bignum::declarations(list_type));
-    declarations.extend(json::declarations(list_type));
+    declarations.extend(json::declarations(policy, list_type));
     declarations.extend(foreign::declarations(list_type));
     // The hooks a frontend defines are declared here as externs, so the
     // library lowers on its own; the frontend's definition takes the

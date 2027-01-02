@@ -248,5 +248,36 @@ pub(crate) fn declarations(policy: &crate::Policy) -> Vec<Decl> {
         s.push(ret(acc.e()));
         s
     }));
+    // The root of the nearest float is at most a step away.
+    let r = local("r", i64());
+    let square_over = |r: Expr| gt(mul(r.clone(), r), n.e());
+    let most = 3_037_000_499;
+    d.push(define(
+        "zb_math_isqrt",
+        &[&n],
+        i64(),
+        vec![
+            when(
+                lt(n.e(), int(0)),
+                vec![fatal(
+                    "ValueError",
+                    text("isqrt() argument must be nonnegative"),
+                )],
+            ),
+            r.decl(cast(
+                call("zb_math_sqrt", vec![cast(n.e(), f64())], f64()),
+                i64(),
+            )),
+            while_(
+                or(gt(r.e(), int(most)), square_over(r.e())),
+                vec![r.set(sub(r.e(), int(1)))],
+            ),
+            while_(
+                and(lt(r.e(), int(most)), not(square_over(add(r.e(), int(1))))),
+                vec![r.set(add(r.e(), int(1)))],
+            ),
+            ret(r.e()),
+        ],
+    ));
     d
 }

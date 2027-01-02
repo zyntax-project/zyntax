@@ -302,13 +302,7 @@ fn percent(list_type: TypeId) -> Decl {
             string(),
         ))
     };
-    let whole = |name: &str| {
-        call(
-            "zb_box_i64",
-            vec![call("zb_any_pct_integer", vec![arg.e(), text(name)], i64())],
-            any(),
-        )
-    };
+    let whole = |name: &str| call("zb_any_pct_integer", vec![arg.e(), text(name)], any());
     let mut key = vec![
         i.add_assign(int(1)),
         from.set(i.e()),

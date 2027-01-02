@@ -2,7 +2,7 @@
 //! primitive gives: the bits of an int, an int as bytes and back, and
 //! whether a float is whole.
 
-use zrtl::{StringConstPtr, StringPtr, bytes_new, string_as_bytes};
+use zrtl::{StringPtr, bytes_new};
 
 /// `int.bit_length`: the bits of the magnitude.
 pub fn bit_length(v: i64) -> i64 {
@@ -47,30 +47,6 @@ pub fn to_bytes(v: i64, length: i64, big: bool, signed: bool) -> Option<Vec<u8>>
     Some(out)
 }
 
-/// The int `bytes` spell, or `None` where it does not fit 64 bits.
-pub fn from_bytes(bytes: &[u8], big: bool, signed: bool) -> Option<i64> {
-    let mut little: Vec<u8> = bytes.to_vec();
-    if big {
-        little.reverse();
-    }
-    let negative = signed && little.last().is_some_and(|b| b & 0x80 != 0);
-    let fill = if negative { 0xff } else { 0 };
-    // Bytes past the eighth must only extend the sign or the zeros.
-    if little.iter().skip(8).any(|&b| b != fill) {
-        return None;
-    }
-    let mut raw = [fill; 8];
-    for (slot, &b) in raw.iter_mut().zip(&little) {
-        *slot = b;
-    }
-    let value = u64::from_le_bytes(raw);
-    if negative || value <= i64::MAX as u64 {
-        Some(value as i64)
-    } else {
-        None
-    }
-}
-
 pub(crate) extern "C" fn host_int_bit_length(v: i64) -> i64 {
     bit_length(v)
 }
@@ -92,18 +68,42 @@ pub(crate) extern "C" fn host_int_to_bytes(
     }
 }
 
-/// Whether `int.from_bytes` can hold the int `bytes` spell.
-pub(crate) extern "C" fn host_int_from_bytes_fits(b: StringConstPtr, big: i64, signed: i64) -> i64 {
-    i64::from(from_bytes(unsafe { string_as_bytes(b) }, big != 0, signed != 0).is_some())
-}
-
-pub(crate) extern "C" fn host_int_from_bytes(b: StringConstPtr, big: i64, signed: i64) -> i64 {
-    from_bytes(unsafe { string_as_bytes(b) }, big != 0, signed != 0).unwrap_or(0)
-}
-
 /// Whether the float is finite and whole.
 pub(crate) extern "C" fn host_float_is_integer(v: f64) -> i64 {
     i64::from(v.is_finite() && v == v.trunc())
+}
+
+/// The hash of a float: its value modulo 2 ** 61 - 1, where the int equal
+/// to it hashes the same.
+fn float_hash(v: f64) -> i64 {
+    const BITS: i32 = 61;
+    const P: u64 = (1 << BITS) - 1;
+    if v.is_nan() {
+        return 0;
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { 314_159 } else { -314_159 };
+    }
+    let turned = |x: u64, by: i32| (x << by) & P | x >> (BITS - by);
+    // The magnitude is m * 2 ** e, m whole.
+    let bits = v.abs().to_bits();
+    let exponent = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let (m, e) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | 1 << 52, exponent - 1075)
+    };
+    // 2 ** 61 is 1 modulo the modulus.
+    let h = turned(m, e.rem_euclid(BITS)) as i64;
+    match if v < 0.0 { -h } else { h } {
+        -1 => -2,
+        h => h,
+    }
+}
+
+pub(crate) extern "C" fn host_float_hash(v: f64) -> i64 {
+    float_hash(v)
 }
 
 #[cfg(test)]
@@ -119,6 +119,18 @@ mod tests {
         assert_eq!(bit_length(i64::MIN), 64);
         assert_eq!(bit_count(255), 8);
         assert_eq!(bit_count(-7), 3);
+    }
+
+    #[test]
+    fn floats_hash_as_ints_do() {
+        assert_eq!(float_hash(0.0), 0);
+        assert_eq!(float_hash(-1.0), -2);
+        assert_eq!(float_hash(0.5), 1_152_921_504_606_846_976);
+        assert_eq!(float_hash(1.5), 1_152_921_504_606_846_977);
+        assert_eq!(float_hash(0.1), 230_584_300_921_369_408);
+        assert_eq!(float_hash(2f64.powi(100)), 549_755_813_888);
+        assert_eq!(float_hash(-2.5), -1_152_921_504_606_846_978);
+        assert_eq!(float_hash(f64::INFINITY), 314_159);
     }
 
     #[test]
@@ -139,17 +151,5 @@ mod tests {
                 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
             ])
         );
-    }
-
-    #[test]
-    fn bytes_become_ints() {
-        assert_eq!(from_bytes(&[1, 2], true, false), Some(258));
-        assert_eq!(from_bytes(&[1, 2], false, false), Some(513));
-        assert_eq!(from_bytes(&[0xff, 0xff], true, true), Some(-1));
-        assert_eq!(from_bytes(&[0xff, 0xff], true, false), Some(65535));
-        assert_eq!(from_bytes(&[], true, false), Some(0));
-        assert_eq!(from_bytes(&[0x80; 9], true, false), None);
-        assert_eq!(from_bytes(&[0xff; 9], true, true), Some(-1));
-        assert_eq!(from_bytes(&[0xff; 8], true, false), None);
     }
 }

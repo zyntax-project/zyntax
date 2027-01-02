@@ -3197,15 +3197,12 @@ fn arms_over_builtins(
             None,
         ),
     ];
-    // Numbers have data attributes and no methods the lowering binds.
-    if presence {
-        receivers.extend([
-            (category(1), Ty::Bool, None),
-            (category(2), Ty::Int, None),
-            (category(3), Ty::Int, None),
-            (category(4), Ty::Float, None),
-        ]);
-    }
+    receivers.extend([
+        (category(1), Ty::Bool, None),
+        (category(2), Ty::Int, None),
+        (category(3), Ty::Int, None),
+        (category(4), Ty::Float, None),
+    ]);
     // A boxed file reads text or bytes by the mode it was opened in.
     let is_file = kind(zyntax_builtins::FILE_TAG >> 8);
     let is_text = call("zb_file_is_text", vec![x.clone()], Ty::Bool, span);
@@ -3331,7 +3328,95 @@ fn arms_over_builtins(
         then.push(ret(boxed, span));
         arms.push(when(test, then, span));
     }
+    let big = category(zyntax_builtins::BIG_INT_CATEGORY);
+    if presence {
+        if crate::types::builtin_presence(module, Ty::Int, source) {
+            let yes = node(
+                TypedExpression::Literal(TypedLiteral::Bool(true)),
+                Ty::Bool,
+                span,
+            );
+            arms.push(when(big, vec![ret(yes, span)], span));
+        }
+    } else if let Some(then) = on_big_int(module, source, args, x, span) {
+        arms.push(when(big, then, span));
+    }
     arms
+}
+
+/// What `source`, a method of or an attribute of `s`, does for `x` an int
+/// past 64 bits; none where an int has nothing of the name.
+fn on_big_int(
+    module: &Module,
+    source: &str,
+    args: &[String],
+    x: Node,
+    span: Span,
+) -> Option<Vec<TypedNode<TypedStatement>>> {
+    let (name, called) = match source.strip_prefix("s.")?.split_once('(') {
+        Some((name, _)) => (name, true),
+        None => (source.strip_prefix("s.")?, false),
+    };
+    let mut vars = vec![("s", Ty::Object)];
+    vars.extend(args.iter().map(|a| (a.as_str(), Ty::Object)));
+    let mut lowerer = scratch_with(module, &vars);
+    let mut then = vec![let_("s", Ty::Object, x.clone(), span)];
+    let bits = |set: i64| Val {
+        node: call(
+            "zb_wide_bits",
+            vec![x.clone(), int_lit(set, span)],
+            Ty::Int,
+            span,
+        ),
+        ty: Ty::Int,
+    };
+    let value = match (name, called, args.len()) {
+        ("real" | "numerator", false, _) | ("conjugate", true, 0) => Val {
+            node: x,
+            ty: Ty::Object,
+        },
+        ("imag", false, _) => int_val(0, span),
+        ("denominator", false, _) => int_val(1, span),
+        ("bit_length", true, 0) => bits(0),
+        ("bit_count", true, 0) => bits(1),
+        ("is_integer", true, 0) => Val {
+            node: node(
+                TypedExpression::Literal(TypedLiteral::Bool(true)),
+                Ty::Bool,
+                span,
+            ),
+            ty: Ty::Bool,
+        },
+        ("as_integer_ratio", true, 0) => {
+            let pair = ruff_python_parser::parse_expression("(s, 1)").expect("it parses");
+            lowerer.expr(&pair.into_syntax().body).ok()?
+        }
+        ("to_bytes", true, 0..=3) => {
+            let mut passed = vec![x];
+            let given = [("1", Ty::Int), ("'big'", Ty::Str), ("False", Ty::Int)];
+            for (i, (default, ty)) in given.into_iter().enumerate() {
+                let text = args.get(i).map_or(default, String::as_str);
+                let arg = ruff_python_parser::parse_expression(text).expect("it parses");
+                passed.push(lowerer.expr_as(&arg.into_syntax().body, ty).ok()?);
+            }
+            Val {
+                node: call("zb_wide_to_bytes", passed, Ty::Bytes, span),
+                ty: Ty::Bytes,
+            }
+        }
+        _ => return None,
+    };
+    let boxed = lowerer.coerce(value, Ty::Object);
+    then.extend(std::mem::take(&mut lowerer.hoisted));
+    then.push(ret(boxed, span));
+    Some(then)
+}
+
+fn int_val(v: i64, span: Span) -> Val {
+    Val {
+        node: int_lit(v, span),
+        ty: Ty::Int,
+    }
 }
 
 fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {

@@ -68,7 +68,7 @@ pub(crate) fn is_known(module: &str) -> bool {
             | "json"
             | "struct"
             | "tempfile"
-            | "__bignative"
+            | "__bigint"
             | "__hostos"
             | "__future__"
     )
@@ -181,12 +181,29 @@ pub(crate) fn keyword_params(zb: &str) -> Option<&'static [(&'static str, &'stat
     })
 }
 
+/// The form of a function of ints for these arguments: one of any size when
+/// an argument may be, or the result is.
+pub(crate) fn of_any_size(member: Member, all_ints: bool) -> Member {
+    const O: Ty = Ty::Object;
+    let Member::Func { params, zb, .. } = member else {
+        return member;
+    };
+    let func = |params: &'static [Ty], zb: &'static str| Member::Func { params, ret: O, zb };
+    match zb {
+        "zb_math_factorial" => func(params, "zb_wide_factorial"),
+        "zb_math_floor" if crate::bigint::on() => func(&[O], "zb_wide_floor"),
+        "zb_math_ceil" if crate::bigint::on() => func(&[O], "zb_wide_ceil"),
+        "zb_math_trunc" if crate::bigint::on() => func(&[O], "zb_wide_trunc"),
+        "zb_math_gcd" if !all_ints => func(&[O, O], "zb_wide_gcd"),
+        "zb_math_isqrt" if !all_ints => func(&[O], "zb_wide_isqrt"),
+        _ => member,
+    }
+}
+
 const F: Ty = Ty::Float;
 const I: Ty = Ty::Int;
 const B: Ty = Ty::Bool;
 const S: Ty = Ty::Str;
-/// A list of ints: limbs, for the big-int library.
-const L: Ty = Ty::List(Elem::Int);
 
 pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
     let func = |params: &'static [Ty], ret: Ty, zb: &'static str| Member::Func { params, ret, zb };
@@ -237,6 +254,7 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("math", "degrees") => func(&[F], F, "zb_math_degrees"),
         ("math", "radians") => func(&[F], F, "zb_math_radians"),
         ("math", "gcd") => func(&[I, I], I, "zb_math_gcd"),
+        ("math", "isqrt") => func(&[I], I, "zb_math_isqrt"),
         ("math", "factorial") => func(&[I], I, "zb_math_factorial"),
         ("math", "pi") => Member::Float(std::f64::consts::PI),
         ("math", "e") => Member::Float(std::f64::consts::E),
@@ -271,16 +289,8 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("os", "path.exists") => func(&[S], B, "zb_path_exists"),
         // A digest is the bytes it hashes to: `hexdigest()` spells them.
         // The big-int library's magnitude arithmetic, over lists of limbs.
-        ("__bignative", "alloc") => func(&[I], L, "zb_big_alloc"),
-        ("__bignative", "cmp") => func(&[L, L], I, "zb_big_cmp"),
-        ("__bignative", "add") => func(&[L, L, L], Ty::None, "zb_big_add"),
-        ("__bignative", "sub") => func(&[L, L, L], Ty::None, "zb_big_sub"),
-        ("__bignative", "mul") => func(&[L, L, L], Ty::None, "zb_big_mul"),
-        ("__bignative", "divmod_small") => func(&[L, I, L], I, "zb_big_divmod_small"),
-        ("__bignative", "shl") => func(&[L, I, L], Ty::None, "zb_big_shl"),
-        ("__bignative", "shr") => func(&[L, I, L], Ty::None, "zb_big_shr"),
-        ("__bignative", "divmod") => func(&[L, L, L, L], Ty::None, "zb_big_divmod"),
-        ("__bignative", "mul_small_add") => func(&[L, I, I], I, "zb_big_mul_small_add"),
+        // `int(text, base)` of the digits alone, or None.
+        ("__bigint", "parse") => func(&[S, I], Ty::Object, "zb_wide_parse"),
         // What the bundled modules ask of the system.
         ("__hostos", "environ") => func(&[], S, "zb_os_environ"),
         ("__hostos", "getcwd") => func(&[], S, "zb_os_getcwd"),

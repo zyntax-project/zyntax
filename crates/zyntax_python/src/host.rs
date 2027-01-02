@@ -590,7 +590,7 @@ extern "C" fn host_file_exists(path: StringConstPtr) -> i64 {
 }
 
 static INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"python_host".as_ptr());
-static SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
+static SYMBOLS: [zrtl::ZrtlSymbol; 87] = [
     zrtl::ZrtlSymbol::new(
         c"$Host$environ".as_ptr(),
         crate::host_os::host_environ as *const u8,
@@ -649,44 +649,80 @@ static SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
     ),
     zrtl::ZrtlSymbol::new(c"$Host$temp_dir".as_ptr(), host_temp_dir as *const u8),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_set_len".as_ptr(),
-        crate::host_bignum::host_big_set_len as *const u8,
+        c"$Host$big_int_arith".as_ptr(),
+        crate::host_bigval::host_int_arith as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_cmp".as_ptr(),
-        crate::host_bignum::host_big_cmp as *const u8,
+        c"$Host$big_int_arith_words".as_ptr(),
+        crate::host_bigval::host_int_arith_words as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_add".as_ptr(),
-        crate::host_bignum::host_big_add as *const u8,
+        c"$Host$big_int_of_halves".as_ptr(),
+        crate::host_bigval::host_int_of_halves as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_sub".as_ptr(),
-        crate::host_bignum::host_big_sub as *const u8,
+        c"$Host$big_int_cmp".as_ptr(),
+        crate::host_bigval::host_int_cmp as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_mul".as_ptr(),
-        crate::host_bignum::host_big_mul as *const u8,
+        c"$Host$big_int_cmp_f64".as_ptr(),
+        crate::host_bigval::host_int_cmp_f64 as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_divmod_small".as_ptr(),
-        crate::host_bignum::host_big_divmod_small as *const u8,
+        c"$Host$big_int_f64".as_ptr(),
+        crate::host_bigval::host_int_f64 as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_shl".as_ptr(),
-        crate::host_bignum::host_big_shl as *const u8,
+        c"$Host$big_int_truediv".as_ptr(),
+        crate::host_bigval::host_int_truediv as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_shr".as_ptr(),
-        crate::host_bignum::host_big_shr as *const u8,
+        c"$Host$big_int_of_f64".as_ptr(),
+        crate::host_bigval::host_int_of_f64 as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_divmod".as_ptr(),
-        crate::host_bignum::host_big_divmod as *const u8,
+        c"$Host$big_int_hash".as_ptr(),
+        crate::host_bigval::host_int_hash as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
-        c"$Host$big_mul_small_add".as_ptr(),
-        crate::host_bignum::host_big_mul_small_add as *const u8,
+        c"$Host$big_int_digits".as_ptr(),
+        crate::host_bigval::host_int_digits as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_str".as_ptr(),
+        crate::host_bigval::host_int_str as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_parse".as_ptr(),
+        crate::host_bigval::host_int_parse as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_bits".as_ptr(),
+        crate::host_bigval::host_int_bits as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_powmod".as_ptr(),
+        crate::host_bigval::host_int_powmod as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_isqrt".as_ptr(),
+        crate::host_bigval::host_int_isqrt as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_gcd".as_ptr(),
+        crate::host_bigval::host_int_gcd as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_round".as_ptr(),
+        crate::host_bigval::host_int_round as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_bytes".as_ptr(),
+        crate::host_bigval::host_int_bytes as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_of_bytes".as_ptr(),
+        crate::host_bigval::host_int_of_bytes as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
         c"$Host$int_bit_length".as_ptr(),
@@ -699,14 +735,6 @@ static SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
     zrtl::ZrtlSymbol::new(
         c"$Host$int_to_bytes".as_ptr(),
         crate::host_numbers::host_int_to_bytes as *const u8,
-    ),
-    zrtl::ZrtlSymbol::new(
-        c"$Host$int_from_bytes_fits".as_ptr(),
-        crate::host_numbers::host_int_from_bytes_fits as *const u8,
-    ),
-    zrtl::ZrtlSymbol::new(
-        c"$Host$int_from_bytes".as_ptr(),
-        crate::host_numbers::host_int_from_bytes as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
         c"$Host$float_is_integer".as_ptr(),
@@ -839,6 +867,10 @@ static SYMBOLS: [zrtl::ZrtlSymbol; 79] = [
     zrtl::ZrtlSymbol::new(
         c"$Host$is_float_literal".as_ptr(),
         host_is_float_literal as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$float_hash".as_ptr(),
+        crate::host_numbers::host_float_hash as *const u8,
     ),
     zrtl::ZrtlSymbol::new(c"$Host$file_exists".as_ptr(), host_file_exists as *const u8),
 ];

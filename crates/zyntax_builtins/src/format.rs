@@ -48,7 +48,7 @@ fn concat(parts: Vec<Expr>) -> Expr {
     it.fold(first, add)
 }
 
-pub(crate) fn declarations() -> Vec<Decl> {
+pub(crate) fn declarations(policy: &crate::Policy) -> Vec<Decl> {
     let mut d = vec![
         extern_fn(
             "zb_str_of_float_fixed",
@@ -224,7 +224,7 @@ pub(crate) fn declarations() -> Vec<Decl> {
         ],
     ));
 
-    d.extend(int_format());
+    d.extend(int_format(policy));
     d.extend(float_format());
 
     // Strings: truncated to the precision, left-aligned by default.
@@ -328,6 +328,49 @@ pub(crate) fn declarations() -> Vec<Decl> {
                     )),
                 ],
             ),
+            if policy.int_overflow.is_some() {
+                when(
+                    eq(cat.e(), int(crate::bigval::BIG)),
+                    vec![
+                        when(is_ty(&ty, 's'), vec![unknown_code()]),
+                        when(
+                            float_ty(),
+                            vec![ret(call(
+                                "zb_fmt_float",
+                                vec![
+                                    call("zb_any_as_f64", vec![x.e()], f64()),
+                                    fill.e(),
+                                    align.e(),
+                                    sign.e(),
+                                    zero.e(),
+                                    width.e(),
+                                    grouping.e(),
+                                    precision.e(),
+                                    ty.e(),
+                                ],
+                                string(),
+                            ))],
+                        ),
+                        ret(call(
+                            "zb_fmt_wide",
+                            vec![
+                                x.e(),
+                                fill.e(),
+                                align.e(),
+                                sign.e(),
+                                alt.e(),
+                                zero.e(),
+                                width.e(),
+                                grouping.e(),
+                                ty.e(),
+                            ],
+                            string(),
+                        )),
+                    ],
+                )
+            } else {
+                when(bool(false), vec![])
+            },
             when(
                 eq(cat.e(), int(4)),
                 vec![
@@ -385,7 +428,7 @@ pub(crate) fn declarations() -> Vec<Decl> {
     d
 }
 
-fn int_format() -> Vec<Decl> {
+fn int_format(policy: &crate::Policy) -> Vec<Decl> {
     let v = local("v", i64());
     let fill = local("fill", string());
     let align = local("align", i64());
@@ -398,37 +441,30 @@ fn int_format() -> Vec<Decl> {
     let negative = local("negative", boolean());
     let mag = local("mag", i64());
     let body = local("body", string());
-    let radix = |r: i32| call("zb_str_of_int_radix", vec![mag.e(), int32(r)], string());
     let head = local("head", string());
-    let with_prefix =
-        |p: &str, digits: Expr| vec![body.set(digits), when(alt.e(), vec![head.set(text(p))])];
-    vec![define(
-        "zb_fmt_int",
-        &[
-            &v, &fill, &align, &sign, &alt, &zero, &width, &grouping, &ty,
-        ],
-        string(),
+    // The magnitude's digits in the radix the type names, `digits` giving
+    // those of a radix and `decimal` the grouped ones, after its sign.
+    let spelled = |digits: &dyn Fn(i32) -> Expr, decimal: Expr| {
+        let with_prefix =
+            |p: &str, digits: Expr| vec![body.set(digits), when(alt.e(), vec![head.set(text(p))])];
         vec![
-            negative.decl(lt(v.e(), int(0))),
-            mag.decl(v.e()),
-            when(negative.e(), vec![mag.set(sub(int(0), v.e()))]),
             body.decl(text("")),
             head.decl(text("")),
             if_(
                 is_ty(&ty, 'x'),
-                with_prefix("0x", radix(16)),
+                with_prefix("0x", digits(16)),
                 vec![if_(
                     is_ty(&ty, 'X'),
-                    with_prefix("0X", upper(radix(16))),
+                    with_prefix("0X", upper(digits(16))),
                     vec![if_(
                         is_ty(&ty, 'o'),
-                        with_prefix("0o", radix(8)),
+                        with_prefix("0o", digits(8)),
                         vec![if_(
                             is_ty(&ty, 'b'),
-                            with_prefix("0b", radix(2)),
+                            with_prefix("0b", digits(2)),
                             vec![body.set(call(
                                 "zb_fmt_grouped",
-                                vec![of_int(mag.e()), grouping.e()],
+                                vec![decimal, grouping.e()],
                                 string(),
                             ))],
                         )],
@@ -449,8 +485,62 @@ fn int_format() -> Vec<Decl> {
                 ],
                 string(),
             )),
+        ]
+    };
+    let radix = |r: i32| call("zb_str_of_int_radix", vec![mag.e(), int32(r)], string());
+    let mut of_word = Vec::new();
+    if policy.int_overflow.is_some() {
+        // No word holds the magnitude of the least one.
+        of_word.push(when(
+            eq(v.e(), int(i64::MIN)),
+            vec![ret(call(
+                "zb_fmt_wide",
+                vec![
+                    call("zb_box_i64", vec![v.e()], any()),
+                    fill.e(),
+                    align.e(),
+                    sign.e(),
+                    alt.e(),
+                    zero.e(),
+                    width.e(),
+                    grouping.e(),
+                    ty.e(),
+                ],
+                string(),
+            ))],
+        ));
+    }
+    of_word.extend([
+        negative.decl(lt(v.e(), int(0))),
+        mag.decl(v.e()),
+        when(negative.e(), vec![mag.set(sub(int(0), v.e()))]),
+    ]);
+    of_word.extend(spelled(&radix, of_int(mag.e())));
+    let mut d = vec![define(
+        "zb_fmt_int",
+        &[
+            &v, &fill, &align, &sign, &alt, &zero, &width, &grouping, &ty,
         ],
-    )]
+        string(),
+        of_word,
+    )];
+    if policy.int_overflow.is_some() {
+        // The same of an int of any size, in a box.
+        let x = local("x", any());
+        let wide = |r: i32| call("zb_wide_digits", vec![x.e(), int(i64::from(r))], string());
+        let below = call("zb_wide_cmp_f64", vec![x.e(), float(0.0)], i64());
+        let mut of_wide = vec![negative.decl(lt(below, int(0)))];
+        of_wide.extend(spelled(&wide, wide(10)));
+        d.push(define_cold(
+            "zb_fmt_wide",
+            &[
+                &x, &fill, &align, &sign, &alt, &zero, &width, &grouping, &ty,
+            ],
+            string(),
+            of_wide,
+        ));
+    }
+    d
 }
 
 fn float_format() -> Vec<Decl> {

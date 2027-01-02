@@ -29,7 +29,8 @@ pub(crate) const TAG_FLOAT: i64 = 4;
 /// a local dynamic, as it was before Num existed; safe to run with.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZYNTAX_DISABLE_NUM").is_none())
+    // The int of a Num is a word.
+    !crate::bigint::on() && *ON.get_or_init(|| std::env::var_os("ZYNTAX_DISABLE_NUM").is_none())
 }
 
 /// The kinds that are numbers: a Num of only these never raises the

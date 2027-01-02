@@ -7,7 +7,7 @@ use crate::build::*;
 use crate::{DICT_TAG, SET_TAG, TUPLE_TAG, list_of};
 use zyntax_typed_ast::TypeId;
 
-pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
+pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Decl> {
     let anys = list_of(list_type, any());
     let strs = list_of(list_type, string());
     let mut d = Vec::new();
@@ -97,6 +97,17 @@ pub(crate) fn declarations(list_type: TypeId) -> Vec<Decl> {
                     ret_void(),
                 ],
             ),
+            if policy.int_overflow.is_some() {
+                when(
+                    eq(cat.e(), int(crate::bigval::BIG)),
+                    vec![
+                        piece(call("zb_wide_str", vec![x.e()], string())),
+                        ret_void(),
+                    ],
+                )
+            } else {
+                when(bool(false), vec![])
+            },
             when(
                 eq(cat.e(), int(4)),
                 vec![

@@ -46,6 +46,7 @@ mod generators;
 mod getattr;
 mod host;
 mod host_bignum;
+mod host_bigval;
 mod host_bytes;
 mod host_numbers;
 mod host_os;
@@ -635,14 +636,11 @@ fn parse_program_once(
     protocol::reset();
     let mut module = parsed.into_syntax();
     let mut main: Vec<py::Stmt> = std::mem::take(&mut module.body).into_iter().collect();
-    let big = bigint::requested(source);
+    bigint::set(bigint::requested(source));
     overflow::settle(&mut main);
     typing::rewrite(&mut main, false);
-    redirect::rewrite(&mut main, big);
-    if big {
-        main.insert(0, bigint::import());
-    }
-    let mut linked = modules::link(main, big, modules, hosts)?;
+    redirect::rewrite(&mut main);
+    let mut linked = modules::link(main, modules, hosts)?;
     let bundled: HashSet<&str> = linked
         .modules
         .iter()
@@ -692,7 +690,6 @@ fn parse_program_once(
         files.insert(name.clone(), source_files.len() as u32);
         source_files.push(zyntax_typed_ast::source::SourceFile::new(name, text));
     }
-    bigint::set_file(files.get(bigint::MODULE).copied(), big);
     // The prelude's declarations come first. `origins` names, for each
     // statement of the body, the program's module it came from.
     let prelude = ruff_python_parser::parse_module(&prelude_source)
@@ -730,9 +727,6 @@ fn parse_program_once(
         getattr::rewrite(&mut statements, &mut origins, |origin| {
             origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
         })?;
-    }
-    if big {
-        bigint::rewrite(&mut statements, &origins)?;
     }
     if has_range {
         ranges::rewrite(&mut statements, &mut origins, slices, |origin| {

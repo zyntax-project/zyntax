@@ -4,13 +4,13 @@ import math
 import __hostos
 
 
-def _whole(x: Any) -> int:
+def _whole(x: Any) -> Any:
     if not isinstance(x, int):
         raise TypeError("'" + type(x).__name__ + "' object cannot be interpreted as an integer")
-    return int(x)
+    return x + 0
 
 
-def comb(n, k) -> int:
+def comb(n, k) -> Any:
     n = _whole(n)
     k = _whole(k)
     if n < 0:
@@ -21,17 +21,13 @@ def comb(n, k) -> int:
         return 0
     if n - k < k:
         k = n - k
-    out = 1
+    out: Any = 1
     for i in range(1, k + 1):
-        # A common factor is taken out first, so nothing grows past what
-        # the result needs.
-        top = n - k + i
-        g = math.gcd(out, i)
-        out = out // g * (top // (i // g))
+        out = out * (n - k + i) // i
     return out
 
 
-def perm(n, k=None) -> int:
+def perm(n, k=None) -> Any:
     n = _whole(n)
     k = n if k is None else _whole(k)
     if n < 0:
@@ -40,21 +36,21 @@ def perm(n, k=None) -> int:
         raise ValueError("k must be a non-negative integer")
     if k > n:
         return 0
-    out = 1
-    for i in range(n - k + 1, n + 1):
-        out *= i
+    out: Any = 1
+    for i in range(k):
+        out *= n - i
     return out
 
 
-def gcd(*integers) -> int:
-    out = 0
+def gcd(*integers) -> Any:
+    out: Any = 0
     for n in integers:
         out = math.gcd(out, _whole(n))
     return out
 
 
-def lcm(*integers) -> int:
-    out = 1
+def lcm(*integers) -> Any:
+    out: Any = 1
     for n in integers:
         m = abs(_whole(n))
         if m == 0:
@@ -70,16 +66,9 @@ def prod(iterable, *, start: Any = 1) -> Any:
     return out
 
 
-def isqrt(n) -> int:
-    n = _whole(n)
-    if n < 0:
-        raise ValueError("isqrt() argument must be nonnegative")
-    r = int(math.sqrt(float(n)))
-    while r > 3037000499 or r * r > n:
-        r -= 1
-    while r < 3037000499 and (r + 1) * (r + 1) <= n:
-        r += 1
-    return r
+# A machine int for one, where every call in the program gives one.
+def isqrt(n):
+    return math.isqrt(n)
 
 
 # The sum rounded once: the partial sums are kept as floats that do not

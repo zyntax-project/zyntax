@@ -1,6 +1,6 @@
 //! The magnitude arithmetic of the arbitrary-precision int library: add,
 //! subtract, multiply, divide, compare and shift over little-endian
-//! 60-bit limbs, each held in a slot of a list of ints. Operands are
+//! 60-bit limbs, each held in an `i64`. Operands are
 //! trimmed (no zero limb on top). A result is written into a slice the
 //! caller made, every slot of it, and the caller trims it.
 //!
@@ -302,8 +302,8 @@ fn bit_length(x: i64) -> u32 {
 }
 
 /// `a / b` into `q` and `a % b` into `r`; `b` is not empty and its top
-/// limb is not zero. `q` holds `a.len()` limbs, at least one, and `r`
-/// holds `b.len()`.
+/// limb is not zero. `q` holds the limbs by which `a` is longer and one
+/// more, or any number above that, and `r` holds `b.len()`.
 pub fn divmod(a: &[i64], b: &[i64], q: &mut [i64], r: &mut [i64]) {
     q.fill(0);
     if cmp(a, b) < 0 {
@@ -367,127 +367,6 @@ pub fn mul_small_add(m: &mut [i64], k: i64, add: i64) -> i64 {
         carry = t >> BITS;
     }
     carry as i64
-}
-
-/// A list as the library lays it out: storage, length, capacity.
-#[repr(C)]
-pub(crate) struct ListHeader {
-    data: *mut i64,
-    len: i64,
-    capacity: i64,
-}
-
-/// A list's slots as a slice.
-///
-/// # Safety
-/// `data` must point at `len` readable ints, or `len` must be zero.
-unsafe fn slots<'a>(data: *const i64, len: i64) -> &'a [i64] {
-    if len <= 0 || data.is_null() {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, len as usize) }
-    }
-}
-
-/// A list's slots as a mutable slice.
-///
-/// # Safety
-/// `data` must point at `len` writable ints, or `len` must be zero.
-unsafe fn slots_mut<'a>(data: *mut i64, len: i64) -> &'a mut [i64] {
-    if len <= 0 || data.is_null() {
-        &mut []
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(data, len as usize) }
-    }
-}
-
-pub(crate) extern "C" fn host_big_cmp(a: *const i64, an: i64, b: *const i64, bn: i64) -> i64 {
-    unsafe { cmp(slots(a, an), slots(b, bn)) }
-}
-
-pub(crate) extern "C" fn host_big_add(
-    a: *const i64,
-    an: i64,
-    b: *const i64,
-    bn: i64,
-    out: *mut i64,
-    on: i64,
-) {
-    unsafe { add(slots(a, an), slots(b, bn), slots_mut(out, on)) }
-}
-
-pub(crate) extern "C" fn host_big_sub(
-    a: *const i64,
-    an: i64,
-    b: *const i64,
-    bn: i64,
-    out: *mut i64,
-    on: i64,
-) {
-    unsafe { sub(slots(a, an), slots(b, bn), slots_mut(out, on)) }
-}
-
-pub(crate) extern "C" fn host_big_mul(
-    a: *const i64,
-    an: i64,
-    b: *const i64,
-    bn: i64,
-    out: *mut i64,
-    on: i64,
-) {
-    unsafe { mul(slots(a, an), slots(b, bn), slots_mut(out, on)) }
-}
-
-pub(crate) extern "C" fn host_big_divmod_small(
-    a: *const i64,
-    an: i64,
-    d: i64,
-    q: *mut i64,
-    qn: i64,
-) -> i64 {
-    unsafe { divmod_small(slots(a, an), d, slots_mut(q, qn)) }
-}
-
-pub(crate) extern "C" fn host_big_shl(a: *const i64, an: i64, n: i64, out: *mut i64, on: i64) {
-    unsafe { shl(slots(a, an), n as usize, slots_mut(out, on)) }
-}
-
-pub(crate) extern "C" fn host_big_shr(a: *const i64, an: i64, n: i64, out: *mut i64, on: i64) {
-    unsafe { shr(slots(a, an), n as usize, slots_mut(out, on)) }
-}
-
-pub(crate) extern "C" fn host_big_divmod(
-    a: *const i64,
-    an: i64,
-    b: *const i64,
-    bn: i64,
-    q: *mut i64,
-    qn: i64,
-    r: *mut i64,
-    rn: i64,
-) {
-    unsafe {
-        divmod(
-            slots(a, an),
-            slots(b, bn),
-            slots_mut(q, qn),
-            slots_mut(r, rn),
-        )
-    }
-}
-
-pub(crate) extern "C" fn host_big_mul_small_add(m: *mut i64, n: i64, k: i64, add: i64) -> i64 {
-    unsafe { mul_small_add(slots_mut(m, n), k, add) }
-}
-
-/// Make a list that has room for `n` limbs, and none yet, hold `n`:
-/// the slots keep what the room held, which the caller writes whole.
-pub(crate) extern "C" fn host_big_set_len(list: *mut ListHeader, n: i64) {
-    // SAFETY: a list the program holds, with room for `n` ints.
-    let header = unsafe { &mut *list };
-    if n >= 0 && n <= header.capacity && !header.data.is_null() {
-        header.len = n;
-    }
 }
 
 #[cfg(test)]

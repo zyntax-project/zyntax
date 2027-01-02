@@ -1,8 +1,10 @@
 # `int(text, base)`: a string read in a base from 2 to 36, or 0 to take
 # it from a prefix.
 
+import __bigint
 
-def of_base(text, base):
+
+def of_base(text, base) -> Any:
     if not isinstance(text, str):
         raise TypeError("int() can't convert non-string with explicit base")
     if base != 0 and (base < 2 or base > 36):
@@ -29,20 +31,11 @@ def of_base(text, base):
         base = 10
     if s == "" or s.startswith("_") or s.endswith("_") or "__" in s:
         raise ValueError("invalid literal for int() with base " + str(base) + ": " + repr(text))
-    value = 0
-    for ch in s:
-        if ch == "_":
-            continue
-        d = -1
-        o = ord(ch)
-        if o >= 48 and o <= 57:
-            d = o - 48
-        elif o >= 97 and o <= 122:
-            d = o - 87
-        elif o >= 65 and o <= 90:
-            d = o - 55
-        if d < 0 or d >= base:
-            raise ValueError("invalid literal for int() with base " + str(base) + ": " + repr(text))
-        # Signed throughout: the least int has no positive twin.
-        value = value * base + sign * d
+    if s[0] == "+" or s[0] == "-":
+        raise ValueError("invalid literal for int() with base " + str(base) + ": " + repr(text))
+    value: Any = __bigint.parse(s, base)
+    if value is None:
+        raise ValueError("invalid literal for int() with base " + str(base) + ": " + repr(text))
+    if sign < 0:
+        return -value
     return value

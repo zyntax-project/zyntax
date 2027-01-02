@@ -1136,7 +1136,8 @@ impl<'a> Graph<'a> {
                 self.fresh()
             }
             py::Expr::NumberLiteral(n) => match &n.value {
-                py::Number::Int(_) => self.of_kind(kind::INT),
+                py::Number::Int(i) if i.as_i64().is_some() => self.of_kind(kind::INT),
+                py::Number::Int(_) => self.fresh(),
                 py::Number::Float(_) => self.of_kind(kind::FLOAT),
                 py::Number::Complex { .. } => self.fresh(),
             },

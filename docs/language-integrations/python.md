@@ -2,47 +2,41 @@
 
 ## Integers
 
-By default an `int` is 64 bits wide, which keeps loops and index arithmetic as
-fast as the machine allows. An operation whose exact result does not fit raises
-`OverflowError`. This holds for `+`, `-`, `*`, `**`, `<<`, `//`, negation,
-`abs`, `round`, `sum`, `int(...)` and the `math` functions, on typed and on
-dynamic values. A result is never cut to 64 bits. Where a mask keeps only low
-bits, as in `(h * 33 + c) & 0xffffffff`, the masked result is exact and nothing
-is raised.
+An `int` whose type is known when the program compiles is a 64-bit machine
+word, which keeps loops and index arithmetic as fast as the machine allows. An
+int in a dynamic value has no limit: a result that does not fit 64 bits becomes
+a wide int, and a result that fits is the machine int again, so each value has
+one form.
 
-An int literal wider than 64 bits is refused when the program compiles, and
-`2**100` raises when it runs.
+No operation gives a wrong answer. Where the exact result does not fit a typed
+int, the program raises `OverflowError`.
 
-If a program needs Python's unbounded ints, ask for big integers in one of two
-ways. Put the comment `# zypy: bigint` before the first statement. Or run the
-program with the environment variable `ZYPY_BIGINT=1` set. CPython ignores the
-comment, so the same file runs on both.
+These are exact in every program, whatever their size:
 
-With big integers on:
+- An int literal, and a constant such as `2**100`.
+- `x ** n`, unless `n` is a small literal as in `x ** 2`.
+- `math.factorial`, `comb`, `perm`, `lcm`, `gcd` of dynamic values and
+  `math.prod`, `int.from_bytes`, and `int(text, base)`.
+- Every operation on dynamic values: arithmetic, `divmod`, shifts, bit
+  operations, comparison (also with floats), `hash`, `str`, `repr`, `%d`,
+  `format` and f-string specs, and wide ints as dict keys and list elements.
+- A product or sum under a mask of at most 64 bits, as in
+  `(h * 33 + c) & 0xffffffffffffffff`, or modulo a power of two up to `2**64`.
 
-- If the result of `+`, `-`, `*`, `**` or `<<` on ints does not fit 64 bits,
-  the result is a wider integer. A result that fits is the ordinary machine
-  int, so a wide integer never equals a narrow one.
-- Integer literals of any size work.
-- `int(...)`, `abs`, `sum`, `pow` (also with a modulus), `divmod` and
-  `isinstance(x, int)` accept wide integers.
-- `math.factorial`, `gcd`, `lcm`, `isqrt`, `comb` and `prod` accept them too.
-- Lists, tuples, dicts and sets hold ints as dynamic values, so any element can
-  be a wide integer.
+These raise `OverflowError` past 64 bits:
 
-Wide integers cost time. Each `+`, `-`, `*` and `**` is a call that checks for
-overflow, and the containers of ints are no longer typed. Use the switch for
-programs whose answers need it.
+- `+`, `-`, `*`, `<<`, `//`, negation, `abs` and `sum` of typed ints, such as a
+  factorial written as a loop over `range`.
+- `int(text)`, `int(x)`, `round(x)`, `math.floor(x)` and `math.ceil(x)`, whose
+  result is a typed int.
+- `range`, an index, a repeat count, and a store into an `array('q')`.
 
-What does not work with a wide integer:
+For a program that needs more, make every int dynamic in one of two ways. Put
+the comment `# zypy: bigint` before the first statement. Or run the program
+with the environment variable `ZYPY_BIGINT=1` set. CPython ignores the comment,
+so the same file runs on both. Every operation of the first two cases in the
+list above is then exact too. `range`, indexes and repeat counts keep the
+64-bit limit, as their values are machine words.
 
-- Format specs that change digits, such as `f"{n:,}"`, `f"{n:x}"` and
-  `f"{n:030}"`. The value prints in decimal, and only alignment and width apply.
-- `%d` formatting, `bin`, `hex` and `oct`.
-- `range` and indexing with a value that does not fit 64 bits.
-- `round` of an int or a float to an int past 64 bits, and `round` of a wide
-  integer. Each raises.
-- Augmented assignment to a computed target, such as `xs[f(i)] += n`.
-
-The wide integer type is written in Python, in
-`crates/zyntax_python/stdlib/bigint.py`, and compiled with the program.
+Dynamic ints cost time. Each operation is a call, and the containers of ints
+are no longer typed. Use the switch for programs whose answers need it.

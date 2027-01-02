@@ -1031,10 +1031,10 @@ impl Lowerer<'_> {
                             node: crate::lower::call(
                                 "zb_any_pct_integer",
                                 vec![boxed, name],
-                                Ty::Int,
+                                Ty::Object,
                                 span,
                             ),
-                            ty: Ty::Int,
+                            ty: Ty::Object,
                         })
                     }
                 }
