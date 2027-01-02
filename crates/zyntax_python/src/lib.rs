@@ -55,6 +55,7 @@ mod lower;
 mod modules;
 mod name;
 mod namedtuple;
+mod nested_classes;
 mod overflow;
 mod overrides;
 mod patterns;
@@ -713,6 +714,9 @@ fn parse_program_once(
     // becomes the class, a local rebound in straight-line code becomes
     // a fresh version.
     let mut statements: Vec<py::Stmt> = body.into_iter().collect();
+    nested_classes::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    });
     if big {
         bigint::rewrite(&mut statements, &origins)?;
     }

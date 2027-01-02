@@ -326,7 +326,7 @@ impl Parameters {
 /// A function's own name: the part after its module and what this pass
 /// puts before it.
 pub(crate) fn shown(name: &str) -> &str {
-    name.rsplit('$').next().unwrap_or(name)
+    crate::nested_classes::own_name(name)
 }
 
 /// `name` with `mark` before its last part, in the same module.

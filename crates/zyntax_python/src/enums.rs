@@ -177,6 +177,7 @@ fn expand(c: &mut py::StmtClassDef, kind: Kind) -> Option<Vec<py::Stmt>> {
     let mut original = c.clone();
     let (found, rest) = members(&mut original, kind)?;
     let class = c.name.to_string();
+    let own = crate::nested_classes::own_name(&class).to_string();
     let user: Vec<String> = rest
         .iter()
         .filter_map(|s| match s {
@@ -185,14 +186,14 @@ fn expand(c: &mut py::StmtClassDef, kind: Kind) -> Option<Vec<py::Stmt>> {
         })
         .collect();
     let shown = match kind {
-        Kind::Plain => format!("\"{class}.\" + self.name"),
+        Kind::Plain => format!("\"{own}.\" + self.name"),
         Kind::Int => "str(self.value)".to_string(),
         Kind::Str => "self.value".to_string(),
     };
     let mut methods = format!(
         "class __Template:\n\
          \x20   def __init__(self, name, value):\n        self.name = name\n        self.value = value\n\
-         \x20   def __repr__(self):\n        return \"<{class}.\" + self.name + \": \" + repr(self.value) + \">\"\n\
+         \x20   def __repr__(self):\n        return \"<{own}.\" + self.name + \": \" + repr(self.value) + \">\"\n\
          \x20   def __str__(self):\n        return {shown}\n"
     );
     if kind == Kind::Int {

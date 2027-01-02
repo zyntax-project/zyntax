@@ -3129,7 +3129,7 @@ impl Module {
     /// What class `k` is called where a program sees it: its own name,
     /// with its module's where another class has the same.
     pub(crate) fn class_label(&self, k: usize) -> String {
-        let own = |name: &str| name.rsplit('$').next().unwrap_or(name).to_string();
+        let own = |name: &str| crate::nested_classes::own_name(name).to_string();
         let name = &self.classes[k].name;
         let short = own(name);
         let shared = self

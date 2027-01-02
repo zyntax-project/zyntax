@@ -2979,7 +2979,7 @@ impl<'m> Lowerer<'m> {
             at = class.base;
         }
         let name = &self.module.classes[k].name;
-        name.rsplit('$').next().map(str::to_string)
+        Some(crate::nested_classes::own_name(name).to_string())
     }
 
     /// The same, when nothing in the class or under it is named `attr`.
@@ -22431,7 +22431,7 @@ impl<'m> Lowerer<'m> {
         if let Some((holder, _)) = name.rsplit_once('$')
             && self.module.class_index.contains_key(holder)
         {
-            shown = format!("{}.{own}", parts.next()?);
+            shown = format!("{}.{own}", crate::nested_classes::qualified(parts.next()?));
         }
         let library = |m: &str| m == crate::PRELUDE || crate::modules::bundled(m).is_some();
         (!parts.any(library)).then_some(shown)
@@ -22444,7 +22444,7 @@ impl<'m> Lowerer<'m> {
         if owner.module.as_deref().is_some_and(library) {
             return None;
         }
-        let own = owner.name.rsplit('$').next()?;
+        let own = crate::nested_classes::qualified(&owner.name);
         Some(format!("{own}.{method}"))
     }
 

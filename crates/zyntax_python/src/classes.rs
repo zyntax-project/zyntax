@@ -3363,6 +3363,10 @@ pub(crate) fn class_shown(name: &str) -> String {
     if name == crate::ranges::CLASS {
         return "<class 'range'>".to_string();
     }
+    let name = match name.rfind('$') {
+        Some(at) => &format!("{}{}", &name[..=at], crate::nested_classes::qualified(name)),
+        None => &crate::nested_classes::qualified(name),
+    };
     match name.rsplit_once('$') {
         Some((module, own)) => format!("<class '{}.{own}'>", module.replace('$', ".")),
         None => format!("<class '__main__.{name}'>"),

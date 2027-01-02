@@ -140,6 +140,7 @@ pub(crate) fn rewrite_class(
 ) -> Option<Vec<Field>> {
     let options = options(c)?;
     let class = c.name.to_string();
+    let called = crate::nested_classes::qualified(&class);
     let mut fields: Vec<Field> = Vec::new();
     // The fields of the base dataclass come first.
     if let Some(args) = &c.arguments {
@@ -260,7 +261,7 @@ pub(crate) fn rewrite_class(
             .map(|f| format!("{n}={{self.{n}!r}}", n = f.name))
             .collect();
         methods.push(parse(&format!(
-            "def __repr__(self):\n    return f\"{class}({})\"\n",
+            "def __repr__(self):\n    return f\"{called}({})\"\n",
             shown.join(", ")
         )));
     }
