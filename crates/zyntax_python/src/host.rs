@@ -328,6 +328,14 @@ extern "C" fn host_is_float_literal(s: StringConstPtr) -> i64 {
         return 0;
     };
     let text = text.trim();
+    let bytes = text.as_bytes();
+    let between_digits = |i: usize| {
+        i > 0 && bytes[i - 1].is_ascii_digit() && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+    };
+    if !(0..bytes.len()).all(|i| bytes[i] != b'_' || between_digits(i)) {
+        return 0;
+    }
+    let text = text.replace('_', "");
     (text.parse::<f64>().is_ok()
         || matches!(
             text.to_ascii_lowercase().as_str(),

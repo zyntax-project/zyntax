@@ -1,0 +1,31 @@
+'1_0.5' 10.5
+'1_0' 10.0
+'1_0.5_0' 10.5
+'1__0.5' ValueError could not convert string to float: '1__0.5'
+'_1.5' ValueError could not convert string to float: '_1.5'
+'1_.5' ValueError could not convert string to float: '1_.5'
+'1._5' ValueError could not convert string to float: '1._5'
+'1.5_' ValueError could not convert string to float: '1.5_'
+'1_0e1_0' 100000000000.0
+'1e_5' ValueError could not convert string to float: '1e_5'
+'1_e5' ValueError could not convert string to float: '1_e5'
+'1.5e+1_0' 15000000000.0
+' 1_0.5 ' 10.5
+'-1_0.5' -10.5
+'+1_000.25' 1000.25
+'inf' inf
+'-Inf' -inf
+'nan' nan
+'infinity' inf
+'in_f' ValueError could not convert string to float: 'in_f'
+'.5' 0.5
+'5.' 5.0
+'_' ValueError could not convert string to float: '_'
+'' ValueError could not convert string to float: ''
+'.' ValueError could not convert string to float: '.'
+'1e5' 100000.0
+'0x1' ValueError could not convert string to float: '0x1'
+'1_000_000.000_001' 1000000.000001
+'1_0j' ValueError could not convert string to float: '1_0j'
+'1 0' ValueError could not convert string to float: '1 0'
+10.5 25.25
