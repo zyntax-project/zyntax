@@ -1190,7 +1190,7 @@ impl LoweringContext {
                 self.module.add_global(global_def);
             }
             let types: Vec<HirType> = std::iter::once(header_field())
-                .chain(def.fields.iter().map(|f| self.convert_type(&f.ty)))
+                .chain(def.fields.iter().map(|f| self.component_type(&f.ty)))
                 .collect();
             let (offsets, size) = field_layout(&types);
             let fields = def
@@ -5172,6 +5172,23 @@ impl LoweringContext {
             .unwrap_or(id)
     }
 
+    /// How a struct, tuple, enum, optional or result holds a value of type
+    /// `ty`: as `SsaBuilder::component_type` says.
+    fn component_type(&self, ty: &Type) -> HirType {
+        let is_list = match ty {
+            Type::Array { size: None, .. } => true,
+            Type::Named { id, .. } => self
+                .type_registry
+                .get_type_by_id(*id)
+                .is_some_and(|def| def.name.as_str() == Some("List")),
+            _ => false,
+        };
+        if is_list {
+            return HirType::Ptr(std::sync::Arc::new(crate::ssa::list_header_type()));
+        }
+        self.convert_type(ty)
+    }
+
     fn convert_type(&self, ty: &Type) -> HirType {
         use zyntax_typed_ast::PrimitiveType;
 
@@ -5199,18 +5216,18 @@ impl LoweringContext {
                 _ => HirType::I64, // Default
             },
 
-            Type::Optional(inner) => crate::hir::optional_type(self.convert_type(inner)),
-            Type::Fiber(inner) => HirType::Fiber(Box::new(self.convert_type(inner))),
+            Type::Optional(inner) => crate::hir::optional_type(self.component_type(inner)),
+            Type::Fiber(inner) => HirType::Fiber(Box::new(self.component_type(inner))),
             Type::Result { ok_type, err_type } => {
-                crate::hir::result_type(self.convert_type(ok_type), self.convert_type(err_type))
+                crate::hir::result_type(self.component_type(ok_type), self.component_type(err_type))
             }
             Type::Union(members) => {
-                crate::hir::anonymous_union_type(members.iter().map(|t| self.convert_type(t)))
+                crate::hir::anonymous_union_type(members.iter().map(|t| self.component_type(t)))
             }
             Type::Tuple(types) if types.is_empty() => HirType::Void,
             Type::Tuple(types) => HirType::Struct(crate::hir::HirStructType {
                 name: None,
-                fields: types.iter().map(|t| self.convert_type(t)).collect(),
+                fields: types.iter().map(|t| self.component_type(t)).collect(),
                 packed: false,
             }),
 
@@ -5249,7 +5266,7 @@ impl LoweringContext {
                     zyntax_typed_ast::ConstValue::Int(i) => *i as u64,
                     _ => 0,
                 };
-                HirType::Array(std::sync::Arc::new(self.convert_type(element_type)), size)
+                HirType::Array(std::sync::Arc::new(self.component_type(element_type)), size)
             }
             Type::Array { size: None, .. } => crate::ssa::list_header_type(),
 
@@ -5389,7 +5406,7 @@ impl LoweringContext {
                         if let Some(size) = literal_size {
                             let elem = type_args
                                 .first()
-                                .map(|t| self.convert_type(t))
+                                .map(|t| self.component_type(t))
                                 .unwrap_or(HirType::I64);
                             return HirType::Array(std::sync::Arc::new(elem), size);
                         }
@@ -5442,7 +5459,7 @@ impl LoweringContext {
                                     // Plain / non-instantiated use — behavior unchanged.
                                     fields
                                         .iter()
-                                        .map(|field| self.convert_type(&field.ty))
+                                        .map(|field| self.component_type(&field.ty))
                                         .collect()
                                 } else {
                                     // Build name→arg maps from the declared params
@@ -5473,7 +5490,7 @@ impl LoweringContext {
                                                 &type_subst,
                                                 &const_subst,
                                             );
-                                            self.convert_type(&subst)
+                                            self.component_type(&subst)
                                         })
                                         .collect()
                                 };
@@ -5524,12 +5541,12 @@ impl LoweringContext {
                                         zyntax_typed_ast::VariantFields::Tuple(types)
                                             if types.len() == 1 =>
                                         {
-                                            self.convert_type(&substitute(&types[0]))
+                                            self.component_type(&substitute(&types[0]))
                                         }
                                         zyntax_typed_ast::VariantFields::Tuple(types) => {
                                             let fields: Vec<_> = types
                                                 .iter()
-                                                .map(|ty| self.convert_type(&substitute(ty)))
+                                                .map(|ty| self.component_type(&substitute(ty)))
                                                 .collect();
                                             HirType::Struct(crate::hir::HirStructType {
                                                 name: None,
@@ -5541,7 +5558,7 @@ impl LoweringContext {
                                             let field_types: Vec<_> = fields
                                                 .iter()
                                                 .map(|field| {
-                                                    self.convert_type(&substitute(&field.ty))
+                                                    self.component_type(&substitute(&field.ty))
                                                 })
                                                 .collect();
                                             HirType::Struct(crate::hir::HirStructType {
@@ -5585,7 +5602,7 @@ impl LoweringContext {
                             let field_types: Vec<_> = type_def
                                 .fields
                                 .iter()
-                                .map(|field| self.convert_type(&field.ty))
+                                .map(|field| self.component_type(&field.ty))
                                 .collect();
                             self.converting.borrow_mut().remove(&type_def.name);
 

@@ -5349,7 +5349,7 @@ impl SsaBuilder {
                     let field_ty = if let Type::Named { id, .. } = &object_type {
                         self.type_registry
                             .get_type_by_id(*id)
-                            .and_then(|td| td.fields.first().map(|f| self.convert_type(&f.ty)))
+                            .and_then(|td| td.fields.first().map(|f| self.component_type(&f.ty)))
                     } else {
                         None
                     };
@@ -5407,13 +5407,13 @@ impl SsaBuilder {
                     if let Type::Named { id, .. } = &object_type {
                         self.typed_field_index(&object_type, field_index as usize)
                             .and_then(|i| self.type_registry.get_type_by_id(*id)?.fields.get(i))
-                            .map(|f| self.convert_type(&f.ty))
-                            .unwrap_or_else(|| self.convert_type(&expr.ty))
+                            .map(|f| self.component_type(&f.ty))
+                            .unwrap_or_else(|| self.component_type(&expr.ty))
                     } else {
-                        self.convert_type(&expr.ty)
+                        self.component_type(&expr.ty)
                     }
                 } else {
-                    self.convert_type(&expr.ty)
+                    self.component_type(&expr.ty)
                 };
                 let result = self.create_value(result_type.clone(), HirValueKind::Instruction);
 
@@ -5482,7 +5482,7 @@ impl SsaBuilder {
                             "tuple value index {raw_index} out of bounds"
                         ))
                     })?;
-                    let field_ty = self.convert_type(field);
+                    let field_ty = self.component_type(field);
                     let result = self.create_value(field_ty.clone(), HirValueKind::Instruction);
                     self.add_instruction(
                         block_id,
@@ -6496,6 +6496,7 @@ impl SsaBuilder {
                     let field_ty = match field_ty {
                         Some(ty) => ty,
                         None if says_nothing => {
+                            let raw = self.shared_header(cur, raw);
                             field_hir.push(self.hir_type_of(raw));
                             elems.push(raw);
                             continue;
@@ -6504,7 +6505,7 @@ impl SsaBuilder {
                     };
                     let raw = self.coerce_for_transfer(cur, raw, elem_expr, field_ty);
                     let raw = self.meet_declared_enum(cur, raw, elem_expr, field_ty)?;
-                    let lowered = self.convert_type(field_ty);
+                    let lowered = self.component_type(field_ty);
                     self.refuse_unfit_literal(elem_expr, &lowered)?;
                     elems.push(self.hold_at(cur, raw, &lowered));
                     field_hir.push(lowered);
@@ -10038,7 +10039,7 @@ impl SsaBuilder {
         if header {
             fields.push(crate::object_header::header_field());
         }
-        fields.extend(field_types.iter().map(|t| self.convert_type(t)));
+        fields.extend(field_types.iter().map(|t| self.component_type(t)));
         Some(crate::object_header::field_layout(&fields).1 as usize)
     }
 
@@ -12479,7 +12480,7 @@ impl SsaBuilder {
                 type_def
                     .fields
                     .iter()
-                    .map(|field| self.convert_type(&field.ty)),
+                    .map(|field| self.component_type(&field.ty)),
             )
             .collect();
         self.converting.borrow_mut().remove(&type_def.name);
@@ -12496,6 +12497,16 @@ impl SsaBuilder {
             }
             other => self.convert_type(other),
         }
+    }
+
+    /// How a struct, tuple, enum, optional or result holds a value of type
+    /// `ty`. A list is held by the address of its header, as a list holds
+    /// one, so taking it out of its holder names the one list.
+    pub(crate) fn component_type(&self, ty: &Type) -> HirType {
+        if matches!(ty, Type::Array { size: None, .. }) || self.is_named_list(ty) {
+            return HirType::Ptr(std::sync::Arc::new(list_header_type()));
+        }
+        self.convert_type(ty)
     }
 
     pub fn convert_type(&self, ty: &Type) -> HirType {
@@ -12549,7 +12560,7 @@ impl SsaBuilder {
             Type::Tuple(types) if types.is_empty() => HirType::Void,
             Type::Tuple(types) => HirType::Struct(crate::hir::HirStructType {
                 name: None,
-                fields: types.iter().map(|ty| self.convert_type(ty)).collect(),
+                fields: types.iter().map(|ty| self.component_type(ty)).collect(),
                 packed: false,
             }),
             Type::Reference { ty, .. } => HirType::Ptr(std::sync::Arc::new(self.convert_type(ty))),
@@ -12564,17 +12575,17 @@ impl SsaBuilder {
                     ConstValue::UInt(u) => *u,
                     _ => 0, // Default size
                 };
-                HirType::Array(std::sync::Arc::new(self.convert_type(element_type)), size)
+                HirType::Array(std::sync::Arc::new(self.component_type(element_type)), size)
             }
             // An array of no fixed size is a growable list: a header the
             // value points at, with the elements behind it.
             Type::Array { size: None, .. } => list_header_type(),
-            Type::Optional(inner_ty) => crate::hir::optional_type(self.convert_type(inner_ty)),
+            Type::Optional(inner_ty) => crate::hir::optional_type(self.component_type(inner_ty)),
             Type::Union(members) => {
-                crate::hir::anonymous_union_type(members.iter().map(|t| self.convert_type(t)))
+                crate::hir::anonymous_union_type(members.iter().map(|t| self.component_type(t)))
             }
             Type::Result { ok_type, err_type } => {
-                crate::hir::result_type(self.convert_type(ok_type), self.convert_type(err_type))
+                crate::hir::result_type(self.component_type(ok_type), self.component_type(err_type))
             }
             Type::Fiber(inner) => {
                 // Symmetric with `Type::Result` etc. — the typed-AST
@@ -12583,7 +12594,7 @@ impl SsaBuilder {
                 // treat `HirType::Fiber` as a pointer-sized handle;
                 // SSA dispatch matches the variant directly to
                 // intercept `Fiber<T>::next()`.
-                HirType::Fiber(Box::new(self.convert_type(inner)))
+                HirType::Fiber(Box::new(self.component_type(inner)))
             }
             Type::Vector(inner, lanes) => {
                 // First-class SIMD: the typed-AST vector type lowers to
@@ -12599,7 +12610,7 @@ impl SsaBuilder {
 
                 let hir_fields: Vec<HirType> = fields
                     .iter()
-                    .map(|field| self.convert_type(&field.ty))
+                    .map(|field| self.component_type(&field.ty))
                     .collect();
 
                 HirType::Struct(HirStructType {
@@ -12683,14 +12694,14 @@ impl SsaBuilder {
                                     zyntax_typed_ast::VariantFields::Tuple(types)
                                         if types.len() == 1 =>
                                     {
-                                        self.convert_type(&substitute(&types[0]))
+                                        self.component_type(&substitute(&types[0]))
                                     }
                                     zyntax_typed_ast::VariantFields::Tuple(types) => {
                                         HirType::Struct(HirStructType {
                                             name: None,
                                             fields: types
                                                 .iter()
-                                                .map(|ty| self.convert_type(&substitute(ty)))
+                                                .map(|ty| self.component_type(&substitute(ty)))
                                                 .collect(),
                                             packed: false,
                                         })
@@ -12701,7 +12712,7 @@ impl SsaBuilder {
                                             fields: fields
                                                 .iter()
                                                 .map(|field| {
-                                                    self.convert_type(&substitute(&field.ty))
+                                                    self.component_type(&substitute(&field.ty))
                                                 })
                                                 .collect(),
                                             packed: false,

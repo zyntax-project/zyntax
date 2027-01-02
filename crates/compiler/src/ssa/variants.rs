@@ -48,7 +48,7 @@ impl SsaBuilder {
     ) -> CompilerResult<HirId> {
         let value = self.under_declared(Some(declared), |this| this.translate_operand(block, expr));
         let value = self.coerce_for_transfer(*block, value?, expr, declared);
-        let lowered = self.convert_type(declared);
+        let lowered = self.component_type(declared);
         self.refuse_unfit_literal(expr, &lowered)?;
         let value = self.hold_at(*block, value, &lowered);
         let value = self.read_aggregate(*block, value, &lowered);
@@ -187,16 +187,19 @@ impl SsaBuilder {
             [] => self.create_undef(HirType::Void),
             [arg, ..] => match declared.filter(|ty| settled(self, ty)) {
                 Some(ty) => self.translate_into(&mut block, arg, ty)?,
-                None => self.translate_operand(&mut block, arg)?,
+                None => {
+                    let value = self.translate_operand(&mut block, arg)?;
+                    self.shared_header(block, value)
+                }
             },
         };
         let own = match declared.filter(|ty| settled(self, ty)) {
-            Some(ty) => self.convert_type(ty),
+            Some(ty) => self.component_type(ty),
             None => self.hir_type_of(value),
         };
         let other = other
             .filter(|ty| settled(self, ty))
-            .map(|ty| self.convert_type(ty));
+            .map(|ty| self.component_type(ty));
         let union_ty = match constructor_name {
             "None" => crate::hir::optional_type(other.unwrap_or(HirType::Void)),
             "Some" => crate::hir::optional_type(own),
@@ -342,6 +345,7 @@ impl SsaBuilder {
                 let mut found: Vec<Option<Type>> = vec![None; def.type_params.len()];
                 for (arg, (_, declared)) in args.iter().zip(&open) {
                     let value = self.translate_operand(&mut block, arg)?;
+                    let value = self.shared_header(block, value);
                     let lowered = self.hir_type_of(value);
                     let actual = self.type_from_value(&self.resolve_expr_type(arg), &lowered);
                     let parameter = def.type_params.iter().position(|p| match declared {
@@ -386,7 +390,7 @@ impl SsaBuilder {
                 let payload = self.variant_payload(&ty, index);
                 for ((value, arg), (_, declared)) in values.iter_mut().zip(args).zip(&payload) {
                     let coerced = self.coerce_for_transfer(block, *value, arg, declared);
-                    let lowered = self.convert_type(declared);
+                    let lowered = self.component_type(declared);
                     self.refuse_unfit_literal(arg, &lowered)?;
                     *value = self.hold_at(block, coerced, &lowered);
                 }
@@ -589,7 +593,7 @@ impl SsaBuilder {
         {
             return self.meet_declared_union(block, value, union, &lowered, declared, expr.span);
         }
-        let payload_ty = self.convert_type(payload);
+        let payload_ty = self.component_type(payload);
         // A dynamic value says for itself whether it is absent.
         if crate::zrtl::is_dynamic_box_pointer(&actual) && payload_ty != actual {
             return Ok(self.coerce_for_transfer(block, value, expr, declared));

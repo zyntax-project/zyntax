@@ -93,8 +93,10 @@ fn field_offsets(fields: &[HirType]) -> Vec<u64> {
 }
 
 /// Whether a field's type is one this owns rather than merely points at.
+/// A list is shared by everything that holds it.
 fn owned_field(ty: &HirType) -> Option<InternedString> {
     match ty {
+        list if crate::ssa::is_list_header(list) => None,
         HirType::Ptr(inner) => match &**inner {
             HirType::Struct(s) => s.name,
             _ => None,

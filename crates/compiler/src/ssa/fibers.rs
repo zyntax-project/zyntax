@@ -74,8 +74,8 @@ impl SsaBuilder {
             )));
         }
         let yielded = match call_ty {
-            Type::Fiber(inner) => self.convert_type(inner),
-            other => self.convert_type(other),
+            Type::Fiber(inner) => self.component_type(inner),
+            other => self.component_type(other),
         };
         let stored_result = crate::abi::returns_through_destination(&yielded);
 
@@ -131,11 +131,12 @@ impl SsaBuilder {
         expr: &zyntax_typed_ast::TypedNode<zyntax_typed_ast::typed_ast::TypedExpression>,
     ) -> CompilerResult<()> {
         let value = self.meet_declared_return(block, value, expr)?;
+        let value = self.shared_header(block, value);
         let ty = self.hir_type_of(value);
         let declared = self
             .original_return_type
             .clone()
-            .map_or_else(|| ty.clone(), |ty| self.convert_type(&ty));
+            .map_or_else(|| ty.clone(), |ty| self.component_type(&ty));
         let carried_as = carried(&declared);
         let value = match carried_as {
             Carried::Integer if ty == HirType::Bool => {
@@ -200,8 +201,8 @@ impl SsaBuilder {
         );
 
         let item = match result_ty {
-            Type::Optional(inner) => self.convert_type(inner),
-            other => self.convert_type(other),
+            Type::Optional(inner) => self.component_type(inner),
+            other => self.component_type(other),
         };
         let value = match carried(&item) {
             Carried::Integer if item == HirType::Bool => {
