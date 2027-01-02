@@ -59,6 +59,7 @@ mod overflow;
 mod overrides;
 mod patterns;
 mod prelude;
+mod presence;
 mod protocol;
 mod prune;
 mod ranges;
@@ -1160,6 +1161,7 @@ fn parse_program_once(
     lap(&format!("infer x{rounds}"));
     types::specialise(&mut inferred, &items, &owned, &entry_files);
     lap("specialise");
+    presence::add_slots(&mut inferred, &items, &owned);
     // `ZYNTAX_TRACE_TYPES=1` prints what inference decided: each
     // function's signature and the instances made of it, each class's
     // fields, the globals, and each function's locals as it is lowered.

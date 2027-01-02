@@ -571,6 +571,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
         // Any attribute the program's classes have may be the one named.
         for (c, class) in module.classes.iter().enumerate() {
             for (attr, _) in &class.fields {
+                if crate::presence::of_slot(attr).is_some() {
+                    continue;
+                }
                 module.attr_reads.borrow_mut().insert(attr.to_string());
                 module.attr_probes.borrow_mut().insert(attr.to_string());
                 module.attr_writes.borrow_mut().insert(attr.to_string());
@@ -597,6 +600,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     if module.raw_named.get() {
         for class in &module.classes {
             for (attr, _) in &class.fields {
+                if crate::presence::of_slot(attr).is_some() {
+                    continue;
+                }
                 module.raw_writes.borrow_mut().insert(attr.to_string());
             }
         }
@@ -966,6 +972,13 @@ fn blank_instance(
     for (name, ty) in &class.fields {
         let value = if name == "$class" {
             tag.clone()
+        } else if let Some(attr) = crate::presence::of_slot(name) {
+            // What the class has under the name is there from the start.
+            node(
+                TypedExpression::Literal(TypedLiteral::Bool(module.shared_attr(k, attr).is_some())),
+                Ty::Bool,
+                span,
+            )
         } else if let Some(attr) = module.shared_attr(k, name) {
             let shared = lowerer.class_attr_read(attr, span);
             lowerer.field_in(shared, *ty)
@@ -2563,10 +2576,13 @@ fn getattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
             // An instance field, else what the class has by the name: a
             // method bound to the instance, or the class's attribute.
             let value = match module.field_exact(c, attr) {
-                Some((_, ty)) => Val {
-                    node: lowerer.field_out(field(obj, attr, ty, span), ty, span),
-                    ty,
-                },
+                Some((_, ty)) => {
+                    lowerer.check_stored(&obj, c, attr, span);
+                    Val {
+                        node: lowerer.field_out(field(obj, attr, ty, span), ty, span),
+                        ty,
+                    }
+                }
                 None => match lowerer.attribute(
                     Val {
                         node: obj,
@@ -2630,7 +2646,10 @@ fn hasattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
                 || crate::types::bound_method_arity(module, Ty::Class(c as u16), attr).is_some()
                 || module.packs_arguments(c, attr)
         },
-        |_, _, _| vec![ret(truth(true), span)],
+        |lowerer, c, obj| {
+            let there = lowerer.is_stored(&obj, c, attr, span);
+            vec![ret(there.unwrap_or_else(|| truth(true)), span)]
+        },
         span,
     );
     statements.extend(arms_over_builtins(
@@ -2757,6 +2776,7 @@ fn setattr(module: &Module, attr: &str, raw: bool, span: Span) -> TypedFunction 
                 ty,
             );
             let stored = lowerer.field_in(Val { node: value, ty }, ty);
+            out.extend(lowerer.mark_stored(&obj, c, attr, true, span));
             out.extend([
                 stmt(
                     binary(

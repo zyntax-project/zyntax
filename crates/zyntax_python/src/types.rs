@@ -6690,7 +6690,7 @@ fn widen_by_class(module: &mut Module, set: &[usize], name: &str, ty: Ty) -> boo
 /// Lay each class out as its base's fields followed by its own, so an
 /// instance reads correctly through a base-typed reference. Bases come
 /// before their subclasses in the list.
-fn normalize_layouts(classes: &mut [ClassInfo]) {
+pub(crate) fn normalize_layouts(classes: &mut [ClassInfo]) {
     for c in 0..classes.len() {
         let Some(b) = classes[c].base else {
             continue;

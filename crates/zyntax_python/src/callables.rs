@@ -26,6 +26,8 @@ use std::cell::RefCell;
 pub(crate) const CALL_WITH: &str = "__call_with";
 /// The parameter of a function that takes the list of its arguments.
 pub(crate) const PACKED: &str = "__packed";
+/// Ends the names of the attributes a cached property keeps its value in.
+pub(crate) const CACHED: &str = "__cached";
 
 /// The names a binder and a decorated function go by end in the
 /// function's own, which is what `__name__` reads.
@@ -2002,7 +2004,7 @@ fn cached_property(mut f: py::StmtFunctionDef) -> Vec<py::Stmt> {
     f.name = py::Identifier::new(format!("_compute_{own}"), range);
     let mut out = parse_at(
         &format!(
-            "@property\ndef {own}(self):\n    if not self._has_{own}:\n        self._kept_{own}: Any = self._compute_{own}()\n        self._has_{own} = True\n    return self._kept_{own}\n"
+            "@property\ndef {own}(self):\n    if not self._has_{own}{CACHED}:\n        self._kept_{own}{CACHED}: Any = self._compute_{own}()\n        self._has_{own}{CACHED} = True\n    return self._kept_{own}{CACHED}\n"
         ),
         range,
         HashMap::default(),

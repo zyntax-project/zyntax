@@ -1,0 +1,18 @@
+'Lazy' object has no attribute '_made'
+42 43 [1, 2] [1, 2]
+False True none 3
+'Maybe' object has no attribute 'x'
+5 True
+False True
+1 0
+'Short' object has no attribute 'n'
+e False
+False
+deleted twice
+0
+'Other' object has no attribute 'n'
+[0, 9]
+False
+True None
+2
+False seen

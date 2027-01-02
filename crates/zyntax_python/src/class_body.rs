@@ -7,6 +7,7 @@
 //!   static one.
 //! - `type(self).n` and `self.__class__.n`, in a class no other derives
 //!   from, are `C.n`.
+//! - `def __exit__(self, *args)` takes the three values it is always given.
 
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
@@ -34,6 +35,13 @@ pub(crate) fn rewrite(
             continue;
         }
         let class = c.name.to_string();
+        for s in c.body.iter_mut() {
+            if let py::Stmt::FunctionDef(f) = s
+                && f.name.as_str() == "__exit__"
+            {
+                takes_three(f);
+            }
+        }
         declarations(c, &class);
         if !derived.contains(&class) {
             for s in c.body.iter_mut() {
@@ -49,6 +57,41 @@ pub(crate) fn rewrite(
             }
         }
     }
+}
+
+/// Names what the `*args` of the `__exit__` `f` holds.
+fn takes_three(f: &mut py::StmtFunctionDef) {
+    let given = 4usize.saturating_sub(f.parameters.args.len() + f.parameters.posonlyargs.len());
+    let Some(rest) = f.parameters.vararg.take() else {
+        return;
+    };
+    let range = rest.range;
+    let names: Vec<String> = (0..given).map(|i| format!("__exit_{i}")).collect();
+    for n in &names {
+        f.parameters.args.push(py::ParameterWithDefault {
+            node_index: Default::default(),
+            range,
+            parameter: py::Parameter {
+                node_index: Default::default(),
+                range,
+                name: py::Identifier::new(n.as_str(), range),
+                annotation: None,
+            },
+            default: None,
+        });
+    }
+    let held = py::Expr::Tuple(py::ExprTuple {
+        node_index: Default::default(),
+        range,
+        elts: names
+            .iter()
+            .map(|n| name(n, range, py::ExprContext::Load))
+            .collect(),
+        ctx: py::ExprContext::Load,
+        parenthesized: true,
+    });
+    let target = name(rest.name.as_str(), range, py::ExprContext::Store);
+    f.body.insert(0, assign(target, held, range));
 }
 
 fn is_name(e: &py::Expr, name: &str) -> bool {

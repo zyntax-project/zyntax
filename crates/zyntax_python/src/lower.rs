@@ -5621,6 +5621,22 @@ impl<'m> Lowerer<'m> {
             }
             py::Stmt::Delete(d) => {
                 for target in &d.targets {
+                    if let py::Expr::Attribute(a) = target
+                        && let Ty::Class(k) = self.ty_of(&a.value)
+                        && self.module.class_range(k as usize).len() == 1
+                        && self.slot_of(k as usize, a.attr.as_str())
+                    {
+                        let object = self.expr(&a.value)?;
+                        let object = self.checked_instance(object, a.attr.as_str(), span);
+                        let mut pre = std::mem::take(&mut self.hoisted);
+                        let object = self.hold(object, &mut pre, span);
+                        out.extend(pre);
+                        self.check_stored(&object.node, k as usize, a.attr.as_str(), span);
+                        out.append(&mut self.hoisted);
+                        let attr = a.attr.as_str();
+                        out.extend(self.mark_stored(&object.node, k as usize, attr, false, span));
+                        continue;
+                    }
                     let py::Expr::Subscript(sub) = target else {
                         return unsupported("del of anything but an item", target);
                     };
@@ -18864,7 +18880,13 @@ impl<'m> Lowerer<'m> {
                         ty: value.ty,
                     });
                 };
-                let object = self.checked_instance(object, attr, span);
+                let mut object = self.checked_instance(object, attr, span);
+                if self.slot_of(k as usize, attr) {
+                    let mut pre = Vec::new();
+                    object = self.hold(object, &mut pre, span);
+                    self.hoisted.extend(pre);
+                    self.check_stored(&object.node, k as usize, attr, span);
+                }
                 let stored = field_storage(ty);
                 let field = node(
                     TypedExpression::Field(TypedFieldAccess {
@@ -19629,7 +19651,20 @@ impl<'m> Lowerer<'m> {
                     ));
                 };
                 let stored = field_storage(ty);
-                let value = self.field_in(value, ty);
+                let mut value = self.field_in(value, ty);
+                let mut object = object;
+                if self.slot_of(k as usize, attr) {
+                    // Making the value may ask whether the attribute is there.
+                    let mut pre = Vec::new();
+                    object = self.hold(object, &mut pre, span);
+                    let held = Val {
+                        node: value,
+                        ty: stored,
+                    };
+                    value = self.hold(held, &mut pre, span).node;
+                    pre.extend(self.mark_stored(&object.node, k as usize, attr, true, span));
+                    self.hoisted.extend(pre);
+                }
                 let field = node(
                     TypedExpression::Field(TypedFieldAccess {
                         object: Box::new(object.node),
@@ -20995,6 +21030,107 @@ impl<'m> Lowerer<'m> {
         Ok(Val { node: chosen.1, ty })
     }
 
+    /// Whether instances of class `k` may lack their field `attr`.
+    fn slot_of(&self, k: usize, attr: &str) -> bool {
+        let mut fields = self.module.classes[k].fields.iter();
+        fields.any(|(f, _)| crate::presence::of_slot(f) == Some(attr))
+    }
+
+    fn slot_field(&self, object: &Node, attr: &str, span: Span) -> Node {
+        node(
+            TypedExpression::Field(TypedFieldAccess {
+                object: Box::new(object.clone()),
+                field: intern(&crate::presence::slot(attr)),
+            }),
+            Ty::Bool,
+            span,
+        )
+    }
+
+    /// Whether the instance `object` of class `k` has the attribute `attr`,
+    /// when it may lack it.
+    pub(crate) fn is_stored(
+        &self,
+        object: &Node,
+        k: usize,
+        attr: &str,
+        span: Span,
+    ) -> Option<Node> {
+        self.slot_of(k, attr)
+            .then(|| self.slot_field(object, attr, span))
+    }
+
+    /// The statement that says `object` has the attribute `attr`, or has it
+    /// no more, when it may lack it.
+    pub(crate) fn mark_stored(
+        &self,
+        object: &Node,
+        k: usize,
+        attr: &str,
+        there: bool,
+        span: Span,
+    ) -> Option<Stmt> {
+        let slot = self.is_stored(object, k, attr, span)?;
+        let there = node(
+            TypedExpression::Literal(TypedLiteral::Bool(there)),
+            Ty::Bool,
+            span,
+        );
+        let store = binary(BinaryOp::Assign, slot, there, Ty::None, span);
+        Some(TypedNode::new(
+            TypedStatement::Expression(Box::new(store)),
+            Type::Unknown,
+            span,
+        ))
+    }
+
+    /// Hoists the raise of AttributeError for an `object` that lacks its
+    /// attribute `attr`. `object` is a variable.
+    pub(crate) fn check_stored(&mut self, object: &Node, k: usize, attr: &str, span: Span) {
+        let Some(there) = self.is_stored(object, k, attr, span) else {
+            return;
+        };
+        let lacks = binary(
+            BinaryOp::Eq,
+            there,
+            node(
+                TypedExpression::Literal(TypedLiteral::Bool(false)),
+                Ty::Bool,
+                span,
+            ),
+            Ty::Bool,
+            span,
+        );
+        let boxed = self.coerce(
+            Val {
+                node: object.clone(),
+                ty: Ty::Class(k as u16),
+            },
+            Ty::Object,
+        );
+        let concat = |a: Node, b: Node| binary(BinaryOp::Add, a, b, Ty::Str, span);
+        let of = call("zb_any_type", vec![boxed], Ty::Str, span);
+        let message = concat(
+            concat(str_lit("'", span), of),
+            str_lit(&format!("' object has no attribute '{attr}'"), span),
+        );
+        let mut raise = Vec::new();
+        self.raise_named("AttributeError", message, span, &mut raise);
+        self.hoisted.push(TypedNode::new(
+            TypedStatement::If(TypedIf {
+                condition: Box::new(lacks),
+                then_block: TypedBlock {
+                    statements: raise,
+                    span,
+                },
+                else_block: None,
+                span,
+            }),
+            Type::Unknown,
+            span,
+        ));
+    }
+
     /// The class whose layout every class of `members` shares up to and
     /// including field `attr`, so the field sits at one offset in each
     /// and holds one kind: a read or write through it is that class's.
@@ -21010,6 +21146,10 @@ impl<'m> Lowerer<'m> {
             )
         };
         let first = *members.first()?;
+        // The slots that say an attribute is there sit anywhere.
+        if members.len() > 1 && members.iter().any(|&k| self.slot_of(k as usize, attr)) {
+            return None;
+        }
         let shape = layout(first)?;
         for &k in &members[1..] {
             let fields = &self.module.classes[k as usize].fields;
