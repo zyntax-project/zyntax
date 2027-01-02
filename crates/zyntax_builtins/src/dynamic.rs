@@ -101,6 +101,14 @@ fn when_big(policy: &Policy, cond: Expr, then: Vec<Stmt>) -> Stmt {
         when(bool(false), vec![])
     }
 }
+/// Whether `a` and `b` are numbers, one of them an int past 64 bits. The
+/// call is made only for such an int.
+fn wide_numbers(a: &Local, b: &Local) -> Expr {
+    and(
+        or(is_big(a.e()), is_big(b.e())),
+        call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+    )
+}
 /// The OverflowError of an int past 64 bits read as a machine int.
 fn past_word() -> Stmt {
     expr(call("zb_int_overflow", Vec::new(), unit()))
@@ -1218,7 +1226,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cb.decl(category(b.e())),
             when_big(
                 policy,
-                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                wide_numbers(&a, &b),
                 vec![ret(eq(
                     call("zb_wide_order", vec![a.e(), b.e()], i64()),
                     int(0),
@@ -1863,7 +1871,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cb.decl(category(b.e())),
             when_big(
                 policy,
-                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                wide_numbers(&a, &b),
                 vec![ret(lt(
                     call("zb_wide_order", vec![a.e(), b.e()], i64()),
                     int(0),
@@ -1953,7 +1961,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             when_big(
                 policy,
-                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                wide_numbers(&a, &b),
                 vec![ret(le(
                     call("zb_wide_order", vec![a.e(), b.e()], i64()),
                     int(0),
@@ -2036,7 +2044,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             vec![
                 when_big(
                     policy,
-                    call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                    wide_numbers(&a, &b),
                     // The order with the operands exchanged, which has no
                     // answer that a NaN satisfies.
                     {
@@ -2992,7 +3000,14 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             cb.decl(category(b.e())),
             when_big(
                 policy,
-                call("zb_wide_takes", vec![a.e(), b.e()], boolean()),
+                and(
+                    wide_numbers(&a, &b),
+                    // No bit operation takes a float.
+                    or(
+                        lt(code.e(), int(7)),
+                        and(ne(ca.e(), int(FLOAT)), ne(cb.e(), int(FLOAT))),
+                    ),
+                ),
                 vec![ret(call(
                     "zb_wide_numbers",
                     vec![code.e(), a.e(), b.e()],
@@ -3003,7 +3018,10 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                 policy,
                 and(
                     eq(code.e(), int(2)),
-                    call("zb_wide_repeats", vec![a.e(), b.e()], boolean()),
+                    and(
+                        or(is(&ca, BIG), is(&cb, BIG)),
+                        call("zb_wide_repeats", vec![a.e(), b.e()], boolean()),
+                    ),
                 ),
                 vec![bigval::not_index_sized("OverflowError"), ret(null(any()))],
             ),
