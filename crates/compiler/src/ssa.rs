@@ -2961,7 +2961,10 @@ impl SsaBuilder {
                 // push the value onto the yield stack the
                 // surrounding `compute` block consumes.
                 if self.function.signature.is_fiber {
-                    self.add_instruction(block_id, HirInstruction::FiberYield { value: yielded });
+                    // A value with control flow of its own is ready in the
+                    // block it ends in.
+                    let ready = self.continuation_block.unwrap_or(block_id);
+                    self.add_instruction(ready, HirInstruction::FiberYield { value: yielded });
                 } else if let Some(active_yields) = self.compute_yield_stack.last_mut() {
                     active_yields.push(yielded);
                 } else {
