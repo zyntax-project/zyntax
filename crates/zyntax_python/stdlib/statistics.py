@@ -1,6 +1,6 @@
 # The functions of the standard `statistics` module. The sums are exact: a
-# number is an int over a power of two, held as an int of any size, and is rounded once,
-# when the result is made.
+# number is an int over a power of two, held as an int of any size, and is
+# rounded once, when the result is made.
 
 import math
 import __math
@@ -41,16 +41,16 @@ class _Sums:
                 raise TypeError("can't convert type '" + type(v).__name__ + "' to numerator/denominator")
             values.append(v)
             self.n += 1
-        pairs: list[tuple[int, int]] = []
+        pairs: list[tuple[Any, int]] = []
         self.power = 0
         for v in values:
             if isinstance(v, float):
                 pair = _ratio(float(v))
-                pairs.append(pair)
+                pairs.append((pair[0], pair[1]))
                 if pair[1] > self.power:
                     self.power = pair[1]
             else:
-                pairs.append((int(v), 0))
+                pairs.append((v + 0, 0))
         self.total: Any = 0
         self.squares: Any = 0
         for top, power in pairs:

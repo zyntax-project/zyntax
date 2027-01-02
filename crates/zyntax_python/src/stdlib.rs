@@ -287,8 +287,6 @@ pub(crate) fn member(module: &str, name: &str) -> Option<Member> {
         ("os", "path.dirname") => func(&[S], S, "zb_path_dirname"),
         ("os", "path.basename") => func(&[S], S, "zb_path_basename"),
         ("os", "path.exists") => func(&[S], B, "zb_path_exists"),
-        // A digest is the bytes it hashes to: `hexdigest()` spells them.
-        // The big-int library's magnitude arithmetic, over lists of limbs.
         // `int(text, base)` of the digits alone, or None.
         ("__bigint", "parse") => func(&[S, I], Ty::Object, "zb_wide_parse"),
         // What the bundled modules ask of the system.

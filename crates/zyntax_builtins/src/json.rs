@@ -46,6 +46,14 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
     let piece = |p: Expr| expr(mcall(pieces.e(), "push", vec![p], unit()));
     let category = |x: Expr| call("zb_any_category", vec![x], i64());
     let kind = |x: Expr| call("zb_any_kind", vec![x], i64());
+    // An int past 64 bits, in a language that has them.
+    let wide = |x: &Local| {
+        if policy.int_overflow.is_some() {
+            crate::bigval::is_big(x.e())
+        } else {
+            bool(false)
+        }
+    };
     let into = |v: Expr| expr(call("zb_json_into", vec![pieces.e(), v], unit()));
     // The elements of a list or tuple, then each value of a dict after
     // its key, between the brackets and separators JSON spells.
@@ -181,7 +189,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                                     first.set(bool(false)),
                                     key.decl(call("zb_dict_key_at", vec![dict.e(), i.e()], any())),
                                     when(
-                                        gt(category(key.e()), int(5)),
+                                        and(gt(category(key.e()), int(5)), not(wide(&key))),
                                         vec![fatal(
                                             "TypeError",
                                             add(
@@ -192,7 +200,7 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                                     ),
                                     // A key that is no text is its own text
                                     // as one.
-                                    bare.decl(lt(category(key.e()), int(5))),
+                                    bare.decl(or(lt(category(key.e()), int(5)), wide(&key))),
                                     when(bare.e(), vec![piece(text("\""))]),
                                     into(key.e()),
                                     when(bare.e(), vec![piece(text("\""))]),

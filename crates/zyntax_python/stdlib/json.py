@@ -3,6 +3,7 @@
 # with options it is the writer here.
 
 import json
+import __bigint
 
 
 class JSONDecodeError(ValueError):
@@ -86,7 +87,9 @@ class _Reader:
         piece = self.text[start:self.at]
         if real:
             return float(piece)
-        return int(piece)
+        if len(piece) < 19:
+            return int(piece)
+        return __bigint.parse(piece, 10)
 
     def string(self):
         start = self.at

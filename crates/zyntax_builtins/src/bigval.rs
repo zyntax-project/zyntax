@@ -523,7 +523,11 @@ pub(crate) fn declarations() -> Vec<Decl> {
                     // Raises unless an instance stands for an int.
                     v.set(call(
                         "zb_box_i64",
-                        vec![call("zb_any_index", vec![v.e(), v.e()], i64())],
+                        vec![if_expr(
+                            call("zb_any_is_instance", vec![v.e()], boolean()),
+                            call("zb_any_index", vec![v.e(), v.e()], i64()),
+                            call("zb_any_as_i64", vec![v.e()], i64()),
+                        )],
                         any(),
                     )),
                 ],
