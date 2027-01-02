@@ -10696,6 +10696,9 @@ impl<'m> Lowerer<'m> {
             }
             py::Expr::BinOp(b) => {
                 self.note_masked(b);
+                if let Some(v) = self.product_remainder(b, span)? {
+                    return Ok(v);
+                }
                 let mut l = self.expr_num(&b.left)?;
                 let mark = self.hoisted.len();
                 let r = self.expr_num(&b.right)?;

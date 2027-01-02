@@ -22,6 +22,7 @@ These are exact in every program, whatever their size:
   `format` and f-string specs, and wide ints as dict keys and list elements.
 - A product or sum under a mask of at most 64 bits, as in
   `(h * 33 + c) & 0xffffffffffffffff`, or modulo a power of two up to `2**64`.
+- `a * b % m` and `(a * b + c) % m`, whatever the size of the product.
 
 These raise `OverflowError` past 64 bits:
 

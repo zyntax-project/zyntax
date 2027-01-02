@@ -125,6 +125,18 @@ pub(crate) fn declarations() -> Vec<Decl> {
         ),
         ("zb_wide_isqrt_raw", vec![("a", any())], any(), "isqrt"),
         (
+            "zb_mul_add_mod_i64",
+            vec![
+                ("a", i64()),
+                ("b", i64()),
+                ("c", i64()),
+                ("minus", i64()),
+                ("m", i64()),
+            ],
+            i64(),
+            "mulmod",
+        ),
+        (
             "zb_wide_gcd_raw",
             vec![("a", any()), ("b", any())],
             any(),

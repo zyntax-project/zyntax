@@ -52,7 +52,7 @@ extern "C" fn unreached() -> i64 {
     std::process::abort()
 }
 static HOST_INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"test_host".as_ptr());
-static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 87] = [
+static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 88] = [
     zrtl::ZrtlSymbol::new(c"$Host$environ".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$getcwd".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$getpid".as_ptr(), unreached as *const u8),
@@ -88,6 +88,7 @@ static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 87] = [
     zrtl::ZrtlSymbol::new(c"$Host$big_int_bits".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_powmod".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_isqrt".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$big_int_mulmod".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_gcd".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_round".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_bytes".as_ptr(), unreached as *const u8),

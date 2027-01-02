@@ -759,6 +759,19 @@ pub(crate) extern "C" fn host_int_powmod(
     out.boxed()
 }
 
+/// `(a * b + c) % m`, or `(a * b - c) % m` when `minus`, for an `m` that is
+/// not zero. Both products and sums of words fit the wider word.
+pub(crate) extern "C" fn host_int_mulmod(a: i64, b: i64, c: i64, minus: i64, m: i64) -> i64 {
+    let (c, m) = (i128::from(c), i128::from(m));
+    let product = i128::from(a) * i128::from(b);
+    let r = (if minus != 0 { product - c } else { product + c }) % m;
+    (if r != 0 && (r < 0) != (m < 0) {
+        r + m
+    } else {
+        r
+    }) as i64
+}
+
 /// The whole square root of an int not negative.
 pub(crate) extern "C" fn host_int_isqrt(a: *const DynamicBox) -> *mut DynamicBox {
     // SAFETY: an int box the program holds.

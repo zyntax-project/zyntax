@@ -601,6 +601,123 @@ impl Lowerer<'_> {
         node
     }
 
+    /// `a * b % m`, `(a * b + c) % m` and `(a * b - c) % m` on machine ints:
+    /// the result is one whatever the product is, which is taken in 128
+    /// bits where no word holds it.
+    pub(crate) fn product_remainder(
+        &mut self,
+        b: &py::ExprBinOp,
+        span: Span,
+    ) -> crate::Result<Option<Val>> {
+        fn product(e: &py::Expr) -> Option<&py::ExprBinOp> {
+            match e {
+                py::Expr::BinOp(p) if p.op == py::Operator::Mult => Some(p),
+                _ => None,
+            }
+        }
+        if b.op != py::Operator::Mod {
+            return Ok(None);
+        }
+        // The product, and what is added to it with the product's side.
+        let (p, added) = match (&*b.left, product(&b.left)) {
+            (_, Some(p)) => (p, None),
+            (py::Expr::BinOp(s), _) => match (s.op, product(&s.left), product(&s.right)) {
+                (py::Operator::Add, Some(p), _) => (p, Some((BinaryOp::Add, &*s.right, true))),
+                (py::Operator::Sub, Some(p), _) => (p, Some((BinaryOp::Sub, &*s.right, true))),
+                (py::Operator::Add, _, Some(p)) => (p, Some((BinaryOp::Add, &*s.left, false))),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut parts = vec![&*b.left, &*b.right, &*p.left, &*p.right];
+        parts.extend(added.map(|(_, c, _)| c));
+        let int = |e: &&py::Expr| matches!(self.ty_of(e), Ty::Int | Ty::Bool);
+        if self.may_wrap(p) || !parts.iter().all(int) {
+            return Ok(None);
+        }
+        let held = |this: &mut Self, e: &py::Expr| -> crate::Result<Node> {
+            let n = this.expr_as(e, Ty::Int)?;
+            Ok(this.held_operand(n))
+        };
+        let mut c = None;
+        if let Some((op, e, false)) = added {
+            c = Some((op, held(self, e)?));
+        }
+        let x = held(self, &p.left)?;
+        let y = held(self, &p.right)?;
+        if let Some((op, e, true)) = added {
+            c = Some((op, held(self, e)?));
+        }
+        let m = held(self, &b.right)?;
+        let m = self.nonzero(m, Ty::Int, "division by zero", span);
+
+        let range = combined(BinaryOp::Mul, self.range_of(&x), self.range_of(&y));
+        let mut past =
+            (!fits(range)).then(|| Self::overflows(BinaryOp::Mul, x.clone(), y.clone(), span));
+        let value = binary(BinaryOp::Mul, x.clone(), y.clone(), Ty::Int, span);
+        let mut value = self.held_operand(value);
+        if let Some((op, c)) = &c {
+            if !fits(combined(*op, within(range), self.range_of(c))) {
+                let sum = Self::overflows(*op, value.clone(), c.clone(), span);
+                past = Some(match past {
+                    Some(past) => binary(BinaryOp::Or, past, sum, Ty::Bool, span),
+                    None => sum,
+                });
+            }
+            value = binary(*op, value, c.clone(), Ty::Int, span);
+        }
+        let ty = Ty::Int;
+        let Some(past) = past else {
+            let node = self.int_division(BinaryOp::FloorRem, value, m, span);
+            return Ok(Some(Val { node, ty }));
+        };
+        let (minus, c) = match c {
+            Some((op, c)) => (i64::from(op == BinaryOp::Sub), c),
+            None => (0, int_lit(0, span)),
+        };
+        let exact = call(
+            "zb_mul_add_mod_i64",
+            vec![x, y, c, int_lit(minus, span), m.clone()],
+            ty,
+            span,
+        );
+        let either = |condition: Node, then: Node, otherwise: Node| {
+            node(
+                TypedExpression::If(TypedIfExpr {
+                    condition: Box::new(condition),
+                    then_branch: Box::new(then),
+                    else_branch: Box::new(otherwise),
+                }),
+                ty,
+                span,
+            )
+        };
+        let (least, most) = self.range_of(&m);
+        let divisor = if least > -1 || most < -1 {
+            m
+        } else {
+            // By 1 nothing remains either, and the machine's may trap.
+            let trap = binary(BinaryOp::Eq, m.clone(), int_lit(-1, span), Ty::Bool, span);
+            either(trap, int_lit(1, span), m)
+        };
+        let fast = binary(BinaryOp::FloorRem, value, divisor, ty, span);
+        let found = self.held_operand(either(past, exact, fast));
+        if least > 0
+            && let TypedExpression::Variable(name) = &found.node
+        {
+            self.ranges.insert(*name, (0, most - 1));
+        }
+        Ok(Some(Val { node: found, ty }))
+    }
+
+    /// [`Self::operand`], held ahead of where it is used.
+    fn held_operand(&mut self, n: Node) -> Node {
+        let mut pre = Vec::new();
+        let n = self.operand(n, &mut pre);
+        self.hoisted.extend(pre);
+        n
+    }
+
     /// The first number of an `enumerate`, held: one so near the last int
     /// that the count could pass it is refused.
     pub(crate) fn enumerate_start(&mut self, start: Node, span: Span) -> Node {
