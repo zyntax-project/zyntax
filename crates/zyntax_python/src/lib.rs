@@ -27,6 +27,7 @@ use zyntax_typed_ast::{
 };
 
 mod aliases;
+mod bases;
 mod bigint;
 mod builtin_calls;
 mod bytes;
@@ -715,6 +716,9 @@ fn parse_program_once(
     // a fresh version.
     let mut statements: Vec<py::Stmt> = body.into_iter().collect();
     nested_classes::rewrite(&mut statements, &mut origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    });
+    bases::rewrite(&mut statements, &origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
     });
     if big {

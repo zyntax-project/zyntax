@@ -1,0 +1,18 @@
+A0 M0A0 True True False
+M13 1
+D2
+L2
+R2
+B2
+L2
+B2
+['D2', 'L2', 'R2', 'B2'] 1 True True True ['L2', 'B2']
+{"n": 1} True 1 True
+1 x
+1 [3] a 1
+9 [3] True
+fly dive ('fly', 'swim')
+4 Q7
+['run 2']
+1 2 {'z': 3}
+g 1 4 g
