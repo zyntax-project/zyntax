@@ -731,8 +731,9 @@ mod llvm_impl {
 
         #[test]
         fn a_hold_waits_out_its_time() {
-            let hold = InstallHold::new(Some(Duration::from_millis(30)));
+            // The hold counts from when it is made.
             let started = web_time::Instant::now();
+            let hold = InstallHold::new(Some(Duration::from_millis(30)));
             assert!(hold.wait());
             assert!(started.elapsed() >= Duration::from_millis(30));
         }
