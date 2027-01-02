@@ -177,6 +177,17 @@ impl Collector {
         }
     }
 
+    /// A comprehension built in place: what it reads are this scope's
+    /// reads, and the functions in it are nested here, less what they read
+    /// of its own variables.
+    fn inline(&mut self, comprehension: Scope) {
+        self.loads.extend(comprehension.free);
+        for (name, mut child) in comprehension.children {
+            child.free.retain(|n| !comprehension.bound.contains(n));
+            self.children.push((name, child));
+        }
+    }
+
     fn bind(&mut self, name: &str) {
         if !self.bound.contains(name)
             && !self.globals.contains(name)
@@ -264,27 +275,26 @@ impl<'a> Visitor<'a> for Collector {
                 self.visit_expr(&c.func);
                 if let [py::Expr::Generator(g)] = c.arguments.args.as_ref() {
                     self.visit_expr(&g.generators[0].iter);
-                    self.loads.extend(Scope::of_generator(g).free);
+                    self.inline(Scope::of_generator(g));
                 }
             }
             py::Expr::Generator(g) => {
                 self.visit_expr(&g.generators[0].iter);
                 self.children.push((String::new(), Scope::of_generator(g)));
             }
-            py::Expr::ListComp(c) => self
-                .loads
-                .extend(Scope::of_comprehension(&c.generators, &[&c.elt]).free),
-            py::Expr::SetComp(c) => self
-                .loads
-                .extend(Scope::of_comprehension(&c.generators, &[&c.elt]).free),
+            py::Expr::ListComp(c) => {
+                self.inline(Scope::of_comprehension(&c.generators, &[&c.elt]));
+            }
+            py::Expr::SetComp(c) => {
+                self.inline(Scope::of_comprehension(&c.generators, &[&c.elt]));
+            }
             py::Expr::DictComp(c) => {
                 let mut values = Vec::new();
                 if let Some(key) = c.key.as_deref() {
                     values.push(key);
                 }
                 values.push(c.value.as_ref());
-                self.loads
-                    .extend(Scope::of_comprehension(&c.generators, &values).free);
+                self.inline(Scope::of_comprehension(&c.generators, &values));
             }
             _ => walk_expr(self, expr),
         }
