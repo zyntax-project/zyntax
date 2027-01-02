@@ -13,6 +13,7 @@ use crate::{Error, Result};
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
 use ruff_python_ast::visitor::{Visitor, walk_expr as read_expr, walk_stmt as read_stmt};
+use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
 
@@ -44,6 +45,7 @@ pub(crate) fn rewrite(body: &mut [py::Stmt]) -> Result<()> {
             if let py::Stmt::FunctionDef(f) = m
                 && let Some(cls) = class_parameter(f)
             {
+                name_super(f, &class, &class);
                 name_class(f, cls, &class);
             }
         }
@@ -62,19 +64,19 @@ pub(crate) fn rewrite(body: &mut [py::Stmt]) -> Result<()> {
     for s in body.iter_mut() {
         reads.visit_stmt(s);
     }
-    let mut made: HashSet<(String, String)> = HashSet::default();
+    let mut made: HashSet<(String, String, String)> = HashSet::default();
     let mut copies: Vec<(usize, py::Stmt)> = Vec::new();
     loop {
         let Some((owner, method, through)) = reads.wanted.borrow_mut().pop() else {
             break;
         };
-        if !made.insert((method.clone(), through.clone())) {
+        if !made.insert((owner.clone(), method.clone(), through.clone())) {
             continue;
         }
         let Member::OfClass(f) = &classes[&owner].members[&method] else {
             unreachable!("a method that reads its class")
         };
-        let mut copy = py::Stmt::FunctionDef(bound_to(f, &through));
+        let mut copy = py::Stmt::FunctionDef(bound_to(f, &owner, &through));
         // A method it calls on its class may be inherited too.
         reads.visit_stmt(&mut copy);
         copies.push((classes[&owner].at, copy));
@@ -143,7 +145,9 @@ fn mentions(f: &py::StmtFunctionDef, cls: &str) -> bool {
     impl<'a> Visitor<'a> for V<'_> {
         fn visit_expr(&mut self, e: &'a py::Expr) {
             if let py::Expr::Name(n) = e {
-                self.1 |= n.id.as_str() == self.0 || n.id.as_str() == "super";
+                self.1 |= n.id.as_str() == self.0
+                    || n.id.as_str() == "super"
+                    || super_of(n.id.as_str()).is_some();
             }
             read_expr(self, e);
         }
@@ -156,7 +160,7 @@ fn mentions(f: &py::StmtFunctionDef, cls: &str) -> bool {
 }
 
 /// What keeps the body of `f` from being written twice: a nested function
-/// is known by its position, and `super()` by the class around it.
+/// is known by its position.
 fn kept_single(f: &py::StmtFunctionDef) -> Option<&'static str> {
     struct V(Option<&'static str>);
     impl<'a> Visitor<'a> for V {
@@ -169,7 +173,6 @@ fn kept_single(f: &py::StmtFunctionDef) -> Option<&'static str> {
         fn visit_expr(&mut self, e: &'a py::Expr) {
             match e {
                 py::Expr::Lambda(_) => self.0 = Some("has a lambda"),
-                py::Expr::Name(n) if n.id.as_str() == "super" => self.0 = Some("calls super()"),
                 _ => {}
             }
             read_expr(self, e);
@@ -197,10 +200,49 @@ fn name_class(f: &mut py::StmtFunctionDef, cls: String, class: &str) {
     }
 }
 
-/// The class method `f` as a static one whose class is `class`.
-fn bound_to(f: &py::StmtFunctionDef, class: &str) -> py::StmtFunctionDef {
+/// What `super()` is in a class method: the class that wrote the method
+/// and the one it was called on.
+fn super_name(writer: &str, through: &str) -> String {
+    format!("super|{writer}|{through}")
+}
+
+/// The two classes [`super_name`] names.
+fn super_of(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("super|")?.split_once('|')
+}
+
+/// `super()` in the body of the class method `f` of `writer`, called on
+/// `through`.
+fn name_super(f: &mut py::StmtFunctionDef, writer: &str, through: &str) {
+    struct V(String);
+    impl Transformer for V {
+        fn visit_expr(&self, e: &mut py::Expr) {
+            if let py::Expr::Call(c) = e
+                && matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "super")
+            {
+                let range = c.range();
+                *e = py::Expr::Name(py::ExprName {
+                    node_index: Default::default(),
+                    range,
+                    id: py::name::Name::new(&self.0),
+                    ctx: py::ExprContext::Load,
+                });
+                return;
+            }
+            walk_expr(self, e);
+        }
+    }
+    let name = V(super_name(writer, through));
+    for s in f.body.iter_mut() {
+        name.visit_stmt(s);
+    }
+}
+
+/// The class method `f` of `writer` as a static one whose class is `class`.
+fn bound_to(f: &py::StmtFunctionDef, writer: &str, class: &str) -> py::StmtFunctionDef {
     let mut f = f.clone();
     let cls = f.parameters.args.remove(0).parameter.name.to_string();
+    name_super(&mut f, writer, class);
     name_class(&mut f, cls, class);
     if let Some(py::Expr::Name(n)) = f.decorator_list.first_mut().map(|d| &mut d.expression) {
         n.id = py::name::Name::new("staticmethod");
@@ -248,6 +290,37 @@ impl Reads<'_> {
         if owner == class {
             return None;
         }
+        self.read_of(owner, class, a)
+    }
+
+    /// The same for `super().method` in a class method `writer` wrote,
+    /// called on `through`.
+    fn read_super(
+        &self,
+        writer: &str,
+        through: &str,
+        a: &py::ExprAttribute,
+    ) -> Option<(String, String)> {
+        let owner = self.classes[writer]
+            .bases
+            .iter()
+            .find_map(|b| self.owner(b, a.attr.as_str(), 0));
+        let Some(owner) = owner else {
+            self.error.borrow_mut().get_or_insert_with(|| {
+                Error::unsupported(
+                    format!("`super().{}` in a class method, which no base has", a.attr),
+                    a,
+                )
+            });
+            return None;
+        };
+        self.read_of(owner, through, a)
+            .or_else(|| Some((owner.to_string(), a.attr.to_string())))
+    }
+
+    /// The same for the method `owner` has, called on `class`.
+    fn read_of(&self, owner: &str, class: &str, a: &py::ExprAttribute) -> Option<(String, String)> {
+        let method = a.attr.as_str();
         match &self.classes[owner].members[method] {
             Member::Other => None,
             Member::Static => Some((owner.to_string(), method.to_string())),
@@ -298,8 +371,11 @@ impl Transformer for Reads<'_> {
         if let py::Expr::Attribute(a) = e
             && a.ctx == py::ExprContext::Load
             && let py::Expr::Name(n) = &*a.value
-            && self.is_class(n.id.as_str())
-            && let Some((owner, method)) = self.read(n.id.as_str(), a)
+            && let Some((owner, method)) = match super_of(n.id.as_str()) {
+                Some((writer, through)) => self.read_super(writer, through, a),
+                None if self.is_class(n.id.as_str()) => self.read(n.id.as_str(), a),
+                None => None,
+            }
         {
             if let py::Expr::Name(n) = &mut *a.value {
                 n.id = py::name::Name::new(owner);
