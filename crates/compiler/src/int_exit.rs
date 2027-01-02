@@ -18,7 +18,7 @@
 
 use crate::hir::{
     BinaryOp, HirBlock, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule,
-    HirTerminator, HirType, HirValueKind, Intrinsic,
+    HirPhi, HirTerminator, HirType, HirValueKind, Intrinsic,
 };
 use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 use crate::osr::{LiveValues, OSR_MAX_LIVE_INS};
@@ -34,7 +34,9 @@ pub struct IntExitStats {
     pub overflow: usize,
     /// Arms of a pending error given an exit.
     pub pending: usize,
-    /// Values the exits carry.
+    /// Calls those arms share.
+    pub calls: usize,
+    /// Values the calls carry.
     pub live: usize,
     /// Arms left alone.
     pub refused: usize,
@@ -82,6 +84,7 @@ pub fn run_module(module: &mut HirModule) -> IntExitStats {
         let s = run_function(f, hook, flag);
         total.overflow += s.overflow;
         total.pending += s.pending;
+        total.calls += s.calls;
         total.live += s.live;
         total.refused += s.refused;
     }
@@ -201,49 +204,84 @@ pub fn run_function(func: &mut HirFunction, hook: HirId, flag: Option<HirId>) ->
             return stats;
         }
     };
-    for (ordinal, (site, carried)) in plans.into_iter().enumerate() {
+    // Arms that hand over the same values share the call.
+    let mut shared: Vec<(Carried, Vec<Site>)> = Vec::new();
+    for (site, carried) in plans {
         if site.overflow {
             stats.overflow += 1;
         } else {
             stats.pending += 1;
         }
+        match shared.iter_mut().find(|(c, _)| c.same(&carried)) {
+            Some((_, sites)) => sites.push(site),
+            None => shared.push((carried, vec![site])),
+        }
+    }
+    let mut ordinal = 0;
+    for (carried, sites) in shared {
+        stats.calls += 1;
         stats.live += carried.values.len() + carried.stored.len();
+        let exit = HirId::new();
+        let mut targets = Vec::with_capacity(sites.len());
+        let mut ordinals = Vec::with_capacity(sites.len());
+        for site in &sites {
+            let target = func.create_value(word.clone(), HirValueKind::Instruction);
+            let asked = func.create_value(HirType::Bool, HirValueKind::Instruction);
+            let test = HirId::new();
+            let mut block = HirBlock::new(test);
+            block.instructions = vec![
+                // Read where it is asked for: another body can come to be
+                // during any call.
+                HirInstruction::Load {
+                    result: target,
+                    ty: word.clone(),
+                    ptr: hook,
+                    align: 8,
+                    volatile: true,
+                },
+                HirInstruction::Binary {
+                    op: BinaryOp::Ne,
+                    result: asked,
+                    ty: HirType::Bool,
+                    left: target,
+                    right: none,
+                },
+            ];
+            block.terminator = HirTerminator::CondBranch {
+                condition: asked,
+                true_target: exit,
+                false_target: site.arm,
+            };
+            func.blocks.insert(test, block);
+            func.blocks[&site.from].terminator.retarget(site.arm, test);
+            for phi in &mut func.blocks[&site.arm].phis {
+                for (_, from) in &mut phi.incoming {
+                    if *from == site.from {
+                        *from = test;
+                    }
+                }
+            }
+            let number = HirValueKind::Constant(HirConstant::I64(ordinal));
+            ordinals.push((func.create_value(word.clone(), number), test));
+            targets.push((target, test));
+            ordinal += 1;
+        }
 
-        let target = func.create_value(word.clone(), HirValueKind::Instruction);
-        let asked = func.create_value(HirType::Bool, HirValueKind::Instruction);
-        let (test, exit) = (HirId::new(), HirId::new());
-        let mut block = HirBlock::new(test);
-        block.instructions = vec![
-            // Read where it is asked for: another body can come to be
-            // during any call.
-            HirInstruction::Load {
-                result: target,
-                ty: word.clone(),
-                ptr: hook,
-                align: 8,
-                volatile: true,
-            },
-            HirInstruction::Binary {
-                op: BinaryOp::Ne,
-                result: asked,
-                ty: HirType::Bool,
-                left: target,
-                right: none,
-            },
-        ];
-        block.terminator = HirTerminator::CondBranch {
-            condition: asked,
-            true_target: exit,
-            false_target: site.arm,
-        };
-        func.blocks.insert(test, block);
-
-        let ordinal = func.create_value(
-            word.clone(),
-            HirValueKind::Constant(HirConstant::I64(ordinal as i64)),
-        );
         let mut block = HirBlock::new(exit);
-        let mut args = vec![target, ordinal];
+        let mut args = Vec::with_capacity(2 + carried.values.len() + carried.stored.len());
+        for incoming in [targets, ordinals] {
+            if let [(only, _)] = incoming[..] {
+                args.push(only);
+                continue;
+            }
+            let result = func.create_value(word.clone(), HirValueKind::Instruction);
+            block.phis.push(HirPhi {
+                result,
+                ty: word.clone(),
+                incoming,
+            });
+            args.push(result);
+        }
         args.extend(carried.values);
         for (at, ty) in carried.stored {
             let held = func.create_value(ty.clone(), HirValueKind::Instruction);
@@ -295,23 +333,15 @@ pub fn run_function(func: &mut HirFunction, hook: HirId, flag: Option<HirId>) ->
         }
         block.terminator = HirTerminator::Return { values };
         func.blocks.insert(exit, block);
-
-        func.blocks[&site.from].terminator.retarget(site.arm, test);
-        for phi in &mut func.blocks[&site.arm].phis {
-            for (_, from) in &mut phi.incoming {
-                if *from == site.from {
-                    *from = test;
-                }
-            }
-        }
     }
     func.rebuild_cfg_edges();
     if trace() {
         eprintln!(
-            "[int_exit] {}: {} overflow, {} pending, {} live values, {} refused",
+            "[int_exit] {}: {} overflow, {} pending, {} calls, {} live values, {} refused",
             func.name.resolve_global().unwrap_or_default(),
             stats.overflow,
             stats.pending,
+            stats.calls,
             stats.live,
             stats.refused
         );
@@ -325,6 +355,18 @@ struct Carried {
     /// Stack storage whose contents go rather than its address, with what
     /// it holds.
     stored: Vec<(HirId, HirType)>,
+}
+
+impl Carried {
+    fn same(&self, other: &Carried) -> bool {
+        self.values.len() == other.values.len()
+            && self.stored.len() == other.stored.len()
+            && self.values.iter().all(|v| other.values.contains(v))
+            && self
+                .stored
+                .iter()
+                .all(|(at, _)| other.stored.iter().any(|(o, _)| o == at))
+    }
 }
 
 /// The stack storage of a function, and the addresses into it.
