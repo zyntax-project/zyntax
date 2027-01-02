@@ -238,9 +238,12 @@ impl<'a> Pause<'a> {
             sleep = sleep.min(deadline.saturating_duration_since(now));
         }
         let signal = self.signal.get_or_insert_with(|| {
-            let signal = Arc::default();
+            let signal = Arc::<Signal>::default();
             for promise in self.promises {
-                notify(&promise.state, &signal);
+                // One settled since its poll ends the sleep at once.
+                if !notify(&promise.state, &signal) {
+                    signal.raise();
+                }
             }
             signal
         });
@@ -1706,6 +1709,25 @@ impl std::future::Future for ZyntaxPromise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait has no signal yet when another thread settles the promise
+    /// between the poll and the first sleep.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_promise_settled_since_its_poll_ends_the_sleep() {
+        let settled = [ZyntaxPromise::new(std::ptr::null(), vec![])];
+        assert!(settled[0].cancel());
+        let slept = (0..5).map(|_| {
+            let mut pause = Pause::new(&settled, None);
+            let long_ago = web_time::Instant::now().checked_sub(Pause::LONGEST * 2);
+            pause.idle_since = Some(long_ago.expect("a clock past its start"));
+            let started = web_time::Instant::now();
+            pause.before_next(false);
+            started.elapsed()
+        });
+        let shortest = slept.min().unwrap();
+        assert!(shortest < Pause::LONGEST, "{shortest:?}");
+    }
 
     #[test]
     fn test_promise_state() {
