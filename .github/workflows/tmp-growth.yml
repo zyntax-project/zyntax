@@ -23,10 +23,10 @@ jobs:
           python3 $G/truth_all.py target/release/zypy | tee out/truth.txt
           for d in old tune held; do mkdir out/$d; for p in $G/$d/*.py; do
             ZYPY_DUMP_TYPED=out/$d/$(basename $p .py).json target/release/zypy run $p; done; done
-          mkdir out/kernels; cp -r crates/zyntax_python/benchmarks/speed /tmp/speed
-          sed -i '/^# zypy: bigint/d' /tmp/speed/kernels/pidigits.py
+          mkdir out/kernels; cp -r crates/zyntax_python/benchmarks/speed /tmp/speed; cp /tmp/speed/shims/*.py /tmp/speed/kernels/
           for p in /tmp/speed/kernels/*.py; do
             ZYNTAX_TRACE_LOWER_PHASES=1 ZYPY_DUMP_TYPED=out/kernels/$(basename $p .py).json target/release/zypy run $p -n 1 2>out/kernels/$(basename $p .py).laps; done
+          mkdir out/bench; for p in crates/zyntax_python/benchmarks/*.py; do ZYPY_DUMP_TYPED=out/bench/$(basename $p .py).json target/release/zypy run $p; done
           tar caf out.tar.zst out
       - uses: actions/upload-artifact@v4
         with: { name: dump, path: out.tar.zst, retention-days: 3 }
