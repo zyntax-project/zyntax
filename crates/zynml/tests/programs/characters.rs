@@ -901,3 +901,20 @@ async def main() {
         &["string index 1 is out of range: the string has 1 character"],
     );
 }
+
+#[test]
+fn a_global_string() {
+    prints(
+        r#"
+NAME: String = "hé€"
+
+def main() {
+    println(NAME[2])
+    let name = NAME
+    println(name.len())
+    println(name[1])
+}
+"#,
+        &["€", "3", "é"],
+    );
+}

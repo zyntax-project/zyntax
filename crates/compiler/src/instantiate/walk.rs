@@ -2639,6 +2639,9 @@ impl Instantiate {
         }
         let counts_text = receiver == Type::Primitive(PrimitiveType::String)
             && matches!(method, "len" | "length");
+        if counts_text {
+            m.receiver.ty = receiver.clone();
+        }
         let args = given_to(&mut m.positional_args, &mut m.named_args);
         self.arguments(b, None, &params, args)?;
         let result = match (result, sig) {
