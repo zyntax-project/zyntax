@@ -35,6 +35,8 @@ pub(crate) fn install_sdk_allocator() {
             zyntax_compiler::pool_alloc::zyntax_blocking,
             zyntax_compiler::pool_alloc::zyntax_safepoint,
         );
+        // SAFETY: the flag is a static.
+        unsafe { zrtl::heap::set_region_flag(zyntax_compiler::host_heap::region_flag()) };
         zrtl::heap::set_roots(
             zyntax_compiler::pool_alloc::zyntax_attach,
             zyntax_compiler::pool_alloc::zyntax_hold,

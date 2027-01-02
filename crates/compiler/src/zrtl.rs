@@ -1202,6 +1202,12 @@ impl ZrtlPlugin {
                     crate::pool_alloc::zyntax_safepoint,
                 );
             }
+            // And whether that region does anything, so a wait costs
+            // nothing more where no heap counts threads.
+            type SetRegionFlag = unsafe extern "C" fn(*const std::sync::atomic::AtomicBool);
+            if let Ok(set) = library.get::<SetRegionFlag>(b"_zrtl_set_region_flag\0") {
+                set(crate::host_heap::region_flag());
+            }
             // And the thread attachment and holds, so a thread the plugin
             // starts is read and a pointer it queues stays alive.
             type SetRoots = unsafe extern "C" fn(

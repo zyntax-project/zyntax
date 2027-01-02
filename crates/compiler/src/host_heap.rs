@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// The table layout this runtime reads. A host fills [`HostHeap::version`]
@@ -191,6 +192,16 @@ unsafe impl Sync for Installed {}
 
 static HOST: OnceLock<Installed> = OnceLock::new();
 
+/// The installed table has slots for a wait, so a [`blocking`] region does
+/// something.
+static REGIONS_COUNT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a [`blocking`] region does anything, for a plugin's copy of the
+/// SDK to read before it makes one.
+pub fn region_flag() -> &'static AtomicBool {
+    &REGIONS_COUNT
+}
+
 /// Why [`install`] refused a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
@@ -278,6 +289,7 @@ pub unsafe fn install(table: *const HostHeap) -> Result<(), InstallError> {
     if HOST.set(Installed(copy)).is_err() {
         return Err(InstallError::AlreadyInstalled);
     }
+    REGIONS_COUNT.store(knows_waits(), Ordering::SeqCst);
     // This crate's collector stays off from here, and what it rooted is
     // the host's to root now.
     crate::collector::disable();

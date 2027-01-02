@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, TryLockError};
 
 /// Allocate `size` bytes, sixteen-aligned, never null for a size the
@@ -46,6 +46,7 @@ static ALLOC: AtomicUsize = AtomicUsize::new(0);
 static FREE: AtomicUsize = AtomicUsize::new(0);
 static BLOCKING: AtomicUsize = AtomicUsize::new(0);
 static POLL: AtomicUsize = AtomicUsize::new(0);
+static REGION_FLAG: AtomicUsize = AtomicUsize::new(0);
 static ATTACH: AtomicUsize = AtomicUsize::new(0);
 static HOLD: AtomicUsize = AtomicUsize::new(0);
 static UNHOLD: AtomicUsize = AtomicUsize::new(0);
@@ -100,12 +101,33 @@ pub fn set_blocking(run: BlockingFn, poll: PollFn) {
     POLL.store(poll as usize, Ordering::SeqCst);
 }
 
+/// Install the host's word on whether a region does anything: while `flag`
+/// is false, [`blocking`] only runs its closure and [`outside_heap`] copies
+/// nothing. Without one every region goes to the host.
+///
+/// # Safety
+/// `flag` stays valid for the rest of the process.
+pub unsafe fn set_region_flag(flag: *const AtomicBool) {
+    REGION_FLAG.store(flag as usize, Ordering::SeqCst);
+}
+
+/// The host's [`BlockingFn`], 0 where a region would do nothing.
+#[inline]
+fn region() -> usize {
+    let flag = REGION_FLAG.load(Ordering::Relaxed) as *const AtomicBool;
+    // SAFETY: `flag` came from `set_region_flag`.
+    if !flag.is_null() && !unsafe { &*flag }.load(Ordering::Relaxed) {
+        return 0;
+    }
+    BLOCKING.load(Ordering::Relaxed)
+}
+
 /// Run `f`, which waits and touches no heap object, with the thread
 /// counted as stopped, so a collection does not wait for it. A heap
 /// pointer that only `f`'s own frames hold is not kept alive. Calls `f`
-/// at once when no host installed a region.
+/// at once when no host's region does anything.
 pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
-    let run = BLOCKING.load(Ordering::Relaxed);
+    let run = region();
     if run == 0 {
         return f();
     }
@@ -136,10 +158,10 @@ pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
 }
 
 /// What a [`blocking`] region may read of `value`, which lies in the
-/// program's heap: a copy where a host installed a region, `value` itself
-/// otherwise.
+/// program's heap: a copy where a host's region does something, `value`
+/// itself otherwise.
 pub fn outside_heap<T: ToOwned + ?Sized>(value: &T) -> Cow<'_, T> {
-    if BLOCKING.load(Ordering::Relaxed) == 0 {
+    if region() == 0 {
         Cow::Borrowed(value)
     } else {
         Cow::Owned(value.to_owned())
@@ -156,7 +178,7 @@ pub fn lock<T>(m: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(e)) => return Err(e),
             Err(TryLockError::WouldBlock) => {
-                if BLOCKING.load(Ordering::Relaxed) == 0 {
+                if region() == 0 {
                     return m.lock();
                 }
                 blocking(|| drop(m.lock()));

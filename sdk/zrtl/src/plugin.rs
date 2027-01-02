@@ -805,6 +805,17 @@ macro_rules! zrtl_plugin {
             $crate::heap::set_blocking(run, poll);
         }
 
+        /// The loader hands this copy of the SDK the host's word on whether
+        /// its blocking region does anything.
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "linked-into-host")))]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn _zrtl_set_region_flag(
+            flag: *const ::std::sync::atomic::AtomicBool,
+        ) {
+            // SAFETY: the loader passes a static of the host's.
+            unsafe { $crate::heap::set_region_flag(flag) }
+        }
+
         /// The loader hands the host's thread attachment and holds to this
         /// copy of the SDK, so a thread the plugin starts is read by the
         /// host's collector and a pointer it queues stays alive.
