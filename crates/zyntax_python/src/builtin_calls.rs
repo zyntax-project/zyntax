@@ -10,6 +10,11 @@
 //! - `str.maketrans(a, b, z)` is the dict `str.translate` reads: the
 //!   ordinal of each character of `a` mapped to the ordinal of the one of
 //!   `b` at its place, and each one of `z` to None.
+//! - `int(x, base=b)` is `int(x, b)`, and so for every builtin whose
+//!   keywords have a place, `str(b, "utf-8")` is `b.decode("utf-8")`, and
+//!   `partial(int, base=2)` is a lambda with that default.
+//! - `range(*xs)` is a lambda of the list `[*xs]` that gives the builtin as
+//!   many arguments as the list has; `max(*xs, y)` is `max([*xs, y])`.
 //! - `copy.copy(x)`, like `dataclasses.replace(x)`, gives a value of the kind `x` is, which its own
 //!   function, typed for any value, does not say: the call goes in
 //!   [`LIKE`].
@@ -38,10 +43,64 @@ pub(crate) const DEEP: &str = "copy$_deep";
 /// The types whose methods can be called through the type's name.
 const TYPES: [&str; 6] = ["str", "bytes", "list", "dict", "set", "tuple"];
 
+/// The parameters of a builtin that may be given by keyword, with how many
+/// come before them.
+const KEYWORDS: [(&str, usize, &[&str]); 8] = [
+    ("int", 1, &["base"]),
+    ("round", 0, &["number", "ndigits"]),
+    ("sum", 1, &["start"]),
+    ("enumerate", 0, &["iterable", "start"]),
+    ("pow", 0, &["base", "exp", "mod"]),
+    ("str", 0, &["object", "encoding", "errors"]),
+    ("bytes", 0, &["source", "encoding", "errors"]),
+    ("complex", 0, &["real", "imag"]),
+];
+
+/// The builtins a call may spread its arguments into, with the fewest and
+/// the most they take.
+const SPREADS: [(&str, usize, usize); 14] = [
+    ("range", 1, 3),
+    ("round", 1, 2),
+    ("divmod", 2, 2),
+    ("pow", 2, 3),
+    ("int", 0, 2),
+    ("str", 0, 1),
+    ("float", 0, 1),
+    ("len", 1, 1),
+    ("abs", 1, 1),
+    ("sum", 1, 2),
+    ("isinstance", 2, 2),
+    ("sorted", 1, 1),
+    ("enumerate", 1, 2),
+    ("getattr", 2, 3),
+];
+
+/// A builtin with some of its arguments given ahead, as a lambda: its
+/// parameters and its call.
+const PARTIALS: [(&str, &str, &str); 7] = [
+    ("int", "__x, base=10", "int(__x, base)"),
+    ("round", "__x, ndigits=None", "round(__x, ndigits)"),
+    ("sum", "__x, start=0", "sum(__x, start)"),
+    (
+        "sorted",
+        "__x, *, key=None, reverse=False",
+        "sorted(__x, key=key, reverse=reverse)",
+    ),
+    ("max", "__x, *, key=None", "max(__x, key=key)"),
+    ("min", "__x, *, key=None", "min(__x, key=key)"),
+    (
+        "print",
+        "*__x, sep=' ', end='\\n'",
+        "print(*__x, sep=sep, end=end)",
+    ),
+];
+
 /// Rewrite every such call of `body`.
 pub(crate) fn rewrite(body: &mut [py::Stmt]) {
     let shadowed: HashSet<&'static str> = TYPES
         .into_iter()
+        .chain(SPREADS.iter().map(|(n, ..)| *n))
+        .chain(["enumerate", "complex", "min", "max", "zip", "print"])
         .filter(|t| crate::sugar::binds_module_name(body, t))
         .collect();
     let rewriter = Rewriter {
@@ -180,6 +239,162 @@ impl Rewriter {
     }
 }
 
+/// `iter(f, sentinel)` as the call of the generator it is.
+pub(crate) fn until(body: &mut [py::Stmt]) {
+    struct Until;
+    impl Transformer for Until {
+        fn visit_expr(&self, e: &mut py::Expr) {
+            walk_expr(self, e);
+            if let py::Expr::Call(c) = e
+                && c.arguments.args.len() == 2
+                && let py::Expr::Name(f) = &mut *c.func
+                && f.id.as_str() == "iter"
+            {
+                f.id = py::name::Name::new("__iter_until");
+            }
+        }
+    }
+    if crate::sugar::binds_module_name(body, "iter") {
+        return;
+    }
+    for s in body {
+        Until.visit_stmt(s);
+    }
+}
+
+/// The keywords of a call of the builtin `name` moved to their places,
+/// where they fill them without a gap.
+pub(crate) fn by_position(name: &str, c: &mut py::ExprCall) {
+    let Some((_, before, places)) = KEYWORDS.iter().find(|(n, ..)| *n == name) else {
+        return;
+    };
+    let given = c.arguments.args.len();
+    let n = c.arguments.keywords.len();
+    if n == 0 || given < *before || c.arguments.args.iter().any(|a| a.is_starred_expr()) {
+        return;
+    }
+    let place = |k: &py::Keyword| {
+        let arg = k.arg.as_ref()?;
+        let at = places.iter().position(|p| *p == arg.as_str())? + before;
+        (given..given + n).contains(&at).then_some(at)
+    };
+    let places: Option<Vec<usize>> = c.arguments.keywords.iter().map(place).collect();
+    if !places.is_some_and(|p| p.is_sorted()) {
+        return;
+    }
+    let mut args = std::mem::take(&mut c.arguments.args).into_vec();
+    args.extend(
+        std::mem::take(&mut c.arguments.keywords)
+            .into_iter()
+            .map(|k| k.value),
+    );
+    c.arguments.args = args.into_boxed_slice();
+}
+
+/// `template` with the names of `fill` replaced, every node at `range`.
+fn expression(
+    template: &str,
+    fill: Vec<(String, py::Expr)>,
+    range: ruff_text_size::TextRange,
+) -> py::Expr {
+    let mut e = *ruff_python_parser::parse_expression(template)
+        .expect("a call written here parses")
+        .into_syntax()
+        .body;
+    py::relocate::relocate_expr(&mut e, range);
+    Fill(fill.into_iter().collect()).visit_expr(&mut e);
+    e
+}
+
+impl Rewriter {
+    /// What the call `name(...)` of a builtin is written as, where its
+    /// arguments are spread in or are an encoding.
+    fn respelled(&self, name: &str, c: &mut py::ExprCall) -> Option<py::Expr> {
+        let range = c.range();
+        let args = &c.arguments.args;
+        if let ("str" | "bytes", 2 | 3, true) = (name, args.len(), c.arguments.keywords.is_empty())
+            && !args.iter().any(|a| a.is_starred_expr())
+        {
+            let mut args = std::mem::take(&mut c.arguments.args).into_vec();
+            let object = args.remove(0);
+            let method = if name == "str" { "decode" } else { "encode" };
+            c.arguments.args = args.into_boxed_slice();
+            *c.func = py::Expr::Attribute(py::ExprAttribute {
+                node_index: Default::default(),
+                range: c.func.range(),
+                value: Box::new(object),
+                attr: py::Identifier::new(method, c.func.range()),
+                ctx: py::ExprContext::Load,
+            });
+            return None;
+        }
+        let starred = args.iter().position(|a| a.is_starred_expr())?;
+        let list = |args: Vec<py::Expr>| {
+            py::Expr::List(py::ExprList {
+                node_index: Default::default(),
+                range,
+                elts: args,
+                ctx: py::ExprContext::Load,
+            })
+        };
+        match name {
+            "min" | "max" => {
+                let args = std::mem::take(&mut c.arguments.args).into_vec();
+                c.arguments.args = Box::new([list(args)]);
+                None
+            }
+            "zip" | "print" if starred + 1 < args.len() => {
+                let args = std::mem::take(&mut c.arguments.args).into_vec();
+                c.arguments.args = Box::new([py::Expr::Starred(py::ExprStarred {
+                    node_index: Default::default(),
+                    range,
+                    value: Box::new(list(args)),
+                    ctx: py::ExprContext::Load,
+                })]);
+                None
+            }
+            _ if c.arguments.keywords.is_empty() => {
+                let (_, least, most) = SPREADS.iter().find(|(n, ..)| *n == name)?;
+                let call = |n: usize| {
+                    let args: Vec<String> = (0..n).map(|i| format!("__p[{i}]")).collect();
+                    format!("{name}({})", args.join(", "))
+                };
+                let calls = (*least..*most).fold(String::new(), |text, n| {
+                    format!("{text}{} if len(__p) == {n} else ", call(n))
+                });
+                let args = std::mem::take(&mut c.arguments.args).into_vec();
+                Some(expression(
+                    &format!("(lambda __p: {calls}{})(__args)", call(*most)),
+                    vec![("__args".to_string(), list(args))],
+                    range,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `partial(f, **given)` for a builtin `f`.
+pub(crate) fn partial(c: &py::ExprCall) -> Option<py::Expr> {
+    let [py::Expr::Name(f)] = &*c.arguments.args else {
+        return None;
+    };
+    let (_, params, call) = PARTIALS.iter().find(|(n, ..)| *n == f.id.as_str())?;
+    let mut params = params.to_string();
+    let mut fill = Vec::new();
+    for (i, k) in c.arguments.keywords.iter().enumerate() {
+        let from = params.find(&format!("{}=", k.arg.as_ref()?))? + k.arg.as_ref()?.len() + 1;
+        let to = params[from..].find(", ").map_or(params.len(), |n| from + n);
+        params.replace_range(from..to, &format!("__given{i}"));
+        fill.push((format!("__given{i}"), k.value.clone()));
+    }
+    Some(expression(
+        &format!("lambda {params}: {call}"),
+        fill,
+        c.range(),
+    ))
+}
+
 impl Transformer for Rewriter {
     fn visit_expr(&self, e: &mut py::Expr) {
         walk_expr(self, e);
@@ -217,6 +432,16 @@ impl Transformer for Rewriter {
                 attr: py::Identifier::new(method, c.range()),
                 ctx: py::ExprContext::Load,
             });
+            return;
+        }
+        if let py::Expr::Name(f) = &*c.func {
+            let name = f.id.to_string();
+            if !self.shadowed.contains(name.as_str()) {
+                by_position(&name, c);
+                if let Some(made) = self.respelled(&name, c) {
+                    *e = made;
+                }
+            }
             return;
         }
         let Some((ty, method)) = self.through_type(&c.func) else {

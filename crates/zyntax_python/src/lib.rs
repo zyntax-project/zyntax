@@ -656,6 +656,7 @@ fn parse_program_once(
     });
     let slices = (slices || names.iter().any(|n| n.contains(slices::CLASS))) && !bind_slice;
     let prelude_source = prelude::source(&names, embedded, slices);
+    let has_iter = names.iter().any(|n| n.contains("iter"));
     let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
@@ -706,6 +707,9 @@ fn parse_program_once(
     }
     if slices {
         slices::rewrite(&mut statements);
+    }
+    if has_iter {
+        builtin_calls::until(&mut statements);
     }
     protocol::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))

@@ -174,6 +174,8 @@ struct Redirect {
     used: RefCell<Vec<&'static str>>,
     /// The program has big ints, whose `int(text, base)` is the module's.
     big_ints: bool,
+    /// The local name of `functools.partial`.
+    partial: Option<String>,
 }
 
 /// Redirect the calls of `body`, and import the modules that were used.
@@ -214,6 +216,14 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, big_ints: bool) {
         paths: HashSet::default(),
         used: RefCell::new(Vec::new()),
         big_ints,
+        partial: body.iter().find_map(|s| match s {
+            py::Stmt::ImportFrom(i) if i.module.as_deref() == Some("functools") => i
+                .names
+                .iter()
+                .find(|a| a.name.as_str() == "partial")
+                .map(|a| a.asname.as_ref().unwrap_or(&a.name).to_string()),
+            _ => None,
+        }),
     };
     collect_aliases(body, &mut rewriter.modules, &mut rewriter.paths);
     let mut out = Vec::with_capacity(body.len());
@@ -412,6 +422,17 @@ impl Redirect {
         })
     }
 
+    /// Whether `e` is `functools.partial`.
+    fn is_partial(&self, e: &py::Expr) -> bool {
+        match e {
+            py::Expr::Name(n) => self.partial.as_deref() == Some(n.id.as_str()),
+            py::Expr::Attribute(a) => {
+                a.attr.as_str() == "partial" && self.host_of(&a.value) == Some("functools")
+            }
+            _ => false,
+        }
+    }
+
     /// The module a call of the host's `name` with these arguments is of,
     /// where the host's own takes fewer forms.
     fn by_arguments(&self, host: &str, name: &str, args: &py::Arguments) -> Option<&'static str> {
@@ -443,6 +464,12 @@ impl Transformer for Redirect {
     }
 
     fn visit_expr(&self, e: &mut py::Expr) {
+        if let py::Expr::Call(c) = e
+            && self.is_partial(&c.func)
+            && let Some(lambda) = crate::builtin_calls::partial(c)
+        {
+            *e = lambda;
+        }
         walk_expr(self, e);
         match e {
             py::Expr::Name(n)
@@ -475,11 +502,12 @@ impl Transformer for Redirect {
             // `int(text, base)`.
             py::Expr::Call(c)
                 if !self.big_ints
-                    && matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "int")
-                    && c.arguments.args.len() == 2
-                    && c.arguments.keywords.is_empty() =>
+                    && matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "int") =>
             {
-                *c.func = self.named(INTBASE, "of_base", c.arguments.range);
+                crate::builtin_calls::by_position("int", c);
+                if c.arguments.args.len() == 2 && c.arguments.keywords.is_empty() {
+                    *c.func = self.named(INTBASE, "of_base", c.arguments.range);
+                }
             }
             py::Expr::Call(c) => {
                 if let py::Expr::Attribute(a) = &*c.func

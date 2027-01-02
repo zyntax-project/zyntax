@@ -301,6 +301,39 @@ def __print_to(file: Any, text: str) -> None:
         file.write(text)
 "#;
 
+/// The builtins written in Python that a program has when it names one.
+const NAMED_FUNCTIONS: [(&str, &str); 2] = [
+    (
+        "ascii",
+        r#"
+def ascii(x: Any) -> str:
+    out: list[str] = []
+    for c in repr(x):
+        n = ord(c)
+        if n < 128:
+            out.append(c)
+        elif n < 256:
+            out.append("\\x" + format(n, "02x"))
+        elif n < 65536:
+            out.append("\\u" + format(n, "04x"))
+        else:
+            out.append("\\U" + format(n, "08x"))
+    return "".join(out)
+"#,
+    ),
+    (
+        "iter",
+        r#"
+def __iter_until(f: Any, sentinel: Any):
+    while True:
+        v = f()
+        if v == sentinel:
+            return
+        yield v
+"#,
+    ),
+];
+
 /// The prelude of a program made of `texts`: the classes every program
 /// has, and those of the rest that one of the texts calls for. `embedded`
 /// is whether a host program may read what the texts do not, `slices`
@@ -351,6 +384,11 @@ pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool, slices: bool) -> S
     }
     if prints_to {
         out.push_str(PRINT_TO_SOURCE);
+    }
+    for (name, text) in NAMED_FUNCTIONS {
+        if texts.iter().any(|names| names.contains(name)) {
+            out.push_str(text);
+        }
     }
     if slices {
         out.push_str(crate::slices::SOURCE);
