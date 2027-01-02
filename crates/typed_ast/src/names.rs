@@ -21,6 +21,22 @@ pub fn for_each_name(
     }
 }
 
+/// Call `note` with every name in `expr`, nested ones included.
+pub fn for_each_name_in_expression(
+    expr: &TypedNode<TypedExpression>,
+    note: &mut impl FnMut(InternedString),
+) {
+    Walk { note }.expr(expr);
+}
+
+/// Call `note` with every name in `statement`, nested ones included.
+pub fn for_each_name_in_statement(
+    statement: &TypedStatement,
+    note: &mut impl FnMut(InternedString),
+) {
+    Walk { note }.statement(statement);
+}
+
 struct Walk<'a, F: FnMut(InternedString)> {
     note: &'a mut F,
 }

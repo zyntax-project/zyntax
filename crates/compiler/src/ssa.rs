@@ -569,6 +569,149 @@ pub struct PhiNode {
     pub operands: Vec<(HirId, HirId)>, // (value, predecessor_block)
 }
 
+/// Where a typed CFG needs each written variable's value, so that a phi is
+/// placed only where something reads it.
+struct VariableLiveness {
+    uses: rustc_hash::FxHashMap<InternedString, VariableUses>,
+    /// The CFG predecessors of each block, by node index.
+    preds: Vec<Vec<u32>>,
+    /// The variable each block was last found live for, and last written by.
+    live: Vec<u32>,
+    written: Vec<u32>,
+    round: u32,
+}
+
+/// The blocks that read a variable before writing it, and those that
+/// write it whatever path runs through them.
+#[derive(Default)]
+struct VariableUses {
+    exposed: Vec<u32>,
+    killed: Vec<u32>,
+}
+
+impl VariableLiveness {
+    fn of(
+        cfg: &crate::typed_cfg::TypedControlFlowGraph,
+        variables: impl Iterator<Item = InternedString>,
+    ) -> Self {
+        use crate::typed_cfg::TypedTerminator;
+        use zyntax_typed_ast::names::{for_each_name_in_expression, for_each_name_in_statement};
+        use zyntax_typed_ast::typed_ast::BinaryOp;
+
+        /// Note a read of `name` in block `at`, unless a write there came first.
+        fn read(
+            uses: &mut rustc_hash::FxHashMap<InternedString, VariableUses>,
+            at: u32,
+            name: InternedString,
+        ) {
+            if let Some(u) = uses.get_mut(&name)
+                && u.killed.last() != Some(&at)
+                && u.exposed.last() != Some(&at)
+            {
+                u.exposed.push(at);
+            }
+        }
+
+        let mut uses: rustc_hash::FxHashMap<InternedString, VariableUses> =
+            variables.map(|v| (v, VariableUses::default())).collect();
+        let count = cfg.graph.node_count();
+        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); count];
+        for edge in cfg.graph.edge_references() {
+            preds[edge.target().index()].push(edge.source().index() as u32);
+        }
+        for node in cfg.graph.node_indices() {
+            let at = node.index() as u32;
+            let block = &cfg.graph[node];
+            // A jump out of the middle of the block leaves before the
+            // writes that follow it.
+            let whole = !cfg.loop_of.contains_key(&block.id)
+                || crate::typed_cfg::escaping_jumps(block) == (false, false);
+            if let Some(check) = &block.pattern_check {
+                for_each_name_in_expression(&check.scrutinee, &mut |n| read(&mut uses, at, n));
+            }
+            for stmt in &block.statements {
+                let written = match &stmt.node {
+                    TypedStatement::Let(l) => l.initializer.as_ref().map(|init| {
+                        for_each_name_in_expression(init, &mut |n| read(&mut uses, at, n));
+                        l.name
+                    }),
+                    TypedStatement::Expression(e) => match &e.node {
+                        TypedExpression::Binary(b)
+                            if matches!(b.op, BinaryOp::Assign)
+                                && let TypedExpression::Variable(name) = &b.left.node =>
+                        {
+                            for_each_name_in_expression(&b.right, &mut |n| read(&mut uses, at, n));
+                            Some(*name)
+                        }
+                        _ => {
+                            for_each_name_in_expression(e, &mut |n| read(&mut uses, at, n));
+                            None
+                        }
+                    },
+                    other => {
+                        for_each_name_in_statement(other, &mut |n| read(&mut uses, at, n));
+                        None
+                    }
+                };
+                if let Some(name) = written
+                    && whole
+                    && let Some(u) = uses.get_mut(&name)
+                    && u.killed.last() != Some(&at)
+                {
+                    u.killed.push(at);
+                }
+            }
+            match &block.terminator {
+                TypedTerminator::CondBranch { condition: e, .. }
+                | TypedTerminator::Return(Some(e)) => {
+                    for_each_name_in_expression(e, &mut |n| read(&mut uses, at, n));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            uses,
+            preds,
+            live: vec![0; count],
+            written: vec![0; count],
+            round: 0,
+        }
+    }
+
+    /// Settle where `var` is live on entry; [`Self::is_live`] then answers
+    /// for it. False when nothing reads it across a block.
+    fn select(&mut self, var: InternedString) -> bool {
+        let Some(uses) = self.uses.get(&var) else {
+            return false;
+        };
+        if uses.exposed.is_empty() {
+            return false;
+        }
+        self.round += 1;
+        for &b in &uses.killed {
+            self.written[b as usize] = self.round;
+        }
+        let mut work = uses.exposed.clone();
+        for &b in &work {
+            self.live[b as usize] = self.round;
+        }
+        while let Some(b) = work.pop() {
+            for &p in &self.preds[b as usize] {
+                let at = p as usize;
+                if self.live[at] != self.round && self.written[at] != self.round {
+                    self.live[at] = self.round;
+                    work.push(p);
+                }
+            }
+        }
+        true
+    }
+
+    fn is_live(&self, block: petgraph::graph::NodeIndex) -> bool {
+        self.live[block.index()] == self.round
+    }
+}
+
 /// Dominance information for SSA construction
 /// Computed using Cooper-Harvey-Kennedy algorithm
 #[derive(Debug, Clone)]
@@ -9172,13 +9315,20 @@ impl SsaBuilder {
         // So we DON'T need to add entry block for all variables
 
         let written = defs_per_var.keys().copied().collect();
+        let mut liveness = VariableLiveness::of(cfg, defs_per_var.keys().copied());
         // For each variable, compute IDF and place phis
         for (var, def_blocks) in defs_per_var {
+            if !liveness.select(var) {
+                continue;
+            }
             // Compute iterated dominance frontier
             let idf = self.compute_idf(&def_blocks, &dom_info);
 
             // Place phi at each block in IDF
             for &block_id in &idf {
+                if !liveness.is_live(cfg.block_map[&block_id]) {
+                    continue;
+                }
                 let phi_key = (block_id, var);
 
                 // Skip if phi already exists (from demand-driven creation)
