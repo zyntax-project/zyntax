@@ -1,0 +1,168 @@
+name: tmp host heap 4
+on:
+  push:
+    branches: [tmp-host-heap-4]
+concurrency: { group: tmp-host-heap-4, cancel-in-progress: true }
+permissions:
+  contents: read
+env:
+  RUST_MIN_STACK: 134217728
+jobs:
+  # At most three jobs at a time: two lanes, one job here and two there.
+  workspace:
+    name: workspace (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "native-${{ matrix.target }}", save-if: false }
+      - run: cargo test --no-fail-fast --workspace --lib --bins --tests --target ${{ matrix.target }}
+  repeat:
+    name: repeat (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "native-${{ matrix.target }}", save-if: false }
+      - name: Host heap tests, 15 times
+        run: |
+          failed=0
+          for i in $(seq 15); do
+            echo "round $i"
+            cargo test --no-fail-fast --target ${{ matrix.target }} -p zyntax_compiler --test 'host_heap*' --test band_pool_collect --test thread_plugin_collect || { failed=1; echo "ROUND $i compiler FAILED"; }
+            cargo test --target ${{ matrix.target }} -p zyntax_compiler --lib -- immix_heap host_heap jit_memory || { failed=1; echo "ROUND $i lib FAILED"; }
+            cargo test --target ${{ matrix.target }} -p zyntax_embed --lib -- promise || { failed=1; echo "ROUND $i promise lib FAILED"; }
+            cargo test --target ${{ matrix.target }} -p zrtl --lib --test region_flag --test async_tests || { failed=1; echo "ROUND $i sdk FAILED"; }
+            cargo test --no-fail-fast --target ${{ matrix.target }} -p zyntax_embed --test 'host_heap*' || { failed=1; echo "ROUND $i embed FAILED"; }
+            cargo test --no-fail-fast --target ${{ matrix.target }} -p zyntax_lua --test host_heap_streams || { failed=1; echo "ROUND $i lua FAILED"; }
+            cargo test --no-fail-fast --target ${{ matrix.target }} -p zynml --test host_heap || { failed=1; echo "ROUND $i zynml FAILED"; }
+          done
+          exit $failed
+      - name: Plugins, 15 times
+        if: always()
+        run: |
+          failed=0
+          for i in $(seq 15); do
+            echo "round $i"
+            cargo test --no-fail-fast --manifest-path plugins/Cargo.toml -p zrtl_thread -p zrtl_json -p zrtl_regex -p zrtl_xml -p zrtl_sql -p zrtl_websocket -p zrtl_io -p zrtl_fs || { failed=1; echo "ROUND $i plugins FAILED"; }
+          done
+          exit $failed
+  lint:
+    needs: repeat
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "wasm32-unknown-unknown", components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false }
+      - run: cargo fmt --all -- --check
+      - if: always()
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: always()
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/crates/zyntax_wasm/clippy-wasm32
+        run: cargo clippy -p zyntax_wasm --lib --target wasm32-unknown-unknown -- -A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
+      - if: always()
+        run: cargo test --no-fail-fast --manifest-path plugins/Cargo.toml -p zrtl_svg -p zrtl_tensor -p zrtl_net -p zrtl_process -p zrtl_http -p zrtl_time
+      - name: The review's tests fail without their change
+        if: always()
+        run: |
+          sed -i 's/signal.raise();/();/' crates/zyntax_embed/src/runtime/promise.rs
+          git diff --stat
+          if cargo test -p zyntax_embed --lib -- a_promise_settled_since; then echo NOT CAUGHT; exit 1; fi
+          git checkout crates
+          sed -i 's/^    if !flag.is_null() \&\& /    if false \&\& !flag.is_null() \&\& /' sdk/zrtl/src/heap.rs
+          git diff --stat
+          if cargo test -p zrtl --test region_flag; then echo NOT CAUGHT; exit 1; fi
+  typescript:
+    needs: workspace
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build native frontend
+        id: build
+        run: cargo build -p zyntax_ts
+      - name: Install pinned reference compiler
+        id: reference
+        run: npm ci --prefix crates/zyntax_ts/conformance --ignore-scripts
+      - name: Test harness and reference compiler API
+        run: python3 -m unittest discover -s crates/zyntax_ts/conformance -p test_harness.py
+      - name: Compare native execution with TypeScript and Node
+        run: python3 crates/zyntax_ts/conformance/run.py --live
+      - name: Cache pinned official corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/typescript-conformance
+          key: typescript-corpus-${{ hashFiles('crates/zyntax_ts/conformance/upstream.json') }}
+      - name: Verify pinned official corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        run: python3 crates/zyntax_ts/conformance/fetch_upstream.py "$RUNNER_TEMP/typescript-conformance"
+      - name: Check official TypeScript conformance regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        run: >-
+          python3 crates/zyntax_ts/conformance/run.py
+          --upstream "$RUNNER_TEMP/typescript-conformance"
+          --upstream-pin crates/zyntax_ts/conformance/upstream.json
+          --regression-baseline crates/zyntax_ts/conformance/upstream-baseline.json
+          --jobs 4 --profile baseline
+          --out "$RUNNER_TEMP/typescript-upstream-results.json"
+  llvm:
+    needs: workspace
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false }
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+      - run: sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+      - run: cargo test --no-fail-fast -p zyntax_compiler --features llvm-backend,wasm-jit
+      - if: always()
+        run: cargo test --no-fail-fast -p zyntax_embed --features llvm-backend
+      - if: always()
+        run: cargo test --no-fail-fast -p zyntax_lua --features llvm-backend --tests
+      - if: always()
+        run: cargo test -p zynml --features llvm-backend --test e2e_tests runtime
+      - if: always()
+        run: cargo clippy --workspace --all-targets --features zyntax_compiler/llvm-backend,zyntax_embed/llvm-backend -- -D warnings
