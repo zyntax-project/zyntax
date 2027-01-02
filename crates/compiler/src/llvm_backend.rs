@@ -125,6 +125,8 @@ pub struct LLVMBackend<'ctx> {
     /// Arms of the current function whose conditional branch is weighted
     /// as rarely taken.
     rare_arms: std::collections::HashSet<HirId>,
+    /// Blocks that run only on the way to another body.
+    ways_out: std::collections::HashSet<HirId>,
 
     /// Current function being compiled (for accessing locals, blocks, etc.)
     current_function: Option<FunctionValue<'ctx>>,
@@ -258,6 +260,7 @@ impl<'ctx> LLVMBackend<'ctx> {
             phi_map: IndexMap::new(),
             aggregate_storage: Default::default(),
             rare_arms: std::collections::HashSet::new(),
+            ways_out: std::collections::HashSet::new(),
             current_function: None,
             globals_map: IndexMap::new(),
             symbol_signatures: std::collections::HashMap::new(),
@@ -863,6 +866,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         self.phi_map.clear();
         self.aggregate_storage = crate::aggregate_storage::AggregateStorage::of(func);
         self.rare_arms = rare_fixup_arms(func);
+        self.ways_out = crate::int_exit::ways_out(func);
         self.value_map.clear(); // Clear value_map between functions
         self.type_map.clear(); // Clear type_map between functions
 
@@ -1241,6 +1245,7 @@ impl<'ctx> LLVMBackend<'ctx> {
         self.phi_map.clear();
         self.aggregate_storage = crate::aggregate_storage::AggregateStorage::of(func);
         self.rare_arms = rare_fixup_arms(func);
+        self.ways_out = crate::int_exit::ways_out(func);
         self.value_map.clear();
         self.type_map.clear();
 
@@ -2115,14 +2120,22 @@ impl<'ctx> LLVMBackend<'ctx> {
                     *true_block,
                     *false_block,
                 )?;
-                if self.rare_arms.contains(true_target) {
+                let rare = |target| self.ways_out.contains(target);
+                let weigh = if self.rare_arms.contains(true_target) || rare(true_target) {
+                    Some((1, 2000))
+                } else if rare(false_target) {
+                    Some((2000, 1))
+                } else {
+                    None
+                };
+                if let Some((taken, not)) = weigh {
                     // Biased past the threshold at which codegen keeps a
                     // branch rather than forming a select.
                     let i32_ty = self.context.i32_type();
                     let weights = self.context.metadata_node(&[
                         self.context.metadata_string("branch_weights").into(),
-                        i32_ty.const_int(1, false).into(),
-                        i32_ty.const_int(2000, false).into(),
+                        i32_ty.const_int(taken, false).into(),
+                        i32_ty.const_int(not, false).into(),
                     ]);
                     let _ = branch.set_metadata(weights, self.context.get_kind_id("prof"));
                 }

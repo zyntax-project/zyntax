@@ -926,7 +926,7 @@ fn blocks_leading_to_cold(f: &HirFunction, callees: &Callees<'_>) -> HashSet<Hir
                     ..
                 } if callees.get(fid).is_some_and(|c| c.attributes.cold)
             )
-        }) || crate::int_exit::is_exit(block)
+        }) || crate::int_exit::calls_exit(block)
     };
     // Greatest fixpoint from every block cold: a block stays cold if it
     // calls a cold function itself or all of its successors stay cold.

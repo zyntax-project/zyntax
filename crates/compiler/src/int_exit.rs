@@ -673,18 +673,23 @@ impl Storage {
     }
 }
 
-/// Whether `block` leaves through an exit.
+/// Whether `block` calls the body gone to, for its function or for one
+/// inlined into it.
+pub(crate) fn calls_exit(block: &HirBlock) -> bool {
+    block.instructions.iter().any(|i| {
+        matches!(
+            i,
+            HirInstruction::Call {
+                callee: HirCallable::Intrinsic(Intrinsic::IntExit),
+                ..
+            }
+        )
+    })
+}
+
+/// Whether `block` leaves its function through an exit.
 pub(crate) fn is_exit(block: &HirBlock) -> bool {
-    matches!(block.terminator, HirTerminator::Return { .. })
-        && block.instructions.iter().any(|i| {
-            matches!(
-                i,
-                HirInstruction::Call {
-                    callee: HirCallable::Intrinsic(Intrinsic::IntExit),
-                    ..
-                }
-            )
-        })
+    matches!(block.terminator, HirTerminator::Return { .. }) && calls_exit(block)
 }
 
 /// Whether `block` is the test ahead of an exit.
@@ -692,13 +697,22 @@ fn is_test(func: &HirFunction, block: &HirBlock) -> bool {
     matches!(
         &block.terminator,
         HirTerminator::CondBranch { true_target, .. }
-            if func.blocks.get(true_target).is_some_and(is_exit)
+            if func.blocks.get(true_target).is_some_and(calls_exit)
     )
 }
 
 /// Whether `block` is an exit or the test ahead of one, which run rarely.
 pub(crate) fn is_way_out(func: &HirFunction, block: &HirBlock) -> bool {
-    func.attributes.int_exits && (is_exit(block) || is_test(func, block))
+    func.attributes.int_exits && (calls_exit(block) || is_test(func, block))
+}
+
+/// Every block of `func` that [`is_way_out`] names.
+pub(crate) fn ways_out(func: &HirFunction) -> std::collections::HashSet<HirId> {
+    let blocks = func.blocks.iter();
+    blocks
+        .filter(|(_, b)| is_way_out(func, b))
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// Instructions of `block` that run while no exit is taken: none of an
@@ -711,7 +725,7 @@ pub(crate) fn priced(func: &HirFunction, block: &HirBlock) -> usize {
     }
     if is_test(func, block) {
         len.saturating_sub(2)
-    } else if is_exit(block) {
+    } else if calls_exit(block) {
         0
     } else {
         len
