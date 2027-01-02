@@ -158,6 +158,11 @@ fn run() -> ExitCode {
         }
     };
     lap("parse");
+    if let Some(out) = std::env::var_os("ZYPY_DUMP_TYPED") {
+        let f = std::io::BufWriter::new(std::fs::File::create(out).expect("a file"));
+        serde_json::to_writer(f, &program.declarations).expect("a dump");
+        return ExitCode::SUCCESS;
+    }
     // Only the LLVM build changes the default backend.
     #[allow(unused_mut)]
     let mut config = TieredConfig::default();

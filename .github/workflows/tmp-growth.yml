@@ -1,0 +1,32 @@
+name: tmp growth
+on:
+  push:
+    branches: [tmp-growth]
+concurrency: { group: tmp-growth, cancel-in-progress: true }
+permissions:
+  contents: read
+env:
+  RUST_MIN_STACK: 134217728
+  CARGO_TERM_COLOR: never
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p zyntax_python --bin zypy
+      - shell: bash {0}
+        run: |
+          G=.github/growth-tmp; mkdir out
+          python3 $G/truth_all.py target/release/zypy | tee out/truth.txt
+          for d in old tune held; do mkdir out/$d; for p in $G/$d/*.py; do
+            ZYPY_DUMP_TYPED=out/$d/$(basename $p .py).json target/release/zypy run $p; done; done
+          mkdir out/kernels; cp -r crates/zyntax_python/benchmarks/speed /tmp/speed
+          sed -i '/^# zypy: bigint/d' /tmp/speed/kernels/pidigits.py
+          for p in /tmp/speed/kernels/*.py; do
+            ZYNTAX_TRACE_LOWER_PHASES=1 ZYPY_DUMP_TYPED=out/kernels/$(basename $p .py).json target/release/zypy run $p -n 1 2>out/kernels/$(basename $p .py).laps; done
+          tar caf out.tar.zst out
+      - uses: actions/upload-artifact@v4
+        with: { name: dump, path: out.tar.zst, retention-days: 3 }
