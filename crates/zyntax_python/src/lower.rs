@@ -18312,7 +18312,7 @@ impl<'m> Lowerer<'m> {
     /// it is an instance.
     fn receiver_set_of(&self, e: &py::Expr, ty: Ty) -> Option<Vec<usize>> {
         match ty {
-            Ty::Class(k) => Some(self.module.receiver_set(e, k as usize)),
+            Ty::Class(k) => Some(self.module.receiver_set(e, k as usize).into_vec()),
             _ => None,
         }
     }

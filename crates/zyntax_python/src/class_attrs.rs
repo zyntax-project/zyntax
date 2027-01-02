@@ -76,7 +76,7 @@ pub(crate) struct ClassAttr {
 #[derive(Debug, Default)]
 pub(crate) struct ClassAttrs {
     attrs: Vec<ClassAttr>,
-    index: HashMap<(usize, String), usize>,
+    index: HashMap<String, Vec<(usize, usize)>>,
 }
 
 pub(crate) fn global_of(class: &str, attr: &str) -> String {
@@ -88,25 +88,36 @@ impl ClassAttrs {
     /// base's.
     pub(crate) fn lookup(
         &self,
-        bases: &[Option<usize>],
+        base: impl Fn(usize) -> Option<usize>,
         k: usize,
         name: &str,
     ) -> Option<&ClassAttr> {
+        let declared = self.index.get(name)?;
         let mut at = Some(k);
         while let Some(c) = at {
-            if let Some(&i) = self.index.get(&(c, name.to_string())) {
-                return Some(&self.attrs[i]);
+            if let Some((_, i)) = declared.iter().find(|(class, _)| *class == c) {
+                return Some(&self.attrs[*i]);
             }
-            at = bases[c];
+            at = base(c);
         }
         None
     }
 
+    fn insert(&mut self, k: usize, name: String, i: usize) {
+        let declared = self.index.entry(name).or_default();
+        match declared.iter_mut().find(|(class, _)| *class == k) {
+            Some(slot) => slot.1 = i,
+            None => declared.push((k, i)),
+        }
+    }
+
     /// Whether the body of class `k` itself declares `name` as None.
     pub(crate) fn is_none(&self, k: usize, name: &str) -> bool {
-        self.index
-            .get(&(k, name.to_string()))
-            .is_some_and(|&i| self.attrs[i].constant == Some(Constant::None))
+        self.index.get(name).is_some_and(|declared| {
+            declared
+                .iter()
+                .any(|&(c, i)| c == k && self.attrs[i].constant == Some(Constant::None))
+        })
     }
 
     /// The module variables the attributes not fixed as constants live in.
@@ -218,13 +229,13 @@ pub(crate) fn collect(
                 global: global_of(&def.name, &decl.name),
                 constant,
             });
-            table.index.insert((k, decl.name.clone()), i);
+            table.insert(k, decl.name.clone(), i);
         }
     }
     // Attributes a write introduces: never constants.
     let mut introduced: Vec<(usize, String)> = writes
         .keys()
-        .filter(|(k, name)| table.lookup(bases, *k, name).is_none())
+        .filter(|(k, name)| table.lookup(|c| bases[c], *k, name).is_none())
         .cloned()
         .collect();
     introduced.sort();
@@ -235,7 +246,7 @@ pub(crate) fn collect(
             global: global_of(class, &name),
             constant: None,
         });
-        table.index.insert((k, name), i);
+        table.insert(k, name, i);
     }
     Ok(table)
 }
@@ -311,7 +322,10 @@ struct Folder<'a> {
 
 impl Folder<'_> {
     fn attr(&self, k: usize, name: &str) -> Option<Constant> {
-        self.table.lookup(self.bases, k, name)?.constant.clone()
+        self.table
+            .lookup(|c| self.bases[c], k, name)?
+            .constant
+            .clone()
     }
 
     fn expr(&self, e: &py::Expr) -> Option<Constant> {

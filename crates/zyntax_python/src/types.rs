@@ -1950,7 +1950,7 @@ pub(crate) struct Module {
     /// instance of exactly that class. Where the classes sharing a slot
     /// disagree and every kind is held by address, a read takes the
     /// type of the classes its receiver may be; see [`Module::field`].
-    pub(crate) field_by_class: HashMap<(usize, String), Ty>,
+    pub(crate) field_by_class: FieldsByClass,
     /// What lowering each function found about its raising, by the
     /// name it lowers to; see [`RaiseFact`].
     pub(crate) raise_facts: std::cell::RefCell<std::collections::BTreeMap<String, RaiseFact>>,
@@ -3027,6 +3027,51 @@ pub(crate) fn array_call_code(args: &[py::Expr]) -> Option<Code> {
     }
 }
 
+/// A few classes, by index.
+pub(crate) type ClassList = smallvec::SmallVec<[usize; 8]>;
+
+/// The types classes hold the fields of one name as, by class in order.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FieldsByClass(HashMap<String, Vec<(usize, Ty)>>);
+
+/// The entries of one field name.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldHolders<'a>(&'a [(usize, Ty)]);
+
+impl FieldHolders<'_> {
+    fn get(self, class: usize) -> Option<Ty> {
+        let at = self.0.binary_search_by_key(&class, |(c, _)| *c).ok()?;
+        Some(self.0[at].1)
+    }
+}
+
+impl FieldsByClass {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn of(&self, name: &str) -> FieldHolders<'_> {
+        FieldHolders(self.0.get(name).map_or(&[], Vec::as_slice))
+    }
+
+    fn insert(&mut self, class: usize, name: &str, ty: Ty) {
+        if !self.0.contains_key(name) {
+            self.0.insert(name.to_string(), Vec::new());
+        }
+        let held = self.0.get_mut(name).expect("just made");
+        match held.binary_search_by_key(&class, |(c, _)| *c) {
+            Ok(at) => held[at].1 = ty,
+            Err(at) => held.insert(at, (class, ty)),
+        }
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut Ty)> {
+        self.0
+            .iter_mut()
+            .flat_map(|(name, held)| held.iter_mut().map(move |(_, ty)| (name.as_str(), ty)))
+    }
+}
+
 /// A class: its place in the hierarchy, its layout and its methods.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClassInfo {
@@ -3143,12 +3188,8 @@ impl Module {
             return None;
         }
         let first = set.clone().into_iter().next()?;
-        // One key, its class swapped per lookup.
-        let mut key = (first, name.to_string());
-        let mut of = |c: usize| {
-            key.0 = c;
-            self.field_by_class.get(&key).copied()
-        };
+        let held = self.field_by_class.of(name);
+        let of = |c: usize| held.get(c);
         // A class whose store is still undecided leaves the read so.
         if set.clone().into_iter().any(|c| of(c) == Some(Ty::Unknown)) {
             return Some(Some(Ty::Unknown));
@@ -3193,20 +3234,16 @@ impl Module {
                 break;
             }
         }
-        let mut key = (root, name.to_string());
-        self.class_range(root).all(|c| {
-            key.0 = c;
-            self.field_by_class
-                .get(&key)
-                .is_none_or(|&ty| by_address(ty))
-        })
+        let held = self.field_by_class.of(name);
+        self.class_range(root)
+            .all(|c| held.get(c).is_none_or(by_address))
     }
 
     /// The concrete classes a method's own receiver may be: those in
     /// the owner's hierarchy that reach this definition of `method`,
     /// or all of them where the definition is also called by name
     /// (`super().m(...)`, `Owner.m(obj, ...)`).
-    pub(crate) fn self_set(&self, owner: usize, method: &str) -> Vec<usize> {
+    pub(crate) fn self_set(&self, owner: usize, method: &str) -> ClassList {
         let explicit = EXPLICIT_METHODS.with(|e| e.borrow().contains(method));
         self.class_range(owner)
             .filter(|&c| explicit || self.method_owner(c, method) == Some(owner))
@@ -3216,7 +3253,7 @@ impl Module {
     /// The classes a receiver typed `Class(k)` may be: a method's own
     /// receiver, where the body being read is that method's, its
     /// [`Self::self_set`]; anything else every class deriving from `k`.
-    pub(crate) fn receiver_set(&self, receiver: &py::Expr, k: usize) -> Vec<usize> {
+    pub(crate) fn receiver_set(&self, receiver: &py::Expr, k: usize) -> ClassList {
         if let py::Expr::Name(n) = receiver {
             let exact = EXACT_SELF.with(|e| match &*e.borrow() {
                 Some((param, owner, method)) if *owner == k && param == n.id.as_str() => {
@@ -3241,8 +3278,7 @@ impl Module {
         if self.field(k, name).is_some() {
             return None;
         }
-        let bases: Vec<Option<usize>> = self.classes.iter().map(|c| c.base).collect();
-        self.class_attrs.lookup(&bases, k, name)
+        self.class_attrs.lookup(|c| self.classes[c].base, k, name)
     }
 
     /// The classes of `set` under `k` that find `name` elsewhere than the
@@ -3250,6 +3286,9 @@ impl Module {
     /// field of the instance. Derived classes come before their bases, so
     /// the first an instance is of is the one that answers for it.
     pub(crate) fn attr_overrides(&self, set: &[usize], k: usize, name: &str) -> Vec<u16> {
+        if set == [k] {
+            return Vec::new();
+        }
         let found = |c: usize| {
             let own = self.field(c, name).is_none();
             own.then(|| self.class_attr(c, name).map(|a| a.global.as_str()))
@@ -3531,7 +3570,7 @@ impl Module {
                 deps::wrote(Dep::FieldList(*k, key));
             }
         }
-        for ((_, name), ty) in &mut self.field_by_class {
+        for (name, ty) in self.field_by_class.iter_mut() {
             if name == field {
                 *ty = denested(*ty);
             }
@@ -4131,6 +4170,7 @@ fn passed_functions_out_of_view(module: &Module) -> Vec<String> {
 }
 
 /// What [`infer_module`] decided.
+#[derive(Default)]
 pub(crate) struct Inferred {
     pub(crate) funcs: HashMap<String, Sig>,
     pub(crate) classes: Vec<ClassInfo>,
@@ -4143,7 +4183,7 @@ pub(crate) struct Inferred {
     pub(crate) list_fields: HashSet<(usize, String)>,
     pub(crate) field_lists: HashMap<(usize, String), Ty>,
     pub(crate) dynamic_fields: std::collections::BTreeSet<String>,
-    pub(crate) field_by_class: HashMap<(usize, String), Ty>,
+    pub(crate) field_by_class: FieldsByClass,
     /// What the functions' bodies widen module variables to; see
     /// [`Locals::widened_globals`].
     pub(crate) widened_globals: Vec<(String, Ty)>,
@@ -4500,8 +4540,8 @@ pub(crate) fn infer_module(
     // Each item's latest inference, and the module body's, kept while
     // nothing they read changes.
     let _tracking = deps::Tracking::start();
-    let mut kept: Vec<Option<Inference>> = (0..items.len()).map(|_| None).collect();
-    let mut entry_kept: Option<Inference> = None;
+    let mut kept: Vec<Option<Box<Inference>>> = (0..items.len()).map(|_| None).collect();
+    let mut entry_kept: Option<Box<Inference>> = None;
     let check_kept = check_kept_inferences();
     let (mut inferred_count, mut kept_count) = (0usize, 0usize);
     for _ in 0..32 {
@@ -4530,7 +4570,7 @@ pub(crate) fn infer_module(
             if let Some(i) = queue.pop_front() {
                 queued[i] = false;
                 let item = &items[i];
-                let standing = kept[i].take().filter(Inference::stands);
+                let standing = kept[i].take().filter(|k| k.stands());
                 inferred_count += 1;
                 kept_count += usize::from(standing.is_some());
                 if !check_kept && let Some(standing) = standing {
@@ -4662,7 +4702,7 @@ pub(crate) fn infer_module(
                     }
                     .stmts(&item.def.body)
                 });
-                let inference = Inference {
+                let inference = Box::new(Inference {
                     at,
                     reads: deps::finish_reading(),
                     locals,
@@ -4670,14 +4710,14 @@ pub(crate) fn infer_module(
                     escaped: escaped[escaped_from..].to_vec(),
                     facts,
                     passed: passed.clone(),
-                };
+                });
                 if let Some(standing) = standing {
                     standing.check(&inference, &item.name);
                 }
                 kept[i] = Some(inference);
             } else if !entry_done {
                 entry_done = true;
-                let standing = entry_kept.take().filter(Inference::stands);
+                let standing = entry_kept.take().filter(|k| k.stands());
                 inferred_count += 1;
                 kept_count += usize::from(standing.is_some());
                 if !check_kept && let Some(standing) = standing {
@@ -4728,7 +4768,7 @@ pub(crate) fn infer_module(
                     sites: None,
                 }
                 .stmts(entry);
-                let inference = Inference {
+                let inference = Box::new(Inference {
                     at,
                     reads: deps::finish_reading(),
                     locals: entry_locals.clone(),
@@ -4736,7 +4776,7 @@ pub(crate) fn infer_module(
                     escaped: escaped[escaped_from..].to_vec(),
                     facts: Vec::new(),
                     passed: passed.clone(),
-                };
+                });
                 if let Some(standing) = standing {
                     standing.check(&inference, "the module body");
                 }
@@ -4810,6 +4850,21 @@ pub(crate) fn infer_module(
                     changed = true;
                 }
             }
+        }
+        // A field found on a class that did not declare it is declared
+        // and everything inferred again from the start.
+        let grew = module
+            .classes
+            .iter()
+            .zip(&known.classes)
+            .any(|(now, declared)| now.fields.len() > declared.fields.len());
+        if grew {
+            normalize_layouts(&mut module.classes);
+            return Inferred {
+                funcs: module.funcs,
+                classes: module.classes,
+                ..Default::default()
+            };
         }
         if !field_keys.is_empty() {
             let mut field_rounds: HashMap<String, FieldRound> = entry_field_rounds;
@@ -5013,7 +5068,7 @@ pub(crate) fn infer_module(
             *ty = ty.settled();
         }
     }
-    for ty in module.field_by_class.values_mut() {
+    for (_, ty) in module.field_by_class.iter_mut() {
         *ty = ty.settled();
     }
     let mut closures = module.closures.take();
@@ -6547,9 +6602,8 @@ pub(crate) fn in_body<R>(body: &[py::Stmt], f: impl FnOnce() -> R) -> R {
 fn widen_by_class(module: &mut Module, set: &[usize], name: &str, ty: Ty) -> bool {
     let mut changed = false;
     for &c in set {
-        let key = (c, name.to_string());
-        let Some(&current) = module.field_by_class.get(&key) else {
-            module.field_by_class.insert(key, ty);
+        let Some(current) = module.field_by_class.of(name).get(c) else {
+            module.field_by_class.insert(c, name, ty);
             changed = true;
             continue;
         };
@@ -6561,7 +6615,7 @@ fn widen_by_class(module: &mut Module, set: &[usize], name: &str, ty: Ty) -> boo
                 .unwrap_or_else(|| module.join_classes(current, ty)),
         };
         if joined != current {
-            module.field_by_class.insert(key, joined);
+            module.field_by_class.insert(c, name, joined);
             changed = true;
         }
     }
@@ -6606,21 +6660,10 @@ fn widen_field(classes: &mut [ClassInfo], k: usize, name: &str, ty: Ty) -> bool 
         }
     }
     let mut changed = false;
-    let targets: Vec<usize> = (0..classes.len())
-        .filter(|&c| {
-            let mut at = Some(c);
-            while let Some(x) = at {
-                if x == k {
-                    return true;
-                }
-                at = classes[x].base;
-            }
-            false
-        })
-        .collect();
+    // A class's descendants follow it.
+    let targets = k..k + classes[k].descendants.max(1);
     // Two instance types join to the nearest class both derive from.
-    let bases: Vec<Option<usize>> = classes.iter().map(|c| c.base).collect();
-    let join = |a: Ty, b: Ty| -> Ty {
+    let join = |classes: &[ClassInfo], a: Ty, b: Ty| -> Ty {
         if let (Ty::Class(x), Ty::Class(y)) = (a, b) {
             let mut at = Some(x as usize);
             while let Some(c) = at {
@@ -6629,9 +6672,9 @@ fn widen_field(classes: &mut [ClassInfo], k: usize, name: &str, ty: Ty) -> bool 
                     if yc == c {
                         return Ty::Class(c as u16);
                     }
-                    y_at = bases[yc];
+                    y_at = classes[yc].base;
                 }
-                at = bases[c];
+                at = classes[c].base;
             }
         }
         let joined = a.join_nullable(b).unwrap_or_else(|| a.join_num(b));
@@ -6645,7 +6688,7 @@ fn widen_field(classes: &mut [ClassInfo], k: usize, name: &str, ty: Ty) -> bool 
     for c in targets {
         match classes[c].fields.iter().position(|(f, _)| f == name) {
             Some(i) => {
-                let joined = join(classes[c].fields[i].1, ty);
+                let joined = join(classes, classes[c].fields[i].1, ty);
                 if joined != classes[c].fields[i].1 {
                     classes[c].fields[i].1 = joined;
                     deps::wrote(Dep::Field(c, deps::name_key(name)));
@@ -6772,20 +6815,16 @@ fn infer_locals_in(
         locals.nonlocal_writes.insert(name.clone(), Ty::Unknown);
         locals.vars.remove(name);
     }
+    let facts = BodyFacts::shared(body, &scope);
     let fills = list_sites(
         module,
         body,
         &locals.vars,
-        unkinded_locals(body, &sig.params, seeds, &scope),
+        facts.unkinded_but(&sig.params, seeds),
         true,
     );
     locals.narrowed = asserted_classes(body, &module.class_index);
     let none_params = none_params(sig, &scope);
-    let shared: HashSet<String> = scope
-        .children
-        .iter()
-        .flat_map(|(_, child)| child.free.iter().cloned())
-        .collect();
     for _ in 0..8 {
         let before = locals.clone();
         // The result is decided afresh each round, from the types known
@@ -6800,7 +6839,7 @@ fn infer_locals_in(
             locals: &mut locals,
             params: &sig.params,
             seeds,
-            shared: &shared,
+            shared: &facts.captured,
             fills: &fills,
             nonnone: HashSet::default(),
             none_params: &none_params,
@@ -6849,22 +6888,47 @@ fn infer_locals_in(
     if locals.returns && !terminates(body) {
         locals.ret = locals.ret.join_num(Ty::None);
     }
-    locals.dynamic_field_stores = dynamic_field_stores(
-        &Typer {
-            module,
-            vars: &locals.vars,
-            outer: seeds,
-            nonnone: None,
-            inferring: false,
-            none_params: None,
-        },
-        body,
-    );
+    if facts.changes_fields {
+        locals.dynamic_field_stores = dynamic_field_stores(
+            &Typer {
+                module,
+                vars: &locals.vars,
+                outer: seeds,
+                nonnone: None,
+                inferring: false,
+                none_params: None,
+            },
+            body,
+        );
+    }
     if settled {
         settle(&mut locals);
     }
     locals
 }
+
+/// The methods that change the list, dict or set they are called on.
+const CONTAINER_CHANGERS: &[&str] = &[
+    "append",
+    "insert",
+    "extend",
+    "pop",
+    "remove",
+    "clear",
+    "sort",
+    "reverse",
+    "__setitem__",
+    "__delitem__",
+    "__iadd__",
+    "add",
+    "discard",
+    "update",
+    "setdefault",
+    "popitem",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+];
 
 /// The fields whose list, dict or set `body` changes through a receiver
 /// of no known class: an element or slice stored or deleted
@@ -6877,27 +6941,6 @@ fn infer_locals_in(
 /// their own as dynamic.
 pub(crate) fn dynamic_field_stores(typer: &Typer<'_>, body: &[py::Stmt]) -> Vec<FieldStore> {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-    const CHANGERS: &[&str] = &[
-        "append",
-        "insert",
-        "extend",
-        "pop",
-        "remove",
-        "clear",
-        "sort",
-        "reverse",
-        "__setitem__",
-        "__delitem__",
-        "__iadd__",
-        "add",
-        "discard",
-        "update",
-        "setdefault",
-        "popitem",
-        "difference_update",
-        "intersection_update",
-        "symmetric_difference_update",
-    ];
     struct Stores<'t, 'm> {
         typer: &'t Typer<'m>,
         out: Vec<FieldStore>,
@@ -7033,7 +7076,7 @@ pub(crate) fn dynamic_field_stores(typer: &Typer<'_>, body: &[py::Stmt]) -> Vec<
         fn visit_expr(&mut self, expr: &'a py::Expr) {
             if let py::Expr::Call(c) = expr
                 && let py::Expr::Attribute(m) = &*c.func
-                && CHANGERS.contains(&m.attr.as_str())
+                && CONTAINER_CHANGERS.contains(&m.attr.as_str())
             {
                 self.through_unknown(&m.value);
             }
@@ -7694,15 +7737,96 @@ pub(crate) fn asserted_classes(
         .collect()
 }
 
+/// What inference reads of a body's syntax alone, each round alike.
+#[derive(Debug)]
+struct BodyFacts {
+    /// The names nested bodies read of it.
+    captured: HashSet<String>,
+    /// See [`unkinded_locals`].
+    unkinded: Vec<String>,
+    /// Whether it changes a container held by an attribute, which
+    /// [`dynamic_field_stores`] looks for.
+    changes_fields: bool,
+}
+
+thread_local! {
+    static BODY_FACTS: std::cell::RefCell<HashMap<(usize, usize), std::rc::Rc<BodyFacts>>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// Forget the facts cached for the previous program.
+pub(crate) fn reset_body_facts() {
+    BODY_FACTS.with(|c| c.borrow_mut().clear());
+}
+
+impl BodyFacts {
+    /// The facts of a body that stays where it is, as
+    /// [`crate::scope::Scope::shared`] caches its scope.
+    fn shared(body: &[py::Stmt], scope: &crate::scope::Scope) -> std::rc::Rc<Self> {
+        let key = (body.as_ptr() as usize, body.len());
+        if let Some(facts) = BODY_FACTS.with(|c| c.borrow().get(&key).cloned()) {
+            return facts;
+        }
+        let facts = std::rc::Rc::new(BodyFacts {
+            captured: scope
+                .children
+                .iter()
+                .flat_map(|(_, child)| child.free.iter().cloned())
+                .collect(),
+            unkinded: unkinded_locals(body, scope),
+            changes_fields: changes_fields(body),
+        });
+        BODY_FACTS.with(|c| c.borrow_mut().insert(key, std::rc::Rc::clone(&facts)));
+        facts
+    }
+
+    /// [`Self::unkinded`] without the names a call or an enclosing body
+    /// binds.
+    fn unkinded_but(&self, params: &[(String, Ty)], seeds: &HashMap<String, Ty>) -> Vec<String> {
+        self.unkinded
+            .iter()
+            .filter(|name| !params.iter().any(|(p, _)| p == *name) && !seeds.contains_key(*name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Whether `body`, nested ones included, stores or deletes an item of an
+/// attribute or calls a method of one that changes a container.
+fn changes_fields(body: &[py::Stmt]) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct Finds(bool);
+    impl<'a> Visitor<'a> for Finds {
+        fn visit_expr(&mut self, e: &'a py::Expr) {
+            self.0 |= match e {
+                py::Expr::Subscript(s) => {
+                    !matches!(s.ctx, py::ExprContext::Load)
+                        && matches!(&*s.value, py::Expr::Attribute(_))
+                }
+                py::Expr::Call(c) => matches!(&*c.func, py::Expr::Attribute(m)
+                    if matches!(&*m.value, py::Expr::Attribute(_))
+                        && CONTAINER_CHANGERS.contains(&m.attr.as_str())),
+                _ => false,
+            };
+            if !self.0 {
+                walk_expr(self, e);
+            }
+        }
+    }
+    let mut finds = Finds(false);
+    for s in body {
+        finds.visit_stmt(s);
+        if finds.0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The locals of `body` bound only by unkinded literals, never in a
 /// nested body: the ones whose kind the body's writes decide. A
 /// parameter is bound by the call.
-fn unkinded_locals(
-    body: &[py::Stmt],
-    params: &[(String, Ty)],
-    seeds: &HashMap<String, Ty>,
-    scope: &crate::scope::Scope,
-) -> Vec<String> {
+fn unkinded_locals(body: &[py::Stmt], scope: &crate::scope::Scope) -> Vec<String> {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     /// Stores of each name, and how many of them bind an unkinded literal.
     #[derive(Default)]
@@ -7771,8 +7895,6 @@ fn unkinded_locals(
             *unkinded > 0
                 && all == unkinded
                 && scope.bound.contains(*name)
-                && !params.iter().any(|(p, _)| p == *name)
-                && !seeds.contains_key(*name)
                 && !scope.globals.contains(*name)
                 && !scope.nonlocals.contains(*name)
                 && scope

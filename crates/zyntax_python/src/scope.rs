@@ -11,9 +11,10 @@ thread_local! {
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
-/// Forget the scopes cached for the previous program.
+/// Forget what is cached of the previous program's bodies.
 pub(crate) fn reset_cache() {
     BODY_SCOPES.with(|c| c.borrow_mut().clear());
+    crate::types::reset_body_facts();
 }
 
 /// What one body does with names.

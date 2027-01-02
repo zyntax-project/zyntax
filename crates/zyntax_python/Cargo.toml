@@ -29,6 +29,7 @@ ruff_python_ast = "=0.0.12"
 thiserror = "1"
 ruff_text_size = "=0.0.12"
 indexmap = "2"
+smallvec = "1"
 # The frontend keys its tables by name; the default hasher is a fifth
 # of inference on a class-heavy program.
 rustc-hash = "2"
@@ -46,4 +47,5 @@ zyntax_plugin_tables = { path = "../zyntax_plugin_tables" }
 zyntax_compiler = { path = "../compiler", default-features = false }
 zyntax_builtins = { path = "../zyntax_builtins" }
 indexmap = "2"
+smallvec = "1"
 
