@@ -1028,6 +1028,15 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
             ),
         ]
     };
+    // Zeros pad numbers alone.
+    let zeros = || {
+        let of_text = [97, 98, 99, 114, 115];
+        of_text
+            .into_iter()
+            .fold(ne(zero.e(), int(0)), |all, conversion| {
+                and(all, ne(c.e(), int(conversion)))
+            })
+    };
     let padded = |body: Vec<Stmt>| {
         // `piece` is set by `body`; pad it to `width` per the flags.
         let mut s = body;
@@ -1035,11 +1044,30 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
         s.push(when(
             and(gt(pad.e(), int(0)), eq(left.e(), int(0))),
             vec![
+                // A sign goes before the zeros.
+                when(
+                    and(
+                        zeros(),
+                        eq(call("zb_bytes_at", vec![piece.e(), int(0)], i64()), int(45)),
+                    ),
+                    vec![
+                        push_byte(cast(int(45), u8())),
+                        piece.set(call(
+                            "zb_str_substring",
+                            vec![
+                                piece.e(),
+                                int(1),
+                                call("zb_str_len", vec![piece.e()], i64()),
+                            ],
+                            string(),
+                        )),
+                    ],
+                ),
                 j.decl(int(0)),
                 while_(
                     lt(j.e(), pad.e()),
                     vec![
-                        push_byte(cast(if_expr(ne(zero.e(), int(0)), int(48), int(32)), u8())),
+                        push_byte(cast(if_expr(zeros(), int(48), int(32)), u8())),
                         j.add_assign(int(1)),
                     ],
                 ),
@@ -1147,6 +1175,14 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
                                                 let mut s = next_arg();
                                                 s.extend(padded(vec![
                                                     piece.set(digits_arg("%x", 16)),
+                                                    when(
+                                                        eq(c.e(), int(88)),
+                                                        vec![piece.set(call(
+                                                            "zb_str_upper",
+                                                            vec![piece.e()],
+                                                            string(),
+                                                        ))],
+                                                    ),
                                                 ]));
                                                 s
                                             },

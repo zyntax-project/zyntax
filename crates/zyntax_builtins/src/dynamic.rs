@@ -755,6 +755,12 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
     ));
     // The digits of an int in a base, its sign first.
     let radix = local("radix", i64());
+    let below_zero = || {
+        add(
+            text("-"),
+            call("zb_wide_digits", vec![x.e(), radix.e()], string()),
+        )
+    };
     d.push(define(
         "zb_any_digits",
         &[&x, &radix],
@@ -764,11 +770,21 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             when_big(
                 policy,
                 is(&cat, BIG),
-                vec![ret(call(
-                    "zb_wide_digits",
-                    vec![x.e(), radix.e()],
-                    string(),
-                ))],
+                vec![
+                    when(
+                        lt(
+                            call("zb_wide_cmp_f64", vec![x.e(), float(0.0)], i64()),
+                            int(0),
+                        ),
+                        vec![ret(below_zero())],
+                    ),
+                    ret(call("zb_wide_digits", vec![x.e(), radix.e()], string())),
+                ],
+            ),
+            when_big(
+                policy,
+                lt(number_i64(x.e(), cat.e()), int(0)),
+                vec![ret(below_zero())],
             ),
             ret(call(
                 "zb_str_of_int_radix",
