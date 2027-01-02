@@ -1,0 +1,41 @@
+r = range(3)
+print(r)
+print(range(3), range(1, 10, 2), [range(3), 1])
+print(type(range(3)), type(range(3)).__name__)
+r = range(2, 20, 3)
+print(r.start, r.stop, r.step, len(r), r[1], r[-1], 5 in r, 6 in r, r.index(5), r.count(5))
+r = range(10)
+print(r[2:5], list(r[::-1]), r == range(0, 10), hash(r) == hash(range(10)))
+r = range(10)
+print(isinstance(r, range), isinstance([1], range), isinstance(3, range))
+def f(r): return r.start, len(r)
+print(f(range(2, 5)))
+def f(x): return isinstance(x, range), x
+print(f(range(2, 5)))
+print(repr(range(5)), str(range(5)), f"{range(5)}")
+r = range(5)
+for i in r: print(i, end=" ")
+print(sum(r), max(r), list(reversed(r)), sorted(r, reverse=True))
+d = {"a": range(3)}
+print(d, d["a"][1], list(d["a"]))
+print(range(0) == range(5, 5), range(3) == [0, 1, 2], bool(range(0)))
+class A:
+    def __init__(self, n): self.r = range(n)
+    def __iter__(self): return iter(self.r)
+a = A(3)
+print(a.r, list(a), [x for x in a.r])
+r = range(3)
+it = iter(r)
+print(next(it), next(it))
+import random
+r = range(3)
+print(list(zip(r, r)), list(enumerate(r)), list(map(str, r)))
+r = range(9)
+print(r[5:2], r[::3], r[-3:], range(0, 9, 2)[1:3])
+try: r.index(20)
+except ValueError as e: print(e)
+try: range(1, 2, 0) == r
+except ValueError as e: print(e)
+def g(n, flag):
+    return range(n) if flag else [n]
+print(isinstance(g(3, True), range), isinstance(g(3, False), range), {range(2): "two"}[range(0, 2)])

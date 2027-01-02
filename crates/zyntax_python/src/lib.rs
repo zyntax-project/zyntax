@@ -60,6 +60,7 @@ mod patterns;
 mod prelude;
 mod protocol;
 mod prune;
+mod ranges;
 mod rebind;
 mod receivers;
 mod records;
@@ -654,8 +655,13 @@ fn parse_program_once(
     let bind_slice = linked.statements.iter().any(|(s, origin)| {
         origin.is_none() && sugar::binds_module_name(std::slice::from_ref(s), slices::CLASS)
     });
+    let binds_range = linked.statements.iter().any(|(s, origin)| {
+        origin.as_deref().is_none_or(|m| !bundled.contains(m))
+            && sugar::binds_module_name(std::slice::from_ref(s), "range")
+    });
     let slices = (slices || names.iter().any(|n| n.contains(slices::CLASS))) && !bind_slice;
     let prelude_source = prelude::source(&names, embedded, slices);
+    let has_range = names.iter().any(|n| n.contains("range")) && !binds_range;
     let has_iter = names.iter().any(|n| n.contains("iter"));
     let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
@@ -704,6 +710,11 @@ fn parse_program_once(
     let mut statements: Vec<py::Stmt> = body.into_iter().collect();
     if big {
         bigint::rewrite(&mut statements, &origins)?;
+    }
+    if has_range {
+        ranges::rewrite(&mut statements, &mut origins, slices, |origin| {
+            origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+        });
     }
     if slices {
         slices::rewrite(&mut statements);
