@@ -5640,6 +5640,11 @@ impl<'m> Lowerer<'m> {
                         out.extend(self.mark_stored(&object.node, k as usize, attr, false, span));
                         continue;
                     }
+                    // No path reads the name once it is deleted, or it would
+                    // have a flag and the statement be written out.
+                    if target.is_name_expr() {
+                        continue;
+                    }
                     let py::Expr::Subscript(sub) = target else {
                         return unsupported("del of anything but an item", target);
                     };
