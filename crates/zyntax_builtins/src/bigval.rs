@@ -16,6 +16,7 @@ pub(crate) const ADD: i64 = 0;
 pub(crate) const SUB: i64 = 1;
 pub(crate) const MUL: i64 = 2;
 pub(crate) const FLOORDIV: i64 = 4;
+pub(crate) const MOD: i64 = 5;
 pub(crate) const POW: i64 = 6;
 pub(crate) const SHL: i64 = 10;
 
@@ -64,6 +65,13 @@ pub(crate) fn declarations() -> Vec<Decl> {
             vec![("code", i64()), ("a", any()), ("b", any())],
             any(),
             "arith",
+        ),
+        // The quotient; the remainder goes to the slot at `rest`.
+        (
+            "zb_wide_divmod_raw",
+            vec![("a", any()), ("b", any()), ("rest", i64())],
+            any(),
+            "divmod",
         ),
         (
             "zb_wide_words_raw",
@@ -665,7 +673,7 @@ pub(crate) fn declarations() -> Vec<Decl> {
             // the common divisor itself.
             r0.decl(m.e()),
             when(negative(&m), vec![r0.set(raw(SUB, boxed(0), m.e()))]),
-            r1.decl(raw(5, a.e(), r0.e())),
+            r1.decl(raw(MOD, a.e(), r0.e())),
             s0.decl(boxed(0)),
             s1.decl(boxed(1)),
             q.decl(null(any())),

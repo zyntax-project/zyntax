@@ -2991,6 +2991,56 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(null(any())),
         ],
     ));
+    // `a // b` and `a % b`, which two ints divide once for.
+    let (quotient, rest) = (local("quotient", any()), local("rest", anys.clone()));
+    let pair = zyntax_typed_ast::Type::Tuple(vec![any(), any()]);
+    d.push(define(
+        "zb_any_divmod",
+        &[&a, &b],
+        pair.clone(),
+        vec![
+            when_big(
+                policy,
+                and(
+                    and(
+                        wide_numbers(&a, &b),
+                        and(
+                            ne(category(a.e()), int(FLOAT)),
+                            ne(category(b.e()), int(FLOAT)),
+                        ),
+                    ),
+                    or(
+                        is_big(b.e()),
+                        ne(call("zb_num_int", vec![b.e()], i64()), int(0)),
+                    ),
+                ),
+                vec![
+                    rest.decl(list(vec![null(any())], anys.clone())),
+                    quotient.decl(call(
+                        "zb_wide_divmod_raw",
+                        vec![a.e(), b.e(), fld(rest.e(), "data", i64())],
+                        any(),
+                    )),
+                    ret(tuple(
+                        vec![quotient.e(), idx(rest.e(), int(0), any())],
+                        pair.clone(),
+                    )),
+                ],
+            ),
+            quotient.decl(call(
+                "zb_any_arith",
+                vec![int(bigval::FLOORDIV), a.e(), b.e()],
+                any(),
+            )),
+            ret(tuple(
+                vec![
+                    quotient.e(),
+                    call("zb_any_arith", vec![int(bigval::MOD), a.e(), b.e()], any()),
+                ],
+                pair,
+            )),
+        ],
+    ));
     d.push(define(
         "zb_any_arith_other",
         &[&code, &a, &b],

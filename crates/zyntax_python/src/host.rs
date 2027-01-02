@@ -590,7 +590,7 @@ extern "C" fn host_file_exists(path: StringConstPtr) -> i64 {
 }
 
 static INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"python_host".as_ptr());
-static SYMBOLS: [zrtl::ZrtlSymbol; 88] = [
+static SYMBOLS: [zrtl::ZrtlSymbol; 89] = [
     zrtl::ZrtlSymbol::new(
         c"$Host$environ".as_ptr(),
         crate::host_os::host_environ as *const u8,
@@ -651,6 +651,10 @@ static SYMBOLS: [zrtl::ZrtlSymbol; 88] = [
     zrtl::ZrtlSymbol::new(
         c"$Host$big_int_arith".as_ptr(),
         crate::host_bigval::host_int_arith as *const u8,
+    ),
+    zrtl::ZrtlSymbol::new(
+        c"$Host$big_int_divmod".as_ptr(),
+        crate::host_bigval::host_int_divmod as *const u8,
     ),
     zrtl::ZrtlSymbol::new(
         c"$Host$big_int_arith_words".as_ptr(),

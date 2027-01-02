@@ -16470,6 +16470,15 @@ impl<'m> Lowerer<'m> {
                 "divmod" if args.len() == 2 => {
                     let a = self.expr(&args[0])?;
                     let b = self.expr(&args[1])?;
+                    if a.ty == Ty::Object
+                        && b.ty == Ty::Object
+                        && ty.tuple_elems().as_deref() == Some(&[Ty::Object, Ty::Object])
+                    {
+                        return Ok(Val {
+                            node: call("zb_any_divmod", vec![a.node, b.node], ty, span),
+                            ty,
+                        });
+                    }
                     // Both operands are held before either operation, and
                     // what the operations hoist follows them.
                     let mut statements = Vec::new();

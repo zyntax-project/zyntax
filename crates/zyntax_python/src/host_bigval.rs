@@ -620,6 +620,21 @@ pub(crate) extern "C" fn host_int_arith(
     boxed_or_null(computed(code, &a, &b))
 }
 
+/// The floored quotient of two ints, the remainder written to `rest`. The
+/// divisor is not zero.
+pub(crate) extern "C" fn host_int_divmod(
+    a: *const DynamicBox,
+    b: *const DynamicBox,
+    rest: *mut *mut DynamicBox,
+) -> *mut DynamicBox {
+    // SAFETY: int boxes the program holds.
+    let (a, b) = unsafe { (Operand::of(a), Operand::of(b)) };
+    let (q, r) = divided(&a, &b);
+    // SAFETY: a slot of a list the program holds.
+    unsafe { rest.write(r.boxed()) };
+    q.boxed()
+}
+
 /// [`host_int_arith`] on two machine ints, whose result may fit no word.
 pub(crate) extern "C" fn host_int_arith_words(code: i64, a: i64, b: i64) -> *mut DynamicBox {
     let (x, y) = (i128::from(a), i128::from(b));

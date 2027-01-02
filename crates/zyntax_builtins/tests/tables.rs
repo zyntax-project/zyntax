@@ -52,7 +52,7 @@ extern "C" fn unreached() -> i64 {
     std::process::abort()
 }
 static HOST_INFO: zrtl::ZrtlInfo = zrtl::ZrtlInfo::new(c"test_host".as_ptr());
-static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 88] = [
+static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 89] = [
     zrtl::ZrtlSymbol::new(c"$Host$environ".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$getcwd".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$getpid".as_ptr(), unreached as *const u8),
@@ -71,6 +71,7 @@ static HOST_SYMBOLS: [zrtl::ZrtlSymbol; 88] = [
     zrtl::ZrtlSymbol::new(c"$Host$argv".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$bytes_at".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(c"$Host$big_int_arith".as_ptr(), unreached as *const u8),
+    zrtl::ZrtlSymbol::new(c"$Host$big_int_divmod".as_ptr(), unreached as *const u8),
     zrtl::ZrtlSymbol::new(
         c"$Host$big_int_arith_words".as_ptr(),
         unreached as *const u8,
