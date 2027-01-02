@@ -316,8 +316,7 @@ fn size_of_hir_ty(ty: &HirType) -> usize {
         HirType::I32 | HirType::U32 | HirType::F32 => 4,
         HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) => 8,
         HirType::I128 | HirType::U128 => 16,
-        HirType::Struct(s) => s.fields.iter().map(size_of_hir_ty).sum::<usize>().max(1),
-        HirType::Array(elem, n) => size_of_hir_ty(elem).saturating_mul(*n as usize),
+        HirType::Struct(_) | HirType::Array(..) => crate::value_layout::size_of_hir_ty(ty),
         _ => 0,
     }
 }

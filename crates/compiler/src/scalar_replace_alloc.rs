@@ -371,11 +371,16 @@ fn build_candidate(
                         match &cur_ty {
                             HirType::U8 | HirType::I8 => offset += v,
                             HirType::Ptr(inner) => {
-                                offset += v.saturating_mul(size_of_hir_ty(inner) as i64);
+                                offset += v
+                                    .saturating_mul(
+                                        crate::value_layout::size_of_hir_ty(inner) as i64
+                                    );
                                 cur_ty = (**inner).clone();
                             }
                             HirType::Array(elem, _) => {
-                                offset += v.saturating_mul(size_of_hir_ty(elem) as i64);
+                                offset += v.saturating_mul(
+                                    crate::value_layout::size_of_hir_ty(elem) as i64,
+                                );
                                 cur_ty = (**elem).clone();
                             }
                             // A struct-typed GEP steps to a field offset the
@@ -1337,19 +1342,5 @@ mod tests {
         assert_eq!(stats.mallocs_eliminated, 0);
         assert_eq!(stats.escapes_skipped, 1);
         assert_eq!(count_malloc(&module, func_id, entry), 1);
-    }
-}
-
-/// Byte size of an HIR type, matching `aggregate_split`'s layout.
-fn size_of_hir_ty(ty: &HirType) -> usize {
-    match ty {
-        HirType::Bool | HirType::I8 | HirType::U8 => 1,
-        HirType::I16 | HirType::U16 => 2,
-        HirType::I32 | HirType::U32 | HirType::F32 => 4,
-        HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) => 8,
-        HirType::I128 | HirType::U128 => 16,
-        HirType::Struct(s) => s.fields.iter().map(size_of_hir_ty).sum::<usize>().max(1),
-        HirType::Array(elem, n) => size_of_hir_ty(elem).saturating_mul(*n as usize),
-        _ => 8,
     }
 }

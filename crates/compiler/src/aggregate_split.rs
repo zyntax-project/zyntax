@@ -62,9 +62,8 @@
 //!
 //! When all four hold, the pass:
 //! 1. Computes the byte offset of each field referenced by an
-//!    ExtractValue or modified by an InsertValue, using
-//!    `size_of_hir_ty` for cumulative struct layout (every ZynML
-//!    struct is unpadded so the running sum is exact).
+//!    ExtractValue or modified by an InsertValue, laid
+//!    out as the backends lay the struct out.
 //! 2. For each ExtractValue, inserts `gep ptr, [offset]` + `load
 //!    field_ty` *at the ExtractValue's position* and substitutes the
 //!    ExtractValue result with the new Load result.
@@ -500,7 +499,7 @@ fn try_build_plan_for_load(
 
 fn apply_plan(func: &mut HirFunction, bid: HirId, plan: &SplitPlan) {
     // Pre-compute per-field byte offsets.
-    let offsets = field_byte_offsets(&plan.struct_ty);
+    let offsets = crate::object_header::field_layout(&plan.struct_ty.fields).0;
 
     // 1. Synthesise new HirValues / instructions, then splice them
     // into the block at the appropriate indices.
@@ -752,30 +751,6 @@ fn apply_plan(func: &mut HirFunction, bid: HirId, plan: &SplitPlan) {
     func.values.shift_remove(&plan.load_result);
     let block = func.blocks.get(&bid).unwrap();
     let _ = block; // shadowed earlier, just keeping the var
-}
-
-/// Byte offsets of each field within an unpadded struct.
-fn field_byte_offsets(s: &HirStructType) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(s.fields.len());
-    let mut running = 0usize;
-    for f in &s.fields {
-        offsets.push(running);
-        running += size_of_hir_ty(f);
-    }
-    offsets
-}
-
-fn size_of_hir_ty(ty: &HirType) -> usize {
-    match ty {
-        HirType::Bool | HirType::I8 | HirType::U8 => 1,
-        HirType::I16 | HirType::U16 => 2,
-        HirType::I32 | HirType::U32 | HirType::F32 => 4,
-        HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) => 8,
-        HirType::I128 | HirType::U128 => 16,
-        HirType::Struct(s) => s.fields.iter().map(size_of_hir_ty).sum::<usize>().max(1),
-        HirType::Array(elem, n) => size_of_hir_ty(elem).saturating_mul(*n as usize),
-        _ => 8,
-    }
 }
 
 fn uses_any(inst: &HirInstruction, chain: &HashSet<HirId>) -> bool {

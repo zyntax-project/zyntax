@@ -98,7 +98,12 @@ fn dead_stores_in(
     let mut pending: HashMap<HirId, Vec<(usize, i64, i64)>> = HashMap::default();
     let mut dead = HashSet::default();
 
-    let width_of = |v: &HirId| types.get(v).map(size_of).unwrap_or(8) as i64;
+    let width_of = |v: &HirId| {
+        types
+            .get(v)
+            .map(|ty| crate::value_layout::size_of_hir_ty(ty))
+            .unwrap_or(8) as i64
+    };
     let overlaps = |a: (i64, i64), b: (i64, i64)| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
 
     for (idx, inst) in insts.iter().enumerate() {
@@ -220,11 +225,11 @@ fn const_offset(ty: &HirType, indices: &[HirId], consts: &HashMap<HirId, i64>) -
         match &cur {
             HirType::U8 | HirType::I8 => offset += v,
             HirType::Ptr(inner) => {
-                offset += v.checked_mul(size_of(inner) as i64)?;
+                offset += v.checked_mul(crate::value_layout::size_of_hir_ty(inner) as i64)?;
                 cur = (**inner).clone();
             }
             HirType::Array(elem, _) => {
-                offset += v.checked_mul(size_of(elem) as i64)?;
+                offset += v.checked_mul(crate::value_layout::size_of_hir_ty(elem) as i64)?;
                 cur = (**elem).clone();
             }
             _ => return None,
@@ -247,19 +252,6 @@ fn const_as_i64(c: &HirConstant) -> Option<i64> {
         HirConstant::ISize(v) => *v,
         _ => return None,
     })
-}
-
-fn size_of(ty: &HirType) -> usize {
-    match ty {
-        HirType::Bool | HirType::I8 | HirType::U8 => 1,
-        HirType::I16 | HirType::U16 => 2,
-        HirType::I32 | HirType::U32 | HirType::F32 => 4,
-        HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) => 8,
-        HirType::I128 | HirType::U128 => 16,
-        HirType::Struct(s) => s.fields.iter().map(size_of).sum::<usize>().max(1),
-        HirType::Array(elem, n) => size_of(elem).saturating_mul(*n as usize),
-        _ => 8,
-    }
 }
 
 #[cfg(test)]
