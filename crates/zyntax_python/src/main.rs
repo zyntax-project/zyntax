@@ -21,7 +21,33 @@ const STACK_BYTES: usize = 1 << 30;
 /// Interpreted calls of a function before its baseline compiles.
 const PYTHON_BASELINE_THRESHOLD: u32 = 80;
 
+/// Bytes of freed memory the allocator keeps for the next blocks.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const KEPT_FREE: libc::c_int = 64 << 20;
+/// Blocks up to this long come from memory it keeps, the longest it takes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const KEPT_BLOCK: libc::c_int = 32 << 20;
+/// Room taken beyond a block the heap grows for. A segment of the heap
+/// that empties is unmapped unless the one before it lacks this much.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const ROOM_AHEAD: libc::c_int = 16 << 20;
+
+/// Keep freed memory mapped. By default glibc hands the end of its heap
+/// back to the system whenever more than 128 KB of it are free, and a
+/// program that makes and drops long values then faults every page of
+/// them in again each time.
+fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: called before the process has a second thread.
+    unsafe {
+        libc::mallopt(libc::M_TRIM_THRESHOLD, KEPT_FREE);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, KEPT_BLOCK);
+        libc::mallopt(libc::M_TOP_PAD, ROOM_AHEAD);
+    }
+}
+
 fn main() -> ExitCode {
+    keep_freed_memory();
     std::thread::Builder::new()
         .stack_size(STACK_BYTES)
         .spawn(run)
