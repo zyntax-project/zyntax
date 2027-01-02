@@ -46,10 +46,11 @@ pub struct AwaitSlots {
 /// poll-the-inner-promise state machine. After this pass:
 ///
 ///   * The yield block's body has the original Promise-producing
-///     instructions, then the poll prologue (load promise.poll_fn,
-///     IndirectCall it with promise.state_machine, branch on result).
-///   * Two new blocks per await: `pending` (returns 0) and `ready`
-///     (saves result + bumps state to next, returns 0).
+///     instructions, and saves the promise and the await's own state.
+///   * `poll`, the block the dispatcher enters in that state, loads the
+///     promise, calls its poll fn and branches on the result to
+///     `pending` (returns 0) or `ready` (saves result + bumps state to
+///     next, returns 0).
 ///   * The corresponding resume block gains an `AsyncLoadSlot` at the
 ///     top so the original `r = await foo()` binding still resolves.
 ///
@@ -364,6 +365,8 @@ pub fn lower_await_calls(
     // Iterate yield blocks. `layout.yield_blocks[i] = (block_id, next_state)`.
     // The corresponding resume entry is `layout.resume_entries[next_state]`.
     let yield_blocks_snapshot: Vec<(HirBlockId, u32)> = layout.yield_blocks.clone();
+    // The states after the ones of `resume_entries`, and their blocks.
+    let mut waiting: Vec<(HirConstant, HirId)> = Vec::new();
     for (yield_seq, next_state) in yield_blocks_snapshot {
         let yield_hir = match resolve_seq(yield_seq) {
             Some(h) => h,
@@ -463,39 +466,26 @@ pub fn lower_await_calls(
             }
         }
 
+        let waiting_state = (layout.resume_entries.len() + waiting.len()) as i64;
+
         // Allocate two slots for this await.
         let promise_slot = next_slot;
         next_slot += 1;
         let result_slot = next_slot;
         next_slot += 1;
 
-        // === Re-entrant await design ===
-        // The naive approach (always run Call(inner) on every entry to
-        // the yield block) breaks chains: the outer fn polls the inner,
-        // gets 0 (Pending sentinel), returns 0 to runtime, runtime polls
-        // outer again — outer state is still 0 so it re-enters yield and
-        // creates a FRESH inner promise, throwing away progress.
-        //
-        // Fix: stash the inner promise in `promise_slot` on first entry;
-        // on subsequent entries to this yield block, skip the Call and
-        // re-poll the existing promise. The entry function zero-inits
-        // every slot, so `promise_slot == 0` is a reliable "not called
-        // yet" sentinel.
-        //
-        // CFG after this transform:
+        // An await has a state of its own, entered while the inner promise
+        // is pending. A poll in it goes to the inner promise alone: what
+        // led to the await, since the last state or the start, runs once.
         //
         //   yield_block:
-        //     existing = AsyncLoadSlot(promise_slot)
-        //     is_first = (existing == 0)
-        //     branch is_first, first_call_block, poll_block
-        //
-        //   first_call_block:
         //     [original pre-await code: Call(inner_fn, args) → promise]
         //     [captures-lift saves from emit_save_load]
         //     AsyncSaveSlot promise_slot ← promise
+        //     AsyncSaveSlot state_slot ← waiting_state
         //     branch poll_block
         //
-        //   poll_block:
+        //   poll_block (also where the dispatcher goes in waiting_state):
         //     current = AsyncLoadSlot(promise_slot)
         //     nested_sm = Load(current[0])
         //     poll_fn = Load(current[8])
@@ -538,8 +528,7 @@ pub fn lower_await_calls(
             successors: vec![],
         };
 
-        // Build poll_block (loads current promise from slot every time
-        // → handles both first-call and re-entry uniformly).
+        // Everything poll_block reads is in a slot, as it has two ways in.
         let poll_block_id = HirId::new();
         let current_promise_id = mint_value(
             &mut function.values,
@@ -637,14 +626,6 @@ pub fn lower_await_calls(
 
         // Now wire ready_block's body. Saving poll_result_id (defined
         // in poll_block which dominates ready_block) is fine SSA.
-        // We also CLEAR the promise slot to 0 so a re-entry through
-        // the same yield block (e.g. inside a loop) sees null and
-        // creates a fresh inner promise — without this, awaiting in
-        // a loop reuses the completed promise from the previous
-        // iteration and never advances. Mirrors legacy
-        // `build_state_dispatch`'s "clear future_slot" pattern in
-        // async_support.rs:2729-2745.
-        let null_promise_const = mint_const_i64(&mut function.values, 0);
         let mut ready_block = ready_block;
         let ready_value = mint_value(
             &mut function.values,
@@ -660,90 +641,37 @@ pub fn lower_await_calls(
             },
             HirInstruction::AsyncSaveSlot {
                 frame,
-                slot: promise_slot,
-                value: null_promise_const,
-            },
-            HirInstruction::AsyncSaveSlot {
-                frame,
                 slot: state_slot,
                 value: next_state_const,
             },
         ];
 
-        // Build first_call_block: contains the original pre-await
-        // instructions (the Call to the inner fn) + captures-lift saves
-        // + the AsyncSaveSlot to stash the new promise. Then branches
-        // to poll_block.
-        let first_call_block_id = HirId::new();
+        // All of it is saved before the first poll, so a poll that comes
+        // while that one runs finds this await.
+        let waiting_state_const = mint_const_i64(&mut function.values, waiting_state);
         let yield_block = function
             .blocks
             .get_mut(&yield_hir)
             .expect("yield block exists");
-        let kept_pre: Vec<HirInstruction> = yield_block.instructions[..await_idx].to_vec();
-        let kept_post: Vec<HirInstruction> = yield_block
-            .instructions
-            .iter()
-            .skip(await_idx + 1)
-            .cloned()
-            .collect();
-
-        let mut first_call_insts = kept_pre;
-        first_call_insts.extend(kept_post);
-        first_call_insts.push(HirInstruction::AsyncSaveSlot {
-            frame,
-            slot: promise_slot,
-            value: promise_ptr,
-        });
-        let first_call_block = HirBlock {
-            id: first_call_block_id,
-            label: Some(InternedString::new_global("await_first_call")),
-            phis: vec![],
-            instructions: first_call_insts,
-            terminator: HirTerminator::Branch {
-                target: poll_block_id,
-            },
-            dominance_frontier: HashSet::new(),
-            predecessors: vec![],
-            successors: vec![],
-        };
-
-        // Now the yield_block becomes a thin re-entry check.
-        let existing_promise_id = mint_value(
-            &mut function.values,
-            HirType::Ptr(std::sync::Arc::new(HirType::U8)),
-            HirValueKind::Instruction,
-        );
-        let zero_check_const = mint_const_i64(&mut function.values, 0);
-        let is_first_call_id = mint_value(
-            &mut function.values,
-            HirType::Bool,
-            HirValueKind::Instruction,
-        );
-        yield_block.instructions = vec![
-            HirInstruction::AsyncLoadSlot {
-                result: existing_promise_id,
-                ty: HirType::Ptr(std::sync::Arc::new(HirType::U8)),
+        yield_block.instructions.remove(await_idx);
+        yield_block.instructions.extend([
+            HirInstruction::AsyncSaveSlot {
                 frame,
                 slot: promise_slot,
+                value: promise_ptr,
             },
-            HirInstruction::Binary {
-                result: is_first_call_id,
-                op: BinaryOp::Eq,
-                ty: HirType::I64,
-                left: existing_promise_id,
-                right: zero_check_const,
+            HirInstruction::AsyncSaveSlot {
+                frame,
+                slot: state_slot,
+                value: waiting_state_const,
             },
-        ];
-        yield_block.terminator = HirTerminator::CondBranch {
-            condition: is_first_call_id,
-            true_target: first_call_block_id,
-            false_target: poll_block_id,
+        ]);
+        yield_block.terminator = HirTerminator::Branch {
+            target: poll_block_id,
         };
+        waiting.push((HirConstant::I64(waiting_state), poll_block_id));
 
         // Insert all new blocks into the function.
-        function
-            .blocks
-            .insert(first_call_block_id, first_call_block);
         function.blocks.insert(poll_block_id, poll_block);
         function.blocks.insert(pending_block_id, pending_block);
         function.blocks.insert(ready_block_id, ready_block);
@@ -765,6 +693,17 @@ pub fn lower_await_calls(
         let mut new_insts = vec![load_result_inst];
         new_insts.extend(resume_block.instructions.drain(..));
         resume_block.instructions = new_insts;
+    }
+
+    if !waiting.is_empty() {
+        let dispatcher = function
+            .blocks
+            .get_mut(&function.entry_block)
+            .expect("entry block exists");
+        let HirTerminator::Switch { cases, .. } = &mut dispatcher.terminator else {
+            unreachable!("a function that awaits is entered through its dispatcher");
+        };
+        cases.extend(waiting);
     }
 
     next_slot
@@ -2375,11 +2314,9 @@ pub fn generate_promise_entry(
         is_tail: false,
     });
 
-    // Zero-initialize EVERY slot. Some await re-entry checks rely on
-    // promise_slot == 0 as the "not yet called" sentinel. malloc
-    // doesn't zero memory, so we must explicitly write 0 to every
-    // slot here. (State and param slots get overwritten below; doing
-    // a uniform pass keeps the logic simple.)
+    // Zero-initialize EVERY slot: malloc doesn't zero memory, and a
+    // slot can be read before its first save. (State and param slots get
+    // overwritten below; doing a uniform pass keeps the logic simple.)
     let zero_init_const = mint_const_i64(&mut entry.values, 0);
     for slot_idx in 0..num_slots {
         let offset_const = mint_const_i64(&mut entry.values, slot_idx as i64 * 8);

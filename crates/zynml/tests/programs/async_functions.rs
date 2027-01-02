@@ -391,3 +391,83 @@ async def main() {
         &["2"],
     );
 }
+
+const WALK: &str = r#"
+async def next(x: i64): i64 {
+    return x + 1
+}
+
+async def walk(n: i64): i64 {
+    let a = await next(n)
+    let b = await next(a)
+    return b
+}
+"#;
+
+#[test]
+fn a_function_with_two_waits_in_a_loop() {
+    prints(
+        &format!(
+            "{WALK}{}",
+            r#"
+async def main() {
+    println(await walk(7))
+    let mut k: i64 = 1
+    while k < 4 {
+        println(await walk(k))
+        k = k + 1
+    }
+}
+"#
+        ),
+        &["9", "3", "4", "5"],
+    );
+}
+
+#[test]
+fn what_leads_to_a_wait_runs_once() {
+    prints(
+        &format!(
+            "{WALK}{}",
+            r#"
+async def go(flag: bool): i64 {
+    println("start")
+    if flag {
+        println("in")
+        println(await walk(1))
+    }
+    println("end")
+    return 0
+}
+
+async def main() {
+    let a = await go(true)
+    let b = await go(false)
+}
+"#
+        ),
+        &["start", "in", "3", "end", "start", "end"],
+    );
+}
+
+#[test]
+fn a_list_written_before_each_wait() {
+    prints(
+        &format!(
+            "{WALK}{}",
+            r#"
+async def main() {
+    let xs: List<i64> = []
+    for k in [1, 2, 3] {
+        xs.push(k)
+        if k == 2 { continue }
+        let got = await walk(k)
+        xs.push(got * 10)
+    }
+    for x in xs { println(x) }
+}
+"#
+        ),
+        &["1", "30", "2", "3", "50"],
+    );
+}

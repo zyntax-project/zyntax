@@ -77,27 +77,28 @@ fn e4_full_pipeline_produces_dispatcher_save_load() {
         .iter()
         .filter(|i| matches!(i, HirInstruction::AsyncSaveSlot { .. }))
         .count();
-    // After F.2 with re-entry handling, the yield block is a thin
-    // re-entry check (LoadSlot + Eq + CondBranch). All saves moved
-    // to first_call_block (captures-lift + promise persist) and
-    // ready_block (result + state). Yield block itself has 0 saves.
-    assert_eq!(
-        save_count, 0,
-        "yield block now contains only the re-entry check"
-    );
-    // Total saves across the function should be 4: captures-lift +
-    // promise (in first_call_block), result + state (in ready_block).
+    // After F.2 the yield block starts the awaited function and saves the
+    // capture, the promise and the state that waits for it.
+    assert_eq!(save_count, 3, "1 captures + 1 promise + 1 waiting state");
+    // The dispatcher goes past the yield block to the poll in that state.
+    let HirTerminator::Branch { target: poll } = yield_block.terminator else {
+        panic!("the yield block goes on to the poll");
+    };
+    let HirTerminator::Switch { cases, .. } = &entry.terminator else {
+        panic!("the dispatcher is a switch");
+    };
+    assert_eq!(cases.len(), result.layout.resume_entries.len() + 1);
+    assert_eq!(cases.last().map(|(_, target)| *target), Some(poll));
     let total_saves = function
         .blocks
         .values()
         .flat_map(|b| b.instructions.iter())
         .filter(|i| matches!(i, HirInstruction::AsyncSaveSlot { .. }))
         .count();
-    // Total saves = 1 captures-lift + 1 promise persist (first_call_block)
-    //              + 1 result + 1 promise-clear + 1 state-bump (ready_block) = 5
+    // The other two are in ready_block: the result and the next state.
     assert_eq!(
         total_saves, 5,
-        "total saves: 1 captures + 1 promise + 1 result + 1 promise-clear + 1 state"
+        "total saves: 1 captures + 1 promise + 1 waiting state + 1 result + 1 state"
     );
 
     // ── Load in the resume entry, downstream uses rewritten ──

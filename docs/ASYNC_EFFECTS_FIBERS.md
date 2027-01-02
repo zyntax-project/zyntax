@@ -417,7 +417,7 @@ The entry allocates the state machine and a 16-byte promise `{ state_machine @0,
 
 `lower_await_calls` rewrites each await into one of two shapes.
 
-**Awaiting another async function** polls it in place. On first entry the block calls the callee and stores its promise in the await's promise slot; every entry loads the promise and calls its `poll_fn` on its state machine. If the callee is Pending, the caller returns Pending. If it is Ready, the caller saves the result, clears the promise slot (so an await inside a loop starts a fresh call next time), writes the next state, and returns Pending; the next poll continues from the resume block.
+**Awaiting another async function** polls it in place. The block calls the callee, saves every live value, stores the promise in the await's promise slot and writes the await's own state. In that state the dispatcher goes straight to the poll: it loads the promise and calls its `poll_fn` on its state machine, so the code before the await runs once however often the callee is Pending. If the callee is Pending, the caller returns Pending. If it is Ready, the caller saves the result, writes the next state, and returns Pending; the next poll continues from the resume block.
 
 **Awaiting a host bridge** (a call to a `Symbol` whose name starts with `__zyntax_async_`, `HOST_BRIDGE_PREFIX`) parks instead. The block calls `__zyntax_register_future(poll_fn, state_machine, result_offset, next_state, 0, 0)`, saves every live value and the next state, and only then calls the bridge with the returned handle prepended, and returns Pending. The saves come before the bridge because a bridge may resolve the future before it returns. When the host event fires, `host_futures::resolve_future` resumes the machine.
 

@@ -810,8 +810,7 @@ async def walk(name: String, xs: List<i64>): i64 {
 
 async def main() {
     println(await walk("aéz", [1, 2, 3, 4]))
-    println(await walk("x", [0]))
-    println(await walk("yy", [0]))
+    for s in ["x", "yy"] { println(await walk(s, [0])) }
 }
 "#,
         &["13335", "121", "244"],
