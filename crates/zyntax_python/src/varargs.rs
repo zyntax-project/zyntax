@@ -20,7 +20,7 @@ use std::cell::RefCell;
 
 /// Method names of the builtin types: a call to one of these cannot be
 /// told from a call to a method of the same name that takes `*args`.
-const BUILTIN_METHODS: &[&str] = &[
+pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "add",
     "append",
     "clear",
@@ -74,8 +74,8 @@ struct Variadic {
     rest: Option<String>,
     /// The parameter the surplus keywords go to, as a dict.
     kw: Option<String>,
-    /// The names a call may give by keyword.
-    named: Vec<String>,
+    /// The names a call may give by keyword, each with its default.
+    named: Vec<(String, Option<py::Expr>)>,
 }
 
 #[derive(Default)]
@@ -145,7 +145,7 @@ fn variadic(
         .iter()
         .chain(f.parameters.args.iter())
         .chain(f.parameters.kwonlyargs.iter())
-        .map(|p| p.parameter.name.to_string())
+        .map(|p| (p.parameter.name.to_string(), p.default.as_deref().cloned()))
         .collect();
     Ok(Some(Variadic {
         positional: f.parameters.posonlyargs.len() + f.parameters.args.len(),
@@ -786,6 +786,10 @@ impl Transformer for Rewriter<'_> {
             }
         }
         c.arguments.args = flat.into_boxed_slice();
+        // The parameters left for keywords to give.
+        let given = v.positional - fixed + c.arguments.args.len().min(fixed);
+        let starred = c.arguments.args.iter().any(|a| a.is_starred_expr());
+        let left = if starred { &[] } else { &v.named[given..] };
         let mut named_rest = None;
         if let Some(rest) = &v.rest {
             let mut args = std::mem::take(&mut c.arguments.args).into_vec();
@@ -826,7 +830,7 @@ impl Transformer for Rewriter<'_> {
             c.arguments.args = args.into_boxed_slice();
         }
         if let Some(kw) = &v.kw {
-            self.keywords(c, &v, kw, range);
+            self.keywords(c, &v, left, kw, range);
         }
         // Last, so it is not taken for a keyword the program wrote.
         if let Some(packed) = named_rest {
@@ -838,11 +842,19 @@ impl Transformer for Rewriter<'_> {
 impl Rewriter<'_> {
     /// The keywords of a call to a function whose `**kw` is a dict: the
     /// ones that name a parameter stay, the rest are the dict.
-    fn keywords(&self, c: &mut py::ExprCall, v: &Variadic, kw: &str, range: TextRange) {
+    /// What a spread holds of the parameters `left` is taken out of it.
+    fn keywords(
+        &self,
+        c: &mut py::ExprCall,
+        v: &Variadic,
+        left: &[(String, Option<py::Expr>)],
+        kw: &str,
+        range: TextRange,
+    ) {
         let mut kept: Vec<py::Keyword> = Vec::new();
         let mut items: Vec<py::DictItem> = Vec::new();
         let mut put = |name: String, value: py::Expr, kept: &mut Vec<py::Keyword>| {
-            if v.named.contains(&name) {
+            if v.named.iter().any(|(n, _)| *n == name) {
                 kept.push(py::Keyword {
                     range,
                     node_index: Default::default(),
@@ -880,6 +892,36 @@ impl Rewriter<'_> {
                     }),
                 },
             }
+        }
+        let left: Vec<_> = left
+            .iter()
+            .filter(|(n, _)| !kept.iter().any(|k| k.arg.as_deref() == Some(n.as_str())))
+            .collect();
+        if let [one] = &mut spread[..]
+            && !left.is_empty()
+            && crate::sugar::is_pure_path(&one.value)
+        {
+            let quoted: String = left.iter().map(|(n, _)| format!("\"{n}\", ")).collect();
+            for (name, default) in left {
+                let source = match default {
+                    Some(_) => format!("__vs[\"{name}\"] if \"{name}\" in __vs else __default"),
+                    None => format!("__vs[\"{name}\"]"),
+                };
+                let mut value = substitute(&source, &one.value);
+                if let Some(default) = default {
+                    let fill = [("__default".to_string(), default.clone())];
+                    Fill(fill.into_iter().collect()).visit_expr(&mut value);
+                }
+                kept.push(py::Keyword {
+                    range,
+                    node_index: Default::default(),
+                    arg: Some(py::Identifier::new(name.as_str(), range)),
+                    value,
+                });
+            }
+            let rest =
+                format!("{{__k: __v for __k, __v in __vs.items() if __k not in ({quoted})}}");
+            one.value = substitute(&rest, &one.value);
         }
         items.extend(spread);
         kept.push(py::Keyword {
