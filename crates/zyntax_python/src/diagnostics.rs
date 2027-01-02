@@ -505,11 +505,14 @@ pub(crate) fn no_protocol(class: &str, dunder: &str, span: Span) -> Error {
 
 /// A binary operator no operand's class defines.
 pub(crate) fn no_binary(op: &str, left: &str, right: &str, dunder: &str, span: Span) -> Error {
-    Error::raises_span(
-        "TypeError",
-        format!("unsupported operand type(s) for {op}: '{left}' and '{right}'"),
-        span,
-    )
+    let message = match (op, left) {
+        ("+", "str" | "list" | "tuple") => {
+            format!("can only concatenate {left} (not \"{right}\") to {left}")
+        }
+        ("+", "bytes") => format!("can't concat {right} to bytes"),
+        _ => format!("unsupported operand type(s) for {op}: '{left}' and '{right}'"),
+    };
+    Error::raises_span("TypeError", message, span)
     .with_help(format!(
         "Define `{dunder}` in `{left}`, or the reflected method in `{right}`."
     ))

@@ -1,0 +1,18 @@
+can only concatenate str (not "M") to str
+can only concatenate list (not "M") to list
+can only concatenate tuple (not "M") to tuple
+can't concat M to bytes
+unsupported operand type(s) for +: 'int' and 'M'
+unsupported operand type(s) for +: 'set' and 'M'
+can only concatenate str (not "M") to str
+can only concatenate list (not "M") to list
+can only concatenate tuple (not "M") to tuple
+can't concat M to bytes
+unsupported operand type(s) for +: 'int' and 'M'
+4 2 -2 3
+Fraction(157, 50) Fraction(630, 1)
+[0.026109, 1.462887]
+[1.220146, 1.026832]
+0.156203
+argument of type 'int' is not a container or iterable
+argument of type 'NoneType' is not a container or iterable

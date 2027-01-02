@@ -2059,7 +2059,7 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
             type_error(add(
                 add(text("argument of type "), quoted(type_name(container.e()))),
-                text(" is not iterable"),
+                text(" is not a container or iterable"),
             )),
             ret(bool(false)),
         ],
@@ -2608,6 +2608,85 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ),
         )
     };
+    // What arithmetic without an operator for its operands raises. The
+    // result is never read.
+    d.push(define(
+        "zb_any_arith_refused",
+        &[&code, &a, &b],
+        any(),
+        vec![
+            ca.decl(category(a.e())),
+            cb.decl(category(b.e())),
+            when(
+                and(
+                    eq(code.e(), int(0)),
+                    or(
+                        is(&ca, STR),
+                        and(
+                            is(&ca, CUSTOM),
+                            or(is_tuple(a.e()), str_eq(type_name(a.e()), text(names.list))),
+                        ),
+                    ),
+                ),
+                vec![
+                    type_error(
+                        [
+                            text("can only concatenate "),
+                            type_name(a.e()),
+                            text(" (not \""),
+                            type_name(b.e()),
+                            text("\") to "),
+                            type_name(a.e()),
+                        ]
+                        .into_iter()
+                        .reduce(add)
+                        .expect("the parts"),
+                    ),
+                    ret(null(any())),
+                ],
+            ),
+            when(
+                and(is(&ca, BYTES), eq(code.e(), int(0))),
+                vec![
+                    type_error(add(
+                        add(text("can't concat "), type_name(b.e())),
+                        text(" to bytes"),
+                    )),
+                    ret(null(any())),
+                ],
+            ),
+            when(
+                and(
+                    eq(code.e(), int(2)),
+                    or(is_sequence(&ca, a.e()), is_sequence(&cb, b.e())),
+                ),
+                vec![
+                    type_error(add(
+                        text("can't multiply sequence by non-int of type "),
+                        quoted(type_name(if_expr(is_sequence(&ca, a.e()), b.e(), a.e()))),
+                    )),
+                    ret(null(any())),
+                ],
+            ),
+            type_error(add(
+                add(
+                    add(
+                        add(
+                            add(
+                                text("unsupported operand type(s) for "),
+                                call("zb_arith_op_text", vec![code.e()], string()),
+                            ),
+                            text(": "),
+                        ),
+                        quoted(type_name(a.e())),
+                    ),
+                    text(" and "),
+                ),
+                quoted(type_name(b.e())),
+            )),
+            ret(null(any())),
+        ],
+    ));
     d.push(define(
         "zb_any_arith_other",
         &[&code, &a, &b],
@@ -2844,74 +2923,11 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                     ret(call("zb_dict_box", vec![merged.e()], any())),
                 ],
             ),
-            when(
-                and(
-                    eq(code.e(), int(0)),
-                    or(
-                        is(&ca, STR),
-                        and(
-                            is(&ca, CUSTOM),
-                            or(is_tuple(a.e()), str_eq(type_name(a.e()), text(names.list))),
-                        ),
-                    ),
-                ),
-                vec![
-                    type_error(
-                        [
-                            text("can only concatenate "),
-                            type_name(a.e()),
-                            text(" (not \""),
-                            type_name(b.e()),
-                            text("\") to "),
-                            type_name(a.e()),
-                        ]
-                        .into_iter()
-                        .reduce(add)
-                        .expect("the parts"),
-                    ),
-                    ret(null(any())),
-                ],
-            ),
-            when(
-                and(is(&ca, BYTES), eq(code.e(), int(0))),
-                vec![
-                    type_error(add(
-                        add(text("can't concat "), type_name(b.e())),
-                        text(" to bytes"),
-                    )),
-                    ret(null(any())),
-                ],
-            ),
-            when(
-                and(
-                    eq(code.e(), int(2)),
-                    or(is_sequence(&ca, a.e()), is_sequence(&cb, b.e())),
-                ),
-                vec![
-                    type_error(add(
-                        text("can't multiply sequence by non-int of type "),
-                        quoted(type_name(if_expr(is_sequence(&ca, a.e()), b.e(), a.e()))),
-                    )),
-                    ret(null(any())),
-                ],
-            ),
-            type_error(add(
-                add(
-                    add(
-                        add(
-                            add(
-                                text("unsupported operand type(s) for "),
-                                call("zb_arith_op_text", vec![code.e()], string()),
-                            ),
-                            text(": "),
-                        ),
-                        quoted(type_name(a.e())),
-                    ),
-                    text(" and "),
-                ),
-                quoted(type_name(b.e())),
+            ret(call(
+                "zb_any_arith_refused",
+                vec![code.e(), a.e(), b.e()],
+                any(),
             )),
-            ret(null(any())),
         ],
     ));
     // The same with an integer on one side, which is then never boxed:

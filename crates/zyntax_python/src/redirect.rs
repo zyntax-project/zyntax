@@ -67,6 +67,10 @@ const RANDOM_NAMES: &[&str] = &[
     "gauss",
     "normalvariate",
     "lognormvariate",
+    "gammavariate",
+    "betavariate",
+    "paretovariate",
+    "weibullvariate",
     "expovariate",
     "triangular",
 ];

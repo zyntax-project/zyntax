@@ -4544,32 +4544,10 @@ fn set_operation_hooks(module: &Module, span: Span) -> Vec<TypedFunction> {
             span,
         ));
     }
-    arith.push(stmt(
-        call(
-            "zb_fatal",
-            vec![
-                str_lit("TypeError", span),
-                [
-                    str_lit("unsupported operand type(s) for ", span),
-                    call("zb_arith_op_text", vec![code.clone()], Ty::Str, span),
-                    str_lit(": '", span),
-                    call("zb_any_type", vec![a.clone()], Ty::Str, span),
-                    str_lit("' and '", span),
-                    call("zb_any_type", vec![b.clone()], Ty::Str, span),
-                    str_lit("'", span),
-                ]
-                .into_iter()
-                .reduce(|l, r| binary(BinaryOp::Add, l, r, Ty::Str, span))
-                .expect("the parts"),
-            ],
-            Ty::None,
-            span,
-        ),
-        span,
-    ));
     arith.push(ret(
-        node(
-            TypedExpression::Literal(TypedLiteral::Null),
+        call(
+            "zb_any_arith_refused",
+            vec![code.clone(), a.clone(), b.clone()],
             Ty::Object,
             span,
         ),
@@ -5663,28 +5641,10 @@ fn arith_hook(module: &Module, span: Span) -> TypedFunction {
         &a,
         span,
     ));
-    let message = [
-        str_lit("unsupported operand type(s) for ", span),
-        call("zb_arith_op_text", vec![code], Ty::Str, span),
-        str_lit(": '", span),
-        call("zb_any_type", vec![a], Ty::Str, span),
-        str_lit("' and '", span),
-        call("zb_any_type", vec![b], Ty::Str, span),
-        str_lit("'", span),
-    ]
-    .into_iter()
-    .reduce(|a, b| binary(BinaryOp::Add, a, b, Ty::Str, span))
-    .expect("the parts");
-    statements.push(stmt(
-        call(
-            "zb_fatal",
-            vec![str_lit("TypeError", span), message],
-            Ty::None,
-            span,
-        ),
+    statements.push(ret(
+        call("zb_any_arith_refused", vec![code, a, b], Ty::Object, span),
         span,
     ));
-    statements.push(ret(none(span).node, span));
     coded(
         "zb_hook_instance_arith",
         ["a", "b"],

@@ -250,6 +250,23 @@ class Fraction:
         return Fraction(abs(self.numerator), self.denominator)
 
     # Below zero, zero or above it as this is below, equal to or above `b`.
+    def _whole(self) -> int:
+        n = self.numerator
+        d = self.denominator
+        floor = n // d
+        twice = (n % d) * 2
+        if twice > d or (twice == d and floor % 2 == 1):
+            return floor + 1
+        return floor
+
+    def __round__(self, ndigits=None) -> Any:
+        if ndigits is None:
+            return self._whole()
+        shift = 10 ** abs(ndigits)
+        if ndigits > 0:
+            return Fraction((self * shift)._whole(), shift)
+        return Fraction(Fraction(self.numerator, self.denominator * shift)._whole() * shift)
+
     def _against(self, b) -> int:
         return self.numerator * b.denominator - b.numerator * self.denominator
 

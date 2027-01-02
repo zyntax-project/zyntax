@@ -126,6 +126,51 @@ class _Draws:
     def lognormvariate(self, mu=0.0, sigma=1.0) -> float:
         return math.exp(self.normalvariate(mu, sigma))
 
+    def gammavariate(self, alpha, beta) -> float:
+        if alpha <= 0.0 or beta <= 0.0:
+            raise ValueError("gammavariate: alpha and beta must be > 0.0")
+        if alpha == 1.0:
+            return -math.log(1.0 - self.random()) * beta
+        if alpha > 1.0:
+            ainv = math.sqrt(2.0 * alpha - 1.0)
+            bbb = alpha - math.log(4.0)
+            ccc = alpha + ainv
+            while True:
+                u1 = self.random()
+                if not 1e-7 < u1 < 0.9999999:
+                    continue
+                u2 = 1.0 - self.random()
+                v = math.log(u1 / (1.0 - u1)) / ainv
+                x = alpha * math.exp(v)
+                z = u1 * u1 * u2
+                r = bbb + ccc * v - x
+                if r + 1.0 + math.log(4.5) - 4.5 * z >= 0.0 or r >= math.log(z):
+                    return x * beta
+        while True:
+            b = (math.e + alpha) / math.e
+            p = b * self.random()
+            y = p ** (1.0 / alpha) if p <= 1.0 else -math.log((b - p) / alpha)
+            u1 = self.random()
+            if p > 1.0:
+                if u1 <= y ** (alpha - 1.0):
+                    return y * beta
+            elif u1 <= math.exp(-y):
+                return y * beta
+
+    def betavariate(self, alpha, beta) -> float:
+        y = self.gammavariate(alpha, 1.0)
+        if y:
+            return y / (y + self.gammavariate(beta, 1.0))
+        return 0.0
+
+    def paretovariate(self, alpha) -> float:
+        u = 1.0 - self.random()
+        return u ** (-1.0 / alpha)
+
+    def weibullvariate(self, alpha, beta) -> float:
+        u = 1.0 - self.random()
+        return alpha * (-math.log(u)) ** (1.0 / beta)
+
     def expovariate(self, lambd=1.0) -> float:
         return -math.log(1.0 - self.random()) / lambd
 
@@ -174,6 +219,22 @@ def normalvariate(mu=0.0, sigma=1.0) -> float:
 
 def lognormvariate(mu=0.0, sigma=1.0) -> float:
     return _host.lognormvariate(mu, sigma)
+
+
+def gammavariate(alpha, beta) -> float:
+    return _host.gammavariate(alpha, beta)
+
+
+def betavariate(alpha, beta) -> float:
+    return _host.betavariate(alpha, beta)
+
+
+def paretovariate(alpha) -> float:
+    return _host.paretovariate(alpha)
+
+
+def weibullvariate(alpha, beta) -> float:
+    return _host.weibullvariate(alpha, beta)
 
 
 def expovariate(lambd=1.0) -> float:
