@@ -401,6 +401,8 @@ A host binding (`fiber_bind_handler`, section 8.2) inserts a frame at the bottom
 3. When the function performs an effect with a resumable handler, `upgrade_resume_struct_at_perform_sites` builds the perform sites of section 5.7.
 4. `abi_emit::generate_promise_entry` builds the public `NAME`: same parameters, returns a `*Promise`.
 
+With debug assertions on, both lowerings then run `hir_check::faults` (`crates/compiler/src/hir_check.rs`) over each poll function and entry: every phi must have exactly one operand for each predecessor of its block, and every read must be dominated by its definition. A fault fails the compile with the name of the function.
+
 **Slot layout.** The state machine is an array of 8-byte slots, zeroed by the entry. Slot 0 is the state id; slots 1 to N hold the parameters; krio's captures follow; each await adds a promise slot and a result slot (a host-bridge await adds only a result slot); each perform adds a result slot; after those comes one five-slot `Resume` record per perform site (at least one), then a final refcount slot. Values of every type are stored as 64-bit patterns: integers widened, floats and pointers by their bits.
 
 ### 6.3 Poll ABI and the promise

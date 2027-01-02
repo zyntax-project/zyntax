@@ -70,6 +70,7 @@ pub mod frem_fast;
 pub mod heap_scalarize; // Immutable heap objects carried by phis become scalar fields
 pub mod hir;
 pub mod hir_builder; // HIR Builder API for direct HIR construction
+pub mod hir_check; // What a function's SSA form must satisfy
 pub mod hir_dump; // CLIF-inspired HIR text dump for debugging
 pub mod hir_interp; // HIR bytecode interpreter (universal Tier 0; always available)
 pub mod host_heap; // A host's heap and collector behind the allocation entry points
@@ -2095,53 +2096,9 @@ fn check_hir_uses(module: &HirModule, after: &str) {
         if f.attributes.optimized || f.is_external {
             continue;
         }
-        let mut shape = f.clone();
-        shape.rebuild_cfg_edges();
-        let dt = analysis::DominatorTree::of(&shape);
-        // Where each result is made, and how far into the block. A phi is
-        // made ahead of its block's instructions.
-        let mut made: std::collections::HashMap<HirId, (HirId, usize)> = Default::default();
-        for (bid, b) in &f.blocks {
-            made.extend(b.phis.iter().map(|p| (p.result, (*bid, 0))));
-            for (n, inst) in b.instructions.iter().enumerate() {
-                made.extend(inst.result_id().map(|r| (r, (*bid, n + 1))));
-            }
-        }
-        let name = f.name.resolve_global().unwrap_or_default();
-        let report = |what: &str, id: HirId, at: HirId, n: usize| {
-            if f.values
-                .get(&id)
-                .is_some_and(|v| !matches!(v.kind, crate::hir::HirValueKind::Instruction))
-            {
-                return;
-            }
-            let Some(&(block, from)) = made.get(&id) else {
-                panic!("after {after}: {name} reads {id:?} in {what}, which nothing defines");
-            };
-            // What nothing reaches may read what it likes.
-            let runs = dt.rpo_position(at).is_some();
-            if runs
-                && !(if block == at {
-                    from < n
-                } else {
-                    dt.dominates(block, at)
-                })
-            {
-                panic!("after {after}: {name} reads {id:?} in {what}, which a way there skips");
-            }
-        };
-        for (bid, b) in &f.blocks {
-            for p in &b.phis {
-                for (v, from) in &p.incoming {
-                    report(&format!("a phi of {bid:?}"), *v, *from, usize::MAX);
-                }
-            }
-            for (n, inst) in b.instructions.iter().enumerate() {
-                inst.for_each_operand(|id| report(&format!("{bid:?}"), id, *bid, n + 1));
-            }
-            let what = format!("the terminator of {bid:?}");
-            b.terminator
-                .for_each_operand(|id| report(&what, id, *bid, usize::MAX));
+        if let Some(fault) = hir_check::use_faults(f).first() {
+            let name = f.name.resolve_global().unwrap_or_default();
+            panic!("after {after}: {name} {fault}");
         }
     }
 }

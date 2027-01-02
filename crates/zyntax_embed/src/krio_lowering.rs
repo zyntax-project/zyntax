@@ -55,6 +55,22 @@ fn record_handler_resolution(
     }
 }
 
+/// In a build with debug assertions, fail on a function the lowering left
+/// with a join that lacks an operand or a read its definition does not reach.
+/// A backend drops the operand and reports the function as its own defect.
+fn check_lowered(function: &zyntax_compiler::hir::HirFunction) -> Result<(), KrioLoweringError> {
+    if !cfg!(debug_assertions) {
+        return Ok(());
+    }
+    match zyntax_compiler::hir_check::faults(function).first() {
+        None => Ok(()),
+        Some(fault) => Err(KrioLoweringError(format!(
+            "lowering the suspensions of `{}` left it malformed: {fault}",
+            function.name.resolve_global().unwrap_or_default()
+        ))),
+    }
+}
+
 /// Phase I.3b: route resumable-effect fns through krio's
 /// captures-lift + poll-fn transform. Wraps each one in a SYNC
 /// entry (returns T, not `*Promise<T>`) so the user-visible
@@ -266,6 +282,8 @@ pub fn apply_krio_effect_lowering(
             lower_result.num_slots,
         );
 
+        check_lowered(&function)?;
+        check_lowered(&entry_fn)?;
         module.functions.insert(function.id, function);
         module.functions.insert(entry_fn.id, entry_fn);
     }
@@ -512,6 +530,8 @@ pub fn apply_krio_async_lowering(
             );
 
             let _ = poll_fn_name;
+            check_lowered(&function)?;
+            check_lowered(&entry_fn)?;
             _module.functions.insert(function.id, function);
             _module.functions.insert(entry_fn.id, entry_fn);
             lowered_count += 1;
