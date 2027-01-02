@@ -20047,7 +20047,15 @@ impl<'m> Lowerer<'m> {
             let class_name = &self.module.classes[k].name;
             return Err(
                 if matches!(method, "__enter__" | "__exit__" | "__call__" | "__iter__") {
-                    crate::diagnostics::no_protocol(class_name, method, span)
+                    // `with` asks for the way out first.
+                    let missed = if method == "__enter__"
+                        && self.module.method_owner(k, "__exit__").is_none()
+                    {
+                        "__exit__"
+                    } else {
+                        method
+                    };
+                    crate::diagnostics::no_protocol(class_name, missed, span)
                 } else {
                     crate::diagnostics::no_attribute(class_name, method, span)
                 },

@@ -171,9 +171,8 @@ fn kept_single(f: &py::StmtFunctionDef) -> Option<&'static str> {
             read_stmt(self, s);
         }
         fn visit_expr(&mut self, e: &'a py::Expr) {
-            match e {
-                py::Expr::Lambda(_) => self.0 = Some("has a lambda"),
-                _ => {}
+            if matches!(e, py::Expr::Lambda(_)) {
+                self.0 = Some("has a lambda");
             }
             read_expr(self, e);
         }

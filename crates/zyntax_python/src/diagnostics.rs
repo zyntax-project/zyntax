@@ -484,7 +484,9 @@ pub(crate) fn no_protocol(class: &str, dunder: &str, span: Span) -> Error {
         "__getitem__" => format!("'{class}' object is not subscriptable"),
         "__setitem__" => format!("'{class}' object does not support item assignment"),
         "__enter__" | "__exit__" => {
-            format!("'{class}' object does not support the context manager protocol")
+            format!(
+                "'{class}' object does not support the context manager protocol (missed {dunder} method)"
+            )
         }
         "__len__" => format!("object of type '{class}' has no len()"),
         "__int__" => format!(
@@ -512,8 +514,7 @@ pub(crate) fn no_binary(op: &str, left: &str, right: &str, dunder: &str, span: S
         ("+", "bytes") => format!("can't concat {right} to bytes"),
         _ => format!("unsupported operand type(s) for {op}: '{left}' and '{right}'"),
     };
-    Error::raises_span("TypeError", message, span)
-    .with_help(format!(
+    Error::raises_span("TypeError", message, span).with_help(format!(
         "Define `{dunder}` in `{left}`, or the reflected method in `{right}`."
     ))
 }

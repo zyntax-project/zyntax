@@ -68,3 +68,41 @@ fn past_64_bits(name: &str, source: &str, said: &str) {
     assert!(shown.contains(said), "{shown}");
     assert!(shown.contains("# zypy: bigint"), "{shown}");
 }
+
+/// An operation that always fails is no reason not to run the program: it
+/// raises where it stands, after what comes before it.
+#[test]
+fn what_always_raises_raises_where_it_runs() {
+    for (name, source, said) in [
+        (
+            "method",
+            "print(1)\ndata = bytes([104, 105])\nprint(data.encode())\n",
+            "AttributeError: 'bytes' object has no attribute 'encode'",
+        ),
+        (
+            "argument",
+            "print(1)\ndata = b\"abc\"\nprint(data.find(\"a\"))\n",
+            "TypeError: argument should be integer or bytes-like object, not 'str'",
+        ),
+        (
+            "with",
+            "class A:\n    pass\nprint(1)\nwith A() as a:\n    pass\n",
+            "TypeError: 'A' object does not support the context manager protocol \
+             (missed __exit__ method)",
+        ),
+    ] {
+        let path =
+            std::env::temp_dir().join(format!("zypy-raises-{name}-{}.py", std::process::id()));
+        std::fs::write(&path, source).expect("the program is written");
+        let out = Command::new(env!("CARGO_BIN_EXE_zypy"))
+            .arg("run")
+            .arg(&path)
+            .output()
+            .expect("zypy starts");
+        let _ = std::fs::remove_file(&path);
+        let shown = String::from_utf8_lossy(&out.stderr);
+        assert!(shown.contains(said), "{name}: {shown}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n", "{name}");
+        assert_eq!(out.status.code(), Some(1), "{name}");
+    }
+}

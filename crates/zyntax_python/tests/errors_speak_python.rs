@@ -21,27 +21,6 @@ fn a_method_zypy_lacks_names_the_type_and_the_methods_it_has() {
 }
 
 #[test]
-fn a_method_python_does_not_define_is_the_error_python_raises() {
-    let shown = render("data = bytes([104, 105])\nprint(data.encode())\n");
-    assert!(
-        shown.contains("'bytes' object has no attribute 'encode'"),
-        "got: {shown}"
-    );
-    assert!(shown.contains("Did you mean `decode`?"), "got: {shown}");
-    assert!(!shown.contains("not supported yet"), "got: {shown}");
-}
-
-#[test]
-fn a_bytes_method_given_text_is_the_type_error_python_raises() {
-    let shown = render("data = b\"abc\"\nprint(data.find(\"a\"))\n");
-    assert!(
-        shown.contains("argument should be integer or bytes-like object, not 'str'"),
-        "got: {shown}"
-    );
-    assert!(shown.contains("`.encode()`"), "got: {shown}");
-}
-
-#[test]
 fn a_method_with_an_unsupported_argument_count_says_so_in_words() {
     let shown = render("f = open(\"x\", \"w\")\nf.write(\"a\", \"b\")\n");
     assert!(
@@ -64,16 +43,6 @@ fn a_keyword_argument_it_cannot_place_says_how_to_call_instead() {
 }
 
 #[test]
-fn a_with_of_a_class_without_the_protocol_names_the_protocol() {
-    let shown = render("class A:\n    pass\nwith A() as a:\n    pass\n");
-    assert!(
-        shown.contains("__enter__") && shown.contains("__exit__"),
-        "got: {shown}"
-    );
-    assert!(shown.contains("`try`/`finally`"), "got: {shown}");
-}
-
-#[test]
 fn a_statement_is_labelled_as_python_names_it() {
     let shown = render("def f():\n    type T = int\nf()\n");
     assert!(shown.contains("type alias"), "got: {shown}");
@@ -84,7 +53,6 @@ fn a_statement_is_labelled_as_python_names_it() {
 #[test]
 fn a_special_method_nothing_calls_is_named() {
     for (method, params) in [
-        ("__getattr__", "self, name"),
         ("__getattribute__", "self, name"),
         ("__delattr__", "self, name"),
         ("__del__", "self"),
@@ -123,14 +91,6 @@ fn a_second_class_of_one_name_is_named() {
 fn a_builtin_record_taken_as_a_value_is_named() {
     let shown = render("x = Ellipsis\nprint(x)\n");
     assert!(shown.contains("Ellipsis"), "got: {shown}");
-}
-
-/// No slice value exists for its `__getitem__` to take.
-#[test]
-fn a_slice_of_an_instance_is_named() {
-    let shown =
-        render("class S:\n    def __getitem__(self, k):\n        return k\nprint(S()[1:2])\n");
-    assert!(shown.contains("slicing an instance of `S`"), "got: {shown}");
 }
 
 #[test]

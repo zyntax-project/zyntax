@@ -189,9 +189,7 @@ fn merge(
     class.primary = Some(primary.clone());
     let copies = RefCell::new(BTreeMap::new());
     let merger = Merger {
-        class: name,
         order: &class.order,
-        members: &class.members,
         stays: &stays,
         classes,
         copies: &copies,
@@ -253,9 +251,7 @@ fn merge(
 }
 
 struct Merger<'a> {
-    class: &'a str,
     order: &'a [String],
-    members: &'a BTreeMap<String, Member>,
     stays: &'a [&'a str],
     classes: &'a HashMap<String, Class>,
     /// What is copied under another name, by class and name.
