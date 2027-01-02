@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exits of each speed-suite program: overflow arms, pending arms, values
 carried and arms refused, summed over the functions compiled in one run."""
+import collections
 import importlib.util
 import os
 import re
@@ -27,6 +28,8 @@ for name, (kernel, extra, _, files) in speed.SUITE.items():
     rows = [[int(x) for x in m.groups()[1:]] for m in map(line.match, p.stderr.splitlines()) if m]
     sums = [sum(c) for c in zip(*rows)] or [0] * 5
     print(f"{name:24}{len(rows):>10}" + "".join(f"{s:>10}" for s in sums) + (f"   exit {p.returncode}" if p.returncode else ""))
+    after = collections.Counter(l[19:] for l in p.stderr.splitlines() if l.startswith("[int_exit] follows "))
+    print("    after", dict(after.most_common(14)))
     for l in p.stderr.splitlines():
         if l.startswith("[int_exit]") and "refused" in l and not line.match(l):
             why[name + " " + l] = 1

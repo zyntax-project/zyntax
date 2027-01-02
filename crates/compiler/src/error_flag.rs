@@ -618,17 +618,27 @@ fn is_null(f: &HirFunction, id: HirId) -> bool {
     )
 }
 
-/// Whether `inst` runs code its function cannot see: a call through a
-/// pointer or by name, a suspension. A call to a function is not one.
-pub(crate) fn runs_unseen(inst: &HirInstruction) -> bool {
-    let called = matches!(
-        inst,
+/// Whether `inst` runs code its function cannot name: a call through a
+/// pointer, a suspension.
+pub(crate) fn runs_handed(inst: &HirInstruction) -> bool {
+    let HirInstruction::Call { callee, .. } = inst else {
+        return effect_of(inst, &HashMap::default()) == Effect::Unknown;
+    };
+    matches!(
+        callee,
+        HirCallable::Indirect(_) | HirCallable::Intrinsic(Intrinsic::Yield | Intrinsic::Await)
+    )
+}
+
+/// The name `inst` calls a function outside the module by.
+pub(crate) fn runs_named(inst: &HirInstruction) -> Option<&str> {
+    match inst {
         HirInstruction::Call {
-            callee: HirCallable::Function(_),
+            callee: HirCallable::Symbol(name),
             ..
-        }
-    );
-    !called && effect_of(inst, &HashMap::default()) == Effect::Unknown
+        } if !is_leaf_symbol(name) => Some(name),
+        _ => None,
+    }
 }
 
 /// The branches of `f` on whether the flag is set: the block, where it goes

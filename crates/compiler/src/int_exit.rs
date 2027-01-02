@@ -87,9 +87,9 @@ pub fn run_module(module: &mut HirModule, reach: Option<&Reach>) -> IntExitStats
             .functions
             .iter()
             .filter(|(id, f)| reach.may_leave(**id, f))
-            .map(|(id, _)| *id)
+            .map(|(id, f)| (*id, f.name.as_str()))
             .collect(),
-        unseen: reach.overflows,
+        reach,
     };
     for f in module.functions.values_mut() {
         if f.attributes.int_exits || f.is_external || f.blocks.is_empty() {
@@ -119,11 +119,17 @@ fn hook_of(module: &HirModule) -> Option<HirId> {
 /// has its caller to follow.
 #[derive(Debug, Default)]
 pub struct Reach {
-    /// Whether any function with exits tests for overflow. What a function
-    /// of the program is handed to may call any of them.
-    overflows: bool,
     /// The functions with exits, and whether each can be left.
     own: HashMap<HirId, bool>,
+    /// The names of those that can.
+    named: std::collections::HashSet<String>,
+    /// Whether one of them has its address taken, so that code a function
+    /// is handed can be left.
+    handed: bool,
+}
+
+fn has_exits(f: &HirFunction) -> bool {
+    !f.attributes.int_exits && !f.is_external && !f.blocks.is_empty()
 }
 
 impl Reach {
@@ -133,51 +139,88 @@ impl Reach {
         if hook_of(module).is_none() {
             return reach;
         }
-        let own =
-            |f: &HirFunction| !f.attributes.int_exits && !f.is_external && !f.blocks.is_empty();
+        let mut by_name: std::collections::HashMap<&str, HirId> = Default::default();
+        for (id, f) in module.functions.iter().filter(|(_, f)| has_exits(f)) {
+            by_name.extend(f.name.as_str().map(|name| (name, *id)));
+        }
         let mut callers: HashMap<HirId, Vec<HirId>> = HashMap::default();
-        let mut unseen: Vec<HirId> = Vec::new();
+        let mut handed: Vec<HirId> = Vec::new();
         let mut work: Vec<HirId> = Vec::new();
-        for (&id, f) in module.functions.iter().filter(|(_, f)| own(f)) {
+        for (&id, f) in module.functions.iter().filter(|(_, f)| has_exits(f)) {
             reach.own.insert(id, false);
-            let (mut overflows, mut runs_unseen) = (false, false);
+            let (mut overflows, mut runs_handed) = (false, false);
+            let mut calls = |callee: HirId| callers.entry(callee).or_default().push(id);
             for inst in f.blocks.values().flat_map(|b| &b.instructions) {
                 overflows |= overflow_test(inst).is_some();
-                if let Some(callee) = direct_callee(inst) {
-                    match module.functions.get(&callee) {
-                        Some(g) if own(g) => callers.entry(callee).or_default().push(id),
-                        Some(g) => runs_unseen |= hands_on(g),
-                        None => runs_unseen = true,
+                runs_handed |= crate::error_flag::runs_handed(inst);
+                if let Some(&callee) =
+                    crate::error_flag::runs_named(inst).and_then(|name| by_name.get(name))
+                {
+                    calls(callee);
+                }
+                let Some(callee) = direct_callee(inst) else {
+                    continue;
+                };
+                let Some(g) = module.functions.get(&callee) else {
+                    runs_handed = true;
+                    continue;
+                };
+                if has_exits(g) {
+                    calls(callee);
+                } else if g.is_external {
+                    if let Some(&named) = g.name.as_str().and_then(|name| by_name.get(name)) {
+                        calls(named);
                     }
+                } else if let Some(unseen) = &g.attributes.unseen {
+                    runs_handed |= unseen.handed;
+                    let named = unseen.named.iter();
+                    named
+                        .filter_map(|name| by_name.get(name.as_str()))
+                        .for_each(|&callee| calls(callee));
                 } else {
-                    runs_unseen |= crate::error_flag::runs_unseen(inst);
+                    runs_handed |= !g.attributes.int_exits;
                 }
             }
             if overflows {
-                reach.overflows = true;
                 work.push(id);
             }
-            if runs_unseen {
-                unseen.push(id);
+            if runs_handed {
+                handed.push(id);
             }
         }
-        if reach.overflows {
-            work.extend(unseen);
+        if work.is_empty() {
+            return reach;
         }
+        let taken = crate::dce::address_taken_functions(module);
         while let Some(id) = work.pop() {
-            if let Some(leaves) = reach.own.get_mut(&id)
-                && !std::mem::replace(leaves, true)
-            {
-                work.extend(callers.get(&id).into_iter().flatten());
+            let Some(leaves) = reach.own.get_mut(&id) else {
+                continue;
+            };
+            if std::mem::replace(leaves, true) {
+                continue;
+            }
+            let name = module.functions[&id].name.as_str();
+            reach.named.extend(name.map(str::to_string));
+            work.extend(callers.get(&id).into_iter().flatten());
+            if !reach.handed && taken.contains(&id) {
+                reach.handed = true;
+                work.append(&mut handed);
             }
         }
         reach
     }
 
     fn may_leave(&self, id: HirId, f: &HirFunction) -> bool {
-        match self.own.get(&id) {
-            Some(leaves) => *leaves,
-            None => self.overflows && hands_on(f),
+        if let Some(leaves) = self.own.get(&id) {
+            *leaves
+        } else if f.is_external {
+            f.name
+                .as_str()
+                .is_some_and(|name| self.named.contains(name))
+        } else if let Some(unseen) = &f.attributes.unseen {
+            (unseen.handed && self.handed) || unseen.named.iter().any(|n| self.named.contains(n))
+        } else {
+            self.handed && !f.attributes.int_exits
         }
     }
 }
@@ -192,58 +235,66 @@ fn direct_callee(inst: &HirInstruction) -> Option<HirId> {
     }
 }
 
-/// Whether `f`, a function without exits, may run one that has them.
-fn hands_on(f: &HirFunction) -> bool {
-    if f.is_external {
-        !f.attributes.nothrow
-    } else {
-        f.attributes.runs_unseen || !f.attributes.int_exits
-    }
-}
-
-/// Marks each function of `module`, a library, that may run code the
-/// library does not hold.
-pub fn record_runs_unseen(module: &mut HirModule) {
+/// Records on each function of `module`, a library, what code the library
+/// does not hold a call of it may run.
+pub fn record_unseen(module: &mut HirModule) {
+    use std::collections::BTreeSet;
     let mut callers: HashMap<HirId, Vec<HirId>> = HashMap::default();
-    let mut work: Vec<HirId> = Vec::new();
+    let mut found: HashMap<HirId, (BTreeSet<String>, bool)> = HashMap::default();
     for (&id, f) in &module.functions {
-        let mut unseen = false;
+        let (mut named, mut handed) = (BTreeSet::new(), false);
         for inst in f.blocks.values().flat_map(|b| &b.instructions) {
-            match direct_callee(inst) {
-                Some(callee) => match module.functions.get(&callee) {
-                    Some(g) if g.is_external => unseen |= !g.attributes.nothrow,
+            handed |= crate::error_flag::runs_handed(inst);
+            named.extend(crate::error_flag::runs_named(inst).map(str::to_string));
+            if let Some(callee) = direct_callee(inst) {
+                match module.functions.get(&callee) {
+                    Some(g) if g.is_external => {
+                        named.extend(g.name.as_str().map(str::to_string));
+                    }
                     Some(_) => callers.entry(callee).or_default().push(id),
-                    None => unseen = true,
-                },
-                None => unseen |= crate::error_flag::runs_unseen(inst),
+                    None => handed = true,
+                }
             }
         }
-        if unseen {
-            work.push(id);
+        if handed || !named.is_empty() {
+            found.insert(id, (named, handed));
         }
     }
+    let mut work: Vec<HirId> = found.keys().copied().collect();
     while let Some(id) = work.pop() {
-        if let Some(f) = module.functions.get_mut(&id)
-            && !std::mem::replace(&mut f.attributes.runs_unseen, true)
-        {
-            work.extend(callers.get(&id).into_iter().flatten());
+        let (named, handed) = found[&id].clone();
+        for &caller in callers.get(&id).into_iter().flatten() {
+            let into = found.entry(caller).or_default();
+            let before = (into.0.len(), into.1);
+            into.0.extend(named.iter().cloned());
+            into.1 |= handed;
+            if before != (into.0.len(), into.1) {
+                work.push(caller);
+            }
         }
+    }
+    for (id, (named, handed)) in found {
+        module.functions[&id].attributes.unseen = Some(Box::new(crate::hir::UnseenCode {
+            named: named.into_iter().collect(),
+            handed,
+        }));
     }
 }
 
 /// What the calls of one module can come back from.
-struct Calls {
-    leaving: HashSet<HirId>,
-    /// Whether code a call's function cannot be told from may be left.
-    unseen: bool,
+struct Calls<'a> {
+    /// The functions that can be left, with their names.
+    leaving: HashMap<HirId, Option<&'static str>>,
+    reach: &'a Reach,
 }
 
-impl Calls {
+impl Calls<'_> {
     fn may_leave(&self, inst: &HirInstruction) -> bool {
-        match direct_callee(inst) {
-            Some(callee) => self.leaving.contains(&callee),
-            None => self.unseen && crate::error_flag::runs_unseen(inst),
+        if let Some(callee) = direct_callee(inst) {
+            return self.leaving.contains_key(&callee);
         }
+        (self.reach.handed && crate::error_flag::runs_handed(inst))
+            || crate::error_flag::runs_named(inst).is_some_and(|n| self.reach.named.contains(n))
     }
 }
 
@@ -256,7 +307,7 @@ struct Site {
 }
 
 /// The arms of `func` that a wide body could go on from.
-fn sites(func: &HirFunction, flag: Option<HirId>, calls: &Calls) -> Vec<Site> {
+fn sites(func: &HirFunction, flag: Option<HirId>, calls: &Calls<'_>) -> Vec<Site> {
     let tests: HashSet<HirId> = func
         .blocks
         .values()
@@ -307,7 +358,7 @@ fn follows_leaving(
     func: &HirFunction,
     from: HirId,
     checked: &HashSet<HirId>,
-    calls: &Calls,
+    calls: &Calls<'_>,
 ) -> bool {
     let mut seen: HashSet<HirId> = HashSet::default();
     let mut work = vec![from];
@@ -315,7 +366,11 @@ fn follows_leaving(
         let Some(block) = func.blocks.get(&b).filter(|_| seen.insert(b)) else {
             continue;
         };
-        if block.instructions.iter().any(|i| calls.may_leave(i)) {
+        if let Some(call) = block.instructions.iter().find(|i| calls.may_leave(i)) {
+            if trace() {
+                let name = direct_callee(call).and_then(|id| calls.leaving[&id]);
+                eprintln!("[int_exit] follows {}", name.unwrap_or("a pointer"));
+            }
             return true;
         }
         let before = block.predecessors.iter().filter(|p| !checked.contains(*p));
@@ -328,7 +383,7 @@ fn run_function(
     func: &mut HirFunction,
     hook: HirId,
     flag: Option<HirId>,
-    calls: &Calls,
+    calls: &Calls<'_>,
 ) -> IntExitStats {
     let mut stats = IntExitStats::default();
     // A test its operands' ranges decide has no arm to leave from.

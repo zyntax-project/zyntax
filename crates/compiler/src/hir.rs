@@ -2506,14 +2506,24 @@ pub struct FunctionAttributes {
     /// The body has been through [`crate::int_exit`], or is not to go.
     #[serde(default)]
     pub int_exits: bool,
-    /// A call may run code from outside the module the body was built in:
-    /// found of the body then ([`crate::int_exit::record_runs_unseen`]).
+    /// What code from outside the module the body was built in a call may
+    /// run, found then ([`crate::int_exit::record_unseen`]).
     #[serde(default)]
-    pub runs_unseen: bool,
+    pub unseen: Option<Box<UnseenCode>>,
     /// On a signature shell standing for a body kept elsewhere, what
     /// that body refers to.
     #[serde(default)]
     pub shell_refs: Option<Box<ShellRefs>>,
+}
+
+/// What a body runs, by itself or through what it calls, that the module it
+/// was built in does not hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnseenCode {
+    /// The functions it declares and another module defines.
+    pub named: Vec<String>,
+    /// Whether it calls through a pointer, or is suspended.
+    pub handed: bool,
 }
 
 /// What a body refers to, recorded on the signature shell that stands

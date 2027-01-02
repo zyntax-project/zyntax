@@ -2060,7 +2060,7 @@ pub fn run_snapshot_opts_cancellable(
 /// links the module later walks only its own functions. For a module
 /// about to be stored; see `FunctionAttributes::optimized`.
 pub fn mark_optimized(module: &mut HirModule) {
-    int_exit::record_runs_unseen(module);
+    int_exit::record_unseen(module);
     for func in module.functions.values_mut() {
         func.attributes.optimized = true;
         func.attributes.int_exits = true;
