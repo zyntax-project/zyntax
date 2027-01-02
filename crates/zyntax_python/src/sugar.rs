@@ -226,6 +226,12 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
         }
         for m in &kept {
             if let py::Stmt::FunctionDef(f) = m
+                && f.parameters.vararg.is_none()
+                && f.parameters.kwarg.is_none()
+            {
+                info.methods.insert(f.name.to_string());
+            }
+            if let py::Stmt::FunctionDef(f) = m
                 && let Some(this) = f.parameters.args.first().map(|p| p.parameter.name.as_str())
             {
                 assigned_on(&f.body, this, &mut info.assigns);
@@ -347,10 +353,11 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     let mut plain: HashSet<(String, String)> = HashSet::default();
     let mut accessors: HashMap<String, Vec<(String, bool)>> = HashMap::default();
     for c in &class_info {
-        for p in getters
-            .iter()
-            .filter(|p| c.assigns.contains(*p) || c.constants.contains(*p))
-        {
+        for p in getters.iter().filter(|p| {
+            [&c.assigns, &c.constants, &c.methods]
+                .iter()
+                .any(|h| h.contains(*p))
+        }) {
             let line = &lineage[&c.name];
             let owns = |of: &[String]| of.iter().filter_map(info_of).any(|i| i.props.contains(p));
             if owns(line) {
@@ -377,8 +384,26 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             _ => None,
         })
         .collect();
+    let methods = body
+        .iter()
+        .filter_map(|s| match s {
+            py::Stmt::ClassDef(c) => Some(&c.body),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|s| match s {
+            py::Stmt::FunctionDef(f) => Some(f.name.to_string()),
+            _ => None,
+        })
+        .chain(
+            crate::varargs::BUILTIN_METHODS
+                .iter()
+                .map(|m| m.to_string()),
+        )
+        .collect();
     let rewriter = Rewriter {
         plain,
+        methods,
         getters,
         setters,
         classes,
@@ -523,6 +548,25 @@ fn decorated_with(f: &py::StmtFunctionDef, name: &str) -> bool {
         .any(|d| matches!(&d.expression, py::Expr::Name(n) if n.id.as_str() == name))
 }
 
+fn one_parameter(name: &str, range: ruff_text_size::TextRange) -> py::Parameters {
+    let mut parameters = py::Parameters {
+        range,
+        ..Default::default()
+    };
+    parameters.args.push(py::ParameterWithDefault {
+        range,
+        node_index: Default::default(),
+        parameter: py::Parameter {
+            range,
+            node_index: Default::default(),
+            name: py::Identifier::new(name, range),
+            annotation: None,
+        },
+        default: None,
+    });
+    parameters
+}
+
 /// A property accessor: `@property` is the getter, `@name.setter` on
 /// `def name` the setter. Returns the property's name and which.
 fn property_accessor(f: &py::StmtFunctionDef) -> Option<(String, bool)> {
@@ -653,6 +697,8 @@ struct ClassInfo {
     assigns: HashSet<String>,
     /// The attributes its body gives the class itself.
     constants: HashSet<String>,
+    /// Its methods that take no `*args`, which are values of their own.
+    methods: HashSet<String>,
 }
 
 /// The attributes `body` assigns on the name `this`.
@@ -680,6 +726,8 @@ fn assigned_on(body: &[py::Stmt], this: &str, out: &mut HashSet<String>) {
 }
 
 struct Rewriter {
+    /// The names some class or builtin type has a method of.
+    methods: HashSet<String>,
     /// The classes whose methods reach an attribute of a property's name
     /// as an attribute, with the name.
     plain: HashSet<(String, String)>,
@@ -1528,6 +1576,66 @@ impl Transformer for Rewriter {
                 } else {
                     method_call(object, &get, Vec::new(), range)
                 };
+            }
+            // `obj.p(args)` of a property calls what the property gives.
+            // Where some class or builtin type has a method `p`, the
+            // receiver is asked which it is.
+            py::Expr::Call(c)
+                if let py::Expr::Attribute(a) = &*c.func
+                    && self.getters.contains(a.attr.as_str())
+                    && !is_super(&a.value)
+                    && !self.is_plain(a)
+                    && !self.names_module_or_class(&a.value) =>
+            {
+                let range = c.range();
+                for arg in c.arguments.args.iter_mut() {
+                    self.visit_expr(arg);
+                }
+                for k in c.arguments.keywords.iter_mut() {
+                    self.visit_expr(&mut k.value);
+                }
+                let py::Expr::Attribute(a) = &mut *c.func else {
+                    unreachable!("an attribute")
+                };
+                self.visit_expr(&mut a.value);
+                let get = format!("{}$get", a.attr);
+                let mixed = self.methods.contains(a.attr.as_str());
+                // Named once more by the test, so evaluated ahead of it.
+                let once = mixed && !a.value.is_name_expr();
+                let held = "receiver$held";
+                let object = once.then(|| std::mem::replace(&mut *a.value, name_expr(held, range)));
+                let receiver = (*a.value).clone();
+                let mut given = c.clone();
+                *given.func = method_call(receiver.clone(), &get, Vec::new(), range);
+                let given = py::Expr::Call(given);
+                *e = if mixed {
+                    py::Expr::If(py::ExprIf {
+                        node_index: Default::default(),
+                        range,
+                        test: Box::new(crate::spreads::call(
+                            "hasattr",
+                            vec![receiver, crate::spreads::key(&get, range)],
+                            range,
+                        )),
+                        body: Box::new(given),
+                        orelse: Box::new(py::Expr::Call(c.clone())),
+                    })
+                } else {
+                    given
+                };
+                if let Some(object) = object {
+                    let body = std::mem::replace(e, name_expr("_", range));
+                    let mut call = crate::spreads::call("_", vec![object], range);
+                    if let py::Expr::Call(c) = &mut call {
+                        *c.func = py::Expr::Lambda(py::ExprLambda {
+                            node_index: Default::default(),
+                            range,
+                            parameters: Some(Box::new(one_parameter(held, range))),
+                            body: Box::new(body),
+                        });
+                    }
+                    *e = call;
+                }
             }
             // A call of an attribute is a method call: the receiver and
             // the arguments are rewritten, not the callee.

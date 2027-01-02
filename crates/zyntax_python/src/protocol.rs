@@ -38,7 +38,6 @@ const REFUSED: &[&str] = &[
     "__floor__",
     "__fspath__",
     "__get__",
-    "__getattr__",
     "__getattribute__",
     "__instancecheck__",
     "__missing__",
