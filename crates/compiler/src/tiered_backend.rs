@@ -2172,6 +2172,10 @@ impl TieredBackend {
         });
         // Joined with the workers, whether the module compiled or not.
         self.warm_up.extend(early_resume);
+        // A module that did not compile is not one a rebuild restores.
+        if placed.is_err() {
+            self.loaded.pop();
+        }
         for (id, entry) in placed? {
             if let Some(function) = self.functions.get(&id) {
                 function.bound.bead().eager_install(entry as *mut ());
@@ -3554,6 +3558,12 @@ impl TieredBackend {
             // lazy function's stub, made now if it has none.
             self.cranelift.with_lock(|be| be.entry_or_stub(func_id))
         })
+    }
+
+    /// Why `func_id` has no code, when the ground tier tried to compile it.
+    pub fn failure(&self, func_id: HirId) -> Option<String> {
+        self.cranelift
+            .with_lock(|be| be.failure(func_id).map(str::to_owned))
     }
 
     /// The reload cell holding `func_id`'s current entry. The cell is stable

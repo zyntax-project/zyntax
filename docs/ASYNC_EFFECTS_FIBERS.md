@@ -411,6 +411,8 @@ A poll function is `extern "C" fn(state_machine: *mut u8) -> i64`, pinned to the
 
 The entry allocates the state machine and a 16-byte promise `{ state_machine @0, poll_fn @8 }` and returns the promise. `ZyntaxPromise::from_async_call` (`crates/zyntax_embed/src/runtime/promise.rs`) copies both fields and frees the 16 bytes at once. `ZyntaxPromise::poll` calls the poll function once and maps the result: 0 is Pending, a negative value other than `i64::MIN` is `Failed("Async operation failed with code N")`, and anything else is `Ready(ZyntaxValue::Int(v))` with the value the code stands for.
 
+A promise always has a poll function. When the baseline fails to compile one, `CraneliftBackend::compile_module` fails with the name of the async function and the reason. A poll function the baseline only has no encoding for is recorded in `declined_functions` and the module still compiles; the promise of such a call is `Failed`. `call_async` on a function that does not give a promise calls it and returns a promise that is already `Ready` with its result.
+
 `PromiseInner::drop` frees the state machine once the task is not Pending, on the thread that ran it, and only when `host_futures::sm_is_referenced` says no table still names it (a parked future, a latched completion, a handler-performer pairing). Before freeing, it clears the task's own completion latch, since a later allocation at the same address would otherwise look already complete.
 
 ### 6.4 Await

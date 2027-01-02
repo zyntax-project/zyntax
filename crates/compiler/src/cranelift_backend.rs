@@ -348,6 +348,32 @@ impl CraneliftBackend {
     pub fn failure(&self, id: HirId) -> Option<&str> {
         self.failures.get(&id).map(String::as_str)
     }
+
+    /// Fail on a function of `module` that gives a promise when what polls
+    /// the promise has a defect: its address would be null, and the promise
+    /// never run. What this backend declined another may compile.
+    fn check_poll_functions(&self, module: &HirModule) -> CompilerResult<()> {
+        if self.failures.is_empty() {
+            return Ok(());
+        }
+        for function in module.functions.values() {
+            if !function.signature.gives_promise() {
+                continue;
+            }
+            for inst in function.blocks.values().flat_map(|b| &b.instructions) {
+                if let HirInstruction::CreateClosure { function: poll, .. } = inst
+                    && !self.declined_functions.contains(poll)
+                    && let Some(why) = self.failure(*poll)
+                {
+                    return Err(CompilerError::CodeGen(format!(
+                        "'{}' could not be compiled: {why}",
+                        function.name.resolve_global().unwrap_or_default()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Number of function bodies skipped by Cranelift due to recoverable codegen errors.
@@ -1930,6 +1956,8 @@ impl CraneliftBackend {
                 if self.lazy_functions.contains(id) {
                     continue;
                 }
+                self.failures.remove(id);
+                self.declined_functions.remove(id);
                 // Skip functions that fail to compile (e.g., signature mismatches with ZRTL)
                 let body_result = self.compile_function_body(*id, function, module);
                 if trace_skip {
@@ -1971,6 +1999,7 @@ impl CraneliftBackend {
         if self.portable.is_some() {
             return Ok(());
         }
+        self.check_poll_functions(module)?;
         // A lazy function whose address a table or a vtable holds is
         // referenced by data the finalisation resolves against its own
         // symbol, so that symbol is defined as the stub now; the rest

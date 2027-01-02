@@ -293,7 +293,7 @@ impl ZyntaxRuntime {
                 // Store the function signature for later use in call/call_async
                 let native_sig = NativeSignature::from_hir_signature(&func.signature);
                 self.function_signatures.insert(name.clone(), native_sig);
-                if super::gives_promise(&func.signature) {
+                if func.signature.gives_promise() {
                     self.promise_functions.insert(name.clone());
                 } else {
                     self.promise_functions.remove(&name);
@@ -841,6 +841,12 @@ impl ZyntaxRuntime {
     /// let result: String = promise.await_result()?;
     /// ```
     pub fn call_async(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxPromise> {
+        // A function that gives its result rather than a promise is called, and
+        // its promise is settled.
+        if self.function_signatures.contains_key(name) && !self.promise_functions.contains(name) {
+            return Ok(ZyntaxPromise::ready(self.call_raw(name, args)?));
+        }
+
         // First, try the new Promise-based ABI:
         // The async function directly returns *Promise<T>
         if let Some(func_ptr) = self.get_function_ptr(name) {

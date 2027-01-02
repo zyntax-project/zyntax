@@ -457,6 +457,20 @@ pub struct HirFunctionSignature {
     pub is_pure: bool,
 }
 
+impl HirFunctionSignature {
+    /// Whether a call gives a promise: the address of a state machine and of
+    /// the function that polls it.
+    pub fn gives_promise(&self) -> bool {
+        match self.returns.first() {
+            Some(HirType::Promise(_)) => true,
+            Some(HirType::Ptr(to)) => matches!(&**to, HirType::Struct(s)
+                if s.name.and_then(|n| n.resolve_global()).as_deref() == Some("Promise")
+                    && matches!(&s.fields[..], [HirType::Ptr(_), HirType::Function(_)])),
+            _ => false,
+        }
+    }
+}
+
 /// Method signature for trait/interface methods
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HirMethodSignature {

@@ -156,7 +156,17 @@ unsafe fn take_promise(promise: *mut u8) -> (*mut u8, *const u8) {
 /// Global task ID counter for promise wakers
 static NEXT_TASK_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// What a promise fails with when nothing can poll its state machine.
+const NO_POLL_FUNCTION: &str = "the function that polls this promise has no compiled code";
+
 impl ZyntaxPromise {
+    /// The promise of a call that has already given `value`.
+    pub(crate) fn ready(value: ZyntaxValue) -> Self {
+        let promise = Self::new(std::ptr::null(), Vec::new());
+        lock(&promise.state).unwrap().state = PromiseState::Ready(value);
+        promise
+    }
+
     /// Create a new promise for an async function call
     fn new(func_ptr: *const u8, args: Vec<DynamicValue>) -> Self {
         let task_id = NEXT_TASK_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -236,7 +246,11 @@ impl ZyntaxPromise {
                     Some(poll_fn)
                 },
                 args,
-                state: PromiseState::Pending,
+                state: if poll_fn.is_null() {
+                    PromiseState::Failed(NO_POLL_FUNCTION.to_string())
+                } else {
+                    PromiseState::Pending
+                },
                 state_machine: if state_machine.is_null() {
                     None
                 } else {
@@ -340,9 +354,7 @@ impl ZyntaxPromise {
                     }
                 }
             } else {
-                // No poll function available, mark as complete with void
-                // This handles sync functions wrapped as async
-                inner.state = PromiseState::Ready(ZyntaxValue::Void);
+                inner.state = PromiseState::Failed(NO_POLL_FUNCTION.to_string());
             }
         } else {
             // Initialize the state machine on first poll

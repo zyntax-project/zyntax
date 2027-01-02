@@ -812,7 +812,7 @@ impl TieredRuntime {
 
                 // Store the function signature for later use in call/call_async
                 let native_sig = NativeSignature::from_hir_signature(&func.signature);
-                if super::gives_promise(&func.signature) {
+                if func.signature.gives_promise() {
                     self.promise_functions.insert(name.clone());
                 } else {
                     self.promise_functions.remove(&name);
@@ -946,6 +946,18 @@ impl TieredRuntime {
             .and_then(|id| self.backend.get_function_pointer(*id))
     }
 
+    /// The error of a call to `name`, which has no code: what compiling it
+    /// failed with, when it did.
+    fn no_code(&self, name: &str) -> RuntimeError {
+        self.function_ids
+            .get(name)
+            .and_then(|id| self.backend.failure(*id))
+            .map_or_else(
+                || RuntimeError::FunctionNotFound(name.to_string()),
+                |why| RuntimeError::Execution(format!("'{name}' could not be compiled: {why}")),
+            )
+    }
+
     /// Call a function by name with automatic type conversion
     ///
     /// This also records the call for profiling, which may trigger
@@ -1050,7 +1062,7 @@ impl TieredRuntime {
         let ptr = self
             .backend
             .get_function_pointer(*func_id)
-            .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+            .ok_or_else(|| self.no_code(name))?;
 
         // If we have a recorded HIR-derived signature, the function uses
         // the native scalar/pointer ABI rather than the DynamicValue ABI.
@@ -1085,6 +1097,12 @@ impl TieredRuntime {
     /// - The Promise contains everything needed to poll for completion
     /// - No `_new`/`_poll` naming convention needed
     pub fn call_async(&self, name: &str, args: &[ZyntaxValue]) -> RuntimeResult<ZyntaxPromise> {
+        // A function that gives its result rather than a promise is called, and
+        // its promise is settled.
+        if self.function_signatures.contains_key(name) && !self.promise_functions.contains(name) {
+            return Ok(ZyntaxPromise::ready(self.call_raw(name, args)?));
+        }
+
         // First, try the new Promise-returning API
         // The async function directly returns Promise<T> = {state_machine_ptr, poll_fn_ptr}
         if let Some(func_id) = self.function_ids.get(name) {
@@ -1092,7 +1110,7 @@ impl TieredRuntime {
             let func_ptr = self
                 .backend
                 .get_function_pointer(*func_id)
-                .ok_or_else(|| RuntimeError::FunctionNotFound(name.to_string()))?;
+                .ok_or_else(|| self.no_code(name))?;
 
             // Look up the stored signature for this function
             let signature = self
