@@ -741,38 +741,36 @@ pub extern "C" fn __zyntax_effect_resume(resume_struct: *mut u8, value: i64) -> 
             );
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let (task, resuming) = (
+            crate::host_futures::current_task_id(),
+            crate::host_futures::handlers_of(r.state_machine_ptr),
+        );
         let mut iter = 0u32;
         loop {
             if let Some(value) = crate::host_futures::polled(poll_fn(r.state_machine_ptr)) {
                 return value;
             }
-            // Pending. If the resumed caller reached a real suspension
-            // point after this resume — an `await` inside the `@effect`
-            // fn continuation — its poll fn parked on a future in the
-            // timer queue. Rather than busy-spin the poll fn (which never
-            // makes progress on its own; the timer queue is what advances
-            // the awaited future), cooperatively drive the nearest timer
-            // and re-poll. This is the parking-handler substrate: a
-            // continuation that awaits no longer burns LOOP_BUDGET and
-            // panics — it waits out its timer and resumes. Driving the
-            // timer may advance a different task's SM (interleaving); the
-            // handler-segment bracket inside `drive_next_timer_with_task`
-            // keeps each task's `with`-block state isolated across that.
+            // Pending. A machine that waits on a future or a handler is
+            // advanced by what it waits on, and only that may poll it: a poll
+            // here would run past the await. So drive timers until it waits no
+            // more. One may belong to another task, which its handler-segment
+            // bracket keeps apart. A machine that finished meanwhile left its
+            // value and must not be polled again.
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if crate::host_futures::has_pending_timers() {
-                    let _ = crate::host_futures::drive_next_timer_with_task();
-                    // The drive may have resolved THIS SM's own awaited future,
-                    // polling it to Ready from inside `resolve_future`. If so,
-                    // that completion is recorded by SM ptr — take it and
-                    // return WITHOUT re-polling. Re-polling a finished SM
-                    // re-enters its post-await region and, e.g., re-resumes a
-                    // fiber the scope-exit already freed (a UAF abort on the
-                    // `perform -> resume -> await -> fiber.next()` composition).
+                let mut drove = false;
+                while crate::host_futures::machine_waits(r.state_machine_ptr, task, &resuming)
+                    && crate::host_futures::drive_next_timer_with_task().is_some()
+                {
+                    crate::host_futures::set_current_task_id(task);
                     if let Some(done) = crate::host_futures::take_sm_completion(r.state_machine_ptr)
                     {
                         return done;
                     }
+                    drove = true;
+                }
+                if drove {
                     continue;
                 }
             }

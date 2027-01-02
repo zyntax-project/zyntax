@@ -15,7 +15,7 @@
 #![cfg(feature = "krio-async-backend")]
 
 use zynml::{Grammar2, ZYNML_GRAMMAR};
-use zyntax_embed::{ZyntaxRuntime, ZyntaxValue, drive_tasks};
+use zyntax_embed::{PromiseRace, ZyntaxRuntime, ZyntaxValue, drive_tasks};
 
 /// Compile `src`, drive async `run` to completion, return its i64 result.
 fn run_program(src: &str) -> Option<i64> {
@@ -444,5 +444,52 @@ fn async_handler_op_awaits_then_resumes() {
         ),
         Some(7),
         "async handler op must await, then resume the performer to k(7)"
+    );
+}
+
+/// A task resumed by its own async handler, which then awaits a function that
+/// is ready at once, goes on without the timers of the other task.
+#[test]
+fn a_resumed_task_does_not_wait_out_another_tasks_timers() {
+    use std::time::{Duration, Instant};
+    let mut rt = ZyntaxRuntime::new().expect("rt");
+    rt.config_mut()
+        .builtins
+        .insert("sleep".into(), "__zyntax_async_set_timeout".into());
+    let program = Grammar2::from_source(ZYNML_GRAMMAR)
+        .expect("grammar")
+        .parse_with_filename(
+            r#"
+            effect E { def op(): i64 }
+            handler H for E {
+                async def op(k: Resume<i64>): i64 { await sleep(5) return k(7) }
+            }
+            async def next(x: i64): i64 { return x + 1 }
+            @effect(E)
+            async def quick(): i64 {
+                let mut v: i64 = 0
+                with H {
+                    let x = op()
+                    v = await next(x)
+                }
+                return v
+            }
+            async def slow(): i64 { await sleep(600) return 99 }
+            "#,
+            "<others_timers>",
+        )
+        .expect("parse");
+    rt.compile_typed_program(program).expect("compile");
+    let quick = rt.call_async("quick", &[]).expect("quick");
+    let slow = rt.call_async("slow", &[]).expect("slow");
+    let start = Instant::now();
+    let (first, value) = PromiseRace::new(vec![quick, slow])
+        .await_first()
+        .expect("a result");
+    assert_eq!((first, value.as_i64()), (0, Some(8)));
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "waited {:?}",
+        start.elapsed()
     );
 }

@@ -474,6 +474,33 @@ pub(crate) fn task_next_deadline(task_id: i64) -> Option<web_time::Instant> {
     })
 }
 
+/// The handlers that have yet to finish a perform of the machine at `sm`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn handlers_of(sm: *mut u8) -> Vec<usize> {
+    HANDLER_TO_PERFORMER.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|(_, (performer, _))| *performer == sm as usize)
+            .map(|(handler, _)| *handler)
+            .collect()
+    })
+}
+
+/// Whether the machine at `sm`, polled for `task_id`, waits on something that
+/// will poll it again: a future the task parked, its own or one of a function
+/// it awaits, or a handler of it. Those in `resuming` are running: they
+/// resumed the machine and wait on it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn machine_waits(sm: *mut u8, task_id: i64, resuming: &[usize]) -> bool {
+    FUTURE_TABLE.with(|t| {
+        t.borrow()
+            .values()
+            .any(|(p, _)| p.task_id == task_id || p.state_machine_ptr == sm)
+    }) || handlers_of(sm)
+        .iter()
+        .any(|handler| !resuming.contains(handler))
+}
+
 /// Whether a future `task_id` parked still waits to be resolved.
 pub(crate) fn task_has_parked(task_id: i64) -> bool {
     FUTURE_TABLE.with(|t| t.borrow().values().any(|(p, _)| p.task_id == task_id))
