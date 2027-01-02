@@ -59,6 +59,7 @@ class G:
             seq=lambda x:isinstance(x,(ast.List,ast.Constant,ast.Tuple,ast.ListComp)) and lit(x) is None
             if seq(e.left) or seq(e.right):
                 if isinstance(o,ast.Mult): s.size|={n for n,*_ in l+r}
+                elif FLAT: return l+r,f
                 return [],False
             if isinstance(o,ast.Div): return l+r,True
             if isinstance(o,(ast.Add,ast.Sub,ast.BitOr,ast.BitXor)):

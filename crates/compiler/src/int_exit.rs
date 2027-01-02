@@ -139,6 +139,8 @@ fn sites(func: &HirFunction, flag: Option<HirId>) -> Vec<Site> {
 
 pub fn run_function(func: &mut HirFunction, hook: HirId, flag: Option<HirId>) -> IntExitStats {
     let mut stats = IntExitStats::default();
+    // A test its operands' ranges decide has no arm to leave from.
+    crate::overflow_fold::run_function(func);
     let sites = sites(func, flag);
     if sites.is_empty() {
         return stats;
