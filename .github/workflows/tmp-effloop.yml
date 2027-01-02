@@ -1,0 +1,302 @@
+name: tmp effloop
+on:
+  push:
+    branches: [tmp-effloop]
+concurrency: { group: tmp-effloop, cancel-in-progress: true }
+permissions:
+  contents: read
+jobs:
+  native-platform-tests:
+    name: native tests (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    # A hung test must fail the job, not hold the runner for the six
+    # hours the default allows.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: native-${{ matrix.target }}
+
+      - name: Show Rust host and target
+        run: rustc -vV
+
+      - name: Run workspace tests
+        env:
+          RUST_MIN_STACK: 134217728
+        run: cargo test --workspace --no-fail-fast --lib --bins --tests --target ${{ matrix.target }}
+
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy (default features, no LLVM)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  typescript-conformance:
+    needs: lint
+    if: ${{ !cancelled() }}
+    name: native TypeScript conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build native frontend
+        id: build
+        run: cargo build -p zyntax_ts
+      - name: Install pinned reference compiler
+        id: reference
+        run: npm ci --prefix crates/zyntax_ts/conformance --ignore-scripts
+      - name: Test harness and reference compiler API
+        run: python3 -m unittest discover -s crates/zyntax_ts/conformance -p test_harness.py
+      - name: Compare native execution with TypeScript and Node
+        run: python3 crates/zyntax_ts/conformance/run.py --live
+      - name: Cache pinned official corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/typescript-conformance
+          key: typescript-corpus-${{ hashFiles('crates/zyntax_ts/conformance/upstream.json') }}
+      - name: Verify pinned official corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        run: python3 crates/zyntax_ts/conformance/fetch_upstream.py "$RUNNER_TEMP/typescript-conformance"
+      - name: Check official TypeScript conformance regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.reference.outcome == 'success' }}
+        run: >-
+          python3 crates/zyntax_ts/conformance/run.py
+          --upstream "$RUNNER_TEMP/typescript-conformance"
+          --upstream-pin crates/zyntax_ts/conformance/upstream.json
+          --regression-baseline crates/zyntax_ts/conformance/upstream-baseline.json
+          --jobs 4 --profile baseline
+          --out "$RUNNER_TEMP/typescript-upstream-results.json"
+      - name: Retain conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typescript-conformance
+          path: |
+            crates/zyntax_ts/conformance/results.json
+            ${{ runner.temp }}/typescript-upstream-results.json
+
+  backend-feature-matrix:
+    needs: typescript-conformance
+    if: ${{ !cancelled() }}
+    name: backend features (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - lane: default
+            cargo_features: ""
+          - lane: llvm-backend
+            cargo_features: "--features llvm-backend"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM 21 (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+
+      - name: Install static archives of LLVM's system libraries (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+
+      - name: Build zynml for selected backend lane
+        run: cargo check -p zynml ${{ matrix.cargo_features }}
+
+      - name: Run runtime-profile smoke test for selected backend lane
+        run: |
+          RUST_MIN_STACK=134217728 cargo test -p zynml ${{ matrix.cargo_features }} --test e2e_tests runtime::test_runtime_profile_tiered_development -- --nocapture
+
+      - name: Compare LLVM with the other tiers (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        env:
+          # Without node the random programs do not run.
+          ZYNTAX_REQUIRE_WASM_ENGINE: "1"
+        run: >-
+          cargo test -p zyntax_compiler --features llvm-backend,wasm-jit
+          --test tier_agreement --test wasm_random_programs
+
+      - name: Run effects, awaits and loops of async bodies (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        env:
+          RUST_MIN_STACK: 134217728
+        run: cargo test -p zynml --features llvm-backend --test async_effect_await_loops
+
+      # The build falls back to shared libraries and unpacked relocations
+      # when an archive or linker support is missing, so a fallback passes
+      # every other check. The launch cost depends on neither being loaded.
+      - name: Check that zylua links its libraries in and packs relocations (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        run: |
+          cargo build -p zyntax_lua --features llvm-backend --bin zylua
+          dynamic=$(readelf -d target/debug/zylua)
+          echo "$dynamic" | grep -E 'NEEDED|RELR'
+          if echo "$dynamic" | grep -E 'NEEDED.*\[lib(ffi|z|zstd|stdc\+\+)\.so'; then
+            echo "::error::a library that the build links in is loaded at launch"
+            exit 1
+          fi
+          if ! echo "$dynamic" | grep -q '(RELR)'; then
+            echo "::error::relative relocations are not packed"
+            exit 1
+          fi
+
+  wasm-backend:
+    needs: backend-feature-matrix
+    if: ${{ !cancelled() }}
+    name: wasm backend
+    runs-on: ubuntu-latest
+    env:
+      # Without node the tests skip the runs; here that is a failure.
+      ZYNTAX_REQUIRE_WASM_ENGINE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-backend
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Runs the relaxed SIMD instructions the backend emits.
+          node-version: "24"
+
+      - name: Test the emitter
+        run: cargo test -p zyntax_compiler --features wasm-jit --lib wasm_backend
+
+      - name: Run emitted modules and compare with the interpreter
+        run: >-
+          cargo test -p zyntax_compiler --features wasm-jit
+          --test wasm_control_flow --test wasm_program --test aggregate_storage
+          --test wasm_simd_verify --test wasm_random_programs
+          --test tier_agreement --test block_value_control_flow
+          --test interpreter_pointers --test interpreter_wasm_tier
+
+      - name: Compile programs to .wasm files and run them
+        run: cargo test -p zyntax_cli --features wasm-backend --test wasm_aot
+
+  wasm-headless-chrome:
+    needs: wasm-backend
+    if: ${{ !cancelled() }}
+    name: wasm headless-chrome smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-headless-chrome
+
+      # std::time's clocks panic on wasm32-unknown-unknown. On native,
+      # web_time::Instant is std::time::Instant, so only a wasm32 lint
+      # can refuse the std clock in the crates the shim links.
+      - name: Refuse std::time clocks in the wasm32 build
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/crates/zyntax_wasm/clippy-wasm32
+        run: >-
+          cargo clippy -p zyntax_wasm --lib --target wasm32-unknown-unknown --
+          -A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
+
+      # Pinned: the action's "latest" lookup can fall back to v0.9.1,
+      # whose wasm-opt rejects a module with more than one table.
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.1
+
+      - name: Build zyntax_wasm (web target)
+        working-directory: crates/zyntax_wasm
+        run: ./build.sh web
+
+      - name: Build zyntax_wasm (node target)
+        working-directory: crates/zyntax_wasm
+        run: ./build.sh node
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # Single-threaded fallback path — Node has no
+      # crossOriginIsolated context, so this exercises the non-isolated
+      # code path of zynml.mjs end-to-end.
+      - name: Run Node smoke
+        working-directory: crates/zyntax_wasm
+        run: node test/node_smoke.mjs
+
+      # Headless-Chrome run exercises the same surface under a real
+      # browser. `tests/browser_smoke.rs` covers the wasm-bindgen
+      # exports + Phase G/H/I.0 bridge plumbing under a real Chrome
+      # engine via wasm-bindgen-test.
+      - name: Run headless Chrome smoke
+        working-directory: crates/zyntax_wasm
+        # The suite does not pin a host, and the runner defaults to Node,
+        # which `--chrome` skips; this selects the browser.
+        env:
+          WASM_BINDGEN_USE_BROWSER: "1"
+        run: wasm-pack test --headless --chrome
