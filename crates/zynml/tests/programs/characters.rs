@@ -851,3 +851,34 @@ def main() {
         &["string index 2 is out of range: the string has 2 characters"],
     );
 }
+
+#[test]
+fn in_a_struct_before_a_wider_field() {
+    prints(
+        r#"
+struct Run { c: char, n: i64 }
+
+def runs(s: String): List<Run> {
+    let mut out: List<Run> = []
+    let mut i = 0
+    while i < s.len() {
+        let c = s[i]
+        let mut n: i64 = 0
+        while i < s.len() && s[i] == c {
+            n = n + 1
+            i = i + 1
+        }
+        out.push(Run { c: c, n: n })
+    }
+    return out
+}
+
+def main() {
+    let found = runs("aaabccéé€")
+    for i in range(0, found.len()) { print(f"{found[i].c}{found[i].n}") }
+    println("")
+}
+"#,
+        &["a3b1c2é2€1"],
+    );
+}

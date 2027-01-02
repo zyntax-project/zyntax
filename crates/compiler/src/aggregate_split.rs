@@ -499,7 +499,7 @@ fn try_build_plan_for_load(
 
 fn apply_plan(func: &mut HirFunction, bid: HirId, plan: &SplitPlan) {
     // Pre-compute per-field byte offsets.
-    let offsets = crate::object_header::field_layout(&plan.struct_ty.fields).0;
+    let offsets = crate::value_layout::struct_layout(&plan.struct_ty).offsets;
 
     // 1. Synthesise new HirValues / instructions, then splice them
     // into the block at the appropriate indices.
@@ -948,6 +948,36 @@ mod tests {
             4
         );
         assert!(matches!(insts.last(), Some(HirInstruction::Call { .. })));
+    }
+
+    #[test]
+    fn a_field_is_read_where_the_layout_puts_it() {
+        for (packed, offset) in [(false, 8), (true, 4)] {
+            let (mut f, entry, ptr, loaded, _) = read_fixture(false);
+            let ty = HirType::Struct(HirStructType {
+                name: None,
+                fields: vec![HirType::U32, HirType::I64].into(),
+                packed,
+            });
+            f.values.get_mut(&loaded).unwrap().ty = ty.clone();
+            f.values.get_mut(&ptr).unwrap().ty = HirType::Ptr(std::sync::Arc::new(ty.clone()));
+            if let HirInstruction::Load { ty: held, .. } =
+                &mut f.blocks.get_mut(&entry).unwrap().instructions[0]
+            {
+                *held = ty;
+            }
+            extract(&mut f, entry, loaded, 1, HirType::I64);
+            assert_eq!(run_function(&mut f).field_reads_only, 1);
+            let at = f.blocks[&entry].instructions.iter().find_map(|i| match i {
+                HirInstruction::GetElementPtr { indices, .. } => Some(indices[0]),
+                _ => None,
+            });
+            let at = at.expect("the field is reached by its offset");
+            assert!(matches!(
+                f.values[&at].kind,
+                HirValueKind::Constant(HirConstant::I64(at)) if at == offset
+            ));
+        }
     }
 
     #[test]

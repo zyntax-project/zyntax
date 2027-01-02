@@ -144,3 +144,27 @@ def main() {
         &["18446744073709552000", "4294967295", "18446744073709549568"],
     );
 }
+
+#[test]
+fn narrow_fields_before_wider_ones() {
+    prints(
+        r#"
+struct A { a: u32, b: i64 }
+struct B { a: u8, b: u32, c: bool, d: i16, e: f64 }
+
+def main() {
+    let mut xs: List<A> = []
+    for i in range(0, 20) { xs.push(A { a: 7, b: i * 5000000000 }) }
+    println(f"{xs[3].a} {xs[3].b} {xs[19].b}")
+    let ys = [B { a: 1, b: 2, c: true, d: -3, e: 4.5 }, B { a: 5, b: 6, c: false, d: 7, e: -8.25 }]
+    println(f"{ys[0].a} {ys[0].b} {ys[0].c} {ys[0].d} {ys[0].e}")
+    println(f"{ys[1].a} {ys[1].b} {ys[1].c} {ys[1].d} {ys[1].e}")
+}
+"#,
+        &[
+            "7 15000000000 95000000000",
+            "1 2 true -3 4.5",
+            "5 6 false 7 -8.25",
+        ],
+    );
+}
