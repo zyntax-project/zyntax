@@ -3231,7 +3231,10 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
 /// `str()` of a class named `name`: a class of the program shows the
 /// module it is in.
 pub(crate) fn class_shown(name: &str) -> String {
-    if crate::prelude::EXCEPTION_KINDS.contains(&name) || crate::lazy::is_view_class(name) {
+    if crate::prelude::EXCEPTION_KINDS.contains(&name)
+        || crate::lazy::is_view_class(name)
+        || name == crate::slices::CLASS
+    {
         return format!("<class '{name}'>");
     }
     match name.rsplit_once('$') {

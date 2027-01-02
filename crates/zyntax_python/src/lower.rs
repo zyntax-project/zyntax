@@ -5571,10 +5571,16 @@ impl<'m> Lowerer<'m> {
                     let py::Expr::Subscript(sub) = target else {
                         return unsupported("del of anything but an item", target);
                     };
+                    let stepped = matches!(&*sub.slice, py::Expr::Slice(s) if s.step.is_some());
+                    if stepped && self.module.slice_class.is_none() {
+                        crate::slices::note_wanted();
+                        return unsupported("del of a slice with a step", target);
+                    }
+                    if stepped || self.changes_by_slice(sub, "__delitem__")? {
+                        self.change_by_slice(sub, None, span, out)?;
+                        continue;
+                    }
                     if let py::Expr::Slice(slice) = &*sub.slice {
-                        if slice.step.is_some() {
-                            return unsupported("del of a slice with a step", target);
-                        }
                         // The items between two places go as an empty list
                         // takes theirs.
                         if slice.lower.is_some() || slice.upper.is_some() {
@@ -6392,6 +6398,12 @@ impl<'m> Lowerer<'m> {
                 return Ok(());
             }
             // `xs[i] = v`
+            py::Expr::Subscript(sub) if self.changes_by_slice(sub, "__setitem__")? => {
+                let value = self.hold(value, out, span);
+                let value = self.name_of(&value, target.range());
+                self.change_by_slice(sub, Some(value), span, out)?;
+                return Ok(());
+            }
             py::Expr::Subscript(sub) => {
                 if let py::Expr::Slice(sl) = &*sub.slice {
                     let rhs_pre = std::mem::take(&mut self.hoisted);
@@ -6429,38 +6441,26 @@ impl<'m> Lowerer<'m> {
                         Some(e) => self.coerce(source, Ty::List(e)),
                         None => self.coerce(source, Ty::List(Elem::Object)),
                     };
-                    let mut mask = 0;
-                    let mut bound =
-                        |this: &mut Self, expr: &Option<Box<py::Expr>>, bit: i64| -> Result<Node> {
-                            match expr {
-                                Some(expr) => {
-                                    mask |= bit;
-                                    let outer = std::mem::take(&mut this.hoisted);
-                                    let value = this.expr_as(expr, Ty::Int)?;
-                                    let pre = std::mem::replace(&mut this.hoisted, outer);
-                                    Ok(if pre.is_empty() {
-                                        value
-                                    } else {
-                                        Self::block_value(pre, value, Ty::Int, span)
-                                    })
-                                }
-                                None => Ok(int_lit(0, span)),
-                            }
-                        };
-                    let start = bound(self, &sl.lower, 1)?;
-                    let stop = bound(self, &sl.upper, 2)?;
-                    let step = bound(self, &sl.step, 4)?;
+                    let outer = std::mem::take(&mut self.hoisted);
+                    let bounds = self.slice_bounds(sl, span)?;
+                    let pre = std::mem::replace(&mut self.hoisted, outer);
+                    let [start, stop, step, mask] = bounds;
+                    let start = if pre.is_empty() {
+                        start
+                    } else {
+                        Self::block_value(pre, start, Ty::Int, span)
+                    };
                     let call = match elem {
                         Some(e) => call(
                             &list_fn("assign_slice", e),
-                            vec![typed, seq_node, start, stop, step, int_lit(mask, span)],
+                            vec![typed, seq_node, start, stop, step, mask],
                             Ty::None,
                             span,
                         ),
                         // A dynamic sequence: the runtime picks the kind.
                         None => call(
                             "zb_any_assign_slice",
-                            vec![seq_node, typed, start, stop, step, int_lit(mask, span)],
+                            vec![seq_node, typed, start, stop, step, mask],
                             Ty::None,
                             span,
                         ),
@@ -12382,6 +12382,168 @@ impl<'m> Lowerer<'m> {
         Ok(Val { node: acc, ty })
     }
 
+    /// Refuses the slice `sub` of an instance in a program read without
+    /// slice objects, and has it read again with them.
+    fn wants_slices(&self, seq: Ty, sub: &py::ExprSubscript) -> Result<()> {
+        let taken = match seq {
+            Ty::Class(k) => !crate::records::is_record(k as usize),
+            Ty::Object => self.module.own_has("__getitem__"),
+            _ => false,
+        };
+        if taken && self.module.slice_class.is_none() {
+            crate::slices::note_wanted();
+            return unsupported("slicing an instance", sub);
+        }
+        Ok(())
+    }
+
+    /// `seq[key]` where the key is, or may be, a slice object, or `seq`
+    /// an instance handed one.
+    fn read_by_slice(
+        &mut self,
+        seq: Val,
+        sub: &py::ExprSubscript,
+        ty: Ty,
+        span: Span,
+    ) -> Result<Val> {
+        if let (Ty::Class(_), py::Expr::Slice(s)) = (seq.ty, &*sub.slice) {
+            let index = self.expr(&crate::slices::object(s))?;
+            return self.read_item(seq, index, ty, span);
+        }
+        let mut pre = Vec::new();
+        let seq = self.hold(seq, &mut pre, span);
+        self.hoisted.extend(pre);
+        let mut args = vec![self.name_of(&seq, sub.value.range())];
+        let name = match &*sub.slice {
+            py::Expr::Slice(s) => {
+                args.extend(crate::slices::bounds(s));
+                crate::slices::CUT
+            }
+            key => {
+                args.push(key.clone());
+                crate::slices::GET
+            }
+        };
+        let read = self.expr(&crate::slices::call(name, args, sub.range))?;
+        Ok(Val {
+            node: self.coerce(read, ty),
+            ty,
+        })
+    }
+
+    /// Whether a store to or deletion of `sub` goes by a slice object:
+    /// the key is or may be one, or the receiver is an instance that
+    /// takes one through `method`.
+    fn changes_by_slice(&self, sub: &py::ExprSubscript, method: &str) -> Result<bool> {
+        if crate::slices::is_told(&sub.value) {
+            return Ok(false);
+        }
+        let seq = self.ty_of(&sub.value);
+        if matches!(&*sub.slice, py::Expr::Slice(_)) {
+            let taken = match seq {
+                Ty::Class(k) => !crate::records::is_record(k as usize),
+                Ty::Object => self.module.own_has(method),
+                _ => false,
+            };
+            if taken && self.module.slice_class.is_none() {
+                crate::slices::note_wanted();
+                return unsupported("slicing an instance", sub);
+            }
+            return Ok(taken);
+        }
+        Ok(self.typer().by_slice_object(seq, sub).is_some())
+    }
+
+    /// `seq[key] = value`, or `del seq[key]` for no value, where
+    /// [`Self::changes_by_slice`] holds or the slice has a step.
+    fn change_by_slice(
+        &mut self,
+        sub: &py::ExprSubscript,
+        value: Option<py::Expr>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Result<()> {
+        let mut args = vec![(*sub.value).clone()];
+        let sliced = match &*sub.slice {
+            py::Expr::Slice(s) => {
+                args.extend(crate::slices::bounds(s));
+                true
+            }
+            key => {
+                args.push(key.clone());
+                false
+            }
+        };
+        let name = match (sliced, value.is_some()) {
+            (true, true) => crate::slices::SET_CUT,
+            (true, false) => crate::slices::DEL_CUT,
+            (false, true) => crate::slices::SET,
+            (false, false) => crate::slices::DEL,
+        };
+        args.extend(value);
+        let done = self.expr(&crate::slices::call(name, args, sub.range))?;
+        out.append(&mut self.hoisted);
+        out.push(TypedNode::new(
+            TypedStatement::Expression(Box::new(done.node)),
+            Type::Unknown,
+            span,
+        ));
+        let check = self.pending_check(span);
+        out.push(check);
+        Ok(())
+    }
+
+    /// The bounds of a slice and the mask of those given, None being one
+    /// left out.
+    fn slice_bounds(&mut self, s: &py::ExprSlice, span: Span) -> Result<[Node; 4]> {
+        let mut mask = 0;
+        let mut given: Vec<Node> = Vec::new();
+        let mut bounds = Vec::with_capacity(3);
+        for (i, e) in [&s.lower, &s.upper, &s.step].into_iter().enumerate() {
+            let bit = 1 << i;
+            let Some(e) = e else {
+                bounds.push(int_lit(0, span));
+                continue;
+            };
+            let mark = self.hoisted.len();
+            let v = self.expr(e)?;
+            self.settle_before(mark, bounds.iter_mut());
+            bounds.push(match v.ty {
+                Ty::None => {
+                    let mut pre = Vec::new();
+                    self.hold(v, &mut pre, span);
+                    self.hoisted.extend(pre);
+                    int_lit(0, span)
+                }
+                Ty::Int | Ty::Bool => {
+                    mask |= bit;
+                    self.coerce(v, Ty::Int)
+                }
+                _ => {
+                    let v = Val {
+                        node: self.coerce(v, Ty::Object),
+                        ty: Ty::Object,
+                    };
+                    let mut pre = Vec::new();
+                    let v = self.hold(v, &mut pre, span);
+                    self.hoisted.extend(pre);
+                    given.push(call(
+                        "zb_slice_given",
+                        vec![v.node.clone(), int_lit(bit, span)],
+                        Ty::Int,
+                        span,
+                    ));
+                    call("zb_slice_bound_any", vec![v.node], Ty::Int, span)
+                }
+            });
+        }
+        let mask = given.into_iter().fold(int_lit(mask, span), |mask, bit| {
+            binary(BinaryOp::Add, mask, bit, Ty::Int, span)
+        });
+        let [start, stop, step] = <[Node; 3]>::try_from(bounds).expect("three bounds");
+        Ok([start, stop, step, mask])
+    }
+
     /// `seq[i]` and `seq[a:b:c]`.
     fn subscript(&mut self, sub: &py::ExprSubscript, ty: Ty, span: Span) -> Result<Val> {
         // `globals()[name]`: the module variable the string names.
@@ -12392,28 +12554,12 @@ impl<'m> Lowerer<'m> {
             return self.globals_lookup(&sub.slice, span);
         }
         let seq = self.expr_list_read(&sub.value, "'NoneType' object is not subscriptable")?;
+        if self.typer().by_slice_object(seq.ty, sub).is_some() {
+            return self.read_by_slice(seq, sub, ty, span);
+        }
         if let py::Expr::Slice(sl) = &*sub.slice {
-            if let Ty::Class(k) = seq.ty
-                && !crate::records::is_record(k as usize)
-            {
-                let class = &self.module.classes[k as usize].name;
-                return unsupported(format!("slicing an instance of `{class}`"), sub);
-            }
-            let mut mask = 0;
-            let mut bound =
-                |this: &mut Self, e: &Option<Box<py::Expr>>, bit: i64| -> Result<Node> {
-                    match e {
-                        Some(e) => {
-                            mask |= bit;
-                            this.expr_as(e, Ty::Int)
-                        }
-                        None => Ok(int_lit(0, span)),
-                    }
-                };
-            let start = bound(self, &sl.lower, 1)?;
-            let stop = bound(self, &sl.upper, 2)?;
-            let step = bound(self, &sl.step, 4)?;
-            let mask = int_lit(mask, span);
+            self.wants_slices(seq.ty, sub)?;
+            let [start, stop, step, mask] = self.slice_bounds(sl, span)?;
             let node = match seq.ty {
                 // The slice holds what the list does, which may be less
                 // settled than the inferred kind: a set's items come boxed.
@@ -14881,6 +15027,13 @@ impl<'m> Lowerer<'m> {
                     });
                 }
                 crate::lazy::RESUMED => return self.expr(&args[0]),
+                crate::slices::IS_INSTANCE => {
+                    let v = self.expr_as(&args[0], Ty::Object)?;
+                    return Ok(Val {
+                        node: call("zb_any_is_instance", vec![v], Ty::Bool, span),
+                        ty: Ty::Bool,
+                    });
+                }
                 "__absent__" => {
                     let v = self.expr_as(&args[0], Ty::Object)?;
                     let missing = call("zb_missing_arg", vec![], Ty::Object, span);

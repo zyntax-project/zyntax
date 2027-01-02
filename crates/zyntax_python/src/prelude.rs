@@ -303,8 +303,9 @@ def __print_to(file: Any, text: str) -> None:
 
 /// The prelude of a program made of `texts`: the classes every program
 /// has, and those of the rest that one of the texts calls for. `embedded`
-/// is whether a host program may read what the texts do not.
-pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool) -> String {
+/// is whether a host program may read what the texts do not, `slices`
+/// whether the program has slice objects.
+pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool, slices: bool) -> String {
     let mut wanted = vec![false; NAMED.len()];
     let mut prints_to = false;
     let mut reads_result = embedded;
@@ -351,6 +352,9 @@ pub(crate) fn source(texts: &[HashSet<&str>], embedded: bool) -> String {
     if prints_to {
         out.push_str(PRINT_TO_SOURCE);
     }
+    if slices {
+        out.push_str(crate::slices::SOURCE);
+    }
     out
 }
 
@@ -377,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_text_calls_for_the_classes_its_names_raise() {
-        let of = |text: &str| source(&[names(text)], false);
+        let of = |text: &str| source(&[names(text)], false, false);
         let has = |text: &str, class: &str| of(text).contains(&format!("class {class}("));
         assert!(!has("# open a file, exit\nx = '#'\n", "OSError"));
         assert!(!has("xs.remove(1)\nreopened = 1\n", "FileNotFoundError"));

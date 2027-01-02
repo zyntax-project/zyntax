@@ -1,0 +1,20 @@
+slice(1, 5, 2) 1 5 2 slice <class 'slice'>
+[1, 3] bd (1, 3)
+slice(None, 3, None) slice(None, None, -1) True False
+(4, -1, -1) (7, 10, 1) (2, 10, 3)
+V([1, 2, 3]) V([0, 2, 4, 6]) V([6, 7]) 3 V([2, 3])
+V([-1, 1, 20, 30, 40, 4, 5, 6, 7])
+V([1, 40, 4, 5, 6, 7]) 6
+V([40, 4]) V([1, 40]) 1
+[2, 3] [1, 2] 1
+el he h
+(2, 3) (1, 2) 1
+slice(1, 2, None) slice(None, None, None) (slice(1, 2, None), 3) a slice(None, None, 3)
+[1, 2, 4, 5, 7, 8]
+[1, 5, 7, 8]
+[7, 7, 8]
+[1, 2] bc (1, 2, 3)
+[0, 0, 2, 0, 4, 0, 6, 0, 8, 0]
+slice indices must be integers or None or have an __index__ method
+slice step cannot be zero
+[('abc', 123), ('def', 456)]

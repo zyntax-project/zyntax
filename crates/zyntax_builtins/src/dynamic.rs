@@ -2353,6 +2353,39 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(int(0)),
         ],
     ));
+    // A slice's bound that may be None, as the position and as its bit in
+    // the mask of those given.
+    d.push(define(
+        "zb_slice_bound_any",
+        &[&at],
+        i64(),
+        vec![
+            cat.decl(category(at.e())),
+            when(is(&cat, NONE), vec![ret(int(0))]),
+            when(
+                or(
+                    is_integral(&cat),
+                    and(is(&cat, CUSTOM), is_instance(at.e())),
+                ),
+                vec![ret(call("zb_any_index", vec![at.e(), at.e()], i64()))],
+            ),
+            type_error(text(
+                "slice indices must be integers or None or have an __index__ method",
+            )),
+            ret(int(0)),
+        ],
+    ));
+    let bit = local("bit", i64());
+    d.push(define(
+        "zb_slice_given",
+        &[&at, &bit],
+        i64(),
+        vec![ret(if_expr(
+            eq(category(at.e()), int(NONE)),
+            int(0),
+            bit.e(),
+        ))],
+    ));
     let negated = |v: Expr| {
         if policy.int_overflow.is_some() {
             call("zb_sub_i64", vec![int(0), v], i64())

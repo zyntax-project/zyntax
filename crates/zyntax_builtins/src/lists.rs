@@ -1858,7 +1858,16 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
                         ne(width.e(), selected.e()),
                         vec![fatal(
                             "ValueError",
-                            text("attempt to assign sequence of wrong size to extended slice"),
+                            add(
+                                add(
+                                    add(
+                                        text("attempt to assign sequence of size "),
+                                        call("zb_str_of_int", vec![selected.e()], string()),
+                                    ),
+                                    text(" to extended slice of size "),
+                                ),
+                                call("zb_str_of_int", vec![width.e()], string()),
+                            ),
                         )],
                     ),
                     i.decl(lo.e()),

@@ -65,6 +65,7 @@ mod records;
 mod redirect;
 mod scope;
 mod shape;
+mod slices;
 mod spreads;
 mod stdlib;
 mod sugar;
@@ -513,6 +514,7 @@ fn parse_with_host(
     // would use.
     let mut kept: Option<Library> = None;
     let mut late = false;
+    let mut slices = false;
     // The containers a lowering found written with another kind than
     // they were made with.
     let mut widened: HashSet<widen::Place> = HashSet::default();
@@ -523,16 +525,19 @@ fn parse_with_host(
             held: &held,
             widened: &widened,
             late,
+            slices,
         };
         let result =
             parse_program_once(source, file, modules, hosts, readings, &mut kept, uncaught);
         records::watch(false);
         let newly_late = callables::take_late() && !late;
         late |= newly_late;
+        let newly_slices = slices::take_wanted() && !slices;
+        slices |= newly_slices;
         let mut found = records::demoted();
         // A lowering that failed with records in the program is read
         // again without them: what it refused may be a record's use.
-        if found.is_empty() && result.is_err() && !newly_late {
+        if found.is_empty() && result.is_err() && !newly_late && !newly_slices {
             found = records::all_shapes();
         }
         // Only a class the reading did not hold sends it round again.
@@ -544,7 +549,7 @@ fn parse_with_host(
             .collect();
         let mut written = widen::take_written();
         written.retain(|at| !widened.contains(at));
-        if found.is_empty() && !grew && !newly_late && written.is_empty() {
+        if found.is_empty() && !grew && !newly_late && !newly_slices && written.is_empty() {
             return result;
         }
         if std::env::var_os("ZYNTAX_TRACE_TYPES").is_some() && !written.is_empty() {
@@ -575,6 +580,8 @@ struct Readings<'a> {
     widened: &'a HashSet<widen::Place>,
     /// Whether a call binds its arguments when it runs.
     late: bool,
+    /// Whether a slice reached an instance.
+    slices: bool,
 }
 
 fn parse_program_once(
@@ -591,6 +598,7 @@ fn parse_program_once(
         held,
         widened,
         late,
+        slices,
     } = readings;
     // `ZYNTAX_TRACE_LOWER_PHASES=1` times the frontend's steps on stderr,
     // the same switch the embedder's phase trace reads.
@@ -642,7 +650,11 @@ fn parse_program_once(
         .chain(linked.modules.iter().map(|(_, text)| text.as_str()))
         .map(prelude::names)
         .collect();
-    let prelude_source = prelude::source(&names, embedded);
+    let bind_slice = linked.statements.iter().any(|(s, origin)| {
+        origin.is_none() && sugar::binds_module_name(std::slice::from_ref(s), slices::CLASS)
+    });
+    let slices = (slices || names.iter().any(|n| n.contains(slices::CLASS))) && !bind_slice;
+    let prelude_source = prelude::source(&names, embedded, slices);
     let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
@@ -690,6 +702,9 @@ fn parse_program_once(
     let mut statements: Vec<py::Stmt> = body.into_iter().collect();
     if big {
         bigint::rewrite(&mut statements, &origins)?;
+    }
+    if slices {
+        slices::rewrite(&mut statements);
     }
     protocol::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
@@ -833,6 +848,7 @@ fn parse_program_once(
     let mut inferred = types::Module {
         list_type: Some(library.list_type),
         classes: class_infos,
+        slice_class: slices.then(|| class_index[slices::CLASS] as u16),
         class_index,
         class_attrs,
         name: ENTRY.to_string(),
@@ -2243,6 +2259,7 @@ mod readings {
             held: &held,
             widened: &HashSet::default(),
             late: false,
+            slices: false,
         };
         parse_program_once(
             source,

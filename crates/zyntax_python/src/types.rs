@@ -1798,6 +1798,8 @@ pub(crate) type NativeExtern = (String, Vec<zyntax_typed_ast::Type>, zyntax_type
 /// them.
 #[derive(Default, Debug)]
 pub(crate) struct Module {
+    /// The class of slice objects, in a program that has them.
+    pub(crate) slice_class: Option<u16>,
     pub(crate) funcs: HashMap<String, Sig>,
     /// The module functions a value can name, in definition order: no
     /// method, no decorated `def`, none bound again (see
@@ -3394,6 +3396,18 @@ impl Module {
             .any(|c| c.methods.iter().any(|m| m == method))
     }
 
+    /// Whether a class the program wrote defines `method`.
+    pub(crate) fn own_has(&self, method: &str) -> bool {
+        self.classes
+            .iter()
+            .filter(|c| {
+                c.module
+                    .as_deref()
+                    .is_none_or(|m| m != crate::PRELUDE && crate::modules::bundled(m).is_none())
+            })
+            .any(|c| c.methods.iter().any(|m| m == method))
+    }
+
     /// [`Self::method_sig`] for a caller that reads only what inference
     /// does not change: the name, and the parameters' names, number,
     /// defaults and declared receiver.
@@ -4449,6 +4463,7 @@ pub(crate) fn infer_module(
         funcs: HashMap::default(),
         globals: known.globals.clone(),
         list_type: known.list_type,
+        slice_class: known.slice_class,
         classes: known.classes.clone(),
         class_index: known.class_index.clone(),
         class_attrs: known.class_attrs.clone(),
@@ -10257,6 +10272,9 @@ impl Typer<'_> {
                 if seq == Ty::Unknown {
                     return Ty::Unknown;
                 }
+                if let Some(ty) = self.by_slice_object(seq, s) {
+                    return ty;
+                }
                 if let py::Expr::Slice(slice) = &*s.slice {
                     match seq {
                         Ty::Str | Ty::Bytes | Ty::List(_) | Ty::TupleOf(_) => seq,
@@ -10373,6 +10391,7 @@ impl Typer<'_> {
             py::Expr::SetComp(c) => set_of(self.comprehension_elem(&c.generators, &c.elt), false),
             py::Expr::Generator(_) => Ty::Gen(0),
             py::Expr::Yield(_) | py::Expr::YieldFrom(_) => Ty::None,
+            py::Expr::Slice(_) => self.module.slice_class.map_or(Ty::Object, Ty::Class),
             // A lambda is the closure it defines, where inference knows
             // it; otherwise a function value like any other.
             py::Expr::Lambda(l) => self
@@ -10790,6 +10809,35 @@ impl Typer<'_> {
         self.method_ret(receiver, attr)
     }
 
+    /// What `s`, a subscript of a `seq`, reads where a slice object is or
+    /// may be in it: as the key, or as what an instance is handed for a
+    /// slice. `None` where what is written says it all.
+    pub(crate) fn by_slice_object(&self, seq: Ty, s: &py::ExprSubscript) -> Option<Ty> {
+        let class = self.module.slice_class?;
+        if crate::slices::is_told(&s.value) {
+            return None;
+        }
+        if matches!(&*s.slice, py::Expr::Slice(_)) {
+            return match seq {
+                Ty::Class(k) if !crate::records::is_record(k as usize) => {
+                    Some(self.item_read_ret(k, Ty::Class(class)))
+                }
+                Ty::Object if self.module.any_has("__getitem__") => Some(Ty::Object),
+                _ => None,
+            };
+        }
+        let sequence = match seq {
+            Ty::List(_) | Ty::TupleOf(_) | Ty::Str | Ty::Bytes => seq,
+            Ty::Tuple(_) | Ty::Object => Ty::Object,
+            _ => return None,
+        };
+        match self.expr(&s.slice) {
+            Ty::Class(k) if k == class => Some(sequence),
+            key @ (Ty::Object | Ty::Unknown) => Some(key),
+            _ => None,
+        }
+    }
+
     /// What `receiver[key]` returns on an instance: the result of the
     /// `__getitem__` instance made for the key's type, where there is one.
     fn item_read_ret(&self, k: u16, key: Ty) -> Ty {
@@ -10844,6 +10892,7 @@ impl Typer<'_> {
             "__absent__" => Ty::Bool,
             "__args_text__" | "__key_text__" | "__args_repr__" => Ty::Str,
             "__args_first__" => Ty::Object,
+            crate::slices::IS_INSTANCE => Ty::Bool,
             crate::lazy::RESUMED => arg(0),
             crate::widen::WIDENED => match arg(0) {
                 ty @ Ty::Class(_) => {
