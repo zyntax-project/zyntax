@@ -1,0 +1,15 @@
+(1, {'b': 2}) 3 4 {} None {'z': 1}
+True
+(True, True) (True, True) (False, True) (False, False)
+(1,) (1, 2) 2 [2]
+((2,), 2, 2) ((2,), 2, 2)
+True True (1, 2, 3) True 1
+1 2 True [P(x=1, y=5), P(x=2, y=1)]
+('two', 1, 2) ('more', 1, [2, 3]) ('two', 5, 6) ('more', 1, []) no no
+1 2
+3 4
+three
+('two', 1, 1)
+('more', 4, [5, 6])
+('more', 7, [])
+5 6 7

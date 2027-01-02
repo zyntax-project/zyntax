@@ -160,31 +160,56 @@ impl Lowering<'_> {
             }
             py::Pattern::MatchOr(o) => {
                 let mut conds = Vec::new();
+                let mut binds: Vec<Vec<(String, String)>> = Vec::new();
                 for alternative in &o.patterns {
                     let t = self.test(alternative, subject)?;
-                    if !t.binds.is_empty() {
-                        return self.fail("an or-pattern that captures names", &o.range);
-                    }
                     conds.push(format!("({})", t.cond));
+                    binds.push(t.binds);
                 }
+                // Every alternative captures the same names; the first that
+                // matches says what each is.
+                let last = binds.pop().unwrap_or_default();
+                let binds =
+                    last.into_iter()
+                        .map(|(name, value)| {
+                            let value = binds.iter().zip(&conds).rev().fold(
+                                value,
+                                |rest, (binds, cond)| match binds.iter().find(|(n, _)| *n == name) {
+                                    Some((_, v)) => format!("({v} if {cond} else {rest})"),
+                                    None => rest,
+                                },
+                            );
+                            (name, value)
+                        })
+                        .collect();
                 Ok(Test {
                     cond: conds.join(" or "),
-                    binds: Vec::new(),
+                    binds,
                 })
             }
             py::Pattern::MatchSequence(s) => self.sequence(s, subject),
             py::Pattern::MatchMapping(m) => {
-                if m.rest.is_some() {
-                    return self.fail("a mapping pattern with **rest", &m.range);
-                }
                 let mut conds = vec![format!("isinstance({subject}, dict)")];
                 let mut binds = Vec::new();
+                let mut keys = Vec::new();
                 for (key, pattern) in m.keys.iter().zip(m.patterns.iter()) {
                     let key = self.hold(key);
+                    keys.push(key.clone());
                     conds.push(format!("{key} in {subject}"));
                     let t = self.test(pattern, &format!("{subject}[{key}]"))?;
                     conds.push(t.cond);
                     binds.extend(t.binds);
+                }
+                if let Some(rest) = &m.rest {
+                    let kept = if keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" if __k not in ({},)", keys.join(", "))
+                    };
+                    binds.push((
+                        rest.to_string(),
+                        format!("{{__k: __v for __k, __v in {subject}.items(){kept}}}"),
+                    ));
                 }
                 Ok(Test {
                     cond: conds.join(" and "),

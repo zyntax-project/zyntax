@@ -715,9 +715,12 @@ fn parse_program_once(
     if has_walrus {
         walrus::rewrite(&mut statements, &mut origins)?;
     }
-    namedtuple::rewrite(&mut statements, &mut origins);
+    let tuples = namedtuple::rewrite(&mut statements, &mut origins, slices);
     enums::rewrite(&mut statements, &mut origins);
     patterns::rewrite(&mut statements, &mut origins)?;
+    if !tuples.is_empty() {
+        namedtuple::as_tuples(&mut statements, &tuples);
+    }
     lazy::rewrite(&mut statements, &mut origins);
     generators::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))

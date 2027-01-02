@@ -6,7 +6,8 @@
 
 use crate::dataclass::Fill;
 use ruff_python_ast as py;
-use ruff_python_ast::visitor::transformer::Transformer;
+use ruff_python_ast::visitor::transformer::{Transformer, walk_expr};
+use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap as HashMap;
 
 /// One field with the default it takes, when it has one.
@@ -18,26 +19,35 @@ struct Field {
 /// What `_replace` takes for a field it was not given.
 const MISSING: &str = "__NT_MISSING";
 
-/// Rewrite every named tuple of `body`.
-pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) {
-    let mut made = false;
+/// Rewrite every named tuple of `body`, in a program that has slice
+/// objects where `slices` is, and return the classes made.
+pub(crate) fn rewrite(
+    body: &mut Vec<py::Stmt>,
+    origins: &mut Vec<Option<String>>,
+    slices: bool,
+) -> Vec<String> {
+    let mut made: Vec<String> = Vec::new();
     crate::walk::expand_module(body, origins, &mut |s| match s {
-        py::Stmt::Assign(a) => match call_form(&a) {
+        py::Stmt::Assign(a) => match call_form(&a, slices) {
             Some(class) => {
-                made = true;
+                if let py::Stmt::ClassDef(c) = &class {
+                    made.push(c.name.to_string());
+                }
                 vec![class]
             }
             None => vec![py::Stmt::Assign(a)],
         },
         py::Stmt::ClassDef(mut c) => {
             let before = c.arguments.as_ref().map_or(0, |a| a.args.len());
-            class_form(&mut c);
-            made |= c.arguments.as_ref().map_or(0, |a| a.args.len()) < before;
+            class_form(&mut c, slices);
+            if c.arguments.as_ref().map_or(0, |a| a.args.len()) < before {
+                made.push(c.name.to_string());
+            }
             vec![py::Stmt::ClassDef(c)]
         }
         other => vec![other],
     });
-    if made {
+    if !made.is_empty() {
         let sentinel = ruff_python_parser::parse_module(&format!(
             "class __NTMissing:\n    pass\n{MISSING} = __NTMissing()\n"
         ))
@@ -48,6 +58,54 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
             body.insert(at, s);
             origins.insert(at, None);
         }
+    }
+    made
+}
+
+/// Tests for a tuple in `body` as ones that the classes `made` pass too.
+pub(crate) fn as_tuples(body: &mut [py::Stmt], made: &[String]) {
+    struct Tests<'m>(&'m [String]);
+    impl Transformer for Tests<'_> {
+        fn visit_expr(&self, e: &mut py::Expr) {
+            walk_expr(self, e);
+            let py::Expr::Call(c) = e else { return };
+            let [_, of] = &mut *c.arguments.args else {
+                return;
+            };
+            let is =
+                |e: &py::Expr, name: &str| matches!(e, py::Expr::Name(n) if n.id.as_str() == name);
+            if !is(&c.func, "isinstance") && !is(&c.func, "issubclass") {
+                return;
+            }
+            let range = of.range();
+            let classes = self.0.iter().map(|class| {
+                py::Expr::Name(py::ExprName {
+                    node_index: Default::default(),
+                    range,
+                    id: py::name::Name::new(class),
+                    ctx: py::ExprContext::Load,
+                })
+            });
+            match of {
+                py::Expr::Tuple(t) if t.elts.iter().any(|e| is(e, "tuple")) => {
+                    t.elts.extend(classes);
+                }
+                e if is(e, "tuple") => {
+                    let elts = std::iter::once(e.clone()).chain(classes).collect();
+                    *e = py::Expr::Tuple(py::ExprTuple {
+                        node_index: Default::default(),
+                        range,
+                        elts,
+                        ctx: py::ExprContext::Load,
+                        parenthesized: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    for s in body {
+        Tests(made).visit_stmt(s);
     }
 }
 
@@ -101,7 +159,7 @@ fn strings(elts: &[py::Expr]) -> Option<Vec<String>> {
 }
 
 /// `P = namedtuple("P", fields, defaults=(...))` as a class.
-fn call_form(a: &py::StmtAssign) -> Option<py::Stmt> {
+fn call_form(a: &py::StmtAssign, slices: bool) -> Option<py::Stmt> {
     let [py::Expr::Name(target)] = &a.targets[..] else {
         return None;
     };
@@ -140,14 +198,14 @@ fn call_form(a: &py::StmtAssign) -> Option<py::Stmt> {
         .collect();
     let class_name = target.id.to_string();
     let mut class = parse_class(&format!("class {class_name}:\n    pass\n"));
-    let methods = methods(&class_name, &fields);
+    let methods = methods(&class_name, &fields, slices);
     class.body = methods.into_iter().collect();
     Some(py::Stmt::ClassDef(class))
 }
 
 /// `class P(NamedTuple)` with annotated fields: the fields are removed
 /// from the body and the methods added to it.
-fn class_form(c: &mut py::StmtClassDef) {
+fn class_form(c: &mut py::StmtClassDef, slices: bool) {
     let Some(args) = &mut c.arguments else {
         return;
     };
@@ -185,7 +243,7 @@ fn class_form(c: &mut py::StmtClassDef) {
         })
         .collect();
     let class_name = c.name.to_string();
-    for m in methods(&class_name, &fields) {
+    for m in methods(&class_name, &fields, slices) {
         if let py::Stmt::FunctionDef(f) = &m
             && own.iter().any(|n| n == f.name.as_str())
         {
@@ -211,7 +269,7 @@ fn parse_class(source: &str) -> py::StmtClassDef {
 }
 
 /// The statements of the class body for `fields`.
-fn methods(class: &str, fields: &[Field]) -> Vec<py::Stmt> {
+fn methods(class: &str, fields: &[Field], slices: bool) -> Vec<py::Stmt> {
     let n = fields.len();
     let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
     let tuple_of = |who: &str| -> String {
@@ -292,8 +350,11 @@ fn methods(class: &str, fields: &[Field]) -> Vec<py::Stmt> {
          \x20   def __repr__(self):\n        return {repr_body}\n\
          \x20   def __iter__(self):\n{yields}\
          \x20   def __len__(self):\n        return {n}\n\
-         \x20   def __getitem__(self, i):\n        if i < 0:\n            i += {n}\n{gets}        raise IndexError(\"tuple index out of range\")\n\
+         \x20   def __getitem__(self, i):\n{by_slice}        if i < 0:\n            i += {n}\n{gets}        raise IndexError(\"tuple index out of range\")\n\
          \x20   def _tuple(self):\n        return {own}\n\
+         \x20   def __hash__(self):\n        return hash({own})\n\
+         \x20   def __add__(self, other):\n        return {own} + (other._tuple() if isinstance(other, {class}) else other)\n\
+         \x20   def __radd__(self, other):\n        return other + {own}\n\
          \x20   def __eq__(self, other):\n        if isinstance(other, {class}):\n            return {own} == {other}\n        if isinstance(other, tuple):\n            return {own} == other\n        return False\n\
          \x20   def __ne__(self, other):\n        return not self.__eq__(other)\n\
          \x20   def __lt__(self, other):\n        if isinstance(other, {class}):\n            return {own} < {other}\n        return {own} < other\n\
@@ -303,6 +364,11 @@ fn methods(class: &str, fields: &[Field]) -> Vec<py::Stmt> {
          \x20   def _asdict(self):\n        return {{{dict_items}}}\n\
          \x20   def _replace(self{replace_params}):\n        return {class}({replace_fields})\n",
         trailing = if n == 1 { "," } else { "" },
+        by_slice = if slices {
+            "        if isinstance(i, slice):\n            return self._tuple()[i]\n"
+        } else {
+            ""
+        },
         own = tuple_of("self"),
         other = tuple_of("other"),
     );
