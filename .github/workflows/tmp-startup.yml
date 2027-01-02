@@ -6,15 +6,23 @@ permissions:
   contents: read
   actions: read
 jobs:
-  crash:
+  two-cores:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: {n: [1, 2, 3]}
     env: {GH_TOKEN: "${{ github.token }}"}
     steps:
       - uses: actions/checkout@v4
-      - run: gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zylua -D bins && gh run download 53295793000 -R "$GITHUB_REPOSITORY" -n bins-zypy -D bins && chmod +x bins/*; (sudo apt-get update && sudo apt-get install -y gdb) >/dev/null 2>&1 || echo no gdb; ls bins
+      - run: gh run download 53307965349 -R "$GITHUB_REPOSITORY" -n bins-zylua -D bins && gh run download 53307965349 -R "$GITHUB_REPOSITORY" -n bins-zypy -D bins && chmod +x bins/*
       - run: |
-          ulimit -c unlimited; sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p
-          python3 .github/tmp-adv/crash.py bins 400
-          ls /tmp/core.* | head -20
-          i=0; for c in $(ls /tmp/core.*); do i=$((i+1)); [ $i -gt 6 ] && break; b=$(echo $c | cut -d. -f2); echo "#### $c"; gdb -batch -ex 'info threads' -ex bt -ex 'thread apply all bt 14' bins/$b $c 2>/dev/null | cut -c1-170 | grep -v '^\[New\|^warning' | head -90; done
+          set +e; mkdir -p out; lscpu | grep -E "Model name|Thread|Core"; cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list
+          lua() { python3 .github/scripts/ab_binaries.py --a bins/zylua-$1 --b bins/zylua-$2 --suite lua --benchmarks crates/zyntax_lua/benchmarks --rounds 41 "${@:4}" --out out/$3.json > out/$3.txt; echo "ROWS $3 $(tail -1 out/$3.txt)"; awk '/^[a-z(]/{r=$1} / wall /{print "ROWS", r, $0}' out/$3.txt; }
+          lua S C cl02 --pin 0,2
+          lua S C llvm02 --env ZYLUA_LLVM=1 --pin 0,2
+      - name: exit race, main against the branch
+        if: matrix.n == 1
+        run: |
+          mkdir two; cp bins/zypy-M bins/zypy-H two/; python3 .github/tmp-adv/crash.py two 2500 2>&1 | grep -E "claims|exit.py"
