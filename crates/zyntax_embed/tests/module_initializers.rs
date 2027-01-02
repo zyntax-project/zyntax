@@ -222,6 +222,78 @@ fn snapshot_initializers_survive_relocation_and_run_once_before_each_client() {
     r.stop();
 }
 
+fn function(name: &str, body: TypedBlock) -> TypedNode<TypedDeclaration> {
+    typed_node(
+        TypedDeclaration::Function(TypedFunction {
+            name: InternedString::new_global(name),
+            body: Some(body),
+            return_type: Type::Primitive(PrimitiveType::Unit),
+            visibility: zyntax_typed_ast::Visibility::Public,
+            ..Default::default()
+        }),
+        Type::Primitive(PrimitiveType::Unit),
+        SPAN,
+    )
+}
+
+fn calling(name: &str) -> TypedBlock {
+    let call = TypedExpression::Call(TypedCall {
+        callee: Box::new(typed_node(
+            TypedExpression::Variable(InternedString::new_global(name)),
+            Type::Primitive(PrimitiveType::Unit),
+            SPAN,
+        )),
+        positional_args: vec![],
+        named_args: vec![],
+        type_args: vec![],
+    });
+    let call = typed_node(call, Type::Primitive(PrimitiveType::Unit), SPAN);
+    TypedBlock {
+        statements: vec![typed_node(
+            TypedStatement::Expression(Box::new(call)),
+            Type::Primitive(PrimitiveType::Unit),
+            SPAN,
+        )],
+        span: SPAN,
+    }
+}
+
+/// A piece that joined the program is interpreted at first, and calls a
+/// library function the program brought and the piece does not hold.
+#[test]
+fn an_interpreted_piece_calls_what_the_running_program_linked() {
+    let _test = TEST.lock().unwrap();
+    EVENTS.lock().unwrap().clear();
+    let mut library = program(&[]);
+    library.declarations.push(function("greet", block(&[7])));
+    let hir =
+        zyntax_embed::lower_for_snapshot("library", library.clone(), Default::default(), vec![])
+            .unwrap();
+    let bytes = SnapshotBuilder::new("script")
+        .module_lowered("library", library, &hir)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let mut r = runtime();
+    r.install_snapshot(Arc::new(Snapshot::load_owned(bytes).unwrap()))
+        .unwrap();
+    r.declare_entry_points(["main"]);
+    r.enter_only_through_entry_points();
+    for (entry, joins) in [("main", false), ("piece", true)] {
+        let mut p = program(&[]);
+        p.declarations.insert(0, import("library"));
+        p.declarations.push(function(entry, calling("greet")));
+        if joins {
+            r.join_typed_program(p, &[entry]).unwrap();
+        } else {
+            r.compile_typed_program(p).unwrap();
+        }
+        r.call_raw(entry, &[]).unwrap();
+    }
+    assert_eq!(*EVENTS.lock().unwrap(), [7, 7]);
+    r.stop();
+}
+
 #[test]
 fn source_imports_initialize_shared_dependencies_before_the_importers() {
     let _test = TEST.lock().unwrap();

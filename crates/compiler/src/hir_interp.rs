@@ -3541,6 +3541,9 @@ pub struct HirInterpreter {
     /// has no code yet is interpreted rather than compiled on the spot.
     #[allow(clippy::type_complexity)]
     address_source: Option<Box<dyn Fn(usize) -> Option<HirId> + Send + Sync>>,
+    /// See [`Self::set_module_source`].
+    #[allow(clippy::type_complexity)]
+    module_source: Option<Box<dyn Fn(HirId) -> Option<std::sync::Arc<HirModule>> + Send + Sync>>,
     /// See [`Self::set_native_fallback`].
     native_fallback: bool,
     /// The beads of the running frames that asked for resume points,
@@ -3691,6 +3694,7 @@ impl HirInterpreter {
             entry_source: None,
             bead_source: None,
             address_source: None,
+            module_source: None,
             native_fallback: false,
             waiting_marks: Vec::new(),
             run_top: 0,
@@ -3935,6 +3939,7 @@ impl HirInterpreter {
         self.thunk_source = None;
         self.entry_source = None;
         self.bead_source = None;
+        self.module_source = None;
         self.frame_exit_hook = None;
     }
 
@@ -3959,6 +3964,22 @@ impl HirInterpreter {
         source: Box<dyn Fn(usize) -> Option<HirId> + Send + Sync>,
     ) {
         self.address_source = Some(source);
+    }
+
+    /// The module a function was loaded with, for a call from one that
+    /// does not hold it: code that joined a running program calls the
+    /// functions installed there without declaring them.
+    pub fn set_module_source(
+        &mut self,
+        source: Box<dyn Fn(HirId) -> Option<std::sync::Arc<HirModule>> + Send + Sync>,
+    ) {
+        self.module_source = Some(source);
+    }
+
+    /// The module that holds `func`, where the caller's does not.
+    fn home_of(&self, func: HirId) -> Option<std::sync::Arc<HirModule>> {
+        let home = self.module_source.as_ref()?(func)?;
+        home.functions.contains_key(&func).then_some(home)
     }
 
     /// Say that native code runs the calls this interpreter refuses. That
@@ -4315,6 +4336,13 @@ impl HirInterpreter {
         if let Some(entry) = self.shapes.get(&func) {
             return Some(entry.clone());
         }
+        let home;
+        let module = if module.functions.contains_key(&func) {
+            module
+        } else {
+            home = self.home_of(func)?;
+            &*home
+        };
         let taken = self.is_address_taken(module, func);
         let function = module.functions.get(&func)?;
         let sig = std::sync::Arc::new(NativeSig::of_function(function, taken));
@@ -4604,7 +4632,16 @@ impl HirInterpreter {
         dest: *mut u8,
         top: usize,
     ) -> Result<ZyntaxValue, InterpError> {
-        if let Some(func) = module.functions.get(&func_id) {
+        let home;
+        let (module, declared) = match module.functions.get(&func_id) {
+            Some(func) => (module, Some(func)),
+            None => {
+                home = self.home_of(func_id);
+                let module = home.as_deref().unwrap_or(module);
+                (module, module.functions.get(&func_id))
+            }
+        };
+        if let Some(func) = declared {
             if func.is_external {
                 let name = func
                     .link_name

@@ -6977,6 +6977,15 @@ impl BindingParts {
         })
     }
 
+    /// The module each function was loaded with.
+    fn module_source(&self) -> Box<dyn Fn(HirId) -> Option<Arc<HirModule>> + Send + Sync> {
+        let view = Arc::clone(&self.view);
+        Box::new(move |id: HirId| {
+            let view = view.read().unwrap_or_else(|e| e.into_inner());
+            view.functions.get(&id).map(|f| Arc::clone(&f.module))
+        })
+    }
+
     /// The interpreter's bridge into native code: a thunk maker for
     /// call shapes, and the current entry of a function as compiled
     /// callers reach it (its cell, else the code compiled at load).
@@ -7033,6 +7042,7 @@ impl InterpreterBinding {
         interp.set_body_source(self.parts.body_source());
         interp.set_frame_exit_hook(self.parts.frame_exit_hook());
         interp.set_address_source(self.parts.address_source());
+        interp.set_module_source(self.parts.module_source());
         let (thunk, entry, bead) = self.parts.bridge();
         interp.set_native_bridge(thunk, entry, bead);
     }
