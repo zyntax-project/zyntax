@@ -1,0 +1,1 @@
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":1,"timestamp":1798853069,"nonce":"3Nscl75C11FjtQG5Li5+1p8kQE4=","title":"Python: or-patterns that capture names and mapping patterns with **rest are refused","message":"case [x] | (x, _): and case {\"a\": a, **rest}: do not compile.","files":null}]}
