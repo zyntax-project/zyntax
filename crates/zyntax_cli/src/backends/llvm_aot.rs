@@ -36,13 +36,14 @@ const LIBRARY_SEARCH_PATHS: &[&str] = &["C:\\Windows\\System32", "C:\\Program Fi
 ))]
 const LIBRARY_SEARCH_PATHS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 
-/// The runtime's string comparisons and characters, which lowering calls by
-/// name. An executable links no runtime, so it carries them. A string's
-/// byte length is at its start, its count of characters after that and its
-/// flags at 12. Its bytes follow a header of
-/// `zrtl::string::STRING_HEADER_SIZE`, and the index of its characters
-/// follows those in one that has it. A null one sorts first and has no
-/// characters. What cannot be answered ends the program with a message.
+/// The runtime's string comparisons and characters, and what it says of a
+/// position that is not there, which lowering calls by name. An executable
+/// links no runtime, so it carries them. A string's byte length is at its
+/// start, its count of characters after that and its flags at 12. Its bytes
+/// follow a header of `zrtl::string::STRING_HEADER_SIZE`, and the index of
+/// its characters follows those in one that has it. A null one sorts first
+/// and has no characters. What cannot be answered ends the program with a
+/// message.
 #[cfg(feature = "llvm-backend")]
 const STRING_INTRINSICS_IR: &str = r#"
 @zrtl.index_signed = private unnamed_addr constant [75 x i8] c"runtime error: string index %lld is out of range: the string has %u %s\0A\00\00\00\00"
@@ -51,6 +52,10 @@ const STRING_INTRINSICS_IR: &str = r#"
 @zrtl.characters = private unnamed_addr constant [11 x i8] c"characters\00"
 @zrtl.number_signed = private unnamed_addr constant [56 x i8] c"runtime error: %lld is not the number of a character\0A\00\00\00"
 @zrtl.number_unsigned = private unnamed_addr constant [56 x i8] c"runtime error: %llu is not the number of a character\0A\00\00\00"
+@zrtl.list_index_signed = private unnamed_addr constant [70 x i8] c"runtime error: list index %lld is out of range: the list has %lld %s\0A\00"
+@zrtl.list_index_unsigned = private unnamed_addr constant [70 x i8] c"runtime error: list index %llu is out of range: the list has %lld %s\0A\00"
+@zrtl.one_element = private unnamed_addr constant [8 x i8] c"element\00"
+@zrtl.elements = private unnamed_addr constant [9 x i8] c"elements\00"
 
 declare i32 @memcmp(ptr, ptr, i64)
 declare i32 @fflush(ptr)
@@ -193,6 +198,18 @@ refused:
   unreachable
 }
 
+define linkonce_odr i32 @zrtl_list_index_error(i64 %index, i32 %signed, i64 %len) nounwind {
+entry:
+  %is_signed = icmp ne i32 %signed, 0
+  %format = select i1 %is_signed, ptr @zrtl.list_index_signed, ptr @zrtl.list_index_unsigned
+  %single = icmp eq i64 %len, 1
+  %noun = select i1 %single, ptr @zrtl.one_element, ptr @zrtl.elements
+  %flushed = call i32 @fflush(ptr null)
+  %said = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %format, i64 %index, i64 %len, ptr %noun)
+  call void @exit(i32 1)
+  unreachable
+}
+
 define linkonce_odr i32 @zrtl_string_compare(ptr %a, ptr %b) nounwind {
 entry:
   %same = icmp eq ptr %a, %b
@@ -241,7 +258,8 @@ define linkonce_odr i32 @zrtl_string_equals(ptr %a, ptr %b) nounwind {
 #[cfg(feature = "llvm-backend")]
 fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), String> {
     use zyntax_compiler::string_intrinsics::{
-        CHAR_FROM_INT, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE, STRING_EQUALS,
+        CHAR_FROM_INT, LIST_INDEX_ERROR, STRING_CHAR, STRING_CHAR_COUNT, STRING_COMPARE,
+        STRING_EQUALS,
     };
     let called = [
         STRING_COMPARE,
@@ -249,6 +267,7 @@ fn define_string_intrinsics(module: &inkwell::module::Module) -> Result<(), Stri
         STRING_CHAR,
         STRING_CHAR_COUNT,
         CHAR_FROM_INT,
+        LIST_INDEX_ERROR,
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());

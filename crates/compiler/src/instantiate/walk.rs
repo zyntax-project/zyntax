@@ -1359,17 +1359,31 @@ impl Instantiate {
             }
             TypedExpression::Index(i) => {
                 let object = self.expr(b, &mut i.object, &anything)?;
+                if let Type::Primitive(p) = &object.ty
+                    && *p != PrimitiveType::String
+                {
+                    let message =
+                        format!("a value of type {} has no elements", self.spell(&object.ty));
+                    return Err(self.refuse(b.own, i.object.span, message));
+                }
                 let index = self.expr(b, &mut i.index, &anything)?;
                 match &object.ty {
                     Type::Primitive(PrimitiveType::String) => {
-                        self.positions(&index.ty)
+                        self.positions(&index.ty, "a position in a string")
                             .map_err(|why| self.refuse(b.own, i.index.span, why))?;
                         i.object.ty = Type::Primitive(PrimitiveType::String);
                         e.ty = Type::Primitive(PrimitiveType::Char);
                         Known::of(e.ty.clone())
                     }
                     Type::Fiber(_) => Known::unknown(),
-                    ty => Known::of(self.item_of(ty).unwrap_or(Type::Unknown)),
+                    ty => {
+                        let item = self.item_of(ty);
+                        if item.is_some() {
+                            self.positions(&index.ty, "a position in a list")
+                                .map_err(|why| self.refuse(b.own, i.index.span, why))?;
+                        }
+                        Known::of(item.unwrap_or(Type::Unknown))
+                    }
                 }
             }
             TypedExpression::Array(items) => {

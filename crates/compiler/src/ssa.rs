@@ -11,6 +11,7 @@ mod fibers;
 mod formats;
 mod outcomes;
 mod patterns;
+mod positions;
 mod variants;
 pub(crate) use characters::UNCHANGING;
 pub(crate) mod widths;
@@ -1584,6 +1585,7 @@ impl SsaBuilder {
         // reads a variable's current definition, which nothing else may
         // have named yet.
         self.function.sweep_unreferenced_values();
+        positions::split_guards(&mut self.function);
     }
 
     /// Lower one block of a typed CFG: its statements and, when
@@ -2092,6 +2094,16 @@ impl SsaBuilder {
             .get_type_by_id(*id)
             .and_then(|td| td.name.resolve_global())
             .is_some_and(|n| n == "List"))
+    }
+
+    /// Whether an index on a value of type `ty` goes through a list header.
+    fn is_indexed_list(&self, ty: &Type) -> bool {
+        self.is_list_value(ty)
+            || matches!(ty, Type::Named { id, .. } if self
+                .type_registry
+                .get_type_by_id(*id)
+                .and_then(|td| td.name.resolve_global())
+                .is_some_and(|n| n == "Array"))
     }
 
     /// Whether a value of type `ty` is reached through a list header.
@@ -5640,7 +5652,14 @@ impl SsaBuilder {
                     }
                 }
 
-                let gep_base = if is_list_shape_hir || is_list_shape_named {
+                let in_list = is_list_shape_hir || is_list_shape_named;
+                let index_val = if in_list && index_expr.checked {
+                    self.emit_list_position(block_id, object_val, index_val)?
+                } else {
+                    index_val
+                };
+
+                let gep_base = if in_list {
                     // Load the data pointer directly as `Ptr(elem)` — see
                     // `emit_list_data_ptr` for the AA rationale (the previous
                     // I64 + IntToPtr round-trip blocked LICM in hot loops).
@@ -14212,7 +14231,6 @@ impl SsaBuilder {
             }
             TypedExpression::Index(index_expr) => {
                 // Array assignment: arr[index] = value
-                // Strategy: Bounds check, load array, compute GEP, store value
                 if characters::is_text(&self.resolve_expr_type(&index_expr.object)) {
                     return Err(crate::CompilerError::Lowering(
                         characters::UNCHANGING.to_string(),
@@ -14243,10 +14261,8 @@ impl SsaBuilder {
                 //     prelude `List<T>` alias resolves to this shape
                 //     when the array flows through a let-binding or
                 //     a function parameter.
-                let (element_type, array_size) = match &resolved_array_ty {
-                    Type::Array {
-                        element_type, size, ..
-                    } => (self.element_storage_type(element_type), size.clone()),
+                let element_type = match &resolved_array_ty {
+                    Type::Array { element_type, .. } => self.element_storage_type(element_type),
                     Type::Named { id, type_args, .. }
                         if self
                             .type_registry
@@ -14256,14 +14272,13 @@ impl SsaBuilder {
                             .unwrap_or(false)
                             && !type_args.is_empty() =>
                     {
-                        (self.element_storage_type(&type_args[0]), None)
+                        self.element_storage_type(&type_args[0])
                     }
                     // A typed buffer indexes like an array and is not
-                    // one: `Ptr<T>` has no length, so it carries no
-                    // size to bounds-check against, and the element
-                    // type is read off the HIR value because the
-                    // pointer is a named type rather than a shape the
-                    // match above can see through.
+                    // one: `Ptr<T>` has no length to check an index
+                    // against, and the element type is read off the HIR
+                    // value because the pointer is a named type rather
+                    // than a shape the match above can see through.
                     _ => match self.function.values.get(&array_val).map(|v| v.ty.clone()) {
                         // Either spelling of "the address of a `T`": a
                         // local keeps `Ptr`, a parameter or field arrives
@@ -14271,7 +14286,7 @@ impl SsaBuilder {
                         Some(HirType::Ptr(pointee)) | Some(HirType::Ref { pointee, .. })
                             if !matches!(pointee.as_ref(), HirType::Void) =>
                         {
-                            (pointee.as_ref().clone(), None)
+                            pointee.as_ref().clone()
                         }
                         _ => {
                             return Err(crate::CompilerError::Analysis(format!(
@@ -14281,62 +14296,6 @@ impl SsaBuilder {
                         }
                     },
                 };
-
-                // BOUNDS CHECKING: Emit runtime bounds check if array has known size
-                if let Some(size_const) = array_size {
-                    // Extract numeric size from ConstValue
-                    let size_value = match size_const {
-                        ConstValue::Int(i) => i as u64,
-                        ConstValue::UInt(u) => u,
-                        _ => {
-                            // For complex const values, skip bounds check for now
-                            // TODO: Use const evaluator to compute size
-                            0
-                        }
-                    };
-
-                    if size_value > 0 {
-                        // Create constant for array size
-                        let size_hir = self.create_value(
-                            HirType::I64,
-                            HirValueKind::Constant(crate::hir::HirConstant::I64(size_value as i64)),
-                        );
-
-                        // Compare: index < size
-                        let cond_result =
-                            self.create_value(HirType::Bool, HirValueKind::Instruction);
-                        let cmp_inst = HirInstruction::Binary {
-                            op: crate::hir::BinaryOp::Lt,
-                            result: cond_result,
-                            ty: HirType::Bool,
-                            left: index_val,
-                            right: size_hir,
-                        };
-
-                        self.add_instruction(block_id, cmp_inst);
-
-                        // BACKEND INTEGRATION: The comparison result can be used by backends
-                        // for bounds checking optimization:
-                        //
-                        // - LLVM: Can use llvm.assume(cond_result) or emit conditional trap
-                        // - Cranelift: Can use the comparison for trap insertion
-                        //
-                        // FUTURE ENHANCEMENT: Emit explicit conditional branch here
-                        // This requires:
-                        // 1. Create error block with trap instruction
-                        // 2. Create continuation block for valid access
-                        // 3. Split current block and emit CondBranch terminator
-                        // 4. Continue lowering in continuation block
-                        //
-                        // Challenge: Expression translation doesn't currently support
-                        // block splitting. Would need to refactor to return new block_id
-                        // or use a different architecture (e.g., builder pattern with
-                        // explicit control flow methods).
-                        //
-                        // For now: Comparison is emitted, backends can use it.
-                        // Estimated effort to add explicit trap: 3-4 hours
-                    }
-                }
 
                 // GEP base — mirror the read path: when the array is
                 // a `List<T>` struct (Type::Array / Named Array /
@@ -14349,6 +14308,11 @@ impl SsaBuilder {
                 // bookkeeping and any adjacent stack memory.
                 let needs_data_load =
                     matches!(&resolved_array_ty, Type::Array { .. } | Type::Named { .. });
+                let index_val = if index_expr.checked && self.is_indexed_list(&resolved_array_ty) {
+                    self.emit_list_position(block_id, array_val, index_val)?
+                } else {
+                    index_val
+                };
                 let gep_base = if needs_data_load {
                     // Direct Ptr-typed load — matches the read-side change
                     // in the Index lowering and `emit_list_data_ptr` (AA

@@ -1186,6 +1186,7 @@ impl SsaBuilder {
                         TypedExpression::Index(TypedIndex {
                             object: Box::new(object.clone()),
                             index: Box::new(index),
+                            checked: false,
                         }),
                         Type::Unknown,
                         span,

@@ -203,6 +203,7 @@ pub(super) fn index(xs: Node, i: Node, ty: Type, span: Span) -> Node {
         TypedExpression::Index(TypedIndex {
             object: Box::new(xs),
             index: Box::new(i),
+            checked: false,
         }),
         ty,
         span,

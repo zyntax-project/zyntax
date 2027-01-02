@@ -100,6 +100,7 @@ fn index(object: Expr, i: Expr, ty: Type) -> Expr {
         TypedExpression::Index(TypedIndex {
             object: Box::new(object),
             index: Box::new(i),
+            checked: false,
         }),
         ty,
     )

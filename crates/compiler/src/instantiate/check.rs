@@ -244,14 +244,14 @@ impl Instantiate {
         Ok(())
     }
 
-    /// Refuse a position in text that is no integer a word holds.
-    pub(super) fn positions(&self, ty: &Type) -> Result<(), String> {
+    /// Refuse a position, which `what` names, that is no integer a word
+    /// holds.
+    pub(super) fn positions(&self, ty: &Type, what: &str) -> Result<(), String> {
         if is_word(ty) || self.sort(ty).is_none() {
             return Ok(());
         }
         Err(format!(
-            "a position in a string has to be an integer of at most 64 bits, but is a value of \
-             type {}",
+            "{what} has to be an integer of at most 64 bits, but is a value of type {}",
             self.spell(ty)
         ))
     }

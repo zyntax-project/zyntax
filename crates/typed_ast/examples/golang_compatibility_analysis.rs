@@ -865,6 +865,7 @@ fn go_code_examples() {
                     Type::Primitive(PrimitiveType::String),
                     Span::new(10, 15),
                 )),
+                checked: false,
             }),
             Type::Tuple(vec![
                 Type::Primitive(PrimitiveType::I32),

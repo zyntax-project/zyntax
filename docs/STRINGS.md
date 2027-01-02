@@ -79,13 +79,16 @@ errors; convert with `as` first. Two characters do not add to text; write
 ## In a module with no runtime
 
 A program built ahead of time to a `.wasm` file tells its host why it stops,
-through two imports of the module `env`, and then traps. The module has each
+through imports of the module `env`, and then traps. The module has each
 import only when the program needs it.
 
 | Import | Called with |
 | --- | --- |
 | `zrtl_string_index_error` | the index and the length, as `i64` |
 | `zrtl_char_number_error` | the number, as `i64` |
+| `zrtl_list_index_error` | the index, as `i64`, an `i32` that is 1 when its type has a sign and 0 when not, and the length, as `i64` |
+
+`zrtl_list_index_error` gives back an `i32` that is not read.
 
 Text made at run time, such as `c as String`, needs the runtime and is not
 available in such a module or in a native executable built ahead of time.

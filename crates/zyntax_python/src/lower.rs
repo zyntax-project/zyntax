@@ -606,6 +606,7 @@ fn slot(list: Node, i: usize, ty: Ty, span: Span) -> Node {
         TypedExpression::Index(TypedIndex {
             object: Box::new(list),
             index: Box::new(int_lit(i as i64, span)),
+            checked: false,
         }),
         ty,
         span,
@@ -621,6 +622,7 @@ fn list_slot(xs: Node, j: Node, e: Elem, span: Span) -> Node {
         TypedExpression::Index(TypedIndex {
             object: Box::new(xs),
             index: Box::new(j),
+            checked: false,
         }),
         elem_ir(e),
         span,
@@ -9140,6 +9142,7 @@ impl<'m> Lowerer<'m> {
                     TypedExpression::Index(TypedIndex {
                         object: Box::new(xs),
                         index: Box::new(j),
+                        checked: false,
                     }),
                     elem_ir(e),
                     span,

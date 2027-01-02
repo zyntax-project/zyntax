@@ -455,6 +455,7 @@ impl<'ast, 'program> Lowerer<'ast, 'program> {
             TypedExpression::Index(TypedIndex {
                 object: Box::new(object),
                 index: Box::new(index),
+                checked: false,
             }),
             element,
             at,
@@ -596,6 +597,7 @@ impl<'ast, 'program> Lowerer<'ast, 'program> {
             TypedExpression::Index(TypedIndex {
                 object: Box::new(object),
                 index: Box::new(guarded),
+                checked: false,
             }),
             element.clone(),
             at,
@@ -1050,6 +1052,7 @@ impl<'ast, 'program> Lowerer<'ast, 'program> {
             TypedExpression::Index(TypedIndex {
                 object: Box::new(array_value()),
                 index: Box::new(position_value()),
+                checked: false,
             }),
             element.clone(),
             at,

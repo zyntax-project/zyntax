@@ -7,7 +7,9 @@
 //!
 //! The characters of a string are reached the same way. A character is one
 //! Unicode scalar value, held as its number in 32 bits, and a position
-//! counts characters.
+//! counts characters. The same numbers count the elements of a list, whose
+//! code is written in line: only what is said of a position that is not
+//! there is here.
 //!
 //! A call that cannot give an answer ends the program with a message. An
 //! interpreter takes the message as its error instead, through
@@ -30,8 +32,11 @@ pub const CHAR_TEXT: &str = "zrtl_char_text";
 /// The character with a number.
 pub const CHAR_FROM_INT: &str = "zrtl_char_from_int";
 
-/// What a call gives in place of a character when there is none. The
-/// caller stops there.
+/// Says that a list has nothing at an index.
+pub const LIST_INDEX_ERROR: &str = "zrtl_list_index_error";
+
+/// What a call gives in place of a character when there is none, and what
+/// one that only says what was wrong gives always. The caller stops there.
 const NO_CHAR: i32 = -1;
 
 /// Compare two ZRTL strings for equality. Returns `1` for equal, `0`
@@ -76,10 +81,10 @@ unsafe fn char_at(s: *const i32, index: i64, signed: bool) -> Result<char, Strin
         usize::try_from(index as u64).ok()
     };
     let Some(at) = at.filter(|at| *at < count) else {
-        let index = spelled(index, signed);
-        let s = if count == 1 { "" } else { "s" };
         return Err(format!(
-            "string index {index} is out of range: the string has {count} character{s}"
+            "string index {} is out of range: the string has {}",
+            spelled(index, signed),
+            counted(count as i64, "character")
         ));
     };
     let bytes = unsafe { string_as_bytes(s) };
@@ -109,6 +114,27 @@ fn char_from_int(value: i64, signed: bool) -> Result<char, String> {
             spelled(value, signed)
         )
     })
+}
+
+fn counted(count: i64, one: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {one}{s}")
+}
+
+fn list_index_error(index: i64, signed: bool, len: i64) -> String {
+    format!(
+        "list index {} is out of range: the list has {}",
+        spelled(index, signed),
+        counted(len, "element")
+    )
+}
+
+/// Stop: a list of `len` elements has none at `index`. `signed` is as
+/// [`zrtl_string_char`] has it.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn zrtl_list_index_error(index: i64, signed: i32, len: i64) -> i32 {
+    stop(&list_index_error(index, signed != 0, len))
 }
 
 fn spelled(value: i64, signed: bool) -> String {
@@ -204,7 +230,7 @@ fn held(found: Result<char, String>) -> i32 {
 
 /// `(name, function pointer)` of each intrinsic, for compiled code.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn string_runtime_symbols() -> [(&'static str, *const u8); 6] {
+pub fn string_runtime_symbols() -> [(&'static str, *const u8); 7] {
     [
         (STRING_EQUALS, zrtl_string_equals as *const u8),
         (STRING_COMPARE, zrtl_string_compare as *const u8),
@@ -212,18 +238,22 @@ pub fn string_runtime_symbols() -> [(&'static str, *const u8); 6] {
         (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8),
         (CHAR_TEXT, zrtl_char_text as *const u8),
         (CHAR_FROM_INT, zrtl_char_from_int as *const u8),
+        (LIST_INDEX_ERROR, zrtl_list_index_error as *const u8),
     ]
 }
 
 /// `(name, function pointer, parameters)` of each intrinsic, for an
 /// interpreter.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
     unsafe extern "C" fn char(s: *const i32, index: i64, signed: i32) -> i32 {
         held(unsafe { char_at(s, index, signed != 0) })
     }
     extern "C" fn from_int(value: i64, signed: i32) -> i32 {
         held(char_from_int(value, signed != 0))
+    }
+    extern "C" fn index_error(index: i64, signed: i32, len: i64) -> i32 {
+        held(Err(list_index_error(index, signed != 0, len)))
     }
     [
         (STRING_EQUALS, zrtl_string_equals as *const u8, 2),
@@ -232,6 +262,7 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
         (STRING_CHAR_COUNT, zrtl_string_char_count as *const u8, 1),
         (CHAR_TEXT, zrtl_char_text as *const u8, 1),
         (CHAR_FROM_INT, from_int as *const u8, 2),
+        (LIST_INDEX_ERROR, index_error as *const u8, 3),
     ]
 }
 
@@ -239,7 +270,7 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
 /// call checks its callee's type here, and the callers of these pass and
 /// take `i64`.
 #[cfg(target_arch = "wasm32")]
-pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
+pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 7] {
     fn at(s: i64) -> *const i32 {
         s as usize as *const i32
     }
@@ -261,6 +292,9 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
     extern "C" fn from_int(value: i64, signed: i64) -> i64 {
         held(char_from_int(value, signed != 0)) as i64
     }
+    extern "C" fn index_error(index: i64, signed: i64, len: i64) -> i64 {
+        held(Err(list_index_error(index, signed != 0, len))) as i64
+    }
     [
         (STRING_EQUALS, equals as *const u8, 2),
         (STRING_COMPARE, compare as *const u8, 2),
@@ -268,6 +302,7 @@ pub fn interpreted_string_symbols() -> [(&'static str, *const u8, u8); 6] {
         (STRING_CHAR_COUNT, count as *const u8, 1),
         (CHAR_TEXT, text as *const u8, 1),
         (CHAR_FROM_INT, from_int as *const u8, 2),
+        (LIST_INDEX_ERROR, index_error as *const u8, 3),
     ]
 }
 
@@ -279,7 +314,12 @@ pub fn is_string_comparison(symbol: &str) -> bool {
 /// Whether `symbol` can end without an answer. An interpreter asks
 /// [`take_failure`] after a call of one.
 pub fn can_fail(symbol: &str) -> bool {
-    matches!(symbol, STRING_CHAR | CHAR_FROM_INT)
+    matches!(symbol, STRING_CHAR | CHAR_FROM_INT) || only_fails(symbol)
+}
+
+/// Whether `symbol` does nothing but say why the program stops.
+fn only_fails(symbol: &str) -> bool {
+    matches!(symbol, LIST_INDEX_ERROR)
 }
 
 /// Whether `symbol` is one of these: it reads its arguments, keeps none and
@@ -361,6 +401,17 @@ mod tests {
             assert_eq!(char_at(s, 1, true), Ok(char::REPLACEMENT_CHARACTER));
             assert!(char_at(s, 2, true).is_err());
         }
+    }
+
+    #[test]
+    fn what_is_said_of_a_position_in_a_list() {
+        assert_eq!(
+            list_index_error(5, true, 5),
+            "list index 5 is out of range: the list has 5 elements"
+        );
+        assert!(
+            list_index_error(-1, true, 1).ends_with("-1 is out of range: the list has 1 element")
+        );
     }
 
     #[test]

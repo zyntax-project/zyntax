@@ -107,19 +107,20 @@ impl SsaBuilder {
 
     /// An integer in 64 bits, and whether they are signed. `None` for one
     /// they do not hold, and for what is no integer.
-    fn as_word(&mut self, block: HirId, value: HirId) -> Option<(HirId, HirId)> {
+    pub(super) fn word_of(&mut self, block: HirId, value: HirId) -> Option<(HirId, bool)> {
         let (width, signed) = Self::int_type_width_and_sign(&self.hir_type_of(value))?;
         if width > 64 {
             return None;
         }
         // One narrower fits the signed word whatever its own sign.
         let signed = signed || width < 64;
-        let word = self.hold_at(block, value, &HirType::I64);
-        let signed = self.create_value(
-            HirType::I32,
-            HirValueKind::Constant(HirConstant::I32(signed as i32)),
-        );
-        Some((word, signed))
+        Some((self.hold_at(block, value, &HirType::I64), signed))
+    }
+
+    /// [`Self::word_of`], with the sign as the number a runtime call takes.
+    fn as_word(&mut self, block: HirId, value: HirId) -> Option<(HirId, HirId)> {
+        let (word, signed) = self.word_of(block, value)?;
+        Some((word, self.i32_const(signed as i32)))
     }
 
     /// Call an intrinsic that gives a character, which it does as a signed
@@ -129,7 +130,7 @@ impl SsaBuilder {
         self.hold_at(block, number, &HirType::U32)
     }
 
-    fn call_intrinsic(
+    pub(super) fn call_intrinsic(
         &mut self,
         block: HirId,
         symbol: &str,

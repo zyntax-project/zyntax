@@ -815,6 +815,10 @@ pub struct TypedFieldAccess {
 pub struct TypedIndex {
     pub object: Box<TypedNode<TypedExpression>>,
     pub index: Box<TypedNode<TypedExpression>>,
+    /// Whether an index outside a list stops the program. A frontend that
+    /// decides what one means before it gets here leaves this unset.
+    #[serde(default)]
+    pub checked: bool,
 }
 
 // Note: All types are already public at the module level, no need for re-exports

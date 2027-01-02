@@ -1054,6 +1054,7 @@ impl<'g> GrammarInterpreter<'g> {
                 TypedExpression::Index(TypedIndex {
                     object: Box::new(object),
                     index: Box::new(index),
+                    checked: true,
                 })
             }
             "Field" | "FieldAccess" => {
@@ -3474,6 +3475,7 @@ impl<'g> GrammarInterpreter<'g> {
                             TypedExpression::Index(TypedIndex {
                                 object: Box::new(acc_expr),
                                 index: Box::new(index_expr),
+                                checked: true,
                             }),
                             Type::Unknown,
                             span,

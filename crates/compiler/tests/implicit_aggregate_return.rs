@@ -95,6 +95,7 @@ fn field(object: Expr, i: i128, ty: Type) -> Expr {
         TypedExpression::Index(TypedIndex {
             object: Box::new(object),
             index: Box::new(int(i)),
+            checked: false,
         }),
         ty,
     )

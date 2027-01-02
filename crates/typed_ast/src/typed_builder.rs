@@ -349,6 +349,7 @@ impl TypedASTBuilder {
             TypedExpression::Index(TypedIndex {
                 object: Box::new(object),
                 index: Box::new(index),
+                checked: false,
             }),
             element_type,
             span,

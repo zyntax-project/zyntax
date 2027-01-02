@@ -330,6 +330,7 @@ pub fn idx(xs: Expr, i: Expr, elem: Type) -> Expr {
         TypedExpression::Index(TypedIndex {
             object: Box::new(xs),
             index: Box::new(i),
+            checked: false,
         }),
         elem,
     )

@@ -441,8 +441,8 @@ impl<'m> Linker<'m> {
     }
 
     /// A standalone module's own form of the string intrinsic `name`, and
-    /// what it gives. `None` for one that makes a string, which a module
-    /// imports.
+    /// what it gives. `None` for one a module imports: it makes the text of
+    /// a character, or only says what was wrong.
     pub(super) fn string_intrinsic(&mut self, name: &str) -> Option<(u32, Repr)> {
         let (callee, result) = match name {
             STRING_EQUALS => (Callee::StringEquals, repr::I32),
