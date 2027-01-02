@@ -160,9 +160,9 @@ fn variadic(
 /// The names of the functions whose `**kwargs` is a dict: those that
 /// read it as one, and those that pass it on to one.
 fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
-    /// The keywords every function is given, by name.
-    struct Given(HashMap<String, HashSet<String>>);
-    impl<'a> Visitor<'a> for Given {
+    /// The keywords every function is given, by the name it is called by.
+    struct Given<'a>(HashMap<&'a str, HashSet<&'a str>>);
+    impl<'a> Visitor<'a> for Given<'a> {
         fn visit_expr(&mut self, e: &'a py::Expr) {
             if let py::Expr::Call(c) = e
                 && !c.arguments.keywords.is_empty()
@@ -172,25 +172,36 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
                     _ => None,
                 }
             {
-                let given = self.0.entry(name.to_string()).or_default();
                 let names = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref());
-                given.extend(names.map(|k| k.to_string()));
+                let given = self.0.entry(name).or_default();
+                given.extend(names.map(|k| k.as_str()));
             }
             read_expr(self, e);
         }
     }
-    struct Takers<'a>(Vec<&'a py::StmtFunctionDef>);
+    /// The functions with `**kwargs`, each with the class it is in.
+    struct Takers<'a>(
+        Vec<(&'a py::StmtFunctionDef, Option<&'a str>)>,
+        Option<&'a str>,
+    );
     impl<'a> Visitor<'a> for Takers<'a> {
         fn visit_stmt(&mut self, s: &'a py::Stmt) {
-            if let py::Stmt::FunctionDef(f) = s
-                && f.parameters.kwarg.is_some()
-            {
-                self.0.push(f);
+            let class = self.1;
+            match s {
+                py::Stmt::FunctionDef(f) => {
+                    if f.parameters.kwarg.is_some() {
+                        self.0.push((f, class));
+                    }
+                    self.1 = None;
+                }
+                py::Stmt::ClassDef(c) => self.1 = Some(c.name.as_str()),
+                _ => {}
             }
             read_stmt(self, s);
+            self.1 = class;
         }
     }
-    let mut takers = Takers(Vec::new());
+    let mut takers = Takers(Vec::new(), None);
     for s in body {
         takers.visit_stmt(s);
     }
@@ -213,14 +224,40 @@ fn dict_kwargs(body: &[py::Stmt]) -> HashSet<String> {
     for s in body {
         given.visit_stmt(s);
     }
-    for (name, keywords) in std::mem::take(&mut given.0) {
-        given.0.entry(taker(name)).or_default().extend(keywords);
-    }
+    // A constructor is called by its class's name, by that of a class
+    // derived from it, or as `cls`.
+    let derived = |class: &str| -> Vec<&str> {
+        let mut all: Vec<&str> = classes.get(class).copied().into_iter().collect();
+        for s in body {
+            if let py::Stmt::ClassDef(c) = s
+                && c.bases().iter().any(|b| {
+                    b.as_name_expr()
+                        .is_some_and(|b| all.contains(&b.id.as_str()))
+                })
+            {
+                all.push(c.name.as_str());
+            }
+        }
+        all
+    };
+    let given_to = |f: &py::StmtFunctionDef, class: Option<&str>| -> HashSet<&str> {
+        let mut names = vec![f.name.as_str()];
+        if f.name.as_str() == "__init__" {
+            names.push("cls");
+            names.extend(class.map(derived).unwrap_or_default());
+        }
+        names
+            .iter()
+            .filter_map(|n| given.0.get(n))
+            .flatten()
+            .copied()
+            .collect()
+    };
     let mut uses: Vec<(String, bool, Vec<String>)> = takers
         .0
         .into_iter()
-        .filter_map(|f| {
-            let (needs, forwards) = crate::kwargs::kwarg_use(f, &given.0)?;
+        .filter_map(|(f, class)| {
+            let (needs, forwards) = crate::kwargs::kwarg_use(f, &given_to(f, class))?;
             Some((f.name.to_string(), needs, forwards))
         })
         .collect();

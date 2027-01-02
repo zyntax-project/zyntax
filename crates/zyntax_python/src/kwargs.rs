@@ -37,11 +37,11 @@ struct Uses {
 
 /// What the body of `f` does with its `**kwargs`: whether it reads it
 /// as a dict (any way other than a key with a constant default, or
-/// passing it on), and the functions it passes it on to, by name. A call
-/// in `given` with a keyword nothing here reads leaves it in the dict.
+/// passing it on), and the functions it passes it on to, by name. One of the
+/// keywords `given` to it that nothing here reads is left in the dict.
 pub(crate) fn kwarg_use(
     f: &py::StmtFunctionDef,
-    given: &HashMap<String, HashSet<String>>,
+    given: &HashSet<&str>,
 ) -> Option<(bool, Vec<String>)> {
     let kw = f.parameters.kwarg.as_ref()?;
     let found = Finder {
@@ -54,14 +54,12 @@ pub(crate) fn kwarg_use(
     }
     let uses = found.uses.borrow();
     let unread = uses.forwards.is_empty()
-        && given.get(f.name.as_str()).is_some_and(|given| {
-            given.iter().any(|k| {
-                !uses.keys.iter().any(|key| key.name == *k)
-                    && !f
-                        .parameters
-                        .iter_non_variadic_params()
-                        .any(|p| p.parameter.name.as_str() == k)
-            })
+        && given.iter().any(|k| {
+            !uses.keys.iter().any(|key| key.name == *k)
+                && !f
+                    .parameters
+                    .iter_non_variadic_params()
+                    .any(|p| p.parameter.name.as_str() == *k)
         });
     let forwards = uses
         .forwards
