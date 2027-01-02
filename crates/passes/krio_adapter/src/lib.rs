@@ -22,6 +22,7 @@ use krio_async::{AsyncHooks, FnId as KrioFnId, LivenessMap, SuspendingFns, Suspe
 use krio_stackless::CoroCfg;
 
 pub mod abi_emit;
+pub mod aggregates;
 pub mod emit;
 pub mod fiber; // krio-fiber backed `FiberCfg` impl for first-class fiber HIR ops
 pub mod orchestrator;
@@ -757,171 +758,6 @@ impl<'a> AsyncHooks for HirAsyncHooks<'a> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Per-instruction def/use helpers used by the captures-lift liveness pass.
-// These cover the HIR variants the canonical async pipeline produces;
-// any case that's neither matched nor a side-effecting non-result inst
-// returns conservatively (no result / no uses listed). That's safe for
-// captures-lift: missing a use under-saves and would crash; missing a
-// def over-saves, which is correct.
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub(crate) fn instruction_result(inst: &HirInstruction) -> Option<HirId> {
-    use HirInstruction as I;
-    match inst {
-        I::Binary { result, .. }
-        | I::Unary { result, .. }
-        | I::Alloca { result, .. }
-        | I::Load { result, .. }
-        | I::Cast { result, .. }
-        | I::GetElementPtr { result, .. }
-        | I::Select { result, .. }
-        | I::ExtractValue { result, .. }
-        | I::InsertValue { result, .. }
-        | I::Atomic { result, .. }
-        | I::CreateUnion { result, .. }
-        | I::GetUnionDiscriminant { result, .. }
-        | I::ExtractUnionValue { result, .. }
-        | I::CreateClosure { result, .. }
-        | I::CreateTraitObject { result, .. }
-        | I::UpcastTraitObject { result, .. }
-        | I::AsyncLoadSlot { result, .. } => Some(*result),
-
-        I::Call { result, .. }
-        | I::IndirectCall { result, .. }
-        | I::CallClosure { result, .. }
-        | I::TraitMethodCall { result, .. }
-        | I::PerformEffect { result, .. }
-        | I::HandleEffect { result, .. } => *result,
-
-        // Fiber ops are still their HIR variants at captures-lift time
-        // (fiber lowering runs after the async transform), so their defs
-        // must be visible to liveness or a fiber handle live across a
-        // suspend won't be saved/restored.
-        I::FiberNew { result, .. }
-        | I::FiberResume { result, .. }
-        | I::FiberResumeWith { result, .. }
-        | I::FiberTransfer { result, .. } => Some(*result),
-
-        _ => None,
-    }
-}
-
-fn instruction_uses(inst: &HirInstruction) -> smallvec::SmallVec<[HirId; 4]> {
-    use HirInstruction as I;
-    let mut uses = smallvec::SmallVec::new();
-    match inst {
-        I::Binary { left, right, .. } => {
-            uses.push(*left);
-            uses.push(*right);
-        }
-        I::Unary { operand, .. } | I::Cast { operand, .. } => uses.push(*operand),
-        I::Alloca { count, .. } => {
-            if let Some(c) = count {
-                uses.push(*c);
-            }
-        }
-        I::Load { ptr, .. } => uses.push(*ptr),
-        I::Store { value, ptr, .. } => {
-            uses.push(*value);
-            uses.push(*ptr);
-        }
-        I::GetElementPtr { ptr, indices, .. } => {
-            uses.push(*ptr);
-            for v in indices {
-                uses.push(*v);
-            }
-        }
-        I::Select {
-            condition,
-            true_val,
-            false_val,
-            ..
-        } => {
-            uses.push(*condition);
-            uses.push(*true_val);
-            uses.push(*false_val);
-        }
-        I::ExtractValue { aggregate, .. } => uses.push(*aggregate),
-        I::InsertValue {
-            aggregate, value, ..
-        } => {
-            uses.push(*aggregate);
-            uses.push(*value);
-        }
-        I::Call { args, .. } | I::IndirectCall { args, .. } | I::CallClosure { args, .. } => {
-            for a in args {
-                uses.push(*a);
-            }
-        }
-        I::TraitMethodCall {
-            trait_object, args, ..
-        } => {
-            uses.push(*trait_object);
-            for a in args {
-                uses.push(*a);
-            }
-        }
-        I::AsyncSaveSlot { frame, value, .. } => {
-            uses.push(*frame);
-            uses.push(*value);
-        }
-        I::AsyncLoadSlot { frame, .. } => uses.push(*frame),
-        I::PerformEffect { args, .. } => {
-            for a in args {
-                uses.push(*a);
-            }
-        }
-        // Fiber ops — see `instruction_result`. The fiber handle operand
-        // must be a visible use so a handle live across a suspend is saved.
-        I::FiberNew {
-            closure,
-            stack_size,
-            environment,
-            ..
-        } => {
-            uses.push(*closure);
-            uses.push(*stack_size);
-            uses.extend(*environment);
-        }
-        I::FiberResume { fiber, .. } => uses.push(*fiber),
-        I::FiberResumeWith { fiber, value, .. } => {
-            uses.push(*fiber);
-            uses.push(*value);
-        }
-        I::FiberYield { value } => uses.push(*value),
-        I::FiberTransfer { target, value, .. } => {
-            uses.push(*target);
-            uses.push(*value);
-        }
-        I::FiberCancel { fiber } | I::FiberDrop { fiber } => uses.push(*fiber),
-        _ => {}
-    }
-    uses
-}
-
-fn terminator_uses(term: &zyntax_compiler::hir::HirTerminator) -> smallvec::SmallVec<[HirId; 4]> {
-    use zyntax_compiler::hir::HirTerminator as T;
-    let mut uses = smallvec::SmallVec::new();
-    match term {
-        T::Return { values } => {
-            for v in values {
-                uses.push(*v);
-            }
-        }
-        T::CondBranch { condition, .. } => uses.push(*condition),
-        T::Switch { value, .. } => uses.push(*value),
-        T::Invoke { args, .. } => {
-            for a in args {
-                uses.push(*a);
-            }
-        }
-        T::PatternMatch { value, .. } => uses.push(*value),
-        T::Branch { .. } | T::Unreachable => {}
-    }
-    uses
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // HirLiveness — krio's `LivenessMap` populated from zyntax's existing
 // per-block liveness analysis (`zyntax_compiler::analysis::LivenessAnalysis`).
 //
@@ -1046,7 +882,7 @@ impl HirLiveness {
                     continue;
                 }
                 for inst in &other_block.instructions {
-                    if let Some(def) = instruction_result(inst) {
+                    if let Some(def) = inst.get_result() {
                         foreign_defs.insert(def);
                     }
                 }
@@ -1056,7 +892,7 @@ impl HirLiveness {
                 Vec::with_capacity(block.instructions.len());
             let mut acc: HashSet<HirId> = foreign_defs.clone();
             for inst in &block.instructions {
-                if let Some(def) = instruction_result(inst) {
+                if let Some(def) = inst.get_result() {
                     acc.insert(def);
                 }
                 defined_at_or_before.push(acc.clone());
@@ -1072,20 +908,20 @@ impl HirLiveness {
                 .cloned()
                 .unwrap_or_default();
             let mut working: HashSet<HirId> = block_live_out.clone();
-            for v in terminator_uses(&block.terminator) {
+            block.terminator.for_each_operand(|v| {
                 working.insert(v);
-            }
+            });
             // Walk from last instruction back to first.
             for k in (0..block.instructions.len()).rev() {
                 // live_after[k] = working state before applying inst[k]'s effects
                 live_after[k] = working.clone();
                 let inst = &block.instructions[k];
-                if let Some(def) = instruction_result(inst) {
+                if let Some(def) = inst.get_result() {
                     working.remove(&def);
                 }
-                for u in instruction_uses(inst) {
+                inst.for_each_operand(|u| {
                     working.insert(u);
-                }
+                });
                 // After this loop iteration, `working` is live BEFORE
                 // inst[k] = live_after[k-1] when k > 0.
             }
@@ -1093,14 +929,14 @@ impl HirLiveness {
             for idx in suspension_indices {
                 // live_at_suspension = "live entering inst[idx+1]"
                 // = live_after[idx] when idx+1 < len, or
-                //   block_live_out + terminator_uses when idx is last.
+                //   block_live_out + the terminator's uses when idx is last.
                 let live_post = if idx + 1 < live_after.len() {
                     live_after[idx].clone()
                 } else {
                     let mut s = block_live_out.clone();
-                    for v in terminator_uses(&block.terminator) {
+                    block.terminator.for_each_operand(|v| {
                         s.insert(v);
-                    }
+                    });
                     s
                 };
                 let defined_pre = if idx == 0 {

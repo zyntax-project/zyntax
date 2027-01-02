@@ -1,6 +1,7 @@
 //! Programs with the lines they print, or the error they are refused
 //! with, under every profile the command runs.
 
+mod async_aggregates;
 mod async_functions;
 mod coverage;
 mod effects;
@@ -32,8 +33,7 @@ fn run(source: &str) -> Vec<(&'static str, Output)> {
         .suffix(".zynml")
         .tempfile()
         .expect("a file for the program");
-    write!(script, "import prelude
-{source}").expect("the program is written");
+    write!(script, "import prelude\n{source}").expect("the program is written");
     PROFILES
         .iter()
         .map(|profile| {
@@ -51,14 +51,11 @@ fn prints(source: &str, lines: &[&str]) {
     for (profile, output) in run(source) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{profile}
-{stdout}
-{stderr}");
+        assert!(output.status.success(), "{profile}\n{stdout}\n{stderr}");
         assert_eq!(
             stdout.lines().collect::<Vec<_>>(),
             lines,
-            "{profile}
-{stderr}"
+            "{profile}\n{stderr}"
         );
     }
 }
@@ -68,8 +65,7 @@ fn refuses(source: &str, parts: &[&str]) {
     for (profile, output) in run(source) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{profile}
-{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{profile}\n{stderr}");
         assert_eq!(stdout, "", "{profile}");
         for part in parts {
             assert!(stderr.contains(part), "{profile}: {part:?} in {stderr}");

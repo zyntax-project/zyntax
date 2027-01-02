@@ -14711,7 +14711,7 @@ impl SsaForm {
 
 impl HirInstruction {
     /// Get the result value of this instruction if any
-    fn get_result(&self) -> Option<HirId> {
+    pub fn get_result(&self) -> Option<HirId> {
         match self {
             HirInstruction::Binary { result, .. }
             | HirInstruction::Unary { result, .. }

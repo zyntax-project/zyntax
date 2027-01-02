@@ -421,226 +421,30 @@ impl AnalysisRunner {
             // Process instructions
             for inst in &block.instructions {
                 // Collect uses
-                self.collect_instruction_uses(inst, &mut block_uses, &block_defs);
+                inst.for_each_operand(|operand| {
+                    if !block_defs.contains(&operand) {
+                        block_uses.insert(operand);
+                    }
+                });
 
                 // Collect defs
-                if let Some(result) = self.get_instruction_result(inst) {
+                if let Some(result) = inst.get_result() {
                     block_defs.insert(result);
                 }
             }
 
             // Process terminator
-            self.collect_terminator_uses(&block.terminator, &mut block_uses, &block_defs);
+            block.terminator.for_each_operand(|operand| {
+                if !block_defs.contains(&operand) {
+                    block_uses.insert(operand);
+                }
+            });
 
             uses.insert(*block_id, block_uses);
             defs.insert(*block_id, block_defs);
         }
 
         (uses, defs)
-    }
-
-    /// Collect uses from an instruction
-    fn collect_instruction_uses(
-        &self,
-        inst: &HirInstruction,
-        uses: &mut HashSet<HirId>,
-        defs: &HashSet<HirId>,
-    ) {
-        match inst {
-            HirInstruction::Binary { left, right, .. } => {
-                if !defs.contains(left) {
-                    uses.insert(*left);
-                }
-                if !defs.contains(right) {
-                    uses.insert(*right);
-                }
-            }
-            HirInstruction::Unary { operand, .. } => {
-                if !defs.contains(operand) {
-                    uses.insert(*operand);
-                }
-            }
-            HirInstruction::Load { ptr, .. } => {
-                if !defs.contains(ptr) {
-                    uses.insert(*ptr);
-                }
-            }
-            HirInstruction::Store { value, ptr, .. } => {
-                if !defs.contains(value) {
-                    uses.insert(*value);
-                }
-                if !defs.contains(ptr) {
-                    uses.insert(*ptr);
-                }
-            }
-            HirInstruction::Call { callee, args, .. } => {
-                if let crate::hir::HirCallable::Indirect(val) = callee {
-                    if !defs.contains(val) {
-                        uses.insert(*val);
-                    }
-                }
-                for arg in args {
-                    if !defs.contains(arg) {
-                        uses.insert(*arg);
-                    }
-                }
-            }
-            // Fiber ops carry their handle/value operands here (still HIR
-            // variants during the async captures-lift, which runs before
-            // fiber lowering). Without these a fiber handle live across an
-            // `await` isn't seen as live-out and never gets a save slot —
-            // it's undefined on resume.
-            HirInstruction::FiberNew {
-                closure,
-                stack_size,
-                environment,
-                ..
-            } => {
-                for operand in [Some(closure), Some(stack_size), environment.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !defs.contains(operand) {
-                        uses.insert(*operand);
-                    }
-                }
-            }
-            HirInstruction::FiberResume { fiber, .. } => {
-                if !defs.contains(fiber) {
-                    uses.insert(*fiber);
-                }
-            }
-            HirInstruction::FiberResumeWith { fiber, value, .. } => {
-                if !defs.contains(fiber) {
-                    uses.insert(*fiber);
-                }
-                if !defs.contains(value) {
-                    uses.insert(*value);
-                }
-            }
-            HirInstruction::FiberYield { value } => {
-                if !defs.contains(value) {
-                    uses.insert(*value);
-                }
-            }
-            HirInstruction::FiberTransfer { target, value, .. } => {
-                if !defs.contains(target) {
-                    uses.insert(*target);
-                }
-                if !defs.contains(value) {
-                    uses.insert(*value);
-                }
-            }
-            HirInstruction::FiberCancel { fiber } | HirInstruction::FiberDrop { fiber } => {
-                if !defs.contains(fiber) {
-                    uses.insert(*fiber);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Collect uses from a terminator
-    fn collect_terminator_uses(
-        &self,
-        term: &crate::hir::HirTerminator,
-        uses: &mut HashSet<HirId>,
-        defs: &HashSet<HirId>,
-    ) {
-        match term {
-            crate::hir::HirTerminator::Return { values } => {
-                for val in values {
-                    if !defs.contains(val) {
-                        uses.insert(*val);
-                    }
-                }
-            }
-            crate::hir::HirTerminator::CondBranch { condition, .. } => {
-                if !defs.contains(condition) {
-                    uses.insert(*condition);
-                }
-            }
-            crate::hir::HirTerminator::Switch { value, .. } => {
-                if !defs.contains(value) {
-                    uses.insert(*value);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Get result of an instruction
-    fn get_instruction_result(&self, inst: &HirInstruction) -> Option<HirId> {
-        match inst {
-            HirInstruction::Binary { result, .. }
-            | HirInstruction::Unary { result, .. }
-            | HirInstruction::Alloca { result, .. }
-            | HirInstruction::Load { result, .. }
-            | HirInstruction::GetElementPtr { result, .. }
-            | HirInstruction::Cast { result, .. }
-            | HirInstruction::Select { result, .. }
-            | HirInstruction::ExtractValue { result, .. }
-            | HirInstruction::InsertValue { result, .. }
-            | HirInstruction::Atomic { result, .. }
-            | HirInstruction::CreateUnion { result, .. }
-            | HirInstruction::GetUnionDiscriminant { result, .. }
-            | HirInstruction::ExtractUnionValue { result, .. }
-            | HirInstruction::CreateClosure { result, .. }
-            | HirInstruction::CreateTraitObject { result, .. }
-            | HirInstruction::UpcastTraitObject { result, .. } => Some(*result),
-
-            HirInstruction::Call { result, .. }
-            | HirInstruction::IndirectCall { result, .. }
-            | HirInstruction::CallClosure { result, .. }
-            | HirInstruction::TraitMethodCall { result, .. } => *result,
-
-            HirInstruction::CreateRef { result, .. }
-            | HirInstruction::Deref { result, .. }
-            | HirInstruction::Move { result, .. }
-            | HirInstruction::Copy { result, .. } => Some(*result),
-
-            HirInstruction::Store { .. }
-            | HirInstruction::Fence { .. }
-            | HirInstruction::BeginLifetime { .. }
-            | HirInstruction::EndLifetime { .. }
-            | HirInstruction::LifetimeConstraint { .. }
-            | HirInstruction::Resume { .. }
-            | HirInstruction::AbortEffect { .. } => None,
-
-            // Effect instructions with optional result
-            HirInstruction::PerformEffect { result, .. }
-            | HirInstruction::HandleEffect { result, .. } => *result,
-
-            // CaptureContinuation always has a result
-            HirInstruction::CaptureContinuation { result, .. } => Some(*result),
-
-            // SIMD instructions: Splat/Extract/Insert/Reduce/Load produce a result
-            HirInstruction::VectorSplat { result, .. }
-            | HirInstruction::VectorExtractLane { result, .. }
-            | HirInstruction::VectorInsertLane { result, .. }
-            | HirInstruction::VectorHorizontalReduce { result, .. }
-            | HirInstruction::VectorLoad { result, .. }
-            | HirInstruction::VectorUnaryOp { result, .. }
-            | HirInstruction::VectorMinMax { result, .. }
-            | HirInstruction::VectorDot { result, .. } => Some(*result),
-            // VectorStore only writes to memory, no result
-            HirInstruction::VectorStore { .. } => None,
-
-            // Async state-machine slot ops: Load produces a result; Save is a side-effect.
-            HirInstruction::AsyncLoadSlot { result, .. } => Some(*result),
-            HirInstruction::AsyncSaveSlot { .. } => None,
-
-            // First-class fiber ops. New / Resume / ResumeWith /
-            // Transfer all produce a result (fiber handle or
-            // FiberStep); Yield / Cancel are side-effect-only.
-            HirInstruction::FiberNew { result, .. }
-            | HirInstruction::FiberResume { result, .. }
-            | HirInstruction::FiberResumeWith { result, .. }
-            | HirInstruction::FiberTransfer { result, .. } => Some(*result),
-            HirInstruction::FiberYield { .. }
-            | HirInstruction::FiberCancel { .. }
-            | HirInstruction::FiberDrop { .. } => None,
-        }
     }
 
     /// Compute alias analysis

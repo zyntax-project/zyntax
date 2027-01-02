@@ -135,8 +135,11 @@ pub fn apply_krio_effect_lowering(
         return Ok(());
     }
 
+    let mut declared = HashMap::new();
     for fn_id in &resumable_fn_ids {
         if let Some(function) = module.functions.get_mut(fn_id) {
+            declared.insert(*fn_id, function.signature.clone());
+            krio_adapter::aggregates::hold_across_suspension(function);
             krio_adapter::abi_emit::encode_results(function);
         }
     }
@@ -252,6 +255,8 @@ pub fn apply_krio_effect_lowering(
             lower_result.state_slot,
             lower_result.refcount_slot,
         );
+        krio_adapter::aggregates::adapt_entry(&mut entry_fn, &declared[&fn_id]);
+        krio_adapter::aggregates::adapt_entry_result(&mut entry_fn, &declared[&fn_id]);
         entry_fn.id = fn_id;
 
         log::debug!(
@@ -291,9 +296,12 @@ pub fn apply_krio_async_lowering(
         if async_fn_ids.is_empty() {
             return Ok(());
         }
+        let mut declared = HashMap::new();
         for fn_id in &async_fn_ids {
             if let Some(function) = _module.functions.get_mut(fn_id) {
+                declared.insert(*fn_id, function.signature.clone());
                 krio_adapter::abi_emit::strip_host_bridge_ownership_ops(function);
+                krio_adapter::aggregates::hold_across_suspension(function);
                 krio_adapter::abi_emit::encode_results(function);
             }
         }
@@ -486,6 +494,7 @@ pub fn apply_krio_async_lowering(
                 &lower_result.param_slots,
                 lower_result.state_slot,
             );
+            krio_adapter::aggregates::adapt_entry(&mut entry_fn, &declared[&fn_id]);
             entry_fn.id = fn_id;
 
             log::debug!(

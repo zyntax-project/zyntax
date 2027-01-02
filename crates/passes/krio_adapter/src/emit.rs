@@ -374,7 +374,7 @@ pub fn repair_ssa_for_reloads(
             def_block.insert(phi.result, *bid);
         }
         for inst in &block.instructions {
-            if let Some(r) = crate::instruction_result(inst) {
+            if let Some(r) = inst.get_result() {
                 def_block.insert(r, *bid);
             }
         }
