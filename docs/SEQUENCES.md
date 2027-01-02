@@ -92,12 +92,18 @@ cannot be assigned to.
 
 A slice of a tensor is a tensor, by the rules of the tensor library.
 
-## In an executable built ahead of time
+## Ahead of time and in the browser
 
-`zyntax compile --backend wasm` builds all of the above. With `--backend llvm`
-a list has to be a literal without a declared type, held in a local: one
-declared `List<T>`, one that grows, a slice of a list, and a list passed to a
-function do not build. Loops over text and slices of text do.
+`zyntax compile` and the browser build take programs without the prelude. Both
+loop over ranges, lists, arrays and text, check positions, and take slices of
+lists and text. A loop over a `Fiber`, or over a type by its `next` or
+`into_iter`, does not build there. Neither refuses a position in a number, or a
+slice of one.
+
+With `zyntax compile --backend llvm` a list has to be a literal without a
+declared type, held in a local: one declared `List<T>`, one that grows, a slice
+of a list, and a list passed to a function do not build. Loops over text and
+slices of text do.
 
 ## Methods of the program
 
