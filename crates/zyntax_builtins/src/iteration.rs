@@ -474,6 +474,19 @@ pub(crate) fn declarations(policy: &crate::Policy, list_type: TypeId) -> Vec<Dec
         s.push(ret(out.e()));
         s
     }));
+    // What a sort compares: `f` of each element, or the elements for None.
+    d.push(define(
+        "zb_list_keys",
+        &[&f, &xs],
+        anys.clone(),
+        vec![
+            when(
+                eq(crate::dynamic::category(f.e()), int(crate::dynamic::NONE)),
+                vec![ret(xs.e())],
+            ),
+            ret(call("zb_list_map1", vec![f.e(), xs.e()], anys.clone())),
+        ],
+    ));
     d.push(define("zb_list_map2", &[&f, &xs, &ys], anys.clone(), {
         let mut s = vec![out.decl(empty()), n.decl(shorter(len(&xs), len(&ys)))];
         s.extend(for_range(

@@ -2671,7 +2671,10 @@ fn set_ops(t: &Table) -> Vec<Decl> {
             let mut st = vec![
                 when(
                     eq(size(&s), int(0)),
-                    vec![fatal("ValueError", text("min() arg is an empty sequence"))],
+                    vec![fatal(
+                        "ValueError",
+                        text("min() iterable argument is empty"),
+                    )],
                 ),
                 m.decl(mask_of(s.e())),
                 when(

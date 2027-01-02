@@ -28,7 +28,7 @@ pub(crate) const F64_TAG: i64 = (4 << 8) | FLOAT;
 fn tag(x: Expr) -> Expr {
     cast(call("zb_box_tag", vec![x], i32()), i64())
 }
-fn category(x: Expr) -> Expr {
+pub(crate) fn category(x: Expr) -> Expr {
     call("zb_any_category", vec![x], i64())
 }
 fn kind(x: Expr) -> Expr {

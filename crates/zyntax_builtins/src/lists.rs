@@ -2014,8 +2014,8 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
     ));
     let best = local("best", k.elem.clone());
     for (op, message, better) in [
-        ("min", "min() arg is an empty sequence", true),
-        ("max", "max() arg is an empty sequence", false),
+        ("min", "min() iterable argument is empty", true),
+        ("max", "max() iterable argument is empty", false),
     ] {
         let pick: Expr = if better {
             (k.lt)(e.e(), best.e())
@@ -2160,8 +2160,8 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
     // The element whose key is least (or greatest); the first of equals.
     let best_key = local("best_key", any());
     for (op, message, better) in [
-        ("min_by", "min() arg is an empty sequence", true),
-        ("max_by", "max() arg is an empty sequence", false),
+        ("min_by", "min() iterable argument is empty", true),
+        ("max_by", "max() iterable argument is empty", false),
     ] {
         let pick: Expr = if better {
             call("zb_any_lt", vec![key.e(), best_key.e()], boolean())

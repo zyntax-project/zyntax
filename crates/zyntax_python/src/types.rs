@@ -589,6 +589,15 @@ pub(crate) const PYTHON_BUILTINS: &[&str] = &[
     "zip",
 ];
 
+/// What the call `c` gives the keyword `name`.
+pub(crate) fn keyword<'e>(c: &'e py::ExprCall, name: &str) -> Option<&'e py::Expr> {
+    c.arguments
+        .keywords
+        .iter()
+        .find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == name))
+        .map(|k| &k.value)
+}
+
 /// Whether `name` is one Python defines in every module, or a dunder.
 pub(crate) fn is_python_builtin(name: &str) -> bool {
     static NAMES: std::sync::LazyLock<HashSet<&str>> =
@@ -11028,12 +11037,18 @@ impl Typer<'_> {
                     },
                 }
             }
-            "min" | "max" if args.len() == 1 => match arg(0) {
-                Ty::List(e) => e.ty(),
-                t @ Ty::Tuple(_) => Elem::of(t.element().unwrap_or(Ty::Object)).ty(),
-                Ty::Unknown => Ty::Unknown,
-                _ => Ty::Object,
-            },
+            "min" | "max" if args.len() == 1 => {
+                let item = match arg(0) {
+                    Ty::List(e) => e.ty(),
+                    t @ Ty::Tuple(_) => Elem::of(t.element().unwrap_or(Ty::Object)).ty(),
+                    Ty::Unknown => Ty::Unknown,
+                    _ => Ty::Object,
+                };
+                match keyword(c, "default") {
+                    Some(d) => item.join(self.expr(d)),
+                    None => item,
+                }
+            }
             "divmod" => {
                 let q = arg(0).arith(arg(1));
                 tuple_of(vec![q, q])

@@ -1208,6 +1208,7 @@ fn calls_back(name: &str) -> bool {
     if matches!(
         name,
         "zb_list_map1"
+            | "zb_list_keys"
             | "zb_list_map2"
             | "zb_list_filter"
             | "zb_list_reduce"
@@ -9629,6 +9630,7 @@ impl<'m> Lowerer<'m> {
         let mut reverse = None;
         for kw in keywords {
             match kw.arg.as_ref().map(|a| a.as_str()) {
+                Some("key") if matches!(&kw.value, py::Expr::NoneLiteral(_)) => {}
                 Some("key") => key = Some(self.callable_value(&kw.value)?),
                 Some("reverse") => reverse = Some(self.expr_as(&kw.value, Ty::Bool)?),
                 Some(other) => {
@@ -9678,7 +9680,7 @@ impl<'m> Lowerer<'m> {
         let keys = match key {
             Some(f) => {
                 let keys = Val {
-                    node: call("zb_list_map1", vec![f, boxed], Ty::List(Elem::Object), span),
+                    node: call("zb_list_keys", vec![f, boxed], Ty::List(Elem::Object), span),
                     ty: Ty::List(Elem::Object),
                 };
                 let held = self.hold(keys, out, span);
@@ -9855,13 +9857,14 @@ impl<'m> Lowerer<'m> {
                 }));
             }
             ("min" | "max", _) if !keywords.is_empty() => {
-                let (key, reverse) = self.ordering_keywords(keywords, c)?;
-                if reverse.is_some() {
-                    return unsupported(format!("reverse= on {name}()"), c);
+                let default = types::keyword(c, "default");
+                if default.is_some() && args.len() > 1 {
+                    let message = format!(
+                        "Cannot specify a default for {name}() with multiple positional arguments"
+                    );
+                    let node = self.raised_value(Vec::new(), "TypeError", &message, ty, span);
+                    return Ok(Some(Val { node, ty }));
                 }
-                let Some(f) = key else {
-                    return unsupported(format!("{name}() with these keywords"), c);
-                };
                 let list = if args.len() == 1 {
                     self.sequence(&args[0], span)?
                 } else {
@@ -9876,29 +9879,77 @@ impl<'m> Lowerer<'m> {
                     }
                 };
                 let Ty::List(e) = list.ty else { unreachable!() };
-                let mut statements = Vec::new();
-                let held = self.hold(list, &mut statements, span);
-                self.hoisted.extend(statements);
-                let boxed = self.coerce(
-                    Val {
-                        node: held.node.clone(),
-                        ty: Ty::List(e),
-                    },
-                    Ty::List(Elem::Object),
-                );
-                let keys = Val {
-                    node: call("zb_list_map1", vec![f, boxed], anys, span),
-                    ty: anys,
+                let held = self.hold_ahead(list, span);
+                let ordering: Vec<py::Keyword> = keywords
+                    .iter()
+                    .filter(|k| k.arg.as_ref().is_none_or(|a| a.as_str() != "default"))
+                    .cloned()
+                    .collect();
+                let (key, reverse) = self.ordering_keywords(&ordering, c)?;
+                if reverse.is_some() {
+                    return unsupported(format!("reverse= on {name}()"), c);
+                }
+                let default = match default {
+                    Some(d) => {
+                        let d = Val {
+                            node: self.expr_as(d, ty)?,
+                            ty,
+                        };
+                        Some(self.hold_ahead(d, span).node)
+                    }
+                    None => None,
                 };
-                let keys = self.guard(keys, span).node;
+                let outer = std::mem::take(&mut self.hoisted);
+                let best = match key {
+                    None => elem_call(name, e, vec![held.node.clone()], span),
+                    Some(f) => {
+                        let boxed = self.coerce(held.clone(), Ty::List(Elem::Object));
+                        let keys = Val {
+                            node: call("zb_list_keys", vec![f, boxed], anys, span),
+                            ty: anys,
+                        };
+                        let keys = self.guard(keys, span).node;
+                        elem_call(
+                            &format!("{name}_by"),
+                            e,
+                            vec![held.node.clone(), keys],
+                            span,
+                        )
+                    }
+                };
                 let best = Val {
-                    node: elem_call(&format!("{name}_by"), e, vec![held.node, keys], span),
+                    node: best,
                     ty: e.ty(),
                 };
-                return Ok(Some(Val {
-                    node: self.coerce(best, ty),
-                    ty,
-                }));
+                let best = self.coerce(best, ty);
+                let pre = std::mem::replace(&mut self.hoisted, outer);
+                let node = match default {
+                    None => {
+                        self.hoisted.extend(pre);
+                        best
+                    }
+                    Some(default) => {
+                        let empty = binary(
+                            BinaryOp::Eq,
+                            method_call(held.node, "len", vec![], Ty::Int, span),
+                            int_lit(0, span),
+                            Ty::Bool,
+                            span,
+                        );
+                        let mut out = Vec::new();
+                        let node = self.conditional_value(
+                            empty,
+                            (Vec::new(), default),
+                            (pre, best),
+                            ty,
+                            span,
+                            &mut out,
+                        );
+                        self.hoisted.extend(out);
+                        node
+                    }
+                };
+                return Ok(Some(Val { node, ty }));
             }
             _ => return Ok(None),
         };
