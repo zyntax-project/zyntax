@@ -1,0 +1,18 @@
+TypeError f() missing 1 required positional argument: 'a'
+TypeError f() takes from 1 to 2 positional arguments but 3 were given
+TypeError f() got an unexpected keyword argument 'c'
+TypeError f() got multiple values for argument 'a'
+TypeError g() missing 3 required positional arguments: 'a', 'b', and 'c'
+TypeError g() missing 2 required positional arguments: 'b' and 'c'
+TypeError P.__init__() missing 1 required positional argument: 'x'
+TypeError P.__init__() takes 2 positional arguments but 3 were given
+TypeError P.move() missing 1 required positional argument: 'dy'
+TypeError P.move() takes 3 positional arguments but 4 were given
+TypeError Empty() takes no arguments
+AttributeError 'Empty' object has no attribute 'nope'
+AttributeError type object 'Empty' has no attribute 'nope'
+argument read
+TypeError f() takes from 1 to 2 positional arguments but 3 were given
+can only concatenate str (not "int") to str
+object of type 'int' has no len()
+4 1

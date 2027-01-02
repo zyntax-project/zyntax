@@ -1650,6 +1650,9 @@ pub(crate) struct Lowerer<'m> {
     /// The `else` flag of the `for` about to be lowered, which its body
     /// takes as it enters the loop.
     for_else: Option<InternedString>,
+    /// This lowerer builds a dispatcher, which asks by lowering a method
+    /// call whether a type has the method.
+    pub(crate) probing: bool,
     /// The loop being lowered is the one of an iterator of a builtin,
     /// which goes on after its source raises.
     resuming: bool,
@@ -1801,6 +1804,7 @@ impl<'m> Lowerer<'m> {
             loop_elses: Vec::new(),
             for_else: None,
             resuming: false,
+            probing: false,
             handler_ctls: Vec::new(),
             redirected: false,
             is_generator,
@@ -2912,7 +2916,11 @@ impl<'m> Lowerer<'m> {
 
     /// Read the class attribute `attr`: its constant, or its module
     /// variable.
-    fn class_attr_read(&mut self, attr: &crate::class_attrs::ClassAttr, span: Span) -> Val {
+    pub(crate) fn class_attr_read(
+        &mut self,
+        attr: &crate::class_attrs::ClassAttr,
+        span: Span,
+    ) -> Val {
         use crate::class_attrs::Constant as C;
         match &attr.constant {
             Some(c) => {
@@ -2958,23 +2966,62 @@ impl<'m> Lowerer<'m> {
         None
     }
 
-    /// The class attribute `attr` of class `k`, or an error naming what
-    /// the class lacks.
+    /// What the program calls class `k`, when neither it nor a base comes
+    /// from a library.
+    fn program_class(&self, k: usize) -> Option<String> {
+        let library = |m: &str| m == crate::PRELUDE || crate::modules::bundled(m).is_some();
+        let mut at = Some(k);
+        while let Some(c) = at {
+            let class = &self.module.classes[c];
+            if class.module.as_deref().is_some_and(library) {
+                return None;
+            }
+            at = class.base;
+        }
+        let name = &self.module.classes[k].name;
+        name.rsplit('$').next().map(str::to_string)
+    }
+
+    /// The same, when nothing in the class or under it is named `attr`.
+    fn surely_without(&self, k: usize, attr: &str) -> Option<String> {
+        let held = |c: usize| {
+            self.module.field(c, attr).is_some()
+                || self.module.shared_attr(c, attr).is_some()
+                || self.module.method_owner(c, attr).is_some()
+        };
+        if attr.starts_with("__") || self.module.class_range(k).any(held) {
+            return None;
+        }
+        self.program_class(k)
+    }
+
+    /// The class attribute `attr` read through class `k`, or an error
+    /// naming what the class lacks.
     fn class_attr_of(
         &self,
         k: usize,
         attr: &str,
+        of_class: bool,
         span: Span,
     ) -> Result<crate::class_attrs::ClassAttr> {
-        self.module.class_attr(k, attr).cloned().ok_or_else(|| {
-            Error::unsupported_span(
-                format!(
-                    "attribute `{attr}` of {}, which has no such field or class attribute",
-                    self.module.classes[k].name
-                ),
-                span,
-            )
-        })
+        if let Some(found) = self.module.shared_attr(k, attr) {
+            return Ok(found.clone());
+        }
+        if let Some(class) = self.surely_without(k, attr) {
+            let message = if of_class {
+                format!("type object '{class}' has no attribute '{attr}'")
+            } else {
+                format!("'{class}' object has no attribute '{attr}'")
+            };
+            return Err(Error::raises_span("AttributeError", message, span));
+        }
+        Err(Error::unsupported_span(
+            format!(
+                "attribute `{attr}` of {}, which has no such field or class attribute",
+                self.module.classes[k].name
+            ),
+            span,
+        ))
     }
 
     /// Store `value` in the module variable `name`, typed `ty`.
@@ -5449,7 +5496,8 @@ impl<'m> Lowerer<'m> {
             }
             py::Stmt::AnnAssign(a) => {
                 let Some(v) = &a.value else {
-                    return unsupported("annotation without a value", a);
+                    // It binds nothing.
+                    return Ok(());
                 };
                 // An annotation converts nothing: `x: float = 3` binds the
                 // int 3. A dynamic value is read back as the annotation
@@ -5769,7 +5817,22 @@ impl<'m> Lowerer<'m> {
                 let declared = crate::class_attrs::declared_in(c)?;
                 let names: Vec<String> = declared.iter().map(|d| d.name.clone()).collect();
                 for d in &declared {
-                    let attr = self.class_attr_of(k, &d.name, span)?;
+                    let attr = self.class_attr_of(k, &d.name, true, span)?;
+                    // An instance starts with what the class has when it is
+                    // made, and would miss a later write.
+                    let held = self
+                        .module
+                        .class_range(k)
+                        .any(|c| self.module.field(c, &d.name).is_some());
+                    if attr.rewritten && held {
+                        return unsupported(
+                            format!(
+                                "class attribute `{}` written both through the class and an instance",
+                                d.name
+                            ),
+                            d.value,
+                        );
+                    }
                     if attr.constant.is_some() {
                         continue;
                     }
@@ -5787,7 +5850,11 @@ impl<'m> Lowerer<'m> {
                     let value = self.expr(d.value)?;
                     let ty = self.var_ty(&attr.global);
                     let value_span = crate::span_of(d.value);
-                    self.store_global(&attr.global, value, ty, value_span, out);
+                    let mut store = Vec::new();
+                    self.store_global(&attr.global, value, ty, value_span, &mut store);
+                    // What a value hoists may read the ones stored before.
+                    out.append(&mut self.hoisted);
+                    out.extend(store);
                 }
             }
             other => return unsupported(types::stmt_kind(other), other),
@@ -6384,7 +6451,7 @@ impl<'m> Lowerer<'m> {
                 return Ok(());
             }
             py::Expr::Attribute(a) if let Some(k) = self.module.class_of_expr(&a.value) => {
-                let attr = self.class_attr_of(k, a.attr.as_str(), span)?;
+                let attr = self.class_attr_of(k, a.attr.as_str(), true, span)?;
                 let ty = self.var_ty(&attr.global);
                 self.store_global(&attr.global, value, ty, span, out);
                 return Ok(());
@@ -10114,13 +10181,57 @@ impl<'m> Lowerer<'m> {
     /// `e`, a run-time number as the value struct it is rather than its
     /// box: for the readers that compute on its parts.
     pub(crate) fn expr_num(&mut self, e: &py::Expr) -> Result<Val> {
-        let v = self.expr_unchecked(e)?;
+        let mark = self.hoisted.len();
+        let v = match self.expr_unchecked(e) {
+            // A dispatcher built by hand leaves out what it cannot lower.
+            Err(Error::Raises {
+                exception, message, ..
+            }) if !self.probing => {
+                self.hoisted.truncate(mark);
+                self.refused(e, exception, &message)?
+            }
+            v => v?,
+        };
         // Whatever a call did to an object's fields, nothing settled
         // about them before it holds after.
         if matches!(e, py::Expr::Call(_)) {
             self.nonnull_fields.clear();
         }
         Ok(self.checked(v))
+    }
+
+    /// `e`, which raises whenever it runs: its operands, then the raise.
+    fn refused(&mut self, e: &py::Expr, exception: &str, message: &str) -> Result<Val> {
+        let mut operands: Vec<&py::Expr> = Vec::new();
+        match e {
+            py::Expr::BinOp(b) => operands.extend([&*b.left, &*b.right]),
+            py::Expr::UnaryOp(u) => operands.push(&u.operand),
+            py::Expr::Attribute(a) => operands.push(&a.value),
+            py::Expr::Subscript(s) => operands.extend([&*s.value, &*s.slice]),
+            py::Expr::Call(c) => {
+                if let py::Expr::Attribute(a) = &*c.func {
+                    operands.push(&a.value);
+                }
+                operands.extend(&c.arguments.args);
+                operands.extend(c.arguments.keywords.iter().map(|k| &k.value));
+            }
+            _ => {}
+        }
+        let span = span_of(e);
+        let mut pre = Vec::new();
+        for operand in operands {
+            if !runs_nothing(operand) && !operand.is_starred_expr() && !operand.is_slice_expr() {
+                let v = self.expr(operand)?;
+                pre.append(&mut self.hoisted);
+                self.hold(v, &mut pre, span);
+            }
+        }
+        self.hoisted.extend(pre);
+        let node = self.raised_value(Vec::new(), exception, message, Ty::Object, span);
+        Ok(Val {
+            node,
+            ty: Ty::Object,
+        })
     }
 
     /// A lowered value as an expression yields it.
@@ -10511,7 +10622,7 @@ impl<'m> Lowerer<'m> {
                 }
                 // `C.X`: the class's attribute.
                 if let Some(k) = self.module.class_of_expr(&a.value) {
-                    let attr = self.class_attr_of(k, a.attr.as_str(), span)?;
+                    let attr = self.class_attr_of(k, a.attr.as_str(), true, span)?;
                     return Ok(self.class_attr_read(&attr, span));
                 }
                 if let Some(missing) = self.absent_member(a, ty, span) {
@@ -18395,6 +18506,7 @@ impl<'m> Lowerer<'m> {
         let (fn_name, sig) = self
             .pick_instance(name, &sig, 0, args, keywords)
             .unwrap_or((name.to_string(), sig));
+        Self::check_arguments(self.shown_function(name), 0, &sig, args, keywords, span)?;
         let lowered = self.arguments(name, &sig, args, keywords, c)?;
         if let Ty::Gen(_) = sig.ret {
             return Ok(self.start_generator(name, &sig, lowered, Vec::new(), span));
@@ -18739,7 +18851,7 @@ impl<'m> Lowerer<'m> {
                     }
                     // The class's attribute, once the instance is known
                     // not to be None.
-                    let class_attr = self.class_attr_of(k as usize, attr, span)?;
+                    let class_attr = self.class_attr_of(k as usize, attr, false, span)?;
                     let object = self.checked_instance(object, attr, span);
                     let value = self.class_attr_read(&class_attr, span);
                     let evaluated = TypedNode::new(
@@ -19889,6 +20001,7 @@ impl<'m> Lowerer<'m> {
             Some((_, spec_sig)) => without_self(spec_sig),
             None => without_self(sig),
         };
+        Self::check_arguments(self.shown_method(k, method), 1, &sig, args, keywords, span)?;
         let receiver = self.checked_instance(receiver, method, span);
         let lowered = self.arguments(method, &sig, args, keywords, c)?;
         if dispatched {
@@ -19952,10 +20065,16 @@ impl<'m> Lowerer<'m> {
         let lowered = match self.module.method_sig(k, "__init__") {
             Some((sig, _)) => {
                 let sig = without_self(sig);
+                let label = self.shown_method(k, "__init__");
+                Self::check_arguments(label, 1, &sig, args, keywords, span)?;
                 self.arguments(&name, &sig, args, keywords, at)?
             }
             None if args.is_empty() && keywords.is_empty() => Vec::new(),
             None => {
+                if let Some(class) = self.program_class(k) {
+                    let message = format!("{class}() takes no arguments");
+                    return Err(Error::raises_span("TypeError", message, span));
+                }
                 return unsupported(format!("{name}() takes no arguments"), &at.range());
             }
         };
@@ -22128,6 +22247,121 @@ impl<'m> Lowerer<'m> {
             link_name: None,
             module: None,
         }
+    }
+
+    /// What calls of the module function `name` are refused as: the name
+    /// Python shows it by. `None` for a library's function, which may take
+    /// less than Python's does.
+    fn shown_function(&self, name: &str) -> Option<String> {
+        let mut parts = name.split('$').rev();
+        let own = parts.next()?;
+        let mut shown = own.to_string();
+        if let Some((holder, _)) = name.rsplit_once('$')
+            && self.module.class_index.contains_key(holder)
+        {
+            shown = format!("{}.{own}", parts.next()?);
+        }
+        let library = |m: &str| m == crate::PRELUDE || crate::modules::bundled(m).is_some();
+        (!parts.any(library)).then_some(shown)
+    }
+
+    /// The same of the method `method` of class `k`.
+    fn shown_method(&self, k: usize, method: &str) -> Option<String> {
+        let owner = &self.module.classes[self.module.method_owner(k, method)?];
+        let library = |m: &str| m == crate::PRELUDE || crate::modules::bundled(m).is_some();
+        if owner.module.as_deref().is_some_and(library) {
+            return None;
+        }
+        let own = owner.name.rsplit('$').next()?;
+        Some(format!("{own}.{method}"))
+    }
+
+    /// Refuses a call of the function shown as `label` that raises for
+    /// the arguments it is given. `bound` is how many it is given besides:
+    /// one for a method's instance.
+    fn check_arguments(
+        label: Option<String>,
+        bound: usize,
+        sig: &Sig,
+        args: &[py::Expr],
+        keywords: &[py::Keyword],
+        span: Span,
+    ) -> Result<()> {
+        match label.and_then(|l| Self::refused_arguments(&l, bound, sig, args, keywords)) {
+            Some(message) => Err(Error::raises_span("TypeError", message, span)),
+            None => Ok(()),
+        }
+    }
+
+    /// The message of the `TypeError` such a call raises.
+    fn refused_arguments(
+        label: &str,
+        bound: usize,
+        sig: &Sig,
+        args: &[py::Expr],
+        keywords: &[py::Keyword],
+    ) -> Option<String> {
+        let written = |n: &str| {
+            let plain = |c: char| c.is_alphanumeric() || c == '_';
+            n.chars().all(plain) && !n.starts_with("__")
+        };
+        if !sig.params.iter().all(|(p, _)| written(p)) {
+            return None;
+        }
+        let text = |ps: &[&str]| {
+            let quoted: Vec<String> = ps.iter().map(|p| format!("'{p}'")).collect();
+            match quoted.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, [one])) => format!("{one} and {last}"),
+                Some((last, rest)) => format!("{}, and {last}", rest.join(", ")),
+                None => String::new(),
+            }
+        };
+        let most = sig.params.len();
+        let needed = (0..most)
+            .filter(|&i| sig.defaults.get(i).is_none_or(|d| d.is_none()))
+            .count();
+        if args.len() > most {
+            let (needed, most, given) = (needed + bound, most + bound, args.len() + bound);
+            let takes = if needed == most {
+                format!(
+                    "{most} positional argument{}",
+                    if most == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("from {needed} to {most} positional arguments")
+            };
+            let were = if given == 1 { "was" } else { "were" };
+            return Some(format!("{label}() takes {takes} but {given} {were} given"));
+        }
+        let mut given: HashSet<&str> = sig.params[..args.len()]
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        for k in keywords {
+            let k = k.arg.as_ref()?.as_str();
+            if !sig.params.iter().any(|(p, _)| p == k) {
+                return Some(format!(
+                    "{label}() got an unexpected keyword argument '{k}'"
+                ));
+            }
+            if !given.insert(k) {
+                return Some(format!("{label}() got multiple values for argument '{k}'"));
+            }
+        }
+        let missing: Vec<&str> = (0..most)
+            .filter(|&i| sig.defaults.get(i).is_none_or(|d| d.is_none()))
+            .map(|i| sig.params[i].0.as_str())
+            .filter(|p| !given.contains(p))
+            .collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "{label}() missing {} required positional argument{}: {}",
+                missing.len(),
+                if missing.len() == 1 { "" } else { "s" },
+                text(&missing)
+            )
+        })
     }
 
     /// The arguments of a call to a module function, in parameter order:

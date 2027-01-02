@@ -391,6 +391,7 @@ fn scratch(module: &Module) -> Lowerer<'_> {
         HashMap::default(),
     );
     lowerer.guards = false;
+    lowerer.probing = true;
     lowerer
 }
 
@@ -965,6 +966,9 @@ fn blank_instance(
     for (name, ty) in &class.fields {
         let value = if name == "$class" {
             tag.clone()
+        } else if let Some(attr) = module.shared_attr(k, name) {
+            let shared = lowerer.class_attr_read(attr, span);
+            lowerer.field_in(shared, *ty)
         } else {
             match field_storage(*ty) {
                 Ty::Int => int_lit(0, span),
@@ -3230,7 +3234,7 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
     for (name, ty) in vars {
         locals.vars.insert(name.to_string(), *ty);
     }
-    Lowerer::new(
+    let mut lowerer = Lowerer::new(
         module,
         "$class",
         sig,
@@ -3238,7 +3242,9 @@ fn scratch_with<'m>(module: &'m Module, vars: &[(&str, Ty)]) -> Lowerer<'m> {
         &Scope::default(),
         Vec::new(),
         HashMap::default(),
-    )
+    );
+    lowerer.probing = true;
+    lowerer
 }
 
 /// `str()` of a class named `name`: a class of the program shows the

@@ -32,6 +32,7 @@ mod builtin_calls;
 mod bytes;
 mod callables;
 mod class_attrs;
+mod class_body;
 mod classes;
 mod dataclass;
 mod decorators;
@@ -732,6 +733,9 @@ fn parse_program_once(
     }
     let tuples = namedtuple::rewrite(&mut statements, &mut origins, slices);
     enums::rewrite(&mut statements, &mut origins);
+    class_body::rewrite(&mut statements, &origins, |origin| {
+        origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+    });
     patterns::rewrite(&mut statements, &mut origins)?;
     if !tuples.is_empty() {
         namedtuple::as_tuples(&mut statements, &tuples);

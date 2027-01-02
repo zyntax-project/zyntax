@@ -3289,7 +3289,34 @@ impl Module {
         if self.field(k, name).is_some() {
             return None;
         }
+        self.shared_attr(k, name)
+    }
+
+    /// The class attribute `name` read through class `k` itself, which no
+    /// field of an instance hides.
+    pub(crate) fn shared_attr(
+        &self,
+        k: usize,
+        name: &str,
+    ) -> Option<&crate::class_attrs::ClassAttr> {
         self.class_attrs.lookup(|c| self.classes[c].base, k, name)
+    }
+
+    /// The fields that start as the class attribute of their name, with
+    /// its type.
+    fn fields_of_attrs(&self) -> Vec<(usize, String, Ty)> {
+        if self.class_attrs.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for (k, class) in self.classes.iter().enumerate() {
+            for (name, _) in &class.fields {
+                if let Some(attr) = self.shared_attr(k, name) {
+                    found.push((k, name.to_string(), self.class_attr_ty(attr)));
+                }
+            }
+        }
+        found
     }
 
     /// The classes of `set` under `k` that find `name` elsewhere than the
@@ -4814,6 +4841,10 @@ pub(crate) fn infer_module(
                 entry_kept = Some(inference);
             } else {
                 break;
+            }
+            for (k, field, ty) in module.fields_of_attrs() {
+                changed |= widen_field(&mut module.classes, k, &field, ty);
+                changed |= widen_by_class(&mut module, &[k], &field, ty);
             }
             for (k, field, ty) in crate::records::take_writes() {
                 changed |= widen_field(&mut module.classes, k, &field, ty);
@@ -6835,7 +6866,7 @@ fn infer_locals_in(
     }
     if !module.class_attrs.is_empty() {
         for (k, name) in class_attr_writes(&module.class_index, body) {
-            if let Some(attr) = module.class_attr(k, &name) {
+            if let Some(attr) = module.shared_attr(k, &name) {
                 locals
                     .global_writes
                     .insert(attr.global.clone(), Ty::Unknown);
@@ -8422,7 +8453,7 @@ impl Walker<'_> {
             }
             // `C.X = v`: the class attribute's module variable.
             py::Expr::Attribute(a) if let Some(k) = self.module.class_of_expr(&a.value) => {
-                if let Some(attr) = self.module.class_attr(k, a.attr.as_str()) {
+                if let Some(attr) = self.module.shared_attr(k, a.attr.as_str()) {
                     let global = attr.global.clone();
                     self.assign(&global, ty);
                 }
@@ -8481,6 +8512,15 @@ impl Walker<'_> {
                 *widened = widened.join(ty);
             }
             py::Expr::Name(n) => self.assign(n.id.as_str(), ty),
+            // A class attribute, through the class or an instance.
+            py::Expr::Attribute(a) if let Some(global) = self.class_variable(a) => {
+                let widened = self
+                    .locals
+                    .widened_globals
+                    .entry(global)
+                    .or_insert(Ty::Unknown);
+                *widened = widened.join(ty);
+            }
             py::Expr::Attribute(a)
                 if matches!(&*a.value, py::Expr::Name(n)
                     if self.params.first().is_some_and(|(p, _)| p == n.id.as_str())) =>
@@ -8489,6 +8529,22 @@ impl Walker<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The module variable of the class attribute `a` reads, if it reads
+    /// one that is no constant.
+    fn class_variable(&self, a: &py::ExprAttribute) -> Option<String> {
+        if self.module.class_attrs.is_empty() {
+            return None;
+        }
+        let attr = match self.module.class_of_expr(&a.value) {
+            Some(k) => self.module.shared_attr(k, a.attr.as_str()),
+            None => match self.expr(&a.value) {
+                Ty::Class(k) => self.module.class_attr(k as usize, a.attr.as_str()),
+                _ => None,
+            },
+        }?;
+        attr.constant.is_none().then(|| attr.global.clone())
     }
 
     /// `target = source` where both hold a dict or set: one storage under
@@ -8967,7 +9023,7 @@ impl Walker<'_> {
                 };
                 if let Ok(declared) = crate::class_attrs::declared_in(c) {
                     for d in declared {
-                        let Some(attr) = self.module.class_attr(k, &d.name) else {
+                        let Some(attr) = self.module.shared_attr(k, &d.name) else {
                             continue;
                         };
                         if attr.constant.is_some() {
@@ -10201,7 +10257,7 @@ impl Typer<'_> {
                     }
                 }
                 if let Some(k) = self.module.class_of_expr(&a.value) {
-                    return match self.module.class_attr(k, a.attr.as_str()) {
+                    return match self.module.shared_attr(k, a.attr.as_str()) {
                         Some(attr) => self.module.class_attr_ty(attr),
                         None => Ty::Object,
                     };

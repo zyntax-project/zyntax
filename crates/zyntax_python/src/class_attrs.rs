@@ -70,6 +70,8 @@ pub(crate) struct ClassAttr {
     /// Its value when the program fixes it: declared once, in the class
     /// body, from constants, and written nowhere else.
     pub(crate) constant: Option<Constant>,
+    /// Whether the program writes it after the class body does.
+    pub(crate) rewritten: bool,
 }
 
 /// The class attributes of a program.
@@ -160,10 +162,12 @@ pub(crate) fn declared_in(c: &py::StmtClassDef) -> Result<Vec<Declared<'_>>> {
                     value: &a.value,
                 });
             }
+            // A declaration gives the class nothing.
+            py::Stmt::AnnAssign(a) if a.value.is_none() => {}
             py::Stmt::AnnAssign(a) => {
                 let (py::Expr::Name(n), Some(value)) = (&*a.target, &a.value) else {
                     return Err(Error::unsupported(
-                        "a class body annotation without a value, or on anything but a name",
+                        "a class body annotation on anything but a name",
                         s,
                     ));
                 };
@@ -228,6 +232,7 @@ pub(crate) fn collect(
             table.attrs.push(ClassAttr {
                 global: global_of(&def.name, &decl.name),
                 constant,
+                rewritten: written_elsewhere,
             });
             table.insert(k, decl.name.clone(), i);
         }
@@ -245,6 +250,7 @@ pub(crate) fn collect(
         table.attrs.push(ClassAttr {
             global: global_of(class, &name),
             constant: None,
+            rewritten: true,
         });
         table.insert(k, name, i);
     }
