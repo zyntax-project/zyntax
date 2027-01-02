@@ -1650,6 +1650,9 @@ pub(crate) struct Lowerer<'m> {
     /// The `else` flag of the `for` about to be lowered, which its body
     /// takes as it enters the loop.
     for_else: Option<InternedString>,
+    /// The loop being lowered is the one of an iterator of a builtin,
+    /// which goes on after its source raises.
+    resuming: bool,
     /// The `except` clauses being lowered that release their exception
     /// on the way out, innermost last.
     handler_ctls: Vec<HandlerCtl>,
@@ -1797,6 +1800,7 @@ impl<'m> Lowerer<'m> {
             try_ctls: Vec::new(),
             loop_elses: Vec::new(),
             for_else: None,
+            resuming: false,
             handler_ctls: Vec::new(),
             redirected: false,
             is_generator,
@@ -7163,6 +7167,34 @@ impl<'m> Lowerer<'m> {
         )
     }
 
+    /// What follows a read of a source that may have raised: the loop is
+    /// left, or an iterator that goes on gives its turn to what was raised.
+    fn source_raised(&mut self, span: Span) -> Stmt {
+        if !self.resuming {
+            return self.pending_check(span);
+        }
+        let statements = vec![
+            TypedStatement::Yield(Box::new(self.zero_of(Ty::Object, span))),
+            TypedStatement::Continue,
+        ];
+        TypedNode::new(
+            TypedStatement::If(TypedIf {
+                condition: Box::new(self.pending(span)),
+                then_block: TypedBlock {
+                    statements: statements
+                        .into_iter()
+                        .map(|s| TypedNode::new(s, Type::Unknown, span))
+                        .collect(),
+                    span,
+                },
+                else_block: None,
+                span,
+            }),
+            Type::Unknown,
+            span,
+        )
+    }
+
     /// A loop over `sources` in step, which ends with the first to run
     /// out. Each is a list read by position; one that gives its items one
     /// at a time refills its list when it is read past the end (see
@@ -7325,9 +7357,10 @@ impl<'m> Lowerer<'m> {
                         Ty::Bool,
                         span,
                     );
+                    let raised = self.source_raised(span);
                     vec![
                         more_let,
-                        self.pending_check(span),
+                        raised,
                         when(none_left, vec![leave()]),
                         assign(c.at, int_lit(0, span)),
                     ]
@@ -12888,7 +12921,9 @@ impl<'m> Lowerer<'m> {
         };
         let mut inner: Vec<Stmt> = std::mem::take(&mut self.hoisted);
         let add = match produce {
-            Produce::Yield(elt) if crate::lazy::resumed(elt).is_some() => {
+            Produce::Yield(elt)
+                if crate::lazy::resumed(elt).is_some_and(|e| !e.is_tuple_expr()) =>
+            {
                 let (pass, value) = self.attempt(inner, add, Ty::Object, span);
                 inner = pass;
                 value
@@ -13021,11 +13056,12 @@ impl<'m> Lowerer<'m> {
                 body: Default::default(),
                 orelse: Default::default(),
             };
-            inner = vec![TypedNode::new(
-                self.for_with_body(&for_stmt, inner, span)?,
-                Type::Unknown,
-                span,
-            )];
+            self.resuming = matches!(produce, Produce::Yield(elt)
+                if crate::lazy::resumed(elt).is_some()
+                    || g.ifs.iter().any(|c| crate::lazy::resumed(c).is_some()));
+            let for_stmt = self.for_with_body(&for_stmt, inner, span);
+            self.resuming = false;
+            inner = vec![TypedNode::new(for_stmt?, Type::Unknown, span)];
             // What ended an inner loop ends the one around it.
             if matches!(produce, Produce::Found(..)) && depth > 0 {
                 inner.push(TypedNode::new(
@@ -17020,13 +17056,16 @@ impl<'m> Lowerer<'m> {
             step,
             span,
         );
-        // An iterator of a builtin gives a turn to what its step raised.
+        // An iterator of a builtin gives a turn to what its step raised,
+        // which ends it for this reader when it is StopIteration.
         let some = if k == 0 && crate::lazy::any_resumed() {
+            let mut raised = self.take_exhausted(Vec::new(), span);
+            raised.extend(none.iter().cloned());
             vec![TypedNode::new(
                 TypedStatement::If(TypedIf {
                     condition: Box::new(self.pending(span)),
                     then_block: TypedBlock {
-                        statements: none.clone(),
+                        statements: raised,
                         span,
                     },
                     else_block: Some(TypedBlock {
@@ -17090,11 +17129,15 @@ impl<'m> Lowerer<'m> {
             Ok(())
         })?;
         body.extend(extra);
-        let stop = vec![TypedNode::new(
+        let mut stop = Vec::new();
+        if self.resuming {
+            stop.push(self.source_raised(span));
+        }
+        stop.push(TypedNode::new(
             TypedStatement::Break(None),
             Type::Unknown,
             span,
-        )];
+        ));
         let fresh = is_generator_start(&held_from);
         let pull = self.next_match(held.node.clone(), k, item, body, stop, span);
         prologue.push(one_pass(vec![pull], span));

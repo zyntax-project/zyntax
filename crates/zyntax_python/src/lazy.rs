@@ -792,11 +792,12 @@ impl Lazy<'_> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
+                ANY_RESUMED.with(|r| r.set(true));
                 let items = join(&format!("__item_{n}_"));
                 let xs: Vec<String> = (0..args.len()).map(|k| format!("__x{k}")).collect();
                 Some(
                     self.template(
-                        &format!("(({items}) for {items} in zip({}))", join("__x")),
+                        &format!("({RESUMED}(({items})) for {items} in zip({}))", join("__x")),
                         xs.iter()
                             .map(String::as_str)
                             .zip(args.iter().cloned())
@@ -818,12 +819,13 @@ impl Lazy<'_> {
                     return None;
                 }
                 let n = self.fresh();
+                ANY_RESUMED.with(|r| r.set(true));
                 let given = if start.is_some() { "__x, __s" } else { "__x" };
                 let mut fill = vec![("__x", args[0].clone())];
                 fill.extend(start.map(|s| ("__s", s)));
                 Some(self.template(
                     &format!(
-                        "((__at_{n}, __item_{n}) for __at_{n}, __item_{n} in enumerate({given}))"
+                        "({RESUMED}((__at_{n}, __item_{n})) for __at_{n}, __item_{n} in enumerate({given}))"
                     ),
                     fill,
                     range,
