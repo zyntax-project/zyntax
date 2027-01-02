@@ -1,0 +1,57 @@
+name: TEMP aot
+on:
+  push:
+    branches: [tmp-aot]
+permissions:
+  contents: read
+jobs:
+  native-platform-tests:
+    name: tests ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: {components: "rustfmt, clippy", targets: "${{ matrix.target }}"}
+      - uses: Swatinem/rust-cache@v2
+        with: {key: "native-${{ matrix.target }}", save-if: false}
+      - run: cargo fmt --all -- --check
+      - name: workspace
+        if: ${{ !cancelled() }}
+        env: {RUST_MIN_STACK: 134217728}
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast --target ${{ matrix.target }}
+  lang-bench-mac:
+    name: programs macos intel
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {key: lang-bench-macos-latest-zypy, save-if: false}
+      - run: |
+          brew install llvm@21
+          echo "LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)" >> "$GITHUB_ENV"
+      - run: cargo build --release --bins -p zyntax_lua -p zyntax_python -p zynml --features zyntax_lua/llvm-backend,zyntax_python/llvm-backend,zynml/llvm-backend
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-intel
+          retention-days: 2
+          path: |
+            target/release/zylua
+            target/release/zypy
+            target/release/zynml
+      - run: |
+          for b in zylua zypy zynml; do otool -l target/release/$b | grep -A9 __init_offsets; done
+          nm target/release/zynml | grep -c "__GLOBAL__sub_I" || true
+      - run: bash .github/prove.sh target/release
+      - if: ${{ !cancelled() }}
+        run: for b in zylua zypy zynml; do otool -L target/release/$b; done
+      - if: ${{ !cancelled() }}
+        env: {RUST_MIN_STACK: 134217728}
+        run: cargo test --release --no-fail-fast -p zyntax_lua -p zyntax_python -p zynml --features zyntax_lua/llvm-backend,zyntax_python/llvm-backend,zynml/llvm-backend --test built_programs
