@@ -15,6 +15,7 @@ mod list_positions;
 mod lists;
 mod loops;
 mod names;
+mod sequences;
 mod shared_lists;
 mod slices;
 mod text;

@@ -5,6 +5,10 @@
 //! is a jump to its true target. The false edge decides `%c` false the
 //! same way, and `xor %c, true` is `%c` the other way round.
 //!
+//! A test of a position in a list is not decided by a branch of the
+//! program's own: [`crate::licm`] knows by the test that what is behind it
+//! may not be there to read.
+//!
 //! What makes this fire is CSE having made repeated compares one value:
 //! a method that reads `self.x` then `self.y` checks the object for
 //! None before each read, and only the first check survives.
@@ -62,7 +66,7 @@ pub fn run(func: &mut HirFunction) -> BranchFoldStats {
         }
     }
 
-    let mut known: Vec<(HirId, bool)> = Vec::new();
+    let mut known: Vec<Known> = Vec::new();
     let mut folds: Vec<(HirId, bool)> = Vec::new();
     visit(func, &dt, dt.entry(), &negations, &mut known, &mut folds);
 
@@ -101,6 +105,9 @@ pub fn run(func: &mut HirFunction) -> BranchFoldStats {
     stats
 }
 
+/// A condition decided on the way, and whether a test of a position did.
+type Known = (HirId, bool, bool);
+
 /// Walk the dominator tree from `block`, `known` holding the conditions
 /// decided on the way here, and note each conditional branch among them.
 fn visit(
@@ -108,7 +115,7 @@ fn visit(
     dt: &DominatorTree,
     block: HirId,
     negations: &HashMap<HirId, HirId>,
-    known: &mut Vec<(HirId, bool)>,
+    known: &mut Vec<Known>,
     folds: &mut Vec<(HirId, bool)>,
 ) {
     let Some(b) = func.blocks.get(&block) else {
@@ -120,32 +127,39 @@ fn visit(
             true_target,
             false_target,
         } => {
-            if let Some(value) = decided_value(*condition, negations, known) {
+            let tests = [true_target, false_target].into_iter().any(|t| {
+                func.blocks
+                    .get(t)
+                    .is_some_and(crate::string_intrinsics::only_says_why)
+            });
+            if let Some((value, by_test)) = decided_value(*condition, negations, known)
+                && (by_test || !tests)
+            {
                 folds.push((block, value));
             }
-            Some((*condition, *true_target, *false_target))
+            Some((*condition, *true_target, *false_target, tests))
         }
         _ => None,
     };
     for &child in dt.children(block) {
         // The child runs with the condition decided when this block's
         // branch is its only way in, through one of the two edges.
-        let fact = decided.and_then(|(cond, t, f)| {
+        let fact = decided.and_then(|(cond, t, f, tests)| {
             let sole = func
                 .blocks
                 .get(&child)
                 .is_some_and(|c| c.predecessors.len() == 1 && c.predecessors[0] == block);
             match (sole, child == t, child == f) {
-                (true, true, false) => Some((cond, true)),
-                (true, false, true) => Some((cond, false)),
+                (true, true, false) => Some((cond, true, tests)),
+                (true, false, true) => Some((cond, false, tests)),
                 _ => None,
             }
         });
         let depth = known.len();
-        if let Some((cond, value)) = fact {
-            known.push((cond, value));
+        if let Some((cond, value, tests)) = fact {
+            known.push((cond, value, tests));
             if let Some(negated) = negations.get(&cond) {
-                known.push((*negated, !value));
+                known.push((*negated, !value, tests));
             }
         }
         visit(func, dt, child, negations, known, folds);
@@ -154,21 +168,24 @@ fn visit(
 }
 
 /// What `cond` is here, if a branch on the way decided it, directly or
-/// through the value it negates.
+/// through the value it negates, and whether a test of a position did.
 fn decided_value(
     cond: HirId,
     negations: &HashMap<HirId, HirId>,
-    known: &[(HirId, bool)],
-) -> Option<bool> {
-    if let Some(v) = known.iter().rev().find(|(c, _)| *c == cond) {
-        return Some(v.1);
-    }
-    let negated = negations.get(&cond)?;
-    known
-        .iter()
-        .rev()
-        .find(|(c, _)| c == negated)
-        .map(|(_, v)| !v)
+    known: &[Known],
+) -> Option<(bool, bool)> {
+    let negated = negations.get(&cond);
+    let mut found = known.iter().rev().filter_map(|(c, value, by_test)| {
+        if *c == cond {
+            Some((*value, *by_test))
+        } else if Some(c) == negated {
+            Some((!*value, *by_test))
+        } else {
+            None
+        }
+    });
+    let first = found.next()?;
+    Some((first.0, first.1 || found.any(|(_, by_test)| by_test)))
 }
 
 fn is_true(func: &HirFunction, id: HirId) -> bool {

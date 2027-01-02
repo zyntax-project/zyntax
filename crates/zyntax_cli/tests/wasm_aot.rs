@@ -344,3 +344,27 @@ def main(): i64 {{
         }
     }
 }
+
+/// A position that does not change in a loop is read ahead of the loop, and
+/// only when it is in the list.
+#[test]
+fn a_position_that_stays_the_same_in_a_loop_is_tested() {
+    let program = r#"
+def at(xs: List<i64>, k: i64, n: i64): i64 {
+    let mut t: i64 = 0
+    for i in range(0, n) { t = t + xs[k] }
+    return t
+}
+
+def main(): i64 {
+    let xs: List<i64> = [1, 2, 3]
+    print_i64(at(xs, 2, 5))
+    print_i64(at(xs, 1000000000000, 0))
+    print_i64(at(xs, 1000000000000, 1))
+    return 0
+}
+"#;
+    if let Some(text) = build_and_run("position_in_a_loop", &format!("{PRINT_I64}{program}")) {
+        assert_eq!(text, "15\n0\nlist index 1000000000000 of 3\nstopped\n");
+    }
+}

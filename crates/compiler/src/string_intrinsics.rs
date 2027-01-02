@@ -457,6 +457,16 @@ fn only_fails(symbol: &str) -> bool {
     matches!(symbol, LIST_INDEX_ERROR | SLICE_ERROR | SLICE_STEP_ERROR)
 }
 
+/// Whether `block` says why the program stops and does not go on.
+pub(crate) fn only_says_why(block: &crate::hir::HirBlock) -> bool {
+    use crate::hir::{HirCallable, HirInstruction, HirTerminator};
+    matches!(block.terminator, HirTerminator::Unreachable)
+        && block.instructions.iter().any(|inst| {
+            matches!(inst, HirInstruction::Call { callee: HirCallable::Symbol(name), .. }
+                if only_fails(name))
+        })
+}
+
 /// Whether `symbol` is one of these: it reads its arguments, keeps none and
 /// writes nothing its caller can read.
 pub fn is_string_intrinsic(symbol: &str) -> bool {

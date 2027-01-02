@@ -68,6 +68,11 @@
 //! leaves the loop only from a block that dominates every latch, one
 //! each continuing iteration runs.
 //!
+//! A position in a list is there only where the test of it held. A Load
+//! behind such a test, a branch to a block that says why the program stops,
+//! takes the test along: where it fails, the Load reads an address that is
+//! always there, and what it gives is never used.
+//!
 //! ## Algorithm sketch
 //!
 //! 1. Build dominator tree + loop forest.
@@ -96,7 +101,7 @@
 use crate::analysis::{DominatorTree, LoopForest, NaturalLoop};
 use crate::hir::{
     BinaryOp, HirCallable, HirConstant, HirFunction, HirId, HirInstruction, HirModule,
-    HirTerminator, HirType,
+    HirTerminator, HirType, HirValue, HirValueKind,
 };
 use crate::hir::{IdHashMap as HashMap, IdHashSet as HashSet};
 use crate::loop_facts::{const_int, counted_loop};
@@ -184,6 +189,17 @@ fn run_with(func: &mut HirFunction, pure: &HashSet<HirId>, exact: &AliasNames) -
         addr_index,
         from_integer,
         exact,
+        stops: func
+            .blocks
+            .iter()
+            .filter(|(_, b)| crate::string_intrinsics::only_says_why(b))
+            .map(|(id, _)| *id)
+            .collect(),
+    };
+    let mut origins = if shared.stops.is_empty() {
+        HashMap::default()
+    } else {
+        origins_of(func)
     };
 
     // Innermost-first ordering — `LoopForest::loops()` already
@@ -200,7 +216,7 @@ fn run_with(func: &mut HirFunction, pure: &HashSet<HirId>, exact: &AliasNames) -
             }
         };
 
-        stats.hoisted += hoist_loop(func, lp, preheader, pure, &shared, &dt);
+        stats.hoisted += hoist_loop(func, lp, preheader, pure, &shared, &mut origins, &dt);
     }
 
     stats
@@ -307,6 +323,180 @@ struct Shared<'a> {
     from_integer: HashSet<HirId>,
     /// The struct type names alias checks rely on.
     exact: &'a AliasNames,
+    /// Blocks that say why the program stops.
+    stops: HashSet<HirId>,
+}
+
+/// How a pointer was made, as far as its being there goes.
+#[derive(Clone, Copy)]
+enum Origin {
+    Cast(HirId),
+    /// Address arithmetic, by constants alone or not.
+    Gep {
+        base: HirId,
+        fixed: bool,
+    },
+    /// Read from this address.
+    Loaded(HirId),
+    /// The first where a test held, else the second.
+    Chosen(HirId, HirId),
+    /// An allocation of this many bytes.
+    Made(u64),
+}
+
+fn origins_of(func: &HirFunction) -> HashMap<HirId, Origin> {
+    let constant = |id: &HirId| constant_i64_value(func, *id);
+    let mut origins = HashMap::default();
+    for inst in func.blocks.values().flat_map(|b| &b.instructions) {
+        let (result, origin) = match inst {
+            HirInstruction::Cast {
+                result, operand, ..
+            } => (result, Origin::Cast(*operand)),
+            HirInstruction::GetElementPtr {
+                result,
+                ptr,
+                indices,
+                ..
+            } => {
+                let fixed = indices.iter().all(|i| constant(i).is_some());
+                (result, Origin::Gep { base: *ptr, fixed })
+            }
+            HirInstruction::Load { result, ptr, .. } => (result, Origin::Loaded(*ptr)),
+            HirInstruction::Select {
+                result,
+                true_val,
+                false_val,
+                ..
+            } => (result, Origin::Chosen(*true_val, *false_val)),
+            HirInstruction::Alloca {
+                result, ty, count, ..
+            } => {
+                let count = count.as_ref().map_or(Some(1), constant).unwrap_or(0);
+                let bytes = crate::value_layout::size_of_hir_ty(ty) as u64;
+                (result, Origin::Made(bytes * count.max(0) as u64))
+            }
+            HirInstruction::Call {
+                result: Some(result),
+                callee: HirCallable::Intrinsic(crate::hir::Intrinsic::Malloc),
+                args,
+                ..
+            } => {
+                let bytes = args.first().and_then(constant).unwrap_or(0);
+                (result, Origin::Made(bytes.max(0) as u64))
+            }
+            _ => continue,
+        };
+        origins.insert(*result, origin);
+    }
+    origins
+}
+
+/// What `ptr` is an offset from, and whether the offset is constant.
+fn base_of(
+    ptr: HirId,
+    origins: &HashMap<HirId, Origin>,
+    subst: &indexmap::IndexMap<HirId, HirId>,
+) -> (HirId, bool) {
+    let mut at = ptr;
+    let mut all_fixed = true;
+    for _ in 0..64 {
+        at = subst.get(&at).copied().unwrap_or(at);
+        at = match origins.get(&at) {
+            Some(Origin::Cast(from)) => *from,
+            Some(Origin::Gep { base, fixed }) => {
+                all_fixed &= fixed;
+                *base
+            }
+            _ => return (at, all_fixed),
+        };
+    }
+    (at, false)
+}
+
+/// What a Load reads once no test stands before it.
+enum Untested {
+    /// The address it has: it is there whatever a test says.
+    Same,
+    /// This address where a test fails.
+    Spare(HirId),
+    /// Nothing known to be there.
+    Nothing,
+}
+
+/// What a Load of `size` bytes at `ptr`, at `loc`, can read ahead of the
+/// tests of positions it is behind.
+fn untested(
+    ptr: HirId,
+    size: u32,
+    loc: &MemLoc,
+    origins: &HashMap<HirId, Origin>,
+    subst: &indexmap::IndexMap<HirId, HirId>,
+) -> Untested {
+    let chosen = |p: HirId| {
+        matches!(
+            origins.get(&base_of(p, origins, subst).0),
+            Some(Origin::Chosen(..))
+        )
+    };
+    // An address always there: one something was read from, or what that
+    // read fell back on.
+    let spare = |p: HirId| {
+        let mut at = p;
+        for _ in 0..32 {
+            match origins.get(&base_of(at, origins, subst).0) {
+                Some(Origin::Chosen(_, other)) => at = *other,
+                Some(Origin::Loaded(from)) if chosen(*from) => at = *from,
+                _ => return Untested::Spare(at),
+            }
+        }
+        Untested::Nothing
+    };
+    let (base, fixed) = base_of(ptr, origins, subst);
+    let found = match origins.get(&base) {
+        Some(Origin::Chosen(..)) => spare(base),
+        Some(Origin::Loaded(from)) if !fixed || !loc.in_header || chosen(*from) => spare(*from),
+        Some(Origin::Made(_)) if fixed && loc.in_header => Untested::Same,
+        Some(Origin::Made(bytes)) if *bytes >= size as u64 => Untested::Spare(base),
+        Some(Origin::Made(_)) => Untested::Nothing,
+        _ if !fixed => Untested::Nothing,
+        _ => Untested::Same,
+    };
+    match found {
+        // A pointer was read at the spare address, so a word is there.
+        Untested::Spare(_) if size == 0 || size > 8 => Untested::Nothing,
+        found => found,
+    }
+}
+
+/// The tests of positions in `lp`: the block, its condition and whether
+/// that holds where the program goes on. From the outermost in.
+fn position_tests(
+    func: &HirFunction,
+    lp: &NaturalLoop,
+    shared: &Shared,
+    dt: &DominatorTree,
+) -> Vec<(HirId, HirId, bool)> {
+    if shared.stops.is_empty() {
+        return Vec::new();
+    }
+    let mut tests: Vec<(HirId, HirId, bool)> = lp
+        .body
+        .iter()
+        .filter_map(|id| match func.blocks.get(id)?.terminator {
+            HirTerminator::CondBranch {
+                condition,
+                true_target,
+                false_target,
+            } => {
+                let stops = |b| shared.stops.contains(&b);
+                (stops(true_target) != stops(false_target))
+                    .then(|| (*id, condition, stops(false_target)))
+            }
+            _ => None,
+        })
+        .collect();
+    tests.sort_by_key(|(block, ..)| dt.rpo_position(*block));
+    tests
 }
 
 /// Whether `ptr` is made, through address arithmetic and casts, from
@@ -334,6 +524,7 @@ fn hoist_loop(
     preheader: HirId,
     pure: &HashSet<HirId>,
     shared: &Shared,
+    origins: &mut HashMap<HirId, Origin>,
     dt: &DominatorTree,
 ) -> usize {
     // Seed invariant set with every value defined outside the loop
@@ -475,12 +666,17 @@ fn hoist_loop(
             _ => false,
         });
 
+    let tests = position_tests(func, lp, shared, dt);
+    // Whether all of some tests hold, made once in the preheader.
+    let mut all_hold: HashMap<Vec<(HirId, bool)>, HirId> = HashMap::default();
+
     // Iterate-to-fixed-point: each pass may unlock new candidates
     // because a hoisted instruction's result becomes invariant for
     // the next pass.
     let mut total_hoisted = 0;
     for _ in 0..32 {
         let mut to_hoist: Vec<(HirId, HirInstruction)> = Vec::new();
+        let mut made: Vec<HirValue> = Vec::new();
 
         // Collect candidates from every block in the loop body.
         // Preserve original (block-iteration, position) order so
@@ -511,6 +707,7 @@ fn hoist_loop(
                 // walk back through GEP+Cast chains to extract the
                 // (root, offset, size) tuple for the Load and for
                 // every Store, then ask whether ranges may overlap.
+                let mut spare = None;
                 if let HirInstruction::Load { ptr, ty, .. } = inst {
                     if impure_call_in_loop {
                         continue;
@@ -525,33 +722,133 @@ fn hoist_loop(
                     {
                         continue;
                     }
-                    let load_loc = extract_mem_loc(
-                        func,
-                        *ptr,
-                        hir_ty_byte_size(ty),
-                        &identity_subst,
-                        addr_index,
-                        shared.exact,
-                    );
-                    // A Load with an entirely opaque root (no GEP+Cast
-                    // chain we can trace) can't be disambiguated from
-                    // any in-loop Store. Skip it.
-                    if load_loc.root.is_none() {
+                    let size = hir_ty_byte_size(ty);
+                    let loc_of = |ptr: HirId| {
+                        extract_mem_loc(func, ptr, size, &identity_subst, addr_index, shared.exact)
+                    };
+                    // One that took a test along reads one of two places.
+                    let mut places = vec![*ptr];
+                    let mut next = 0;
+                    while let Some(place) = places.get(next).copied() {
+                        match origins.get(&place) {
+                            Some(Origin::Chosen(held, other)) if places.len() < 32 => {
+                                places[next] = *held;
+                                places.push(*other);
+                            }
+                            _ => next += 1,
+                        }
+                    }
+                    if places.iter().any(|place| {
+                        let load_loc = loc_of(*place);
+                        // A Load with an entirely opaque root (no GEP+Cast
+                        // chain we can trace) can't be disambiguated from
+                        // any in-loop Store. Skip it.
+                        load_loc.root.is_none() || store_locs.iter().any(|s| load_loc.may_alias(s))
+                    }) {
                         continue;
                     }
-                    if store_locs.iter().any(|s| load_loc.may_alias(s)) {
-                        continue;
+                    let mut behind: Vec<(HirId, bool)> = Vec::new();
+                    for (test, condition, holds) in &tests {
+                        if *test != block_id
+                            && dt.dominates(*test, block_id)
+                            && !behind.contains(&(*condition, *holds))
+                        {
+                            behind.push((*condition, *holds));
+                        }
+                    }
+                    if !behind.is_empty() {
+                        match untested(*ptr, size, &loc_of(*ptr), origins, &identity_subst) {
+                            Untested::Same => {}
+                            Untested::Spare(at)
+                                if behind.iter().all(|(c, _)| invariant.contains(c)) =>
+                            {
+                                spare = Some((at, behind));
+                            }
+                            _ => continue,
+                        }
                     }
                 }
                 invariant.insert(res);
                 let mut cloned = inst.clone();
                 apply_subst(&mut cloned, &identity_subst);
+                if let (Some((spare, behind)), HirInstruction::Load { ptr, .. }) =
+                    (spare, &mut cloned)
+                    && let Some(ty) = func.values.get(ptr).map(|v| v.ty.clone())
+                {
+                    let mut value = |ty: HirType, kind: HirValueKind| {
+                        let id = HirId::new();
+                        made.push(HirValue {
+                            id,
+                            ty,
+                            kind,
+                            span: None,
+                        });
+                        id
+                    };
+                    let resolve = |id: HirId| identity_subst.get(&id).copied().unwrap_or(id);
+                    let mut holds: Option<HirId> = None;
+                    for n in 1..=behind.len() {
+                        if let Some(known) = all_hold.get(&behind[..n]) {
+                            holds = Some(*known);
+                            continue;
+                        }
+                        let (condition, wanted) = behind[n - 1];
+                        let mut this = resolve(condition);
+                        if !wanted {
+                            let yes = value(
+                                HirType::Bool,
+                                HirValueKind::Constant(HirConstant::Bool(true)),
+                            );
+                            let not = value(HirType::Bool, HirValueKind::Instruction);
+                            to_hoist.push((block_id, bool_op(BinaryOp::Xor, not, this, yes)));
+                            this = not;
+                        }
+                        if let Some(before) = holds {
+                            let both = value(HirType::Bool, HirValueKind::Instruction);
+                            to_hoist.push((block_id, bool_op(BinaryOp::And, both, before, this)));
+                            this = both;
+                        }
+                        all_hold.insert(behind[..n].to_vec(), this);
+                        holds = Some(this);
+                    }
+                    if let Some(condition) = holds {
+                        let other = value(ty.clone(), HirValueKind::Instruction);
+                        to_hoist.push((
+                            block_id,
+                            HirInstruction::Cast {
+                                op: crate::hir::CastOp::Bitcast,
+                                result: other,
+                                ty: ty.clone(),
+                                operand: resolve(spare),
+                            },
+                        ));
+                        origins.insert(other, Origin::Cast(spare));
+                        let at = value(ty.clone(), HirValueKind::Instruction);
+                        to_hoist.push((
+                            block_id,
+                            HirInstruction::Select {
+                                result: at,
+                                ty,
+                                condition,
+                                true_val: *ptr,
+                                false_val: other,
+                            },
+                        ));
+                        origins.insert(at, Origin::Chosen(*ptr, other));
+                        origins.insert(res, Origin::Loaded(at));
+                        *ptr = at;
+                    }
+                }
                 to_hoist.push((block_id, cloned));
             }
         }
 
         if to_hoist.is_empty() {
             break;
+        }
+
+        for value in made {
+            func.values.insert(value.id, value);
         }
 
         // Remove hoisted instructions from their original blocks.
@@ -586,6 +883,16 @@ fn hoist_loop(
         hoist_invariant_global_store(func, lp, preheader, &invariant, &identity_subst, dt);
 
     total_hoisted
+}
+
+fn bool_op(op: BinaryOp, result: HirId, left: HirId, right: HirId) -> HirInstruction {
+    HirInstruction::Binary {
+        op,
+        result,
+        ty: HirType::Bool,
+        left,
+        right,
+    }
 }
 
 /// Move one idempotent global store out of a statically non-empty loop.
@@ -1657,6 +1964,117 @@ mod tests {
         let (f, guarded, stats) = guarded_load(true);
         assert_eq!(stats.hoisted, 0, "the guarded load stays in the loop");
         assert_eq!(f.blocks[&guarded].instructions.len(), 1);
+    }
+
+    /// A loop that reads `data[k]` behind a test of `k`, `data` being read
+    /// from a header. `varies` has the test depend on the loop.
+    fn load_behind_a_test(varies: bool) -> (HirFunction, HirId, HirId, LicmStats) {
+        let (mut f, entry, header, body, _exit) = mk_func();
+        let (rest, stop) = (HirId::new(), HirId::new());
+        for id in [rest, stop] {
+            f.blocks.insert(id, HirBlock::new(id));
+        }
+        let ptr_ty = HirType::Ptr(std::sync::Arc::new(HirType::I64));
+        let list = add_param(&mut f, HirType::Ptr(std::sync::Arc::new(ptr_ty.clone())), 0);
+        let k = add_param(&mut f, HirType::I64, 1);
+        let len = add_param(&mut f, HirType::I64, 2);
+        let asked = if varies {
+            let round = add_inst(&mut f, HirType::I64);
+            f.blocks
+                .get_mut(&header)
+                .unwrap()
+                .phis
+                .push(crate::hir::HirPhi {
+                    result: round,
+                    ty: HirType::I64,
+                    incoming: vec![(k, entry), (len, rest)],
+                });
+            round
+        } else {
+            k
+        };
+        let inside = add_inst(&mut f, HirType::Bool);
+        let block = f.blocks.get_mut(&body).unwrap();
+        block.instructions.push(HirInstruction::Binary {
+            op: BinaryOp::Lt,
+            result: inside,
+            ty: HirType::I64,
+            left: asked,
+            right: len,
+        });
+        block.terminator = HirTerminator::CondBranch {
+            condition: inside,
+            true_target: rest,
+            false_target: stop,
+        };
+        let block = f.blocks.get_mut(&stop).unwrap();
+        block.instructions.push(HirInstruction::Call {
+            result: None,
+            callee: HirCallable::Symbol(crate::string_intrinsics::LIST_INDEX_ERROR.to_string()),
+            args: vec![],
+            type_args: vec![],
+            const_args: vec![],
+            is_tail: false,
+        });
+        block.terminator = HirTerminator::Unreachable;
+        let data = add_inst(&mut f, ptr_ty.clone());
+        let slot = add_inst(&mut f, ptr_ty.clone());
+        let element = add_inst(&mut f, HirType::I64);
+        let block = f.blocks.get_mut(&rest).unwrap();
+        block.instructions = vec![
+            HirInstruction::Load {
+                result: data,
+                ty: ptr_ty.clone(),
+                ptr: list,
+                align: 8,
+                volatile: false,
+            },
+            HirInstruction::GetElementPtr {
+                result: slot,
+                ty: ptr_ty,
+                ptr: data,
+                indices: vec![k],
+            },
+            HirInstruction::Load {
+                result: element,
+                ty: HirType::I64,
+                ptr: slot,
+                align: 8,
+                volatile: false,
+            },
+        ];
+        block.terminator = HirTerminator::Branch { target: header };
+        let stats = run(&mut f);
+        (f, entry, rest, stats)
+    }
+
+    #[test]
+    fn a_load_takes_the_test_of_its_position_along() {
+        let (f, entry, rest, stats) = load_behind_a_test(false);
+        assert!(stats.hoisted > 0);
+        assert!(f.blocks[&rest].instructions.is_empty());
+        let moved = &f.blocks[&entry].instructions;
+        let Some(HirInstruction::Load { ptr, .. }) = moved.last() else {
+            panic!("the element is read last: {moved:?}");
+        };
+        assert!(
+            moved
+                .iter()
+                .any(|i| matches!(i, HirInstruction::Select { result, .. } if result == ptr)),
+            "{moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_load_stays_behind_a_test_that_varies() {
+        let (f, _entry, rest, _stats) = load_behind_a_test(true);
+        assert!(f.blocks[&rest].instructions.iter().any(|i| matches!(
+            i,
+            HirInstruction::Load {
+                ty: HirType::I64,
+                ..
+            }
+        )));
     }
 
     #[test]

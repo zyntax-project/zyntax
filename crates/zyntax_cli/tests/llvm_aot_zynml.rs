@@ -442,3 +442,34 @@ def main(): i64 {{
         );
     }
 }
+
+/// A position that does not change in a loop is read ahead of the loop, and
+/// only when it is in the list.
+#[test]
+fn a_position_that_stays_the_same_in_a_loop_is_tested() {
+    let program = r#"
+def at(k: i64, n: i64): i64 {
+    let xs = [1, 2, 3]
+    let mut t: i64 = 0
+    for i in range(0, n) { t = t + xs[k] }
+    return t
+}
+
+def main(): i64 {
+    print_i64(at(2, 5))
+    print_i64(at(1000000000000, 0))
+    print_i64(at(1000000000000, 1))
+    return 0
+}
+"#;
+    let (printed, error, status) =
+        build_and_run_all("position_in_a_loop", &format!("{PRINT_I64}{program}"));
+    assert_eq!(
+        (printed.as_str(), error.as_str(), status),
+        (
+            "15\n0\n",
+            "runtime error: list index 1000000000000 is out of range: the list has 3 elements\n",
+            1
+        )
+    );
+}
