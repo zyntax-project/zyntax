@@ -3,6 +3,7 @@
 
 use super::{Instantiate, is_unknown};
 use zyntax_typed_ast::type_registry::TypeKind;
+use zyntax_typed_ast::typed_ast::TypedTypeBound;
 use zyntax_typed_ast::{ConstValue, InternedString, PrimitiveType, Type, TypeId, TypedTypeParam};
 
 /// What one type parameter stands for.
@@ -22,6 +23,47 @@ pub(super) type Subst = Vec<(InternedString, Arg)>;
 pub(super) struct Param {
     pub name: InternedString,
     pub const_ty: Option<Type>,
+    pub bounds: Vec<Bound>,
+}
+
+impl Param {
+    /// One that stands for any type.
+    pub(super) fn open(name: InternedString) -> Self {
+        Self {
+            name,
+            const_ty: None,
+            bounds: Vec::new(),
+        }
+    }
+}
+
+/// What a declaration asks of a type parameter.
+#[derive(Clone, Debug)]
+pub(super) enum Bound {
+    /// To implement a trait, with what some of its associated types are.
+    Trait {
+        of: InternedString,
+        items: Vec<(InternedString, Type)>,
+    },
+    /// To be a function of this type.
+    Function(Type),
+}
+
+fn bound_of(declared: &TypedTypeBound) -> Option<Bound> {
+    match declared {
+        TypedTypeBound::Custom { name, args } => Some(Bound::Trait {
+            of: *name,
+            items: args
+                .iter()
+                .filter_map(|arg| match arg {
+                    Type::Alias { name, target } => Some((*name, (**target).clone())),
+                    _ => None,
+                })
+                .collect(),
+        }),
+        TypedTypeBound::Equality(ty @ Type::Function { .. }) => Some(Bound::Function(ty.clone())),
+        _ => None,
+    }
 }
 
 pub(super) fn params_of(declared: &[TypedTypeParam]) -> Vec<Param> {
@@ -33,6 +75,7 @@ pub(super) fn params_of(declared: &[TypedTypeParam]) -> Vec<Param> {
             const_ty: p
                 .is_const
                 .then(|| p.const_ty.clone().unwrap_or_else(|| word.clone())),
+            bounds: p.bounds.iter().filter_map(bound_of).collect(),
         })
         .collect()
 }
@@ -98,6 +141,7 @@ impl Infer {
                     Arg::Type(_) => None,
                     Arg::Const { ty, .. } => Some(ty.clone()),
                 },
+                bounds: Vec::new(),
             });
             infer.found.push(Some(Found {
                 arg: arg.clone(),
@@ -108,6 +152,23 @@ impl Infer {
         infer.found.resize(infer.params.len() + own.len(), None);
         infer.params.extend(own);
         infer
+    }
+
+    /// The parameters with bounds whose type is known, with that type.
+    pub(super) fn bounded(&self) -> Vec<(Param, Type)> {
+        self.params
+            .iter()
+            .zip(&self.found)
+            .filter(|(param, _)| !param.bounds.is_empty())
+            .filter_map(|(param, found)| match &found.as_ref()?.arg {
+                Arg::Type(ty) => Some((param.clone(), ty.clone())),
+                Arg::Const { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn open_count(&self) -> usize {
+        self.found.iter().filter(|found| found.is_none()).count()
     }
 
     fn slot(&self, name: InternedString) -> Option<usize> {
@@ -185,7 +246,7 @@ impl Infer {
 
 /// A parameter as the declaration writes it. One made for a trait-typed
 /// parameter has the trait's name and a position.
-fn spelled_param(name: InternedString) -> &'static str {
+pub(super) fn spelled_param(name: InternedString) -> &'static str {
     let text = name.as_str().unwrap_or("?");
     text.split_once('#').map_or(text, |(of, _)| of)
 }
@@ -246,7 +307,7 @@ pub(super) fn adopts(literal: &Type, wanted: &Type) -> bool {
 }
 
 /// The types directly inside `ty`.
-fn inner(ty: &mut Type) -> Vec<&mut Type> {
+pub(super) fn inner(ty: &mut Type) -> Vec<&mut Type> {
     match ty {
         Type::Named { type_args, .. } => type_args.iter_mut().collect(),
         Type::Optional(t)
@@ -327,6 +388,11 @@ impl Instantiate {
                     *ty = Type::Primitive(p);
                 }
             }
+            return Ok(());
+        }
+        if let Type::Projection { base, item } = ty {
+            self.make_concrete(base, subst)?;
+            *ty = self.associated(base, *item)?;
             return Ok(());
         }
         if let Type::Named {
@@ -709,7 +775,7 @@ impl Instantiate {
 
     /// What an optional or a result is of, however it is spelled, when `ty`
     /// is the one `name` says.
-    fn parts_as<'a>(&self, ty: &'a Type, name: &str) -> Option<Vec<&'a Type>> {
+    pub(super) fn parts_as<'a>(&self, ty: &'a Type, name: &str) -> Option<Vec<&'a Type>> {
         match ty {
             Type::Optional(ty) | Type::Nullable(ty) if name == "Option" => Some(vec![&**ty]),
             Type::Result { ok_type, err_type } if name == "Result" => {
@@ -777,6 +843,9 @@ impl Instantiate {
             && infer.is_open(*name)
         {
             return true;
+        }
+        if let Type::Projection { base, .. } = ty {
+            return self.is_open(base, infer);
         }
         inner(ty).into_iter().any(|ty| self.is_open(ty, infer))
     }
@@ -850,6 +919,9 @@ impl Instantiate {
                 format!("({}) => {}", params.join(", "), self.spell(return_type))
             }
             Type::Any | Type::Dynamic => "Any".to_string(),
+            Type::Projection { base, item } => {
+                format!("{}::{}", self.spell(base), item.as_str().unwrap_or("?"))
+            }
             other => format!("{other:?}"),
         }
     }

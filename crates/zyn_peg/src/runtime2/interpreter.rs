@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use zyntax_typed_ast::typed_ast::{
     TypedCast, TypedCatch, TypedComputeExpr, TypedComputeModifier, TypedKernelAttr, TypedNamedArg,
-    TypedTry,
+    TypedTry, TypedTypeBound,
 };
 use zyntax_typed_ast::{
     ParameterKind, Span, TypedAnnotation, TypedAnnotationArg, TypedAnnotationValue, TypedBlock,
@@ -531,6 +531,8 @@ impl<'g> GrammarInterpreter<'g> {
             ["TypedParameter"] => self.construct_parameter(fields, state, span),
             ["TypedFieldInit"] => self.construct_field_init(fields, state, span),
             ["ConstTypeParam"] => self.construct_const_type_param(fields, state, span),
+            ["TypeParam"] => self.construct_type_param(fields, state),
+            ["TypeBound"] => self.construct_type_bound(fields, state),
             ["TypedFieldPattern"] => self.construct_field_pattern(fields, state, span),
             ["TypedMatchArm"] => self.construct_match_arm(fields, state, span),
             ["TypedCatch"] => self.construct_catch(fields, state, span),
@@ -1536,8 +1538,19 @@ impl<'g> GrammarInterpreter<'g> {
             }
             "Impl" => {
                 let trait_name = self.get_field_as_interned("trait_name", fields, state)?;
-                let type_params =
+                let mut type_params =
                     self.get_field_as_type_param_list("type_params", fields, state)?;
+                for asked in self.get_field_as_type_param_list("where_bounds", fields, state)? {
+                    match type_params.iter_mut().find(|p| p.name == asked.name) {
+                        Some(param) => param.bounds.extend(asked.bounds),
+                        None => {
+                            return Err(format!(
+                                "'{}' is not a type parameter of this impl",
+                                asked.name.as_str().unwrap_or("?")
+                            ));
+                        }
+                    }
+                }
                 let (for_type, for_type_args, for_const_args) =
                     self.get_impl_target("for_type", fields, state)?;
 
@@ -1939,6 +1952,16 @@ impl<'g> GrammarInterpreter<'g> {
                     .ok_or_else(|| format!("unknown primitive type: {}", name_str))?;
                 Type::Primitive(prim)
             }
+            "Alias" => Type::Alias {
+                name: self.get_field_as_interned("name", fields, state)?,
+                target: Box::new(self.get_field_as_type("target", fields, state)?),
+            },
+            "Projection" => Type::Projection {
+                base: Box::new(Type::Unresolved(
+                    self.get_field_as_interned("base", fields, state)?,
+                )),
+                item: self.get_field_as_interned("item", fields, state)?,
+            },
             "Pointer" => {
                 let pointee = self.get_field_as_type("pointee", fields, state)?;
                 Type::Reference {
@@ -2227,6 +2250,63 @@ impl<'g> GrammarInterpreter<'g> {
             name,
             value: Box::new(ParsedValue::Type(ty)),
         })
+    }
+
+    /// A type parameter with bounds: its name and the list of them.
+    fn construct_type_param<'a>(
+        &self,
+        fields: &[(String, ExprIR)],
+        state: &mut ParserState<'a>,
+    ) -> Result<ParsedValue, String> {
+        let name = self.get_field_as_interned("name", fields, state)?;
+        let bounds = self
+            .get_field("bounds", fields)
+            .ok_or_else(|| "missing field: bounds".to_string())?;
+        let bounds = match self.eval_expr(bounds, state)? {
+            ParsedValue::List(bounds) => bounds,
+            single => vec![single],
+        };
+        Ok(ParsedValue::FieldInit {
+            name,
+            value: Box::new(ParsedValue::List(bounds)),
+        })
+    }
+
+    /// A trait a type parameter has to implement: its name and its
+    /// arguments, `Item=T` as an alias.
+    fn construct_type_bound<'a>(
+        &self,
+        fields: &[(String, ExprIR)],
+        state: &mut ParserState<'a>,
+    ) -> Result<ParsedValue, String> {
+        let name = self.get_field_as_interned("name", fields, state)?;
+        let (args, _) = self.get_type_args_partitioned("args", fields, state)?;
+        Ok(ParsedValue::FieldInit {
+            name,
+            value: Box::new(ParsedValue::List(
+                args.into_iter().map(ParsedValue::Type).collect(),
+            )),
+        })
+    }
+
+    fn parsed_value_to_type_bound(value: ParsedValue) -> Result<TypedTypeBound, String> {
+        match value {
+            ParsedValue::Type(ty) => Ok(TypedTypeBound::Equality(ty)),
+            ParsedValue::FieldInit { name, value } => {
+                let ParsedValue::List(items) = *value else {
+                    return Err(format!("the bound '{name:?}' has no list of arguments"));
+                };
+                let args = items
+                    .into_iter()
+                    .map(|item| match item {
+                        ParsedValue::Type(ty) => Ok(ty),
+                        other => Err(format!("expected Type, got {other:?}")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(TypedTypeBound::Custom { name, args })
+            }
+            other => Err(format!("expected a bound, got {other:?}")),
+        }
     }
 
     /// Construct a TypedFieldPattern (struct pattern field).
@@ -5309,7 +5389,8 @@ impl<'g> GrammarInterpreter<'g> {
     /// Convert one collected type-parameter value into a `TypedTypeParam`.
     /// An ordinary type param arrives as an interned name (`T`); a const
     /// generic param arrives as a `FieldInit { name, value: Type(ty) }`
-    /// produced by `construct_const_type_param` for `const N: usize`.
+    /// produced by `construct_const_type_param` for `const N: usize`, and
+    /// one with bounds as a `FieldInit` whose value is the list of them.
     fn parsed_value_to_type_param<'a>(
         &self,
         value: ParsedValue,
@@ -5321,6 +5402,14 @@ impl<'g> GrammarInterpreter<'g> {
                     name,
                     is_const: true,
                     const_ty: Some(ty),
+                    ..Default::default()
+                }),
+                ParsedValue::List(bounds) => Ok(TypedTypeParam {
+                    name,
+                    bounds: bounds
+                        .into_iter()
+                        .map(Self::parsed_value_to_type_bound)
+                        .collect::<Result<_, _>>()?,
                     ..Default::default()
                 }),
                 other => Err(format!(

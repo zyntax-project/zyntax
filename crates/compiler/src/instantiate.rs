@@ -22,15 +22,17 @@
 
 mod check;
 mod declared;
+mod traits;
 mod types;
 mod walk;
 
 pub use declared::check_declarations;
 
+use crate::builtin_class::BuiltinRegistry;
 use crate::{CompilerError, CompilerResult};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use types::{Arg, Args, Param, Subst, named, params_of};
+use types::{Arg, Args, Bound, Param, Subst, named, params_of};
 use zyntax_typed_ast::source::SourceFile;
 use zyntax_typed_ast::typed_ast::{
     TypedDeclaration, TypedExpression, TypedImportItem, TypedNode, TypedStatement, TypedTraitImpl,
@@ -130,6 +132,13 @@ struct Instantiate {
     by_args: FxHashMap<(TypeId, Args), TypeId>,
     /// Impl blocks by the name of the type they are for.
     blocks: FxHashMap<InternedString, Vec<usize>>,
+    /// Impl blocks for every type their bounds hold for.
+    blankets: Vec<usize>,
+    /// The function each method that is not one of a type's own became.
+    extensions: FxHashMap<(usize, usize, Args), InternedString>,
+    built_ins: BuiltinRegistry,
+    /// The questions of which trait a type has that are being answered.
+    asking: Vec<(Type, InternedString)>,
     /// The blocks of each type a method was looked up on.
     owners: FxHashMap<TypeId, Vec<Use>>,
     made_methods: FxHashSet<(TypeId, usize, InternedString)>,
@@ -199,6 +208,10 @@ impl Instantiate {
             instances: FxHashMap::default(),
             by_args: FxHashMap::default(),
             blocks: FxHashMap::default(),
+            blankets: Vec::new(),
+            extensions: FxHashMap::default(),
+            built_ins: BuiltinRegistry::with_defaults(),
+            asking: Vec::new(),
             owners: FxHashMap::default(),
             made_methods: FxHashSet::default(),
             read_methods: FxHashSet::default(),
@@ -324,18 +337,22 @@ impl Instantiate {
                         let open = f.module.is_none() && !f.is_fiber && f.annotations.is_empty();
                         untyped = open && type_params.is_empty();
                         for (at, (name, ty)) in params.iter_mut().enumerate() {
-                            let named = self.trait_named(ty);
-                            untyped &= named.is_none();
-                            let named = named.or((open && *ty == Type::Any).then_some(*name));
+                            let of = self.trait_named(ty);
+                            untyped &= of.is_none();
+                            let named = of.or((open && *ty == Type::Any).then_some(*name));
                             if let Some(name) = named {
                                 let own = InternedString::new_global(&format!(
                                     "{}#{at}",
                                     name.as_str().unwrap_or_default()
                                 ));
                                 *ty = Type::Unresolved(own);
+                                let bound = of.map(|of| Bound::Trait {
+                                    of,
+                                    items: Vec::new(),
+                                });
                                 type_params.push(Param {
-                                    name: own,
-                                    const_ty: None,
+                                    bounds: bound.into_iter().collect(),
+                                    ..Param::open(own)
                                 });
                             }
                         }
@@ -374,7 +391,10 @@ impl Instantiate {
                     }
                 }
                 TypedDeclaration::Impl(block) => {
-                    if let Some(name) = self.target_name(&block.for_type) {
+                    let target = self.bare_name(&block.for_type);
+                    if block.type_params.iter().any(|p| Some(p.name) == target) {
+                        self.blankets.push(index);
+                    } else if let Some(name) = self.target_name(&block.for_type) {
                         self.blocks.entry(name).or_default().push(index);
                     }
                 }
@@ -492,7 +512,7 @@ impl Instantiate {
                         }
                         _ => true,
                     };
-                    if plain && block.type_params.is_empty() {
+                    if plain && block.type_params.is_empty() && !self.is_replaced(index) {
                         for method in 0..block.methods.len() {
                             self.read_method(index, method, this.clone());
                         }
@@ -505,6 +525,7 @@ impl Instantiate {
                 _ => {}
             }
         }
+        self.replace_own()?;
         while let Some(work) = self.queue.pop_front() {
             self.read(work)?;
         }
@@ -863,6 +884,7 @@ impl Instantiate {
         def.name = copy.name;
         def.type_params.clear();
         def.methods.clear();
+        self.hold(&params, &subst, template_name)?;
         // Registered first, so that a field naming the type finds it.
         self.registry
             .register_type_in_module(def.module, def.clone());
@@ -922,6 +944,7 @@ impl Instantiate {
             .map(|a| (a.name, a.ty.clone()))
             .collect();
         let params = params_of(&block.type_params);
+        let asked = params.clone();
         let (types, consts) = (block.for_type_args.clone(), block.for_const_args.clone());
         let mut subst: Subst = if types.is_empty() && consts.is_empty() {
             let names = self.classes[&class].params.iter().map(|p| p.name);
@@ -934,6 +957,9 @@ impl Instantiate {
                     return Ok(None);
                 }
             }
+            if self.settle(&mut infer, None).is_err() {
+                return Ok(None);
+            }
             let Ok(subst) = infer.finish("impl") else {
                 return Ok(None);
             };
@@ -941,6 +967,10 @@ impl Instantiate {
                 if self.given_arg(pattern, arg, &subst)? != *arg {
                     return Ok(None);
                 }
+            }
+            let what = InternedString::new_global("impl");
+            if self.hold(&asked, &subst, what).is_err() {
+                return Ok(None);
             }
             subst
         };
@@ -1153,12 +1183,21 @@ impl Instantiate {
         ))
     }
 
-    /// Take the program's own templates out: nothing calls them, and their
+    /// Take the program's own templates out, and every block whose methods
+    /// were made functions of their own: nothing calls them, and their
     /// bodies have no types to be lowered with.
     fn remove_templates(&mut self) {
+        let mut replaced = self.blankets.clone();
+        replaced.extend((0..self.decls.len()).filter(|index| self.is_replaced(*index)));
         let functions = &self.functions;
         let classes = &self.classes;
+        let mut index = 0;
         self.decls.retain_mut(|decl| {
+            let at = index;
+            index += 1;
+            if replaced.contains(&at) {
+                return false;
+            }
             if !is_parsed(decl) {
                 return true;
             }

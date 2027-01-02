@@ -1,9 +1,11 @@
 //! Reading a body: the type of each value in it, as far as the program
 //! says, and the uses of generic declarations rewritten on the way.
 
+use super::traits::{Extended, Extension};
 use super::types::{Arg, Infer, Param, Subst, adopts, lookup, named, params_of};
 use super::{Expr, Instantiate, Stmt, Work, is_unknown, stated};
 use crate::CompilerResult;
+use crate::builtin_class::BuiltinClass;
 use rustc_hash::FxHashMap;
 use zyntax_typed_ast::source::Span;
 use zyntax_typed_ast::type_registry::{AsyncKind, CallingConvention};
@@ -262,7 +264,7 @@ fn boolean() -> Type {
     Type::Primitive(PrimitiveType::Bool)
 }
 
-fn array(element: Type, size: Option<ConstValue>) -> Type {
+pub(super) fn array(element: Type, size: Option<ConstValue>) -> Type {
     Type::Array {
         element_type: Box::new(element),
         size,
@@ -400,6 +402,41 @@ fn fit(e: &mut Expr, ty: &Type) {
         _ => {}
     }
     e.ty = ty.clone();
+}
+
+/// `ty` with every list in it one that grows.
+fn grown(ty: &Type) -> Type {
+    match ty {
+        Type::Array { element_type, .. } => array(grown(element_type), None),
+        Type::Tuple(types) => Type::Tuple(types.iter().map(grown).collect()),
+        ty => ty.clone(),
+    }
+}
+
+/// Make the list literals `e` gives ones that outlive the call they are
+/// written in, which a literal of a fixed size does not.
+fn grow(e: &mut Expr) {
+    match &mut e.node {
+        TypedExpression::Array(items) | TypedExpression::Tuple(items) => {
+            items.iter_mut().for_each(grow);
+        }
+        TypedExpression::If(i) => {
+            grow(&mut i.then_branch);
+            grow(&mut i.else_branch);
+        }
+        _ => return,
+    }
+    e.ty = grown(&e.ty);
+}
+
+/// Whether `e` is a list literal, or a choice or a tuple of some.
+fn gives_literal(e: &Expr) -> bool {
+    match &e.node {
+        TypedExpression::Array(_) => true,
+        TypedExpression::Tuple(items) => items.iter().any(gives_literal),
+        TypedExpression::If(i) => gives_literal(&i.then_branch) && gives_literal(&i.else_branch),
+        _ => false,
+    }
 }
 
 /// What prints a value of any type.
@@ -851,7 +888,7 @@ impl Instantiate {
                 let mut known = Known::of(want.clone());
                 if let Some(value) = &mut l.initializer {
                     let found = self.expr(b, value, &want)?;
-                    if b.own {
+                    if b.own || !b.subst.is_empty() {
                         let place = format!("'{}'", l.name.as_str().unwrap_or("?"));
                         self.goes(&found.ty, &want, &place)
                             .map_err(|e| self.refuse(b.own, value.span, e))?;
@@ -1066,7 +1103,7 @@ impl Instantiate {
                     iterator.ty = sequence;
                     element
                 }
-                None if is_unknown(&ty) || is_range(iterator) => Type::Unknown,
+                None if is_unknown(&ty) => Type::Unknown,
                 None => {
                     let asks = self.asked_by(b, &ty, written.span)?;
                     let body = std::mem::take(body);
@@ -1106,7 +1143,27 @@ impl Instantiate {
             Some(giver) if !is_unknown(&giver) => (giver, Some(into_iter)),
             _ => (ty.clone(), None),
         };
-        let next = self.gives(b, &giver, InternedString::new_global("next"), span)?;
+        let asked = InternedString::new_global("next");
+        let mut next = self.gives(b, &giver, asked, span)?;
+        if next.is_none() {
+            next = self.given_by_trait(b, &giver, asked, span)?;
+        }
+        if next.is_none()
+            && through.is_none()
+            && let Some(giver) = self.given_by_trait(b, ty, into_iter, span)?
+            && !is_unknown(&giver)
+        {
+            let next = match &giver {
+                Type::Fiber(_) => true,
+                giver => {
+                    self.gives(b, giver, asked, span)?.is_some()
+                        || self.given_by_trait(b, giver, asked, span)?.is_some()
+                }
+            };
+            if next {
+                return Ok(Some(into_iter));
+            }
+        }
         match next {
             _ if matches!(giver, Type::Fiber(_)) => Ok(through),
             Some(given) if is_unknown(&given) || self.held_by(&given).is_some() => Ok(through),
@@ -1153,6 +1210,30 @@ impl Instantiate {
         Ok(loose.map(|(_, given)| self.result_on(&given, ty)))
     }
 
+    /// What `method` gives on a value of type `ty` through a block for more
+    /// types than it.
+    fn given_by_trait(
+        &mut self,
+        b: &Body,
+        ty: &Type,
+        method: InternedString,
+        span: Span,
+    ) -> CompilerResult<Option<Type>> {
+        let found = self
+            .extension(ty, method)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        let Extended::Found(found) = found else {
+            return Ok(None);
+        };
+        let Some(block) = self.block(found.block) else {
+            return Ok(None);
+        };
+        let mut result = block.methods[found.method].return_type.clone();
+        self.make_concrete(&mut result, &found.subst)
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        Ok(Some(self.sure(&result)))
+    }
+
     fn for_c_style(
         &mut self,
         b: &mut Body,
@@ -1183,8 +1264,22 @@ impl Instantiate {
     /// Read a range a loop counts through, and give the type of its numbers.
     /// `None` when it is something else, which is not read.
     fn counted(&mut self, b: &mut Body, iterator: &mut Expr) -> CompilerResult<Option<Type>> {
-        let TypedExpression::Range(range) = &mut iterator.node else {
-            return Ok(None);
+        let called = is_range(iterator);
+        let range = match &mut iterator.node {
+            TypedExpression::Range(range) => range,
+            TypedExpression::Call(call) if called && call.named_args.is_empty() => {
+                let mut from = Known::primitive(PrimitiveType::I64);
+                let has_start = call.positional_args.len() > 1;
+                for (at, arg) in call.positional_args.iter_mut().enumerate() {
+                    let known = self.expr(b, arg, &Type::Unknown)?;
+                    // The counter is made from the start.
+                    if at == 0 && has_start && !known.weak {
+                        from = known;
+                    }
+                }
+                return Ok(Some(from.ty));
+            }
+            _ => return Ok(None),
         };
         let start = match &mut range.start {
             Some(start) => self.expr(b, start, &Type::Unknown)?,
@@ -1556,11 +1651,14 @@ impl Instantiate {
                 if let Some(name) = self.static_receiver(b, &m.receiver) {
                     return self.static_method_call(b, e, name, want);
                 }
-                let (known, ty) = self.method_call(b, m, want, span)?;
-                if let Some(ty) = ty {
+                let called = self.method_call(b, m, want, span)?;
+                if let Some(ty) = called.ty {
                     e.ty = ty;
                 }
-                known
+                if let Some(function) = called.function {
+                    e.node = TypedExpression::Call(as_call(m, function));
+                }
+                called.known
             }
             TypedExpression::Field(f) => {
                 let object = self.expr(b, &mut f.object, &anything)?;
@@ -1604,6 +1702,22 @@ impl Instantiate {
                         Known::of(e.ty.clone())
                     }
                     Type::Fiber(_) => Known::unknown(),
+                    Type::Tuple(parts) => {
+                        let at = match i.index.node {
+                            TypedExpression::Literal(TypedLiteral::Integer(at)) if at >= 0 => at,
+                            _ => return Ok(Known::unknown()),
+                        };
+                        let part = usize::try_from(at).ok().and_then(|at| parts.get(at));
+                        let Some(part) = part else {
+                            let message =
+                                format!("a tuple of {} values has none at {at}", parts.len());
+                            return Err(self.refuse(b.own, i.index.span, message));
+                        };
+                        if !is_unknown(part) {
+                            e.ty = part.clone();
+                        }
+                        Known::of(part.clone())
+                    }
                     ty => {
                         let item = self.item_of(ty);
                         if item.is_some() {
@@ -1623,6 +1737,19 @@ impl Instantiate {
                         element = known.ty.clone();
                     }
                     values.push(known);
+                }
+                // Lists of more than one length are of one type only as ones
+                // that grow.
+                let sizes = |v: &Known| match &v.ty {
+                    Type::Array { size, .. } => Some(size.clone()),
+                    _ => None,
+                };
+                let first = values.first().and_then(sizes);
+                if first.is_some() && values.iter().any(|v| sizes(v) != first) {
+                    items.iter_mut().for_each(grow);
+                    for value in &mut values {
+                        value.ty = grown(&value.ty);
+                    }
                 }
                 let known = agreed(&values);
                 let stated = !is_unknown(&self.item_of(want).unwrap_or(Type::Unknown));
@@ -2184,7 +2311,13 @@ impl Instantiate {
         let returns = std::mem::replace(&mut b.returns, result.clone());
         let returned = std::mem::take(&mut b.returned);
         let done = match &mut lambda.body {
-            TypedLambdaBody::Expression(e) => self.expr(b, e, &result),
+            TypedLambdaBody::Expression(e) => self.expr(b, e, &result).map(|mut known| {
+                if gives_literal(e) {
+                    grow(e);
+                    known.ty = grown(&known.ty);
+                }
+                known
+            }),
             TypedLambdaBody::Block(block) => self.function_body(b, block).map(|()| {
                 // No return at all, which a last expression may stand for.
                 agreed(&b.returned)
@@ -2302,7 +2435,12 @@ impl Instantiate {
                 } else {
                     self.sure(&hint)
                 };
-                let known = self.expr(b, value, &hint)?;
+                let mut known = self.expr(b, value, &hint)?;
+                // The function may keep it.
+                if gives_literal(value) && !matches!(pattern, Type::Array { size: Some(_), .. }) {
+                    grow(value);
+                    known.ty = grown(&known.ty);
+                }
                 self.unify(pattern, &known.ty, known.weak, &mut infer)
                     .map_err(|e| self.refuse(b.own, at_span, format!("{e} by '{what}'")))?;
                 found[at] = known.ty;
@@ -2310,10 +2448,20 @@ impl Instantiate {
             if !late {
                 infer.fill_from(&expected);
             }
+            // What is passed first says what the values a function argument
+            // is given are.
+            self.settle(&mut infer, Some(InternedString::new_global(what)))
+                .map_err(|e| self.refuse(b.own, span, e))?;
         }
+        let asks = infer.bounded();
         let subst = infer
             .finish(what)
             .map_err(|e| self.refuse(b.own, span, e))?;
+        if !asks.is_empty() {
+            let asks: Vec<_> = asks.into_iter().map(|(param, _)| param).collect();
+            self.hold(&asks, &subst, InternedString::new_global(what))
+                .map_err(|e| self.refuse(b.own, span, e))?;
+        }
         for (at, (name, value)) in given.iter_mut().enumerate() {
             if let Some((param, pattern)) = pattern_of(at, name) {
                 let mut ty = pattern.clone();
@@ -2841,7 +2989,7 @@ impl Instantiate {
         m: &mut TypedMethodCall,
         want: &Type,
         span: Span,
-    ) -> CompilerResult<(Known, Option<Type>)> {
+    ) -> CompilerResult<Called> {
         let receiver = self.expr(b, &mut m.receiver, &Type::Unknown)?.ty;
         let owned = match &receiver {
             Type::Named { id, .. } => self
@@ -2865,7 +3013,11 @@ impl Instantiate {
             } else {
                 m.type_args = type_args;
             }
-            return Ok((Known::of(known.clone()), copied.then_some(known)));
+            return Ok(Called {
+                known: Known::of(known.clone()),
+                ty: copied.then_some(known),
+                function: None,
+            });
         }
 
         // What a list is given says nothing of the list, but the list says
@@ -2883,6 +3035,24 @@ impl Instantiate {
         let sig = self
             .target_name(&receiver)
             .and_then(|ty| self.loose_method(ty, m.method));
+        if sig.is_none() && result.is_none() && !self.is_built_in_method(&receiver, m.method) {
+            let receiver = if gives_literal(&m.receiver) {
+                grow(&mut m.receiver);
+                grown(&receiver)
+            } else {
+                receiver.clone()
+            };
+            let found = self
+                .extension(&receiver, m.method)
+                .map_err(|e| self.refuse(b.own, span, e))?;
+            match found {
+                Extended::Found(found) => {
+                    return self.call_extension(b, m, &found, want, span);
+                }
+                Extended::Refused(why) => return Err(self.refuse(b.own, span, why)),
+                Extended::Missing => {}
+            }
+        }
         let mut params = sig
             .as_ref()
             .map_or_else(Vec::new, |(params, _)| params.clone());
@@ -2904,7 +3074,67 @@ impl Instantiate {
             (None, None) if counts_text => integer(),
             (None, None) => Type::Unknown,
         };
-        Ok((Known::of(result), None))
+        Ok(Called {
+            known: Known::of(result),
+            ty: None,
+            function: None,
+        })
+    }
+
+    /// Whether the compiler answers for `method` of a `ty` itself.
+    fn is_built_in_method(&self, ty: &Type, method: InternedString) -> bool {
+        let named = |class: &std::sync::Arc<dyn BuiltinClass + Send + Sync>| {
+            method
+                .as_str()
+                .is_some_and(|m| class.methods().contains(&m))
+        };
+        let list = self.item_of(ty).map(|element| array(element, None));
+        self.built_ins
+            .class_for(list.as_ref().unwrap_or(ty))
+            .is_some_and(|class| named(&class))
+    }
+
+    /// Read a call of a method a trait gives a type from outside it, which
+    /// is a function that takes the receiver first.
+    fn call_extension(
+        &mut self,
+        b: &mut Body,
+        m: &mut TypedMethodCall,
+        found: &Extension,
+        want: &Type,
+        span: Span,
+    ) -> CompilerResult<Called> {
+        let what = m.method.as_str().unwrap_or("?");
+        let Some(source) = self.block(found.block) else {
+            return Err(self.refuse(b.own, span, format!("there is no '{what}'")));
+        };
+        let method = &source.methods[found.method];
+        let own = params_of(&method.type_params);
+        let mut result = method.return_type.clone();
+        let taken = method.params.iter().filter(|p| !p.is_self);
+        let patterns: Vec<_> = taken.map(|p| (p.name, p.ty.clone())).collect();
+        let mut infer = Infer::with(&found.subst, own.clone());
+        let type_args = std::mem::take(&mut m.type_args);
+        self.take_given(b, &own, &type_args, &mut infer, span)?;
+        let args = given_to(&mut m.positional_args, &mut m.named_args);
+        let subst = self.infer(b, infer, &patterns, args, &result, want, what, span)?;
+        let function = self
+            .extension_function(found.block, found.method, &subst)
+            .and_then(|made| self.make_concrete(&mut result, &subst).map(|()| made))
+            .map_err(|e| self.refuse(b.own, span, e))?;
+        if let Some((_, this)) = self.functions[&function].params.first() {
+            let this = match self.item_of(this) {
+                Some(element) => array(element, None),
+                None => this.clone(),
+            };
+            fit(&mut m.receiver, &this);
+        }
+        let known = self.sure(&result);
+        Ok(Called {
+            known: Known::of(known),
+            ty: Some(result),
+            function: Some(function),
+        })
     }
 
     /// What a method declared to return `result` gives on a `receiver`. An
@@ -2956,25 +3186,31 @@ impl Instantiate {
     /// The parameters and result of a method of a type the compiler or a
     /// library lays out, where they name no parameter of the type.
     fn loose_method(
-        &self,
+        &mut self,
         ty: InternedString,
         method: InternedString,
     ) -> Option<(Vec<(InternedString, Type)>, Type)> {
         let blocks = self.blocks.get(&ty)?;
-        blocks.iter().find_map(|index| {
-            let m = self
-                .block(*index)?
-                .methods
-                .iter()
-                .find(|m| m.name == method)?;
-            let params = m
+        let (params, mut result, plain) = blocks.iter().find_map(|index| {
+            let block = self.block(*index)?;
+            let m = block.methods.iter().find(|m| m.name == method)?;
+            if self.is_replaced(*index) {
+                return None;
+            }
+            let params: Vec<_> = m
                 .params
                 .iter()
                 .filter(|p| !p.is_self)
                 .map(|p| (p.name, self.sure(&p.ty)))
                 .collect();
-            Some((params, m.return_type.clone()))
-        })
+            let plain = block.type_params.is_empty() && m.type_params.is_empty();
+            Some((params, m.return_type.clone(), plain))
+        })?;
+        if plain {
+            // One that cannot be made so is reported where the method is read.
+            let _ = self.make_concrete(&mut result, &Subst::new());
+        }
+        Some((params, result))
     }
 
     /// Read a struct literal, and say which type it is of.
@@ -3041,6 +3277,37 @@ impl Instantiate {
             Type::Named { id, .. } => Made::Copy(id),
             ty => Made::Plain(ty),
         })
+    }
+}
+
+/// What a method call turned out to be.
+struct Called {
+    known: Known,
+    /// The type to write on it, when what it carries names a parameter.
+    ty: Option<Type>,
+    /// The function it calls, when that is not a method of the receiver's.
+    function: Option<InternedString>,
+}
+
+/// The call of `function` with the receiver of `m` and its arguments.
+fn as_call(m: &mut TypedMethodCall, function: InternedString) -> TypedCall {
+    let span = m.receiver.span;
+    let unit = TypedNode::new(
+        TypedExpression::Literal(TypedLiteral::Unit),
+        Type::Primitive(PrimitiveType::Unit),
+        span,
+    );
+    let mut positional_args = vec![std::mem::replace(&mut *m.receiver, unit)];
+    positional_args.append(&mut m.positional_args);
+    TypedCall {
+        callee: Box::new(TypedNode::new(
+            TypedExpression::Variable(function),
+            Type::Any,
+            span,
+        )),
+        positional_args,
+        named_args: std::mem::take(&mut m.named_args),
+        type_args: Vec::new(),
     }
 }
 
