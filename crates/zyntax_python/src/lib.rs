@@ -61,6 +61,7 @@ mod prelude;
 mod protocol;
 mod prune;
 mod rebind;
+mod receivers;
 mod records;
 mod redirect;
 mod scope;
@@ -730,6 +731,7 @@ fn parse_program_once(
     // A call through another name of a class binds its arguments as one of
     // the class does.
     aliases::rewrite(&mut statements);
+    receivers::rewrite(&mut statements);
     inherited::rewrite(&mut statements)?;
     overrides::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))

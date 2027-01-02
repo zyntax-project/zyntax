@@ -1215,8 +1215,20 @@ fn dispatcher(
         let sub_target = sub_instance.map_or(sub_fn, |s| s.name.as_str());
         let sub_sig = sub_instance.map_or(sub_sig, |s| &s.sig);
         // An override taking another number of arguments cannot be
-        // called with these; the call fails as it would in Python.
-        if sub_sig.params.len() != sig.params.len() {
+        // called with these, the call fails as it would in Python, unless
+        // it has defaults for the rest.
+        let rest: Option<Vec<Node>> = sub_sig
+            .params
+            .iter()
+            .enumerate()
+            .skip(sig.params.len())
+            .map(|(i, (_, ty))| {
+                let default = sub_sig.defaults.get(i)?.as_ref()?;
+                lowerer.expr_as(default, *ty).ok()
+            })
+            .collect();
+        let rest = rest.filter(|_| sub_sig.params.len() >= sig.params.len());
+        let Some(rest) = rest else {
             let message = str_lit(
                 &format!(
                     "{}() takes {} positional arguments but {} were given",
@@ -1252,7 +1264,7 @@ fn dispatcher(
                 span,
             ));
             continue;
-        }
+        };
         // The arm is taken on the tag of `sub` or of a class deriving
         // from it, so `self` is an instance of `sub`.
         let mut args = vec![cast(
@@ -1271,6 +1283,7 @@ fn dispatcher(
                 *sub_ty,
             ));
         }
+        args.extend(rest);
         let result = lowerer.coerce(
             Val {
                 node: call(sub_target, args, sub_sig.ret, span),

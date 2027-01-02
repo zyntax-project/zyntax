@@ -1030,6 +1030,8 @@ impl Transformer for Relocate {
             py::Stmt::For(l) => l.range = self.0,
             py::Stmt::Assign(a) => a.range = self.0,
             py::Stmt::Return(r) => r.range = self.0,
+            py::Stmt::If(i) => i.range = self.0,
+            py::Stmt::Raise(r) => r.range = self.0,
             _ => {}
         }
         walk_stmt(self, s);
