@@ -35,7 +35,9 @@ struct Plan {
 
 pub fn run_module(module: &mut HirModule) -> usize {
     // ZYNTAX_DISABLE_PARTIAL_ESCAPE preserves eager allocations; safe.
-    if std::env::var_os("ZYNTAX_DISABLE_PARTIAL_ESCAPE").is_some() {
+    if std::env::var_os("ZYNTAX_DISABLE_PARTIAL_ESCAPE").is_some()
+        || crate::collector::allocations_are_seen()
+    {
         return 0;
     }
     module.functions_to_optimize().map(run_function).sum()

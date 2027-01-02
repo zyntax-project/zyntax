@@ -5560,25 +5560,32 @@ impl<'ctx> LLVMBackend<'ctx> {
                     self.module.add_function("zyntax_alloc", fn_type, None)
                 });
                 // Allocation may collect or call a host heap, but its result
-                // is fresh storage. LLVM can scalarize an unobserved object.
+                // is fresh storage. LLVM can scalarize an unobserved object,
+                // unless the program sees what its allocations bring on.
                 {
                     use inkwell::attributes::{Attribute, AttributeLoc};
+                    let removable = !crate::collector::allocations_are_seen();
                     for (name, value, loc) in [
                         ("noalias", 0, AttributeLoc::Return),
-                        ("allockind", 1 | 8, AttributeLoc::Function),
                         // allocsize packs the first index above an absent
                         // second index (UINT_MAX).
                         ("allocsize", u32::MAX as u64, AttributeLoc::Function),
-                    ] {
+                        ("allockind", 1 | 8, AttributeLoc::Function),
+                    ]
+                    .into_iter()
+                    .filter(|(name, ..)| removable || *name != "allockind")
+                    {
                         let kind = Attribute::get_named_enum_kind_id(name);
                         malloc_fn
                             .add_attribute(loc, self.context.create_enum_attribute(kind, value));
                     }
-                    malloc_fn.add_attribute(
-                        AttributeLoc::Function,
-                        self.context
-                            .create_string_attribute("alloc-family", "zyntax_alloc"),
-                    );
+                    if removable {
+                        malloc_fn.add_attribute(
+                            AttributeLoc::Function,
+                            self.context
+                                .create_string_attribute("alloc-family", "zyntax_alloc"),
+                        );
+                    }
                 }
 
                 let call_site = self

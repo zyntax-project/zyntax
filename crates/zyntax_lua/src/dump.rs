@@ -68,6 +68,9 @@ fn chunks() -> &'static Mutex<HashMap<i64, Arc<Chunk>>> {
 /// Keep the text chunk `index` was compiled from, for dumps of its
 /// functions.
 pub(crate) fn note_chunk(index: i64, text: &str, source: &str, stripped: bool) {
+    if names_object_deaths(text) {
+        zyntax_compiler::collector::expect_visible_deaths();
+    }
     let chunk = Chunk {
         text: text.to_string(),
         source: source.to_string(),
@@ -77,6 +80,12 @@ pub(crate) fn note_chunk(index: i64, text: &str, source: &str, stripped: bool) {
     if let Ok(mut chunks) = chunks().lock() {
         chunks.insert(index, Arc::new(chunk));
     }
+}
+
+/// Whether a chunk of `text` can see when an object dies: it has the
+/// name of a finalizer or of a weak table's mode.
+fn names_object_deaths(text: &str) -> bool {
+    ["__gc", "__mode"].iter().any(|name| text.contains(name))
 }
 
 /// The functions of a chunk's text, numbered as its compilation

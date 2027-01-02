@@ -46,6 +46,9 @@
 //!   (the malloc result, GEPs, casts). Phi-incomings and terminator
 //!   operands in any other block also count.
 //!
+//! Where the program sees its objects die every allocation stays; see
+//! [`crate::collector::allocations_are_seen`].
+//!
 //! When all hold, the pass:
 //! 1. For each field offset, mints a fresh `HirValue` of kind `Undef`
 //!    typed to that field's payload type. This is the SSA "register"
@@ -101,7 +104,9 @@ impl ScalarReplaceAllocStats {
 
 pub fn run_module(module: &mut HirModule) -> ScalarReplaceAllocStats {
     let mut total = ScalarReplaceAllocStats::default();
-    if std::env::var("ZYNTAX_DISABLE_SCALAR_REPLACE_ALLOC").is_ok() {
+    if std::env::var("ZYNTAX_DISABLE_SCALAR_REPLACE_ALLOC").is_ok()
+        || crate::collector::allocations_are_seen()
+    {
         return total;
     }
     for func in module.functions_to_optimize() {

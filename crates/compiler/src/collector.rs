@@ -201,6 +201,9 @@ static AFTER_COLLECTION: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 static CLEARS_DEAD_FRAMES: AtomicBool = AtomicBool::new(false);
 /// Whether any registered hooks are [`WeakHooks::visible`].
 static DEATHS_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Whether a front end said such hooks are to come; see
+/// [`expect_visible_deaths`].
+static DEATHS_EXPECTED: AtomicBool = AtomicBool::new(false);
 
 /// What the collector keeps per thread, in one place so a request
 /// pays one thread-local access, not one per fact.
@@ -629,6 +632,20 @@ pub fn add_weak_hooks(hooks: WeakHooks) {
     if hooks.visible {
         DEATHS_VISIBLE.store(true, Ordering::Relaxed);
     }
+}
+
+/// Say that a program about to be compiled can see its objects die,
+/// ahead of the hooks it registers as it runs: code compiled before then,
+/// or for another process to run, counts on it too.
+pub fn expect_visible_deaths() {
+    DEATHS_EXPECTED.store(true, Ordering::Relaxed);
+}
+
+/// Whether an allocation nothing reads has to stay in compiled code. A
+/// program that sees its objects die can wait for that in a loop, and
+/// only what the loop allocates brings on the collection that ends it.
+pub fn allocations_are_seen() -> bool {
+    DEATHS_EXPECTED.load(Ordering::Relaxed) || DEATHS_VISIBLE.load(Ordering::Relaxed)
 }
 
 /// Whether a runtime whose frames leave words behind when they return

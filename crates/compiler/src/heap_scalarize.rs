@@ -46,7 +46,9 @@ struct Plan {
 
 pub fn run_module(module: &mut HirModule) -> usize {
     // ZYNTAX_DISABLE_HEAP_SCALARIZE keeps reference objects intact; safe.
-    if std::env::var_os("ZYNTAX_DISABLE_HEAP_SCALARIZE").is_some() {
+    if std::env::var_os("ZYNTAX_DISABLE_HEAP_SCALARIZE").is_some()
+        || crate::collector::allocations_are_seen()
+    {
         return 0;
     }
     module.functions_to_optimize().map(run_function).sum()
