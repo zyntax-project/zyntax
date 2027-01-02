@@ -368,7 +368,12 @@ fn with_pool<R>(f: impl FnOnce(&Lists) -> R) -> R {
             return f(&OWNED.0);
         }
     }
-    POOL.with(f)
+    // Only the address crosses `LocalKey::with`, which may be compiled in
+    // another codegen unit; `f` is inlined here either way.
+    let lists = POOL.with(std::ptr::from_ref);
+    // SAFETY: this thread's `Lists` lives as long as the thread and has no
+    // destructor, and `f` runs on this thread.
+    f(unsafe { &*lists })
 }
 
 /// Take the head of a list, or null.
