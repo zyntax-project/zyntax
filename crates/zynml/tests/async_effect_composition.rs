@@ -12,8 +12,6 @@
 //! these fns end to end (perform suspension + `Resume<T>` upgrade) and the
 //! effect pass skips them (it gates on a raw `PerformEffect` in the body).
 
-#![cfg(feature = "krio-async-backend")]
-
 use zynml::{Grammar2, ZYNML_GRAMMAR};
 use zyntax_embed::{PromiseRace, ZyntaxRuntime, ZyntaxValue, drive_tasks};
 
@@ -139,7 +137,7 @@ fn async_handler_op_no_await_resumes() {
             @effect(E)
             async def work(): i64 { return op() }
             async def run(): i64 {
-                var v: i64 = 0
+                let mut v: i64 = 0
                 with H { v = await work() }
                 return v
             }
@@ -163,7 +161,7 @@ fn async_handler_await_parks_and_balances() {
         }
         @effect(E)
         async def work(): i64 { return op() }
-        async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+        async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
     "#;
     let t = Instant::now();
     assert_eq!(run_program(src), Some(7));
@@ -198,7 +196,7 @@ fn async_handler_multi_shot_simple_performer() {
             }
             @effect(E)
             async def work(): i64 { let x = op() return x + 100 }
-            async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             "#
         ),
         Some(203),
@@ -223,11 +221,11 @@ fn fiber_handle_survives_a_resumable_perform() {
             async def work(): i64 {
                 let f = gen()
                 let x = op()
-                var s: i64 = 0
+                let mut s: i64 = 0
                 while let Some(y) = f.next() { s = s + y }
                 return x + s
             }
-            async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             "#
         ),
         Some(31),
@@ -257,7 +255,7 @@ fn call_result_survives_a_resumable_perform() {
                 let x = op()
                 return x + z
             }
-            async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             "#
         ),
         Some(7),
@@ -286,11 +284,11 @@ fn perform_resume_await_then_fiber_next() {
                 let f = gen()
                 let x = op()
                 await sleep(10)
-                var s: i64 = 0
+                let mut s: i64 = 0
                 while let Some(y) = f.next() { s = s + y }
                 return x + s
             }
-            async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             "#
         ),
         Some(31),
@@ -309,8 +307,8 @@ fn mixed_async_and_sync_handlers_for_one_op() {
         handler H2 for E { async def op(k: Resume<i64>): i64 { await sleep(10) return k(2) } }
         @effect(E)
         async def work(): i64 { let x = op() return x + 100 }
-        async def runSync(): i64 { var v: i64 = 0 with H1 { v = await work() } return v }
-        async def runAsync(): i64 { var v: i64 = 0 with H2 { v = await work() } return v }
+        async def runSync(): i64 { let mut v: i64 = 0 with H1 { v = await work() } return v }
+        async def runAsync(): i64 { let mut v: i64 = 0 with H2 { v = await work() } return v }
     "#;
     let run_entry = |entry: &str| -> Option<i64> {
         let mut rt = ZyntaxRuntime::new().expect("rt");
@@ -356,8 +354,8 @@ fn async_handler_tasks_interleave() {
             }
             @effect(E)
             async def work(): i64 { return op() }
-            async def taskA(): i64 { var v: i64 = 0 with H { v = await work() } return v }
-            async def taskB(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def taskA(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
+            async def taskB(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             "#,
             "<interleave>",
         )
@@ -401,7 +399,7 @@ fn async_handler_does_not_corrupt_a_concurrent_task() {
             }
             @effect(E)
             async def work(): i64 { return op() }
-            async def taskA(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+            async def taskA(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
             async def taskB(): i64 { await sleep(5) return 99 }
             "#,
             "<concurrent>",
@@ -436,7 +434,7 @@ fn async_handler_op_awaits_then_resumes() {
             @effect(E)
             async def work(): i64 { return op() }
             async def run(): i64 {
-                var v: i64 = 0
+                let mut v: i64 = 0
                 with H { v = await work() }
                 return v
             }

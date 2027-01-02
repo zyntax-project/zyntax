@@ -15,21 +15,15 @@
 //! synchronous bridge fired — if `sleep(100)` collapsed to no-op
 //! the test would finish in ~0 ms).
 //!
-//! Execution test requires `krio-async-backend` feature so
-//! `apply_krio_async_lowering` runs and Phase I.2's cooperative-await
-//! lowering kicks in. The shape test below has no such requirement
-//! and runs in every config.
+//! The shape test below checks only how `sleep` lowers.
 
 use std::sync::Arc;
-#[cfg(feature = "krio-async-backend")]
 use std::time::Instant;
 
 use zynml::{Grammar2, ZYNML_GRAMMAR};
-#[cfg(feature = "krio-async-backend")]
 use zyntax_embed::ZyntaxRuntime;
 use zyntax_embed::{CompilationConfig, compile_to_hir};
 
-#[cfg(feature = "krio-async-backend")]
 #[test]
 fn await_sleep_runs_to_42_with_wall_clock_yield() {
     let grammar = Grammar2::from_source(ZYNML_GRAMMAR).expect("ZynML grammar should compile");
@@ -68,10 +62,7 @@ fn await_sleep_runs_to_42_with_wall_clock_yield() {
     );
 }
 
-// Compile-only verification (no feature gate) — proves the SSA
-// builtin-alias rewrite produces a Symbol callable even without
-// the krio-async-backend feature. The execution counterpart above
-// only runs with the feature.
+// Compile only: the builtin alias lowers to a symbol callee.
 #[test]
 fn sleep_alias_lowers_to_symbol_callable() {
     let grammar = Grammar2::from_source(ZYNML_GRAMMAR).expect("ZynML grammar should compile");

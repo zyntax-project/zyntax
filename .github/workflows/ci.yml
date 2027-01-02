@@ -166,6 +166,12 @@ jobs:
           cargo test -p zyntax_compiler --features llvm-backend,wasm-jit
           --test tier_agreement --test wasm_random_programs
 
+      - name: Run effects, awaits and loops of async bodies (llvm-backend lane only)
+        if: matrix.lane == 'llvm-backend'
+        env:
+          RUST_MIN_STACK: 134217728
+        run: cargo test -p zynml --features llvm-backend --test async_effect_await_loops
+
       # The build falls back to shared libraries and unpacked relocations
       # when an archive or linker support is missing, so a fallback passes
       # every other check. The launch cost depends on neither being loaded.

@@ -1,8 +1,6 @@
 //! A host's own scheduler drives async tasks through `HostTask`: each step
 //! advances a task without sleeping and says what it waits on next.
 
-#![cfg(feature = "krio-async-backend")]
-
 use std::time::{Duration, Instant};
 use zynml::{Grammar2, ZYNML_GRAMMAR};
 use zyntax_embed::host_futures::{has_pending_timers, parked_count};

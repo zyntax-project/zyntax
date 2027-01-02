@@ -188,12 +188,12 @@ async def work(): i64 {
     let f = gen()
     let x = op()
     await sleep(10)
-    var s: i64 = 0
+    let mut s: i64 = 0
     while let Some(y) = f.next() { s = s + y }
     return x + s
 }
 
-async def run(): i64 { var v: i64 = 0 with H { v = await work() } return v }
+async def run(): i64 { let mut v: i64 = 0 with H { v = await work() } return v }
 ```
 
 A handler operation may itself be `async def op(k: Resume<i64>): i64 { await sleep(30) return k(7) }` (section 5.8).

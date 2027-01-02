@@ -4,8 +4,6 @@
 //! `drive_tasks` drains all tasks' timers in deadline order — so two tasks
 //! that each sleep ~50ms finish in ~50ms wall-clock, not ~100ms.
 
-#![cfg(feature = "krio-async-backend")]
-
 use std::time::{Duration, Instant};
 use zynml::{Grammar2, ZYNML_GRAMMAR};
 use zyntax_embed::host_futures::has_pending_timers;

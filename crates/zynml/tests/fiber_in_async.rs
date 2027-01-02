@@ -10,8 +10,6 @@
 //!   handle must survive the await suspension AND the fiber-step
 //!   decode; that's the cooperative fiber-in-async work in Phase 5).
 
-#![cfg(feature = "krio-async-backend")]
-
 use std::time::Instant;
 use zynml::{Grammar2, ZYNML_GRAMMAR};
 use zyntax_embed::ZyntaxRuntime;
