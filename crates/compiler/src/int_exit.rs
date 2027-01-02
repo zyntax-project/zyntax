@@ -58,30 +58,45 @@ fn trace() -> bool {
 /// Gives exits to every function of `module` that has not been through
 /// here. Those a call may be replaced by are among them, whether or not
 /// they are to be optimised.
-pub fn run_module(module: &mut HirModule) -> IntExitStats {
+///
+/// `reach` is what the calls of the module can come to, found here when the
+/// caller has not found it of a larger one.
+pub fn run_module(module: &mut HirModule, reach: Option<&Reach>) -> IntExitStats {
     let mut total = IntExitStats::default();
     if disabled() {
         return total;
     }
-    let Some(hook) = module
-        .globals
-        .iter()
-        .find(|(_, g)| g.name.as_str() == Some(HOOK))
-        .map(|(id, _)| *id)
-    else {
+    let Some(hook) = hook_of(module) else {
         return total;
+    };
+    let computed;
+    let reach = match reach {
+        Some(reach) => reach,
+        None => {
+            computed = Reach::of(module);
+            &computed
+        }
     };
     let flag = module
         .globals
         .iter()
         .find(|(_, g)| g.error_flag)
         .map(|(id, _)| *id);
+    let calls = Calls {
+        leaving: module
+            .functions
+            .iter()
+            .filter(|(id, f)| reach.may_leave(**id, f))
+            .map(|(id, _)| *id)
+            .collect(),
+        unseen: reach.overflows,
+    };
     for f in module.functions.values_mut() {
         if f.attributes.int_exits || f.is_external || f.blocks.is_empty() {
             continue;
         }
         f.attributes.int_exits = true;
-        let s = run_function(f, hook, flag);
+        let s = run_function(f, hook, flag, &calls);
         total.overflow += s.overflow;
         total.pending += s.pending;
         total.calls += s.calls;
@@ -89,6 +104,147 @@ pub fn run_module(module: &mut HirModule) -> IntExitStats {
         total.refused += s.refused;
     }
     total
+}
+
+fn hook_of(module: &HirModule) -> Option<HirId> {
+    module
+        .globals
+        .iter()
+        .find(|(_, g)| g.name.as_str() == Some(HOOK))
+        .map(|(id, _)| *id)
+}
+
+/// Which functions of a program can come back by way of another body: one
+/// that tests for overflow, and one that calls it. Only after a call to one
+/// has its caller to follow.
+#[derive(Debug, Default)]
+pub struct Reach {
+    /// Whether any function with exits tests for overflow. What a function
+    /// of the program is handed to may call any of them.
+    overflows: bool,
+    /// The functions with exits, and whether each can be left.
+    own: HashMap<HirId, bool>,
+}
+
+impl Reach {
+    /// Of `module` as lowered. Empty where it declares no [`HOOK`].
+    pub fn of(module: &HirModule) -> Self {
+        let mut reach = Self::default();
+        if hook_of(module).is_none() {
+            return reach;
+        }
+        let own =
+            |f: &HirFunction| !f.attributes.int_exits && !f.is_external && !f.blocks.is_empty();
+        let mut callers: HashMap<HirId, Vec<HirId>> = HashMap::default();
+        let mut unseen: Vec<HirId> = Vec::new();
+        let mut work: Vec<HirId> = Vec::new();
+        for (&id, f) in module.functions.iter().filter(|(_, f)| own(f)) {
+            reach.own.insert(id, false);
+            let (mut overflows, mut runs_unseen) = (false, false);
+            for inst in f.blocks.values().flat_map(|b| &b.instructions) {
+                overflows |= overflow_test(inst).is_some();
+                if let Some(callee) = direct_callee(inst) {
+                    match module.functions.get(&callee) {
+                        Some(g) if own(g) => callers.entry(callee).or_default().push(id),
+                        Some(g) => runs_unseen |= hands_on(g),
+                        None => runs_unseen = true,
+                    }
+                } else {
+                    runs_unseen |= crate::error_flag::runs_unseen(inst);
+                }
+            }
+            if overflows {
+                reach.overflows = true;
+                work.push(id);
+            }
+            if runs_unseen {
+                unseen.push(id);
+            }
+        }
+        if reach.overflows {
+            work.extend(unseen);
+        }
+        while let Some(id) = work.pop() {
+            if let Some(leaves) = reach.own.get_mut(&id)
+                && !std::mem::replace(leaves, true)
+            {
+                work.extend(callers.get(&id).into_iter().flatten());
+            }
+        }
+        reach
+    }
+
+    fn may_leave(&self, id: HirId, f: &HirFunction) -> bool {
+        match self.own.get(&id) {
+            Some(leaves) => *leaves,
+            None => self.overflows && hands_on(f),
+        }
+    }
+}
+
+fn direct_callee(inst: &HirInstruction) -> Option<HirId> {
+    match inst {
+        HirInstruction::Call {
+            callee: HirCallable::Function(id),
+            ..
+        } => Some(*id),
+        _ => None,
+    }
+}
+
+/// Whether `f`, a function without exits, may run one that has them.
+fn hands_on(f: &HirFunction) -> bool {
+    if f.is_external {
+        !f.attributes.nothrow
+    } else {
+        f.attributes.runs_unseen || !f.attributes.int_exits
+    }
+}
+
+/// Marks each function of `module`, a library, that may run code the
+/// library does not hold.
+pub fn record_runs_unseen(module: &mut HirModule) {
+    let mut callers: HashMap<HirId, Vec<HirId>> = HashMap::default();
+    let mut work: Vec<HirId> = Vec::new();
+    for (&id, f) in &module.functions {
+        let mut unseen = false;
+        for inst in f.blocks.values().flat_map(|b| &b.instructions) {
+            match direct_callee(inst) {
+                Some(callee) => match module.functions.get(&callee) {
+                    Some(g) if g.is_external => unseen |= !g.attributes.nothrow,
+                    Some(_) => callers.entry(callee).or_default().push(id),
+                    None => unseen = true,
+                },
+                None => unseen |= crate::error_flag::runs_unseen(inst),
+            }
+        }
+        if unseen {
+            work.push(id);
+        }
+    }
+    while let Some(id) = work.pop() {
+        if let Some(f) = module.functions.get_mut(&id)
+            && !std::mem::replace(&mut f.attributes.runs_unseen, true)
+        {
+            work.extend(callers.get(&id).into_iter().flatten());
+        }
+    }
+}
+
+/// What the calls of one module can come back from.
+struct Calls {
+    leaving: HashSet<HirId>,
+    /// Whether code a call's function cannot be told from may be left.
+    unseen: bool,
+}
+
+impl Calls {
+    fn may_leave(&self, inst: &HirInstruction) -> bool {
+        match direct_callee(inst) {
+            Some(callee) => self.leaving.contains(&callee),
+            None => self.unseen && crate::error_flag::runs_unseen(inst),
+        }
+    }
 }
 
 struct Site {
@@ -100,7 +256,7 @@ struct Site {
 }
 
 /// The arms of `func` that a wide body could go on from.
-fn sites(func: &HirFunction, flag: Option<HirId>) -> Vec<Site> {
+fn sites(func: &HirFunction, flag: Option<HirId>, calls: &Calls) -> Vec<Site> {
     let tests: HashSet<HirId> = func
         .blocks
         .values()
@@ -128,7 +284,12 @@ fn sites(func: &HirFunction, flag: Option<HirId>) -> Vec<Site> {
         }
     }
     if let Some(flag) = flag {
-        for (from, arm, next) in crate::error_flag::checks(func, flag) {
+        let checks = crate::error_flag::checks(func, flag);
+        let checked: HashSet<HirId> = checks.iter().map(|(from, ..)| *from).collect();
+        for (from, arm, next) in checks {
+            if !follows_leaving(func, from, &checked, calls) {
+                continue;
+            }
             found.push(Site {
                 from,
                 arm,
@@ -140,11 +301,40 @@ fn sites(func: &HirFunction, flag: Option<HirId>) -> Vec<Site> {
     found
 }
 
-pub fn run_function(func: &mut HirFunction, hook: HirId, flag: Option<HirId>) -> IntExitStats {
+/// Whether a call that can come back from another body lies between the
+/// check in `from` and those before it.
+fn follows_leaving(
+    func: &HirFunction,
+    from: HirId,
+    checked: &HashSet<HirId>,
+    calls: &Calls,
+) -> bool {
+    let mut seen: HashSet<HirId> = HashSet::default();
+    let mut work = vec![from];
+    while let Some(b) = work.pop() {
+        let Some(block) = func.blocks.get(&b).filter(|_| seen.insert(b)) else {
+            continue;
+        };
+        if block.instructions.iter().any(|i| calls.may_leave(i)) {
+            return true;
+        }
+        let before = block.predecessors.iter().filter(|p| !checked.contains(*p));
+        work.extend(before);
+    }
+    false
+}
+
+fn run_function(
+    func: &mut HirFunction,
+    hook: HirId,
+    flag: Option<HirId>,
+    calls: &Calls,
+) -> IntExitStats {
     let mut stats = IntExitStats::default();
     // A test its operands' ranges decide has no arm to leave from.
     crate::overflow_fold::run_function(func);
-    let sites = sites(func, flag);
+    func.rebuild_cfg_edges();
+    let sites = sites(func, flag, calls);
     if sites.is_empty() {
         return stats;
     }
@@ -160,7 +350,6 @@ pub fn run_function(func: &mut HirFunction, hook: HirId, flag: Option<HirId>) ->
         }
         return stats;
     }
-    func.rebuild_cfg_edges();
     let live = LiveValues::compute(func);
     let storage = Storage::of(func);
     let mut plans = Vec::with_capacity(sites.len());

@@ -2506,6 +2506,10 @@ pub struct FunctionAttributes {
     /// The body has been through [`crate::int_exit`], or is not to go.
     #[serde(default)]
     pub int_exits: bool,
+    /// A call may run code from outside the module the body was built in:
+    /// found of the body then ([`crate::int_exit::record_runs_unseen`]).
+    #[serde(default)]
+    pub runs_unseen: bool,
     /// On a signature shell standing for a body kept elsewhere, what
     /// that body refers to.
     #[serde(default)]

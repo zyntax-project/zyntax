@@ -1931,6 +1931,7 @@ pub struct OptCache {
     cycles: inline::Cycles,
     /// Read at the first optimisation that needs them.
     error_flag: std::sync::OnceLock<error_flag::Summaries>,
+    int_exit: int_exit::Reach,
     /// Encoded library bodies, by function, that a module optimised with
     /// this cache may hold as shells.
     encoded: hir::IdHashMap<HirId, std::sync::Arc<bytecode::LazyModule>>,
@@ -1953,6 +1954,7 @@ impl OptCache {
             facts,
             cycles: inline::cycles_of(module),
             error_flag: std::sync::OnceLock::new(),
+            int_exit: int_exit::Reach::of(module),
             encoded: Default::default(),
         }
     }
@@ -2058,6 +2060,7 @@ pub fn run_snapshot_opts_cancellable(
 /// links the module later walks only its own functions. For a module
 /// about to be stored; see `FunctionAttributes::optimized`.
 pub fn mark_optimized(module: &mut HirModule) {
+    int_exit::record_runs_unseen(module);
     for func in module.functions.values_mut() {
         func.attributes.optimized = true;
         func.attributes.int_exits = true;
@@ -2211,7 +2214,7 @@ fn run_interp_safe_opts_with(
     stats.alloca_promote.kept_on_stack += ap.kept_on_stack;
     stats.alloca_promote.skipped_unsupported += ap.skipped_unsupported;
 
-    int_exit::run_module(module);
+    int_exit::run_module(module, cache.map(|c| &c.int_exit));
     checkpoint!("int_exit");
     check_hir_uses(module, "int_exit");
 

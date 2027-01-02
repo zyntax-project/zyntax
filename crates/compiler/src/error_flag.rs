@@ -618,6 +618,19 @@ fn is_null(f: &HirFunction, id: HirId) -> bool {
     )
 }
 
+/// Whether `inst` runs code its function cannot see: a call through a
+/// pointer or by name, a suspension. A call to a function is not one.
+pub(crate) fn runs_unseen(inst: &HirInstruction) -> bool {
+    let called = matches!(
+        inst,
+        HirInstruction::Call {
+            callee: HirCallable::Function(_),
+            ..
+        }
+    );
+    !called && effect_of(inst, &HashMap::default()) == Effect::Unknown
+}
+
 /// The branches of `f` on whether the flag is set: the block, where it goes
 /// when it is, and where when it is not.
 pub(crate) fn checks(f: &HirFunction, flag: HirId) -> Vec<(HirId, HirId, HirId)> {
