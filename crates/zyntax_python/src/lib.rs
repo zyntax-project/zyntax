@@ -720,7 +720,7 @@ fn parse_program_once(
     let mut statements: Vec<py::Stmt> = body.into_iter().collect();
     nested_classes::rewrite(&mut statements, &mut origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
-    });
+    })?;
     bases::rewrite(&mut statements, &origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
     });

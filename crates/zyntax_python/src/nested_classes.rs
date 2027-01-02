@@ -10,6 +10,8 @@ use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
 use rustc_hash::FxHashMap as HashMap;
 use std::cell::RefCell;
 
+use crate::{Error, Result};
+
 /// Between the name of a class and that of one inside it. A letter to the
 /// parser, which reads class names back from text.
 const WITHIN: char = 'ǃ';
@@ -32,7 +34,7 @@ pub(crate) fn rewrite(
     body: &mut Vec<py::Stmt>,
     origins: &mut Vec<Option<String>>,
     own: impl Fn(Option<&str>) -> bool,
-) {
+) -> Result<()> {
     let nests = |s: &py::Stmt| matches!(s, py::Stmt::ClassDef(c) if c.body.iter().any(|s| s.is_class_def_stmt()));
     let mut inner = Inner::default();
     let mut at = 0;
@@ -91,15 +93,18 @@ pub(crate) fn rewrite(
         }
     }
     if inner.is_empty() {
-        return;
+        return Ok(());
     }
     // A class has what its bases do.
+    let mut above: HashMap<String, Vec<String>> = HashMap::default();
     for s in body.iter() {
         let py::Stmt::ClassDef(c) = s else { continue };
         for b in c.bases() {
-            if let py::Expr::Name(b) = b
-                && let Some(names) = inner.get(b.id.as_str()).cloned()
-            {
+            let py::Expr::Name(b) = b else { continue };
+            let mut line = above.get(b.id.as_str()).cloned().unwrap_or_default();
+            line.push(b.id.to_string());
+            above.entry(c.name.to_string()).or_default().extend(line);
+            if let Some(names) = inner.get(b.id.as_str()).cloned() {
                 let own = inner.entry(c.name.to_string()).or_default();
                 for (name, full) in names {
                     own.entry(name).or_insert(full);
@@ -107,14 +112,32 @@ pub(crate) fn rewrite(
             }
         }
     }
+    // The names a class below gives another class.
+    let mut several: HashMap<String, Vec<String>> = HashMap::default();
+    for (below, line) in &above {
+        for base in line {
+            let (Some(own), Some(names)) = (inner.get(below), inner.get(base)) else {
+                continue;
+            };
+            let other = names.iter().filter(|(name, full)| own[*name] != **full);
+            let other = other.map(|(name, _)| name.clone());
+            several.entry(base.clone()).or_default().extend(other);
+        }
+    }
     let pass = ByClass {
         inner: &inner,
+        several: &several,
         within: RefCell::new(None),
+        error: RefCell::new(None),
     };
     for (s, origin) in body.iter_mut().zip(origins.iter()) {
         if own(origin.as_deref()) {
             pass.visit_stmt(s);
         }
+    }
+    match pass.error.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -157,9 +180,12 @@ impl Transformer for Plain<'_> {
 
 struct ByClass<'a> {
     inner: &'a Inner,
+    /// The names of each class that mean another in a class below it.
+    several: &'a HashMap<String, Vec<String>>,
     /// The class whose method is being visited, and what it calls its
     /// instance or class.
     within: RefCell<Option<(String, String)>>,
+    error: RefCell<Option<Error>>,
 }
 
 impl Transformer for ByClass<'_> {
@@ -200,7 +226,16 @@ impl Transformer for ByClass<'_> {
         let Some(py::Expr::Name(n)) = of else { return };
         let within = self.within.borrow();
         let class = match &*within {
-            Some((class, this)) if this == n.id.as_str() => class,
+            Some((class, this)) if this == n.id.as_str() => {
+                let several = self.several.get(class);
+                if several.is_some_and(|s| s.iter().any(|name| name == a.attr.as_str())) {
+                    self.error.borrow_mut().get_or_insert(Error::unsupported(
+                        "a class of the instance's class that a derived class has its own of",
+                        &*a,
+                    ));
+                }
+                class
+            }
             _ => n.id.as_str(),
         };
         if let Some(full) = self.inner.get(class).and_then(|i| i.get(a.attr.as_str())) {

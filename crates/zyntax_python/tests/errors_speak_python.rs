@@ -109,3 +109,20 @@ fn a_static_method_with_packed_arguments_is_refused_as_a_value() {
     assert!(shown.contains("takes *args"), "{shown}");
     assert!(shown.contains("used as a value"), "{shown}");
 }
+
+/// A base's method reaches a nested class or a class attribute through the
+/// instance's class, which one compiled body cannot follow.
+#[test]
+fn what_depends_on_the_class_below_is_refused() {
+    let shown = render(
+        "class A:\n    class In:\n        n = 1\n    def mk(self): return self.In.n\n\
+         class B(A):\n    class In:\n        n = 2\nprint(B().mk())\n",
+    );
+    assert!(
+        shown.contains("a derived class has its own of"),
+        "got: {shown}"
+    );
+    let shown =
+        render("class A: pass\nclass M:\n    n = 0\nclass B(A, M): pass\nM.n += 1\nprint(B.n)\n");
+    assert!(shown.contains("more than one base class"), "got: {shown}");
+}
