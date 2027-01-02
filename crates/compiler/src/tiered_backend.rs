@@ -7153,6 +7153,9 @@ impl InterpreterBinding {
                     false
                 }
                 // Native code has no way to take a failure back.
+                Err(crate::hir_interp::InterpError::Stopped(message)) => {
+                    crate::string_intrinsics::stop(&message)
+                }
                 Err(e) => {
                     let name = module
                         .functions

@@ -882,3 +882,22 @@ def main() {
         &["a3b1c2é2€1"],
     );
 }
+
+#[test]
+fn a_position_past_the_end_in_an_async_function() {
+    stops(
+        r#"
+async def pick(s: String, i: i64): char {
+    return s[i]
+}
+
+async def main() {
+    println(await pick("é", 0))
+    println(await pick("é", 1))
+    println("after")
+}
+"#,
+        &["é"],
+        &["string index 1 is out of range: the string has 1 character"],
+    );
+}

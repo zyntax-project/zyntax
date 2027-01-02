@@ -121,7 +121,7 @@ fn spelled(value: i64, signed: bool) -> String {
 
 /// End the program: compiled code has no way to hand an error up.
 #[cfg(not(target_arch = "wasm32"))]
-fn stop(message: &str) -> ! {
+pub(crate) fn stop(message: &str) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     eprintln!("runtime error: {message}");
