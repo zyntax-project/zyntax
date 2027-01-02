@@ -17,6 +17,7 @@ use rustc_hash::FxHashSet as HashSet;
 pub(crate) fn rewrite(
     body: &mut [py::Stmt],
     origins: &[Option<String>],
+    names_class: bool,
     own: impl Fn(Option<&str>) -> bool,
 ) {
     let mut derived: HashSet<String> = HashSet::default();
@@ -43,7 +44,7 @@ pub(crate) fn rewrite(
             }
         }
         declarations(c, &class);
-        if !derived.contains(&class) {
+        if names_class && !derived.contains(&class) {
             for s in c.body.iter_mut() {
                 if let py::Stmt::FunctionDef(f) = s
                     && let Some(this) = receiver(f)
@@ -105,7 +106,7 @@ fn receiver(f: &py::StmtFunctionDef) -> Option<String> {
     }
     let first = f.parameters.iter_non_variadic_params().next()?;
     let this = first.parameter.name.to_string();
-    let bound = &crate::scope::Scope::shared(&f.body).bound;
+    let bound = &crate::scope::Scope::of_body(&f.body).bound;
     (!bound.contains(this.as_str())).then_some(this)
 }
 

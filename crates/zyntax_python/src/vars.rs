@@ -136,7 +136,7 @@ impl Transformer for Pass {
         }
         match s {
             py::Stmt::FunctionDef(f) => {
-                let hides = crate::scope::Scope::shared(&f.body).bound.contains("vars");
+                let hides = crate::scope::Scope::of_body(&f.body).bound.contains("vars");
                 self.hidden.borrow_mut().push(hides);
                 walk_stmt(self, s);
                 self.hidden.borrow_mut().pop();
@@ -346,7 +346,7 @@ pub(crate) fn declare_named(
             continue;
         };
         let given = seen.given.remove(c.name.as_str()).unwrap_or_default();
-        let parameters = crate::scope::Scope::shared(&c.body).bound.clone();
+        let parameters = crate::scope::Scope::of_body(&c.body).bound;
         let names = seen.reads.iter().chain(&given);
         let mut names: Vec<&String> = names
             .filter(|n| {
@@ -404,7 +404,7 @@ impl<'a> Visitor<'a> for Seen {
     fn visit_stmt(&mut self, s: &'a py::Stmt) {
         match s {
             py::Stmt::ClassDef(c) => {
-                let bound = &crate::scope::Scope::shared(&c.body).bound;
+                let bound = &crate::scope::Scope::of_body(&c.body).bound;
                 self.has.extend(bound.iter().map(|n| n.to_string()));
             }
             py::Stmt::Import(i) => {

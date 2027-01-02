@@ -58,7 +58,7 @@ pub(crate) fn rewrite(
             if let py::Stmt::ClassDef(c) = s
                 && families[c.name.as_str()] == family
             {
-                has.extend(crate::scope::Scope::shared(&c.body).bound.iter().cloned());
+                has.extend(crate::scope::Scope::of_body(&c.body).bound.iter().cloned());
                 let mut stores = Stores::default();
                 c.body.iter().for_each(|s| stores.visit_stmt(s));
                 has.extend(stores.0);

@@ -671,6 +671,7 @@ fn parse_program_once(
     let has_iter = names.iter().any(|n| n.contains("iter"));
     let has_vars = (names.iter()).any(|n| n.contains("vars") || n.contains("__dict__"));
     let has_getattr = names.iter().any(|n| n.contains("__getattr__"));
+    let names_class = (names.iter()).any(|n| n.contains("__class__") || n.contains("type"));
     let names_attributes = names.iter().any(|n| n.contains("setattr"));
     let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
@@ -762,7 +763,7 @@ fn parse_program_once(
             origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
         });
     }
-    class_body::rewrite(&mut statements, &origins, |origin| {
+    class_body::rewrite(&mut statements, &origins, names_class, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
     });
     patterns::rewrite(&mut statements, &mut origins)?;
