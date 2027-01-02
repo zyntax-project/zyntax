@@ -2587,7 +2587,7 @@ impl<'m> Lowerer<'m> {
         self.raise_if(
             cond,
             "ZeroDivisionError",
-            "0.0 cannot be raised to a negative power",
+            "zero to a negative power",
             span,
             &mut pre,
         );
@@ -8871,6 +8871,9 @@ impl<'m> Lowerer<'m> {
         match container {
             Ty::List(_) | Ty::Tuple(_) | Ty::TupleOf(_) | Ty::Str | Ty::Bytes => {
                 self.note_index(slice);
+                if let Some(refused) = self.refused_index(container, slice) {
+                    return Ok(refused);
+                }
                 Ok(Val {
                     node: self.expr_as(slice, Ty::Int)?,
                     ty: Ty::Int,
@@ -8895,6 +8898,37 @@ impl<'m> Lowerer<'m> {
             },
             _ => self.expr(slice),
         }
+    }
+
+    /// What raises for `slice`, a literal or a variable that is no
+    /// position in a `container`.
+    fn refused_index(&mut self, container: Ty, slice: &py::Expr) -> Option<Val> {
+        if !matches!(
+            slice,
+            py::Expr::Name(_)
+                | py::Expr::StringLiteral(_)
+                | py::Expr::NumberLiteral(_)
+                | py::Expr::Tuple(_)
+                | py::Expr::NoneLiteral(_)
+        ) {
+            return None;
+        }
+        let given = self.ty_of(slice);
+        if !matches!(
+            given,
+            Ty::Str | Ty::Float | Ty::None | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_)
+        ) {
+            return None;
+        }
+        let (of, given) = (self.type_name(container), self.type_name(given));
+        let message = match container {
+            Ty::Str => format!("string indices must be integers, not '{given}'"),
+            Ty::Bytes => format!("byte indices must be integers or slices, not {given}"),
+            _ => format!("{of} indices must be integers or slices, not {given}"),
+        };
+        let span = span_of(slice);
+        let node = self.raised_value(Vec::new(), "TypeError", &message, Ty::Int, span);
+        Some(Val { node, ty: Ty::Int })
     }
 
     /// `seq[index]` read as `ty`, `index` from `index_val`.
@@ -10853,7 +10887,7 @@ impl<'m> Lowerer<'m> {
         let mut fast_pre = Vec::new();
         let rf = if op == py::Operator::Div {
             let saved = std::mem::take(&mut self.hoisted);
-            let checked = self.nonzero(rf, Ty::Float, "float division by zero", span);
+            let checked = self.nonzero(rf, Ty::Float, "division by zero", span);
             fast_pre = std::mem::replace(&mut self.hoisted, saved);
             checked
         } else {
@@ -11332,20 +11366,13 @@ impl<'m> Lowerer<'m> {
             _ if ty == Ty::Float => Ty::Float,
             _ => Ty::Int,
         };
-        let ints = |t: Ty| matches!(t, Ty::Int | Ty::Bool);
-        let both_int = ints(left.ty) && ints(right.ty);
         let l = self.coerce(left, operand_ty);
         let r = self.coerce(right, operand_ty);
-        let zero_text = match (op, operand_ty) {
-            (py::Operator::Div, _) if both_int => Some("division by zero"),
-            (py::Operator::Div, _) => Some("float division by zero"),
-            (py::Operator::FloorDiv, Ty::Int) => Some("integer division or modulo by zero"),
-            (py::Operator::Mod, Ty::Int) => Some("integer modulo by zero"),
-            (py::Operator::FloorDiv, _) => Some("float floor division by zero"),
-            (py::Operator::Mod, _) => Some("float modulo"),
-            _ => None,
-        };
-        let (l, r) = match zero_text {
+        let divides = matches!(
+            op,
+            py::Operator::Div | py::Operator::FloorDiv | py::Operator::Mod
+        );
+        let (l, r) = match divides.then_some("division by zero") {
             Some(text) => (l, self.nonzero(r, operand_ty, text, span)),
             None if op == py::Operator::Pow
                 && operand_ty == Ty::Float
@@ -16232,16 +16259,6 @@ impl<'m> Lowerer<'m> {
                     let a = self.hold(a, &mut statements, span);
                     let b = self.hold(b, &mut statements, span);
                     self.hoisted.extend(statements);
-                    // A float pair has divmod's own zero text; an int
-                    // pair's is the one `//` raises.
-                    if matches!(
-                        (a.ty, b.ty),
-                        (Ty::Float, Ty::Int | Ty::Bool | Ty::Float)
-                            | (Ty::Int | Ty::Bool, Ty::Float)
-                    ) {
-                        let divisor = self.coerce(b.clone(), Ty::Float);
-                        self.nonzero(divisor, Ty::Float, "float divmod()", span);
-                    }
                     let q = self.arithmetic(
                         py::Operator::FloorDiv,
                         Val {

@@ -2599,6 +2599,15 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
             ret(call("zb_any_arith", vec![code.e(), a.e(), b.e()], any())),
         ],
     ));
+    let is_sequence = |cat: &Local, x: Expr| {
+        or(
+            or(is(cat, STR), is(cat, BYTES)),
+            and(
+                is(cat, CUSTOM),
+                or(is_tuple(x.clone()), str_eq(type_name(x), text(names.list))),
+            ),
+        )
+    };
     d.push(define(
         "zb_any_arith_other",
         &[&code, &a, &b],
@@ -2860,6 +2869,29 @@ pub(crate) fn declarations(policy: &Policy, list_type: TypeId) -> Vec<Decl> {
                         .reduce(add)
                         .expect("the parts"),
                     ),
+                    ret(null(any())),
+                ],
+            ),
+            when(
+                and(is(&ca, BYTES), eq(code.e(), int(0))),
+                vec![
+                    type_error(add(
+                        add(text("can't concat "), type_name(b.e())),
+                        text(" to bytes"),
+                    )),
+                    ret(null(any())),
+                ],
+            ),
+            when(
+                and(
+                    eq(code.e(), int(2)),
+                    or(is_sequence(&ca, a.e()), is_sequence(&cb, b.e())),
+                ),
+                vec![
+                    type_error(add(
+                        text("can't multiply sequence by non-int of type "),
+                        quoted(type_name(if_expr(is_sequence(&ca, a.e()), b.e(), a.e()))),
+                    )),
                     ret(null(any())),
                 ],
             ),
@@ -4670,10 +4702,7 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
         when(
             and(is_code(6), and(zero_base, negative)),
             vec![
-                fatal(
-                    "ZeroDivisionError",
-                    text("0.0 cannot be raised to a negative power"),
-                ),
+                fatal("ZeroDivisionError", text("zero to a negative power")),
                 ret(null(any())),
             ],
         )
@@ -4703,8 +4732,8 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
             vec![ret(box_i64(checked("zb_mul_i64", a.e(), b.e(), mul)))],
         ),
         zero_division(3, eq(b.e(), int(0)), "division by zero"),
-        zero_division(4, eq(b.e(), int(0)), "integer division or modulo by zero"),
-        zero_division(5, eq(b.e(), int(0)), "integer modulo by zero"),
+        zero_division(4, eq(b.e(), int(0)), "division by zero"),
+        zero_division(5, eq(b.e(), int(0)), "division by zero"),
         negative_power(eq(a.e(), int(0)), lt(b.e(), int(0))),
         when(
             is_code(3),
@@ -4785,9 +4814,9 @@ fn arithmetic(policy: &Policy) -> Vec<Decl> {
             when(is_code(0), vec![ret(box_f64(add(fa.e(), fb.e())))]),
             when(is_code(1), vec![ret(box_f64(sub(fa.e(), fb.e())))]),
             when(is_code(2), vec![ret(box_f64(mul(fa.e(), fb.e())))]),
-            zero_division(3, eq(fb.e(), float(0.0)), "float division by zero"),
-            zero_division(4, eq(fb.e(), float(0.0)), "float floor division by zero"),
-            zero_division(5, eq(fb.e(), float(0.0)), "float modulo"),
+            zero_division(3, eq(fb.e(), float(0.0)), "division by zero"),
+            zero_division(4, eq(fb.e(), float(0.0)), "division by zero"),
+            zero_division(5, eq(fb.e(), float(0.0)), "division by zero"),
             negative_power(eq(fa.e(), float(0.0)), lt(fb.e(), float(0.0))),
             when(is_code(3), vec![ret(box_f64(div(fa.e(), fb.e())))]),
             when(

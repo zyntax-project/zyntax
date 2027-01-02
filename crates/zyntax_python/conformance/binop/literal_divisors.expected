@@ -12,6 +12,6 @@
 6.25 2.25 9 9 0
 2.25
 1
-ZeroDivisionError integer division or modulo by zero
+ZeroDivisionError division by zero
 ZeroDivisionError
-ZeroDivisionError integer division or modulo by zero
+ZeroDivisionError division by zero

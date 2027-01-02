@@ -4,6 +4,6 @@ caught b
 caught 'deep'
 2
 caught neg
-caught integer division or modulo by zero
+caught division by zero
 caught 'deep'
 done

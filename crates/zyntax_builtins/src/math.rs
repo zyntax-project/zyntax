@@ -65,7 +65,13 @@ pub(crate) fn declarations(policy: &crate::Policy) -> Vec<Decl> {
         vec![
             when(
                 lt(x.e(), float(0.0)),
-                vec![fatal("ValueError", text("math domain error"))],
+                vec![fatal(
+                    "ValueError",
+                    add(
+                        text("expected a nonnegative input, got "),
+                        call("zb_float_repr", vec![x.e()], string()),
+                    ),
+                )],
             ),
             ret(call("sqrt", vec![x.e()], f64())),
         ],

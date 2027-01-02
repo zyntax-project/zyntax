@@ -631,7 +631,7 @@ impl Lowerer<'_> {
                 let mut raise_float = Vec::new();
                 self.raise_named(
                     "ZeroDivisionError",
-                    super::str_lit("float division by zero", span),
+                    super::str_lit("division by zero", span),
                     span,
                     &mut raise_float,
                 );

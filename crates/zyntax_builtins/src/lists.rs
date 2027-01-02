@@ -1395,10 +1395,7 @@ fn kind_declarations(k: &KindOps) -> Vec<Decl> {
                 when((k.eq)(e.e(), v.e()), vec![ret(i.e())]),
             ],
         ));
-        s.push(fatal(
-            "ValueError",
-            add((k.repr)(v.e()), text(" is not in list")),
-        ));
+        s.push(fatal("ValueError", text("list.index(x): x not in list")));
         s.push(ret(int(0)));
         s
     }));

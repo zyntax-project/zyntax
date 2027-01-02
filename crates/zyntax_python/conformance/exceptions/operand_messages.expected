@@ -1,0 +1,116 @@
+ValueError list.index(x): x not in list
+TypeError list indices must be integers or slices, not str
+TypeError tuple indices must be integers or slices, not str
+TypeError string indices must be integers, not 'str'
+2
+1
+2
+a
+TypeError unsupported operand type(s) for +: 'int' and 'str'
+2.5
+3.5
+b'x'
+TypeError unsupported operand type(s) for +: 'int' and 'bytes'
+TypeError unsupported operand type(s) for *: 'int' and 'NoneType'
+TypeError unsupported operand type(s) for +: 'int' and 'NoneType'
+(1,)
+TypeError unsupported operand type(s) for +: 'int' and 'tuple'
+[2]
+TypeError unsupported operand type(s) for +: 'int' and 'list'
+a
+TypeError can only concatenate str (not "int") to str
+TypeError can't multiply sequence by non-int of type 'str'
+aa
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError can only concatenate str (not "float") to str
+TypeError can't multiply sequence by non-int of type 'bytes'
+TypeError can only concatenate str (not "bytes") to str
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError can only concatenate str (not "NoneType") to str
+TypeError can't multiply sequence by non-int of type 'tuple'
+TypeError can only concatenate str (not "tuple") to str
+TypeError can't multiply sequence by non-int of type 'list'
+TypeError can only concatenate str (not "list") to str
+2.5
+3.5
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError unsupported operand type(s) for +: 'float' and 'str'
+6.25
+5.0
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError unsupported operand type(s) for +: 'float' and 'bytes'
+TypeError unsupported operand type(s) for *: 'float' and 'NoneType'
+TypeError unsupported operand type(s) for +: 'float' and 'NoneType'
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError unsupported operand type(s) for +: 'float' and 'tuple'
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError unsupported operand type(s) for +: 'float' and 'list'
+b'x'
+TypeError can't concat int to bytes
+TypeError can't multiply sequence by non-int of type 'str'
+TypeError can't concat str to bytes
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError can't concat float to bytes
+TypeError can't multiply sequence by non-int of type 'bytes'
+b'xx'
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError can't concat NoneType to bytes
+TypeError can't multiply sequence by non-int of type 'tuple'
+TypeError can't concat tuple to bytes
+TypeError can't multiply sequence by non-int of type 'list'
+TypeError can't concat list to bytes
+TypeError unsupported operand type(s) for *: 'NoneType' and 'int'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'int'
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'str'
+TypeError unsupported operand type(s) for *: 'NoneType' and 'float'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'float'
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'bytes'
+TypeError unsupported operand type(s) for *: 'NoneType' and 'NoneType'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'NoneType'
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'tuple'
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError unsupported operand type(s) for +: 'NoneType' and 'list'
+(1,)
+TypeError can only concatenate tuple (not "int") to tuple
+TypeError can't multiply sequence by non-int of type 'str'
+TypeError can only concatenate tuple (not "str") to tuple
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError can only concatenate tuple (not "float") to tuple
+TypeError can't multiply sequence by non-int of type 'bytes'
+TypeError can only concatenate tuple (not "bytes") to tuple
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError can only concatenate tuple (not "NoneType") to tuple
+TypeError can't multiply sequence by non-int of type 'tuple'
+(1, 1)
+TypeError can't multiply sequence by non-int of type 'list'
+TypeError can only concatenate tuple (not "list") to tuple
+[2]
+TypeError can only concatenate list (not "int") to list
+TypeError can't multiply sequence by non-int of type 'str'
+TypeError can only concatenate list (not "str") to list
+TypeError can't multiply sequence by non-int of type 'float'
+TypeError can only concatenate list (not "float") to list
+TypeError can't multiply sequence by non-int of type 'bytes'
+TypeError can only concatenate list (not "bytes") to list
+TypeError can't multiply sequence by non-int of type 'NoneType'
+TypeError can only concatenate list (not "NoneType") to list
+TypeError can't multiply sequence by non-int of type 'tuple'
+TypeError can only concatenate list (not "tuple") to list
+TypeError can't multiply sequence by non-int of type 'list'
+[2, 2]
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError zero to a negative power
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError zero to a negative power
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError division by zero
+ZeroDivisionError zero to a negative power
+ValueError expected a nonnegative input, got -4.0
