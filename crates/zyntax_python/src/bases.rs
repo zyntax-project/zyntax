@@ -8,7 +8,7 @@
 //! copied from it too, and an annotation that names one says nothing.
 
 use ruff_python_ast as py;
-use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::transformer::{Transformer, walk_expr, walk_pattern, walk_stmt};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -42,6 +42,8 @@ pub(crate) fn rewrite(
     if !body.iter().any(several) {
         return;
     }
+    let mut stored = Stored::default();
+    ruff_python_ast::visitor::Visitor::visit_body(&mut stored, body);
     let mut classes: HashMap<String, Class> = HashMap::default();
     // The classes that copied from each base that did not stay.
     let mut copied: HashMap<String, Vec<String>> = HashMap::default();
@@ -77,7 +79,7 @@ pub(crate) fn rewrite(
         if let Some(order) = order {
             class.order = order;
             if class.bases.len() > 1 {
-                merge(c, &name, &mut class, &classes, &mut copied);
+                merge(c, &name, &mut class, &classes, &stored, &mut copied);
             }
         }
         classes.insert(name, class);
@@ -158,6 +160,7 @@ fn merge(
     name: &str,
     class: &mut Class,
     classes: &HashMap<String, Class>,
+    stored: &Stored,
     copied: &mut HashMap<String, Vec<String>>,
 ) {
     let foreign = |b: &String| line(b, classes).iter().any(|k| classes[*k].foreign);
@@ -184,6 +187,14 @@ fn merge(
         .iter()
         .any(|k| classes[k].decorated || classes[k].foreign)
     {
+        return;
+    }
+    // A copy of an attribute does not follow a store through its class.
+    let moves = |k: &String| {
+        let mut members = classes[k].members.iter();
+        members.any(|(n, m)| !m[0].is_function_def_stmt() && stored.moves(k, n))
+    };
+    if others.iter().any(moves) {
         return;
     }
     class.primary = Some(primary.clone());
@@ -250,6 +261,76 @@ fn merge(
     }
 }
 
+/// Whether `e` in the body of another class gives what it did in its own:
+/// a constant, a function, or what a name of the module holds.
+fn is_same_again(e: &py::Expr) -> bool {
+    match e {
+        py::Expr::UnaryOp(u) => u.operand.is_literal_expr(),
+        py::Expr::Tuple(t) => t.elts.iter().all(is_same_again),
+        py::Expr::Call(c) => matches!(&*c.func, py::Expr::Name(n)
+            if matches!(n.id.as_str(), "property" | "staticmethod" | "classmethod")),
+        py::Expr::Name(_) | py::Expr::Lambda(_) => true,
+        e => e.is_literal_expr(),
+    }
+}
+
+/// The attributes the program stores through a class.
+#[derive(Default)]
+struct Stored {
+    /// Through the class a name is of.
+    by_name: HashSet<(String, String)>,
+    /// Through whichever class a method runs for.
+    by_any: HashSet<String>,
+    /// The names called, or whose method is.
+    used: HashSet<String>,
+}
+
+impl Stored {
+    /// Whether `name` of the class `class` may be stored anew while another
+    /// class has a copy of it.
+    fn moves(&self, class: &str, name: &str) -> bool {
+        self.by_name
+            .contains(&(class.to_string(), name.to_string()))
+            || self.by_any.contains(name) && self.used.contains(class)
+    }
+}
+
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stored {
+    fn visit_expr(&mut self, e: &'a py::Expr) {
+        match e {
+            py::Expr::Attribute(a) => {
+                let of_class = match &*a.value {
+                    py::Expr::Name(n) => {
+                        if a.ctx.is_store() {
+                            let stored = (n.id.to_string(), a.attr.to_string());
+                            self.by_name.insert(stored);
+                        }
+                        n.id.as_str() == "cls"
+                    }
+                    py::Expr::Attribute(v) => v.attr.as_str() == "__class__",
+                    py::Expr::Call(c) => matches!(&*c.func, py::Expr::Name(n)
+                        if n.id.as_str() == "type"),
+                    _ => false,
+                };
+                if of_class && a.ctx.is_store() {
+                    self.by_any.insert(a.attr.to_string());
+                }
+            }
+            py::Expr::Call(c) => {
+                let of = match &*c.func {
+                    py::Expr::Attribute(a) => &*a.value,
+                    f => f,
+                };
+                if let py::Expr::Name(n) = of {
+                    self.used.insert(n.id.to_string());
+                }
+            }
+            _ => {}
+        }
+        ruff_python_ast::visitor::walk_expr(self, e);
+    }
+}
+
 struct Merger<'a> {
     order: &'a [String],
     stays: &'a [&'a str],
@@ -259,8 +340,37 @@ struct Merger<'a> {
 }
 
 impl Merger<'_> {
+    /// What gives a copy of `name` of `class`. An attribute holds the one
+    /// object the class made.
     fn member(&self, class: &str, name: &str) -> Member {
-        self.classes[class].members[name].clone()
+        let mut member = self.classes[class].members[name].clone();
+        for s in &mut member {
+            let value = match s {
+                py::Stmt::Assign(a) => &mut a.value,
+                py::Stmt::AnnAssign(a) => match &mut a.value {
+                    Some(value) => value,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if !is_same_again(value) {
+                let range = ruff_text_size::Ranged::range(&**value);
+                let of = py::ExprName {
+                    node_index: Default::default(),
+                    range,
+                    id: py::name::Name::new(class),
+                    ctx: py::ExprContext::Load,
+                };
+                **value = py::Expr::Attribute(py::ExprAttribute {
+                    node_index: Default::default(),
+                    range,
+                    value: Box::new(py::Expr::Name(of)),
+                    attr: py::Identifier::new(name, range),
+                    ctx: py::ExprContext::Load,
+                });
+            }
+        }
+        member
     }
 
     /// The class after `class` in the order that has `name`.
@@ -450,6 +560,31 @@ impl Transformer for Kinds {
 
     fn visit_stmt(&self, s: &mut py::Stmt) {
         walk_stmt(self, s);
+    }
+
+    fn visit_pattern(&self, p: &mut py::Pattern) {
+        walk_pattern(self, p);
+        let py::Pattern::MatchClass(c) = p else {
+            return;
+        };
+        let py::Expr::Name(n) = &*c.cls else { return };
+        let Some(others) = self.copied.get(n.id.as_str()) else {
+            return;
+        };
+        let others = others.iter().map(|k| {
+            let mut c = c.clone();
+            if let py::Expr::Name(n) = &mut *c.cls {
+                n.id = py::name::Name::new(k);
+            }
+            py::Pattern::MatchClass(c)
+        });
+        let own = py::Pattern::MatchClass(c.clone());
+        let patterns = std::iter::once(own).chain(others).collect();
+        *p = py::Pattern::MatchOr(py::PatternMatchOr {
+            node_index: Default::default(),
+            range: ruff_text_size::Ranged::range(p),
+            patterns,
+        });
     }
 
     fn visit_expr(&self, e: &mut py::Expr) {
