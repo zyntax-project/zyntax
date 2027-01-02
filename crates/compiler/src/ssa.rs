@@ -6772,6 +6772,10 @@ impl SsaBuilder {
                 let is_static = static_receiver.is_some();
                 let receiver_type = static_receiver.unwrap_or(receiver_type);
 
+                if method_call.method.as_str() == Some(crate::typed_cfg::LOOP_LENGTH) {
+                    return self.emit_loop_length(block_id, &method_call.receiver, &receiver_type);
+                }
+
                 // Built-in trait interception. Receivers whose type
                 // is a compiler-known first-class variant
                 // (e.g. `Type::Fiber(_)`) have their methods

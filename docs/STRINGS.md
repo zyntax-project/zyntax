@@ -31,25 +31,29 @@ string index 5 is out of range: the string has 5 characters
 ```
 
 `s[i] = c` is refused, because a string does not change. Build a new string
-instead. There are no string slices, and a `for` loop does not run over a
-string; use a position and `len()`:
+instead.
+
+A `for` loop gives each character in turn:
 
 ```zynml
 def count(s: String, wanted: char): i64 {
-    let mut i = 0
     let mut n: i64 = 0
-    while i < s.len() {
-        if s[i] == wanted { n = n + 1 }
-        i = i + 1
+    for c in s {
+        if c == wanted { n = n + 1 }
     }
     return n
 }
 ```
 
+There are no string slices. [Lists and loops](SEQUENCES.md) has the rules of a
+loop.
+
 `s[i]` makes no new string, and its cost does not grow with the string. ASCII
 text is read at the position. A string of 64 bytes or more with other
 characters in it has an index of its characters. A shorter one is counted
-through from its start.
+through from its start. A `for` loop reads each character by its position, so
+the cost of a step does not grow with the string either, and a step makes
+nothing.
 
 ## Character literals
 

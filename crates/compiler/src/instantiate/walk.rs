@@ -9,9 +9,9 @@ use zyntax_typed_ast::source::Span;
 use zyntax_typed_ast::type_registry::{AsyncKind, CallingConvention};
 use zyntax_typed_ast::typed_ast::{
     BinaryOp, TypedBlock, TypedCall, TypedCast, TypedDeclaration, TypedExpression, TypedFieldInit,
-    TypedLambda, TypedLambdaBody, TypedLiteral, TypedLoop, TypedMatchArm, TypedMethodCall,
-    TypedMethodParam, TypedNamedArg, TypedNode, TypedPattern, TypedSelectOperation, TypedStatement,
-    UnaryOp,
+    TypedLambda, TypedLambdaBody, TypedLet, TypedLiteral, TypedLoop, TypedMatch, TypedMatchArm,
+    TypedMethodCall, TypedMethodParam, TypedNamedArg, TypedNode, TypedPattern,
+    TypedSelectOperation, TypedStatement, TypedWhile, UnaryOp,
 };
 use zyntax_typed_ast::{
     ConstValue, InternedString, Mutability, NullabilityKind, ParamInfo, PrimitiveType, Type,
@@ -434,6 +434,91 @@ fn makes_text(name: &str) -> bool {
     )
 }
 
+/// Whether `e` is a call of the range a loop counts through.
+fn is_range(e: &Expr) -> bool {
+    matches!(&e.node, TypedExpression::Call(call)
+        if matches!(&call.callee.node, TypedExpression::Variable(name)
+            if name.as_str() == Some("range")))
+}
+
+/// The loop that asks `source` for one value after another until there is
+/// none, through the method `through` when it has one that says how. `n`
+/// makes its own names unlike any other.
+fn asking(
+    source: Expr,
+    through: Option<InternedString>,
+    pattern: TypedNode<TypedPattern>,
+    body: TypedBlock,
+    n: usize,
+) -> TypedStatement {
+    let span = source.span;
+    let unit = || Type::Primitive(PrimitiveType::Unit);
+    let call = |receiver: Expr, method: InternedString| {
+        let call = TypedMethodCall {
+            receiver: Box::new(receiver),
+            method,
+            type_args: Vec::new(),
+            positional_args: Vec::new(),
+            named_args: Vec::new(),
+        };
+        TypedNode::new(TypedExpression::MethodCall(call), Type::Any, span)
+    };
+    let mut statements = Vec::new();
+    let mut bind = |role: &str, value: Expr| {
+        let name = InternedString::new_global(&format!("{role}'{n}"));
+        let held = TypedLet {
+            name,
+            ty: Type::Any,
+            mutability: Mutability::Mutable,
+            initializer: Some(Box::new(value)),
+            span,
+        };
+        statements.push(TypedNode::new(TypedStatement::Let(held), unit(), span));
+        TypedNode::new(TypedExpression::Variable(name), Type::Any, span)
+    };
+    let mut giver = bind("source", source);
+    if let Some(through) = through {
+        giver = bind("giver", call(giver, through));
+    }
+    let arm = |pattern: TypedNode<TypedPattern>, body: TypedBlock| TypedMatchArm {
+        pattern: Box::new(pattern),
+        guard: None,
+        body: Box::new(TypedNode::new(TypedExpression::Block(body), unit(), span)),
+    };
+    let given = TypedPattern::Constructor {
+        constructor: Type::Unresolved(InternedString::new_global("Some")),
+        pattern: Box::new(pattern),
+    };
+    let leave = TypedBlock {
+        statements: vec![TypedNode::new(TypedStatement::Break(None), unit(), span)],
+        span,
+    };
+    let next = TypedMatch {
+        scrutinee: Box::new(call(giver, InternedString::new_global("next"))),
+        arms: vec![
+            arm(TypedNode::new(given, Type::Any, span), body),
+            arm(
+                TypedNode::new(TypedPattern::Wildcard, Type::Any, span),
+                leave,
+            ),
+        ],
+    };
+    let forever = TypedWhile {
+        condition: Box::new(TypedNode::new(
+            TypedExpression::Literal(TypedLiteral::Bool(true)),
+            boolean(),
+            span,
+        )),
+        body: TypedBlock {
+            statements: vec![TypedNode::new(TypedStatement::Match(next), unit(), span)],
+            span,
+        },
+        span,
+    };
+    statements.push(TypedNode::new(TypedStatement::While(forever), unit(), span));
+    TypedStatement::Block(TypedBlock { statements, span })
+}
+
 impl Instantiate {
     /// The function or global a body means by `name`, which no local has.
     fn meant(&self, b: &Body, name: InternedString) -> InternedString {
@@ -846,7 +931,12 @@ impl Instantiate {
             }
             TypedStatement::Block(block) => return self.block_of(b, block),
             TypedStatement::For(f) => {
-                self.for_each(b, &mut f.pattern, &mut f.iterator, &mut f.body)?;
+                if let Some(asked) =
+                    self.for_each(b, &mut f.pattern, &mut f.iterator, &mut f.body)?
+                {
+                    s.node = asked;
+                    return self.statement(b, s);
+                }
             }
             TypedStatement::ForCStyle(f) => {
                 b.scopes.push(FxHashMap::default());
@@ -860,7 +950,12 @@ impl Instantiate {
                     pattern,
                     iterator,
                     body,
-                } => self.for_each(b, pattern, iterator, body)?,
+                } => {
+                    if let Some(asked) = self.for_each(b, pattern, iterator, body)? {
+                        s.node = asked;
+                        return self.statement(b, s);
+                    }
+                }
                 TypedLoop::ForCStyle {
                     init,
                     condition,
@@ -941,21 +1036,121 @@ impl Instantiate {
         Ok(Known::unknown())
     }
 
+    /// Read a loop over the values of something. A list and text are gone
+    /// through in place. What is asked for one value after another is given
+    /// back unread, as the loop that asks.
     fn for_each(
         &mut self,
         b: &mut Body,
         pattern: &mut TypedNode<TypedPattern>,
         iterator: &mut Expr,
         body: &mut TypedBlock,
-    ) -> CompilerResult<()> {
-        let element = self.element_of(b, iterator)?;
+    ) -> CompilerResult<Option<TypedStatement>> {
+        let element = if let Some(counted) = self.counted(b, iterator)? {
+            counted
+        } else {
+            let written = iterator.clone();
+            let ty = self.expr(b, iterator, &Type::Unknown)?.ty;
+            let held = match &ty {
+                Type::Fiber(_) => None,
+                Type::Primitive(PrimitiveType::String) => {
+                    Some((ty.clone(), Type::Primitive(PrimitiveType::Char)))
+                }
+                Type::Array { element_type, .. } => Some((ty.clone(), self.sure(element_type))),
+                ty => self
+                    .item_of(ty)
+                    .map(|element| (array(element.clone(), None), element)),
+            };
+            match held {
+                Some((sequence, element)) => {
+                    iterator.ty = sequence;
+                    element
+                }
+                None if is_unknown(&ty) || is_range(iterator) => Type::Unknown,
+                None => {
+                    let asks = self.asked_by(b, &ty, written.span)?;
+                    let body = std::mem::take(body);
+                    b.renames += 1;
+                    return Ok(Some(asking(
+                        written,
+                        asks,
+                        pattern.clone(),
+                        body,
+                        b.renames,
+                    )));
+                }
+            }
+        };
         b.scopes.push(FxHashMap::default());
         let done = match self.pattern(b, pattern, &element) {
             Ok(()) => self.block_of(b, body).map(|_| ()),
             Err(e) => Err(e),
         };
         b.scopes.pop();
-        done
+        done.map(|()| None)
+    }
+
+    /// The methods that turn a `ty` into what gives one value after another:
+    /// none where it does so itself.
+    fn asked_by(
+        &mut self,
+        b: &Body,
+        ty: &Type,
+        span: Span,
+    ) -> CompilerResult<Option<InternedString>> {
+        let into_iter = InternedString::new_global("into_iter");
+        if matches!(ty, Type::Fiber(_)) {
+            return Ok(None);
+        }
+        let (giver, through) = match self.gives(b, ty, into_iter, span)? {
+            Some(giver) if !is_unknown(&giver) => (giver, Some(into_iter)),
+            _ => (ty.clone(), None),
+        };
+        let next = self.gives(b, &giver, InternedString::new_global("next"), span)?;
+        match next {
+            _ if matches!(giver, Type::Fiber(_)) => Ok(through),
+            Some(given) if is_unknown(&given) || self.held_by(&given).is_some() => Ok(through),
+            Some(given) => {
+                let message = format!(
+                    "cannot loop over a value of type {}: its 'next' has to give an Option, \
+                     but gives {}",
+                    self.spell(ty),
+                    self.spell(&given)
+                );
+                Err(self.refuse(b.own, span, message))
+            }
+            None => {
+                let message = format!(
+                    "cannot loop over a value of type {}: a loop goes over a range, a list, a \
+                     String or a type with a 'next' method",
+                    self.spell(ty)
+                );
+                Err(self.refuse(b.own, span, message))
+            }
+        }
+    }
+
+    /// What `method` gives on a value of type `ty`, unknown where it does not
+    /// say. `None` when there is no such method.
+    fn gives(
+        &mut self,
+        b: &Body,
+        ty: &Type,
+        method: InternedString,
+        span: Span,
+    ) -> CompilerResult<Option<Type>> {
+        if let Type::Named { id, .. } = ty
+            && self.owner(*id).map_err(|e| self.refuse(b.own, span, e))?
+        {
+            return match self.find_method(*id, method) {
+                Some(_) => self.method_result(b, ty, method, span).map(Some),
+                None => Ok(None),
+            };
+        }
+        let loose = self
+            .target_name(ty)
+            .and_then(|name| self.loose_method(name, method));
+        Ok(loose.map(|(_, given)| self.result_on(&given, ty)))
     }
 
     fn for_c_style(
@@ -978,29 +1173,32 @@ impl Instantiate {
 
     /// Read what a loop goes over, and give the type of what it yields.
     fn element_of(&mut self, b: &mut Body, iterator: &mut Expr) -> CompilerResult<Type> {
-        if let TypedExpression::Range(range) = &mut iterator.node {
-            let start = match &mut range.start {
-                Some(start) => self.expr(b, start, &Type::Unknown)?,
-                None => Known::unknown(),
-            };
-            let end = match &mut range.end {
-                Some(end) => self.expr(b, end, &Type::Unknown)?,
-                None => Known::unknown(),
-            };
-            return Ok(match (start, end) {
-                (known, _) if !known.weak && !is_unknown(&known.ty) => known.ty,
-                (_, known) if !known.weak && !is_unknown(&known.ty) => known.ty,
-                _ => integer(),
-            });
-        }
-        let known = self.expr(b, iterator, &Type::Unknown)?;
-        if let Some(element) = self.item_of(&known.ty) {
+        if let Some(element) = self.counted(b, iterator)? {
             return Ok(element);
         }
-        let next = InternedString::new_global("next");
-        let span = iterator.span;
-        let given = self.method_result(b, &known.ty, next, span)?;
-        Ok(self.held_by(&given).unwrap_or(Type::Unknown))
+        let known = self.expr(b, iterator, &Type::Unknown)?;
+        Ok(self.item_of(&known.ty).unwrap_or(Type::Unknown))
+    }
+
+    /// Read a range a loop counts through, and give the type of its numbers.
+    /// `None` when it is something else, which is not read.
+    fn counted(&mut self, b: &mut Body, iterator: &mut Expr) -> CompilerResult<Option<Type>> {
+        let TypedExpression::Range(range) = &mut iterator.node else {
+            return Ok(None);
+        };
+        let start = match &mut range.start {
+            Some(start) => self.expr(b, start, &Type::Unknown)?,
+            None => Known::unknown(),
+        };
+        let end = match &mut range.end {
+            Some(end) => self.expr(b, end, &Type::Unknown)?,
+            None => Known::unknown(),
+        };
+        Ok(Some(match (start, end) {
+            (known, _) if !known.weak && !is_unknown(&known.ty) => known.ty,
+            (_, known) if !known.weak && !is_unknown(&known.ty) => known.ty,
+            _ => integer(),
+        }))
     }
 
     /// The type of an element of a list, an array or a fiber.
@@ -1458,7 +1656,12 @@ impl Instantiate {
                         e.ty = named(id);
                         Known::of(named(id))
                     }
-                    Made::Plain(ty) => Known::of(ty),
+                    Made::Plain(ty) => {
+                        if matches!(e.ty, Type::Unresolved(_)) && !is_unknown(&ty) {
+                            e.ty = ty.clone();
+                        }
+                        Known::of(ty)
+                    }
                 }
             }
             TypedExpression::Lambda(lambda) => self.lambda(b, lambda, want, span)?,

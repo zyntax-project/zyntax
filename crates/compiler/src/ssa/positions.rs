@@ -1,4 +1,4 @@
-//! Positions in a list.
+//! Positions in a list, and how many a loop goes through.
 //!
 //! A position that is not there stops the program. The test for one is
 //! written in line as a guard, a marker call followed by the call that says
@@ -9,10 +9,14 @@
 use super::*;
 use crate::hir::{BinaryOp, CastOp, HirCallable};
 use crate::string_intrinsics::LIST_INDEX_ERROR;
+use zyntax_typed_ast::TypedNode;
+use zyntax_typed_ast::typed_ast::TypedExpression;
 
 /// Marks that the next instruction, a call that does not return, runs only
 /// when the argument is false. No call of it is left in a built body.
 const GUARD: &str = "zyntax_guard";
+
+type Expr = TypedNode<TypedExpression>;
 
 impl SsaBuilder {
     /// Stop the program through `symbol` unless `holds`.
@@ -67,6 +71,28 @@ impl SsaBuilder {
         let signed = self.i32_const(signed as i32);
         self.guard(block, inside, LIST_INDEX_ERROR, vec![at, signed, len]);
         Ok(at)
+    }
+
+    /// How many elements a loop over `sequence` has to go through.
+    pub(super) fn emit_loop_length(
+        &mut self,
+        block: HirId,
+        sequence: &Expr,
+        ty: &Type,
+    ) -> CompilerResult<HirId> {
+        if characters::is_text(ty) {
+            return self.emit_string_char_count(block, sequence);
+        }
+        if self.is_indexed_list(ty) {
+            return self.emit_list_count(block, sequence);
+        }
+        Err(patterns::refuse(
+            sequence.span,
+            format!(
+                "cannot loop over a value of type {}: a loop goes over a range, a list or text",
+                self.type_text(ty)
+            ),
+        ))
     }
 
     pub(super) fn i32_const(&mut self, value: i32) -> HirId {

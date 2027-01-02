@@ -13,6 +13,7 @@ mod layout;
 mod lines;
 mod list_positions;
 mod lists;
+mod loops;
 mod names;
 mod shared_lists;
 mod text;

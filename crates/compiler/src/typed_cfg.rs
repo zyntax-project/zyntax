@@ -188,6 +188,198 @@ impl TypedCfgBuilder {
         ))
     }
 
+    /// The steps of a loop over what has a length and an element at each
+    /// position. The sequence is evaluated once. A list is asked for its
+    /// length on each step, so one that changes in the body is never read
+    /// past its end; text does not change.
+    fn sequence_steps(
+        &mut self,
+        var_name: InternedString,
+        sequence: &TypedNode<TypedExpression>,
+    ) -> SequenceSteps {
+        use zyntax_typed_ast::PrimitiveType;
+        use zyntax_typed_ast::typed_ast::{
+            BinaryOp, TypedBinary, TypedIndex, TypedLet, TypedLiteral, TypedMethodCall,
+        };
+        let span = sequence.span;
+        let count_ty = Type::Primitive(PrimitiveType::I64);
+        let is_text = matches!(sequence.ty, Type::Primitive(PrimitiveType::String));
+        let element_ty = match &sequence.ty {
+            Type::Array { element_type, .. } => (**element_type).clone(),
+            _ if is_text => Type::Primitive(PrimitiveType::Char),
+            _ => Type::Unknown,
+        };
+        let bind = |name: InternedString, ty: &Type, value: TypedNode<TypedExpression>| {
+            typed_node(
+                TypedStatement::Let(TypedLet {
+                    name,
+                    ty: ty.clone(),
+                    mutability: zyntax_typed_ast::Mutability::Mutable,
+                    initializer: Some(Box::new(value)),
+                    span,
+                }),
+                Type::Primitive(PrimitiveType::Unit),
+                span,
+            )
+        };
+        let number = |n: i128| {
+            typed_node(
+                TypedExpression::Literal(TypedLiteral::Integer(n)),
+                count_ty.clone(),
+                span,
+            )
+        };
+        let binary = |op: BinaryOp, left, right, ty: Type| {
+            typed_node(
+                TypedExpression::Binary(TypedBinary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }),
+                ty,
+                span,
+            )
+        };
+
+        let (sequence_name, at_name) = (
+            self.hidden_name("sequence", var_name),
+            self.hidden_name("at", var_name),
+        );
+        let held = || {
+            typed_node(
+                TypedExpression::Variable(sequence_name),
+                sequence.ty.clone(),
+                span,
+            )
+        };
+        let at = || typed_node(TypedExpression::Variable(at_name), count_ty.clone(), span);
+        let mut length = typed_node(
+            TypedExpression::MethodCall(TypedMethodCall {
+                receiver: Box::new(held()),
+                method: InternedString::new_global(LOOP_LENGTH),
+                type_args: vec![],
+                positional_args: vec![],
+                named_args: vec![],
+            }),
+            count_ty.clone(),
+            span,
+        );
+
+        let mut before = vec![
+            bind(sequence_name, &sequence.ty, sequence.clone()),
+            bind(at_name, &count_ty, number(0)),
+        ];
+        if is_text {
+            let end_name = self.hidden_name("end", var_name);
+            before.push(bind(end_name, &count_ty, length));
+            length = typed_node(TypedExpression::Variable(end_name), count_ty.clone(), span);
+        }
+        let element = typed_node(
+            TypedExpression::Index(TypedIndex {
+                object: Box::new(held()),
+                index: Box::new(at()),
+                checked: false,
+            }),
+            element_ty.clone(),
+            span,
+        );
+        SequenceSteps {
+            before,
+            more: binary(
+                BinaryOp::Lt,
+                at(),
+                length,
+                Type::Primitive(PrimitiveType::Bool),
+            ),
+            element: bind(var_name, &element_ty, element),
+            next: binary(
+                BinaryOp::Assign,
+                at(),
+                binary(BinaryOp::Add, at(), number(1), count_ty.clone()),
+                count_ty.clone(),
+            ),
+        }
+    }
+
+    /// The blocks of a loop that runs `first` and then `body` while `more`
+    /// holds, and `next` after each time, which a `continue` goes to.
+    /// `entry` ends with `statements` and goes to it. Returns the block
+    /// after the loop, which is not made yet.
+    #[allow(clippy::too_many_arguments)]
+    fn split_counted_loop<'a>(
+        &mut self,
+        all_blocks: &mut Vec<TypedBasicBlock<'a>>,
+        entry: HirId,
+        statements: Vec<Cow<'a, TypedNode<TypedStatement>>>,
+        more: TypedNode<TypedExpression>,
+        first: Option<TypedNode<TypedStatement>>,
+        next: TypedNode<TypedExpression>,
+        body: &'a TypedBlock,
+    ) -> CompilerResult<HirId> {
+        let header_id = self.new_block_id();
+        let body_id = self.new_block_id();
+        let update_id = self.new_block_id();
+        let after_id = self.new_block_id();
+
+        all_blocks.push(TypedBasicBlock {
+            id: entry,
+            label: None,
+            statements,
+            terminator: TypedTerminator::Jump(header_id),
+            leaves_arms: Vec::new(),
+        });
+        all_blocks.push(TypedBasicBlock {
+            id: header_id,
+            label: None,
+            statements: vec![],
+            terminator: TypedTerminator::CondBranch {
+                condition: Cow::Owned(more),
+                true_target: body_id,
+                false_target: after_id,
+            },
+            leaves_arms: Vec::new(),
+        });
+
+        let written_id = match first {
+            Some(first) => {
+                let written_id = self.new_block_id();
+                all_blocks.push(TypedBasicBlock {
+                    id: body_id,
+                    label: None,
+                    statements: vec![Cow::Owned(first)],
+                    terminator: TypedTerminator::Jump(written_id),
+                    leaves_arms: Vec::new(),
+                });
+                written_id
+            }
+            None => body_id,
+        };
+        self.loop_stack.push((update_id, after_id));
+        let (body_blocks, _, body_exit) = self.split_at_control_flow(body, written_id, false)?;
+        all_blocks.extend(body_blocks);
+        self.loop_stack.pop();
+
+        if let Some(last_block) = all_blocks.iter_mut().rev().find(|b| b.id == body_exit)
+            && matches!(last_block.terminator, TypedTerminator::Unreachable)
+        {
+            last_block.terminator = TypedTerminator::Jump(update_id);
+        }
+
+        let span = next.span;
+        all_blocks.push(TypedBasicBlock {
+            id: update_id,
+            label: None,
+            statements: vec![Cow::Owned(typed_node(
+                TypedStatement::Expression(Box::new(next)),
+                Type::Primitive(zyntax_typed_ast::PrimitiveType::Unit),
+                span,
+            ))],
+            terminator: TypedTerminator::Jump(header_id),
+            leaves_arms: Vec::new(),
+        });
+        Ok(after_id)
+    }
+
     /// Build CFG from a typed block
     /// entry_block_id should be the ID of the entry block from the HirFunction
     pub fn build_from_block<'a>(
@@ -916,8 +1108,8 @@ impl TypedCfgBuilder {
                     // A counted loop, spelled either way a frontend spells
                     // one: `range(end)`, `range(start, end)`,
                     // `range(start, end, step)`, or the language's own
-                    // `start..end` / `start..=end`. Anything else is not
-                    // one and is refused below rather than guessed at.
+                    // `start..end` / `start..=end`. Anything else is gone
+                    // through by position.
                     let counted = counted_loop_bounds(&for_stmt.iterator);
                     if let (Some(var_name), Some(bounds)) = (loop_var, counted) {
                         let span = for_stmt.iterator.span;
@@ -1043,78 +1235,34 @@ impl TypedCfgBuilder {
                             ty.clone(),
                         );
 
-                        // Build the C-style for loop block structure
-                        let header_id = self.new_block_id();
-                        let body_id = self.new_block_id();
-                        let update_id = self.new_block_id();
-                        let after_id = self.new_block_id();
-
-                        // Entry block → header
-                        all_blocks.push(TypedBasicBlock {
-                            id: current_block_id,
-                            label: None,
-                            statements: std::mem::take(&mut current_statements),
-                            terminator: TypedTerminator::Jump(header_id),
-                            leaves_arms: Vec::new(),
-                        });
-
-                        // Header: conditional branch (i < end)
-                        all_blocks.push(TypedBasicBlock {
-                            id: header_id,
-                            label: None,
-                            statements: vec![],
-                            terminator: TypedTerminator::CondBranch {
-                                condition: Cow::Owned(cond_expr),
-                                true_target: body_id,
-                                false_target: after_id,
-                            },
-                            leaves_arms: Vec::new(),
-                        });
-
-                        // Body
-                        self.loop_stack.push((update_id, after_id));
-                        let (body_blocks, _, body_exit) =
-                            self.split_at_control_flow(&for_stmt.body, body_id, false)?;
-                        all_blocks.extend(body_blocks);
-                        self.loop_stack.pop();
-
-                        // Body exit → update
-                        if let Some(last_block) =
-                            all_blocks.iter_mut().rev().find(|b| b.id == body_exit)
-                        {
-                            if matches!(last_block.terminator, TypedTerminator::Unreachable) {
-                                last_block.terminator = TypedTerminator::Jump(update_id);
-                            }
-                        }
-
-                        // Update block: i = i + 1; jump header
-                        all_blocks.push(TypedBasicBlock {
-                            id: update_id,
-                            label: None,
-                            statements: vec![Cow::Owned(typed_node(
-                                TypedStatement::Expression(Box::new(update_expr)),
-                                Type::Primitive(zyntax_typed_ast::PrimitiveType::Unit),
-                                span,
-                            ))],
-                            terminator: TypedTerminator::Jump(header_id),
-                            leaves_arms: Vec::new(),
-                        });
-
-                        current_statements = Vec::new();
+                        let after_id = self.split_counted_loop(
+                            &mut all_blocks,
+                            current_block_id,
+                            std::mem::take(&mut current_statements),
+                            cond_expr,
+                            None,
+                            update_expr,
+                            &for_stmt.body,
+                        )?;
+                        current_block_id = after_id;
+                        exit_id = after_id;
+                    } else if let Some(var_name) = loop_var {
+                        let steps = self.sequence_steps(var_name, &for_stmt.iterator);
+                        current_statements.extend(steps.before.into_iter().map(Cow::Owned));
+                        let after_id = self.split_counted_loop(
+                            &mut all_blocks,
+                            current_block_id,
+                            std::mem::take(&mut current_statements),
+                            steps.more,
+                            Some(steps.element),
+                            steps.next,
+                            &for_stmt.body,
+                        )?;
                         current_block_id = after_id;
                         exit_id = after_id;
                     } else {
-                        // Not a counted loop. There is no iterator protocol
-                        // to fall back on, and the fallback that stood here
-                        // built a loop with no exit: a `for` over anything
-                        // unrecognised compiled to code that never returned,
-                        // with nothing said. Refusing it is the difference
-                        // between a message naming the iterator and a
-                        // program that hangs.
                         return Err(crate::CompilerError::Lowering(format!(
-                            "`for` over this iterator is not supported: only a counted range \
-                             (`range(end)`, `range(start, end)`, `start..end`) can be iterated, \
-                             and the loop variable must be a plain name (at {:?})",
+                            "the variable of a `for` loop must be a plain name (at {:?})",
                             for_stmt.iterator.span
                         )));
                     }
@@ -1676,6 +1824,20 @@ impl TypedCfgBuilder {
     }
 }
 
+/// The length of what a loop goes over, asked of it as a method no program
+/// can name.
+pub(crate) const LOOP_LENGTH: &str = "length of a loop";
+
+/// What a loop over a sequence does.
+struct SequenceSteps {
+    before: Vec<TypedNode<TypedStatement>>,
+    /// Whether there is another element.
+    more: TypedNode<TypedExpression>,
+    /// Binds the loop's variable to the one it has come to.
+    element: TypedNode<TypedStatement>,
+    next: TypedNode<TypedExpression>,
+}
+
 /// The bounds of a counted loop, however the frontend wrote it.
 struct CountedLoop {
     start: TypedNode<TypedExpression>,
@@ -1685,7 +1847,7 @@ struct CountedLoop {
 }
 
 /// `range(...)` with one to three arguments, or a range expression.
-/// `None` for anything else, which the caller refuses.
+/// `None` for anything else.
 fn counted_loop_bounds(iter: &TypedNode<TypedExpression>) -> Option<CountedLoop> {
     let zero = |span: Span| {
         typed_node(

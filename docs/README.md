@@ -17,7 +17,7 @@ This directory contains architectural and educational documentation for the Zynt
 - **[HIR_BUILDER_EXAMPLE.md](HIR_BUILDER_EXAMPLE.md)** - HIR (High-level Intermediate Representation) builder examples
 - **[PATTERN_MATCHING.md](PATTERN_MATCHING.md)** - Pattern matching implementation and architecture
 - **[STRINGS.md](STRINGS.md)** - ZynML strings and characters: positions, length, character literals and conversions
-- **[SEQUENCES.md](SEQUENCES.md)** - ZynML lists: positions and their errors
+- **[SEQUENCES.md](SEQUENCES.md)** - ZynML lists and `for` loops: what a loop goes over, positions and their errors
 - **[REFERENCE_TYPES.md](REFERENCE_TYPES.md)** - Value-type vs `@reference` class semantics, the bi-modal memory model, and lowering
 
 ### Benchmarks

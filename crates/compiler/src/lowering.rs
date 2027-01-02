@@ -1427,7 +1427,11 @@ impl AstLowering for LoweringContext {
         // doesn't know about `is_fiber` and would otherwise leave
         // call.ty = T, which downstream method dispatch (`.next()`)
         // can't dispatch against.
-        Self::wrap_fiber_call_types(program, &self.symbols.fiber_fn_names);
+        let returns = &self.symbols.function_return_types;
+        let fiber_returns = (self.symbols.fiber_fn_names.iter())
+            .filter_map(|name| Some((*name, returns.get(name)?.clone())))
+            .collect();
+        Self::wrap_fiber_call_types(program, &fiber_returns);
 
         // Second pass: lower each declaration.
         //
@@ -2943,7 +2947,7 @@ impl LoweringContext {
 
     /// Walk the typed program and rewrite the `.ty` of every
     /// `Call(callee=Variable(name))` expression where `name` is in
-    /// `fiber_fn_names` so it becomes `Type::Fiber(T)` — wrapping
+    /// `fiber_returns` so it becomes `Type::Fiber(T)` — wrapping
     /// the function's declared yield type T.
     ///
     /// The type checker doesn't know about `is_fiber`, so it leaves
@@ -2954,25 +2958,30 @@ impl LoweringContext {
     /// through `FiberClass` rather than failing as a primitive.
     fn wrap_fiber_call_types(
         program: &mut TypedProgram,
-        fiber_fn_names: &std::collections::HashSet<InternedString>,
+        fiber_returns: &std::collections::HashMap<InternedString, zyntax_typed_ast::Type>,
     ) {
         use zyntax_typed_ast::Type;
         use zyntax_typed_ast::typed_ast::{TypedDeclaration, TypedExpression, TypedStatement};
 
         fn rewrite_expr(
             node: &mut zyntax_typed_ast::TypedNode<TypedExpression>,
-            fns: &std::collections::HashSet<InternedString>,
+            fns: &std::collections::HashMap<InternedString, Type>,
         ) {
             // Pre-order: rewrite this node, then descend into children.
             if let TypedExpression::Call(call) = &node.node {
                 if let TypedExpression::Variable(name) = &call.callee.node {
-                    let is_fiber_call = fns.contains(name) || {
+                    let declared = fns.get(name).or_else(|| {
                         let resolved = name.resolve_global().unwrap_or_default();
-                        !resolved.is_empty() && fns.contains(&InternedString::new_global(&resolved))
-                    };
-                    if is_fiber_call {
-                        let inner = std::mem::take(&mut node.ty);
-                        node.ty = Type::Fiber(Box::new(inner));
+                        (!resolved.is_empty())
+                            .then(|| fns.get(&InternedString::new_global(&resolved)))
+                            .flatten()
+                    });
+                    if let Some(declared) = declared {
+                        // A call no pass gave a type has the declared one.
+                        node.ty = match std::mem::take(&mut node.ty) {
+                            Type::Any | Type::Unknown => declared.clone(),
+                            yielded => Type::Fiber(Box::new(yielded)),
+                        };
                     }
                 }
             }
@@ -2981,7 +2990,7 @@ impl LoweringContext {
 
         fn descend_expr(
             node: &mut zyntax_typed_ast::TypedNode<TypedExpression>,
-            fns: &std::collections::HashSet<InternedString>,
+            fns: &std::collections::HashMap<InternedString, Type>,
         ) {
             match &mut node.node {
                 TypedExpression::Call(call) => {
@@ -3061,7 +3070,7 @@ impl LoweringContext {
 
         fn rewrite_stmt(
             stmt: &mut zyntax_typed_ast::TypedNode<TypedStatement>,
-            fns: &std::collections::HashSet<InternedString>,
+            fns: &std::collections::HashMap<InternedString, Type>,
         ) {
             match &mut stmt.node {
                 TypedStatement::Expression(e) => rewrite_expr(e, fns),
@@ -3104,13 +3113,14 @@ impl LoweringContext {
                         rewrite_expr(&mut arm.body, fns);
                     }
                 }
+                TypedStatement::Block(block) => rewrite_block(block, fns),
                 _ => {}
             }
         }
 
         fn rewrite_block(
             block: &mut zyntax_typed_ast::TypedBlock,
-            fns: &std::collections::HashSet<InternedString>,
+            fns: &std::collections::HashMap<InternedString, Type>,
         ) {
             for stmt in &mut block.statements {
                 rewrite_stmt(stmt, fns);
@@ -3120,7 +3130,7 @@ impl LoweringContext {
         for decl in &mut program.declarations {
             if let TypedDeclaration::Function(f) = &mut decl.node {
                 if let Some(body) = &mut f.body {
-                    rewrite_block(body, fiber_fn_names);
+                    rewrite_block(body, fiber_returns);
                 }
             }
         }
@@ -6182,6 +6192,9 @@ impl LoweringContext {
                     ),
                     body: self.retype_block_with_self(&for_stmt.body, self_params),
                 })
+            }
+            TypedStatement::Block(block) => {
+                TypedStatement::Block(self.retype_block_with_self(block, self_params))
             }
             // Handle other statement types that may contain expressions
             _ => stmt_node.node.clone(),
