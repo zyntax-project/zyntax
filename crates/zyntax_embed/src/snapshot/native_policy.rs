@@ -7,6 +7,8 @@ pub(super) fn allows_key(key: &str) -> bool {
             key,
             "ZYNTAX_COMPILE_WORKERS"
                 | "ZYNTAX_DISABLE_EARLY_RESUME"
+                // A library's own code has no exits.
+                | "ZYNTAX_DISABLE_INT_EXIT"
                 | "ZYNTAX_DISABLE_LLVM_INSTALL"
                 | "ZYNTAX_DISABLE_WARM_UP"
                 | "ZYNTAX_FIRST_CALL_WAIT_US"

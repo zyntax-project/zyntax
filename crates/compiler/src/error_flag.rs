@@ -618,26 +618,18 @@ fn is_null(f: &HirFunction, id: HirId) -> bool {
     )
 }
 
-/// Whether `inst` runs code its function cannot name: a call through a
-/// pointer, a suspension.
-pub(crate) fn runs_handed(inst: &HirInstruction) -> bool {
+/// Whether `inst` runs code its function cannot see: a call through a
+/// pointer or by a name the runtime does not bind, a suspension.
+pub(crate) fn runs_unseen(inst: &HirInstruction) -> bool {
     let HirInstruction::Call { callee, .. } = inst else {
         return effect_of(inst, &HashMap::default()) == Effect::Unknown;
     };
-    matches!(
-        callee,
-        HirCallable::Indirect(_) | HirCallable::Intrinsic(Intrinsic::Yield | Intrinsic::Await)
-    )
-}
-
-/// The name `inst` calls a function outside the module by.
-pub(crate) fn runs_named(inst: &HirInstruction) -> Option<&str> {
-    match inst {
-        HirInstruction::Call {
-            callee: HirCallable::Symbol(name),
-            ..
-        } if !is_leaf_symbol(name) => Some(name),
-        _ => None,
+    match callee {
+        HirCallable::Indirect(_) | HirCallable::Intrinsic(Intrinsic::Yield | Intrinsic::Await) => {
+            true
+        }
+        HirCallable::Symbol(name) => !name.starts_with('$') && !is_leaf_symbol(name),
+        _ => false,
     }
 }
 
