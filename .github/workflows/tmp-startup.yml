@@ -1,0 +1,265 @@
+name: tmp startup lane
+on:
+  push:
+    branches: [tmp-startup]
+permissions:
+  contents: read
+env:
+  RUST_MIN_STACK: 134217728
+jobs:
+  build-zylua:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {save-if: false, shared-key: compare-builds-base}
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+      - run: |
+          mkdir -p out
+          b() { git checkout -q $2; CARGO_PROFILE_DIST_LTO=${4:-fat} cargo build -q --profile $3 -p $5 --features llvm-backend --bin $6 && cp target/$3/$6 out/$6-$1; }
+          b M d89fb8d31604f4d93032f9c988b4e6b94725a0fe release fat zyntax_lua zylua
+          b S be163c57 release fat zyntax_lua zylua
+          b C fb041050 release fat zyntax_lua zylua
+          b Nfat 1facec61bdbbfad2df048a39b5675136a153e596 dist fat zyntax_lua zylua
+          b H 950dae3e1ca58955ac37f1ea680d1e5ab8edcae1 dist fat zyntax_lua zylua
+          b M d89fb8d31604f4d93032f9c988b4e6b94725a0fe release fat zynml zynml
+          b H 950dae3e1ca58955ac37f1ea680d1e5ab8edcae1 release fat zynml zynml
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with: {name: bins-zylua, path: out/}
+  build-zypy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {save-if: false, shared-key: compare-builds-base-zypy}
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+      - run: |
+          mkdir -p out
+          b() { git checkout -q $2; CARGO_PROFILE_DIST_LTO=${4:-fat} cargo build -q --profile $3 -p $5 --features llvm-backend --bin $6 && cp target/$3/$6 out/$6-$1; }
+          b M d89fb8d31604f4d93032f9c988b4e6b94725a0fe release fat zyntax_python zypy
+          b HY 7b06214494e4e9629f76c60764e18bf79de06204 dist fat zyntax_python zypy
+          b H 950dae3e1ca58955ac37f1ea680d1e5ab8edcae1 dist fat zyntax_python zypy
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with: {name: bins-zypy, path: out/}
+  compare:
+    needs: [build-zylua, build-zypy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: {n: [1, 2]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: bins-*, path: bins, merge-multiple: true}
+      - run: |
+          chmod +x bins/*; mkdir -p out; sudo apt-get install -y lua5.4 >/dev/null
+          grep -m1 'model name' /proc/cpuinfo
+      - name: probes
+        if: matrix.n == 1
+        run: python3 .github/tmp-adv/check.py bins | tee out/probes.txt
+      - run: |
+          set +e
+          lua() { python3 .github/scripts/ab_binaries.py --a bins/zylua-$1 --b bins/zylua-$2 --suite lua --benchmarks crates/zyntax_lua/benchmarks --rounds 41 "${@:4}" --out out/lua-$1-$2-$3.json > out/lua-$1-$2-$3.txt; echo "lua $1 $2 $3 $(tail -1 out/lua-$1-$2-$3.txt)"; }
+          py() { python3 .github/scripts/ab_binaries.py --a bins/zypy-$1 --b bins/zypy-$2 --suite python --benchmarks crates/zyntax_python/benchmarks/speed --iterations 1 --slow-ms 1500 --slow-rounds 7 --rounds 21 --env ZYPY_LLVM=1 "${@:4}" --out out/py-$1-$2-$3.json > out/py-$1-$2-$3.txt; echo "py $1 $2 $3 $(tail -1 out/py-$1-$2-$3.txt)"; }
+          L="--env ZYLUA_LLVM=1"
+          lua M H cl; lua M H llvm $L
+          lua S C pin $L --pin 0,1; lua S C llvm $L; lua Nfat H llvm $L
+          py M H llvm; py HY H llvm
+          python3 - <<'PY'
+          import subprocess, time, statistics as st
+          open('e.zynml','w').write('def main() {\n    println(1)\n}\n')
+          open('p.zynml','w').write('import prelude\ndef main() {\n    println(sqrt(81.0) as i64)\n}\n')
+          for f in ('e','p'):
+              t={'M':[],'H':[]}
+              for r in range(40):
+                  for b in ('MH' if r%2 else 'HM'):
+                      s=time.perf_counter(); q=subprocess.run(['bins/zynml-'+b,'run',f+'.zynml'],capture_output=True); t[b].append((time.perf_counter()-s)*1e3)
+                      if q.returncode: print(b,f,q.stderr[-300:]); break
+              print('zynml',f,{b:round(st.median(v),2) for b,v in t.items()})
+          PY
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "compare-${{ matrix.n }}", path: out/}
+  native-platform-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {targets: x86_64-unknown-linux-gnu, components: "rustfmt, clippy"}
+      - uses: Swatinem/rust-cache@v2
+        with: {key: native-x86_64-unknown-linux-gnu, save-if: false}
+      - run: cargo test --workspace --lib --bins --tests --target x86_64-unknown-linux-gnu --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - if: ${{ !cancelled() }}
+        working-directory: plugins
+        run: cargo fmt -p zrtl_tensor -- --check && cargo test -p zrtl_tensor
+      - name: every commit compiles
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch -q origin main
+          for c in $(git rev-list --reverse $(git merge-base origin/main 950dae3e1ca58955ac37f1ea680d1e5ab8edcae1)..950dae3e1ca58955ac37f1ea680d1e5ab8edcae1); do
+            git checkout -q $c && cargo check --workspace --all-targets -q && echo "OK $(git log -1 --oneline)" || { echo "BAD $(git log -1 --oneline)"; bad=1; }
+          done
+          [ -z "$bad" ]
+  backend-feature-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {save-if: false}
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+      - run: |
+          cargo build -p zyntax_lua --features llvm-backend --bin zylua
+          cargo build -p zynml --features llvm-backend --bin zynml
+          cargo build -p zyntax_python --features llvm-backend --bin zypy
+      - run: .github/scripts/check_linux_link.sh target/debug/zylua target/debug/zynml target/debug/zypy
+      - if: ${{ !cancelled() }}
+        name: dist builds run the LLVM tier
+        run: |
+          cargo build --profile dist -p zyntax_lua --features llvm-backend --bin zylua
+          cargo build --profile dist -p zynml --features llvm-backend --bin zynml
+          .github/scripts/check_linux_link.sh target/dist/zylua target/dist/zynml
+          cat > hot.lua <<'LUA'
+          local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end
+          print(f(41))
+          LUA
+          test "$(ZYLUA_LLVM=1 ZYNTAX_OSR_TRACE=1 target/dist/zylua run hot.lua 2> out.log)" = 165580141
+          grep 'llvm install .* ms' out.log
+          test "$(sudo env ZYLUA_LLVM=1 ZYNTAX_OSR_TRACE=1 ZYNTAX_LLVM_ARGS=-inline-threshold=225 \
+            unshare -m sh -c 'mount -t tmpfs none /proc && exec target/dist/zylua run hot.lua' \
+            2> trace.log)" = 165580141
+          grep 'llvm install .* ms' trace.log
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zrtl_native --no-fail-fast -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zyntax_compiler --features llvm-backend --no-fail-fast
+      - if: ${{ !cancelled() }}
+        env: {ZYNTAX_REQUIRE_WASM_ENGINE: '1'}
+        run: cargo test -p zyntax_compiler --features llvm-backend,wasm-jit --test tier_agreement --test wasm_random_programs
+      - if: ${{ !cancelled() }}
+        run: ZYLUA_LLVM=1 cargo test -p zyntax_lua --features llvm-backend --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: ZYPY_LLVM=1 cargo test -p zyntax_python --features llvm-backend --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zynml --features llvm-backend --no-fail-fast
+  macos-launch:
+    needs: [compare]
+    if: ${{ !cancelled() }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {save-if: false}
+      - run: |
+          brew install llvm@21
+          echo "LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)" >> "$GITHUB_ENV"
+      - run: |
+          cargo build -p zynml --features llvm-backend --bin zynml
+          cargo build -p zyntax_lua --features llvm-backend --bin zylua
+          cargo build -p zyntax_python --features llvm-backend --bin zypy
+      - run: .github/scripts/check_macos_launch.sh target/debug/zynml target/debug/zylua target/debug/zypy
+      - if: ${{ !cancelled() }}
+        name: dist builds run the LLVM tier
+        run: |
+          cargo build --profile dist -p zyntax_lua --features llvm-backend --bin zylua
+          .github/scripts/check_macos_launch.sh target/dist/zylua
+          cat > hot.lua <<'LUA'
+          local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end
+          print(f(41))
+          LUA
+          test "$(ZYLUA_LLVM=1 ZYNTAX_OSR_TRACE=1 target/dist/zylua run hot.lua 2> out.log)" = 165580141
+          grep 'llvm install .* ms' out.log
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zynml --features llvm-backend --test string_comparison --test prelude_from_snapshot --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zrtl_native --no-fail-fast
+      - if: ${{ !cancelled() }}
+        working-directory: plugins
+        run: cargo test -p zrtl_tensor
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zyntax_lua -p zyntax_python --features zyntax_lua/llvm-backend,zyntax_python/llvm-backend --no-fail-fast
+  typescript-conformance:
+    needs: [compare]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {save-if: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - id: build
+        run: cargo build -p zyntax_ts
+      - run: npm ci --prefix crates/zyntax_ts/conformance --ignore-scripts
+      - run: python3 crates/zyntax_ts/conformance/run.py --live
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/typescript-conformance
+          key: typescript-corpus-${{ hashFiles('crates/zyntax_ts/conformance/upstream.json') }}
+      - run: python3 crates/zyntax_ts/conformance/fetch_upstream.py "$RUNNER_TEMP/typescript-conformance"
+      - run: >-
+          python3 crates/zyntax_ts/conformance/run.py
+          --upstream "$RUNNER_TEMP/typescript-conformance"
+          --upstream-pin crates/zyntax_ts/conformance/upstream.json
+          --regression-baseline crates/zyntax_ts/conformance/upstream-baseline.json
+          --jobs 4 --profile baseline
+          --out "$RUNNER_TEMP/typescript-upstream-results.json"
+  windows:
+    needs: [native-platform-tests]
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: {targets: x86_64-pc-windows-msvc}
+      - uses: Swatinem/rust-cache@v2
+        with: {key: native-x86_64-pc-windows-msvc, save-if: false}
+      - run: cargo test --workspace --lib --bins --tests --target x86_64-pc-windows-msvc --no-fail-fast
+  macos-intel:
+    needs: [native-platform-tests]
+    if: ${{ !cancelled() }}
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: {targets: x86_64-apple-darwin}
+      - uses: Swatinem/rust-cache@v2
+        with: {key: native-x86_64-apple-darwin, save-if: false}
+      - run: cargo test --workspace --lib --bins --tests --target x86_64-apple-darwin --no-fail-fast
