@@ -18,6 +18,7 @@ fn emit_link_flags(out: &std::path::Path) -> Result<(), BuildError> {
     let os = env::var("CARGO_CFG_TARGET_OS")?;
     if cfg!(feature = "llvm-backend") {
         zrtl_native::build::emit_startup_layout(out)?;
+        zrtl_native::build::emit_deferred_initializers(out)?;
     }
     if os == "windows" {
         let flag = match env::var("CARGO_CFG_TARGET_ENV")?.as_str() {

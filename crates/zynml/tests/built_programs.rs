@@ -207,3 +207,28 @@ fn a_file_without_main_is_not_built() {
     );
     assert!(!directory.path().join("out").exists());
 }
+
+/// Every library a built program loads is one macOS has, so it starts on
+/// a machine with no package installed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_built_program_loads_only_system_libraries() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello.zynml");
+    let program = build(&source, directory.path());
+    let listed = Command::new("otool")
+        .arg("-L")
+        .arg(&program)
+        .output()
+        .expect("otool starts");
+    assert!(listed.status.success(), "{}", shown(&listed));
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let loaded: Vec<&str> = listed.lines().skip(1).map(str::trim).collect();
+    assert!(!loaded.is_empty(), "{listed}");
+    for library in loaded {
+        assert!(
+            library.starts_with("/usr/lib/") || library.starts_with("/System/"),
+            "{library}"
+        );
+    }
+}
