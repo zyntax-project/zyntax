@@ -1,0 +1,22 @@
+import prelude
+fiber def three(): i64 { yield 1  yield 2  yield 3 }
+async def later(n: i64): i64 { return n + 1 }
+async def go(): i64 {
+    let mut t: i64 = 0
+    for c in "abc".into_iter().zip([1, 2, 3]) {
+        t = t + await later(c[1])
+    }
+    return t
+}
+async def main() {
+    let f = three()
+    println(f.count())
+    println(f.next() ?? -1)
+    println(f.next() ?? -1)
+    let g = three().take(2)
+    println(g.sum())
+    println(g.next() ?? -1)
+    for i in range(0, 300) { let z = three().map(def(x): x + i).sum()  if i == 299 { println(z) } }
+    let r = await go()
+    println(r)
+}

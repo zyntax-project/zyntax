@@ -1,0 +1,6 @@
+import prelude
+effect Ask { def ask(n: i64): i64 }
+handler Ten for Ask { def ask(n: i64): i64 { return n * 10 } }
+@effect(Ask)
+def each(xs: List<i64>): i64 { let mut t: i64 = 0  for x in xs.into_iter().skip(1) { t = t + ask(x) }  return t }
+def main() { with Ten { println(each([1, 2, 3])) } }

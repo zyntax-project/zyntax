@@ -1,0 +1,20 @@
+import prelude
+async def wait(n: i64): i64 { return n }
+def both(s: String): (ListIterator<i64>, StringIterator) { let xs = [1, 2, 3]  return (xs.into_iter(), s.into_iter()) }
+async def each(s: String): i64 {
+    let it = s.into_iter().enumerate().filter(def(p): p[1] != 'b')
+    let mut t: i64 = 0
+    while true {
+        match it.next() {
+            case Some(p) { let k = await wait(p[0])  t = t + k }
+            case None() { return t }
+        }
+    }
+    return t
+}
+async def main() {
+    let (a, b) = both(f"q{1}")
+    println(a.sum() + b.count())
+    let r = await each("abcb" + "d")
+    println(r)
+}

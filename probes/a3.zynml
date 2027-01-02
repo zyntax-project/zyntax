@@ -1,0 +1,29 @@
+import prelude
+struct Team { names: List<String>, title: String }
+impl Team {
+    def initials(self): String { self.names.into_iter().map(def(n): n[0]).collect_string() }
+    def letters(self): StringIterator { return self.title.into_iter() }
+}
+def first_big(xs: List<i64>): i64 {
+    for x in xs.into_iter().map(def(x): x * 2) { if x > 3 { return x } }
+    return -1
+}
+def main() {
+    let t = Team { names: ["ann", "bob"], title: "dé" }
+    println(t.initials())
+    println(t.letters().count())
+    println(first_big([1, 2, 3]))
+    for x in [1, 2, 3, 4, 5].into_iter() { if x == 2 { continue }  if x == 4 { break }  println(x) }
+    let it = [1, 2, 3].into_iter()
+    let step = def(): it.next() ?? 0
+    println(step() + step())
+    println(it.next() ?? -1)
+    let i32s: List<i32> = [1, 2]
+    println(i32s.into_iter().sum())
+    let u8s: List<u8> = [1, 2]
+    println(u8s.into_iter().sum())
+    println([2.5, 1.5, 9.0].into_iter().min() ?? 0.0)
+    println([2.5, 1.5, 9.0].into_iter().max() ?? 0.0)
+    println(['b', 'a'].into_iter().min() ?? '?')
+    println("abc".into_iter().zip("abd").all(def(p): p[0] == p[1]))
+}
