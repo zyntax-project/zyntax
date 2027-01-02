@@ -100,3 +100,33 @@ def main(): i64 { return await f(4) }
         "await is only allowed inside an async function",
     );
 }
+
+#[test]
+fn a_method_a_built_in_type_has() {
+    for (ty, method) in [("String", "len"), ("String", "length"), ("List", "push")] {
+        refused(
+            &format!(
+                "import prelude\nimpl {ty} {{\n def {method}(self): i64 {{ return 7 }}\n}}\n\
+                 def main(): i64 {{ return 1 }}\n"
+            ),
+            &format!("{ty} already has a method '{method}'"),
+        );
+    }
+}
+
+#[test]
+fn a_type_of_the_program_has_its_own_len() {
+    returns(
+        r#"
+struct Box { n: i64 }
+impl Box {
+    def len(self): i64 { return self.n }
+}
+def main(): i64 {
+    let b = Box { n: 4 }
+    return b.len()
+}
+"#,
+        4,
+    );
+}

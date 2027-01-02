@@ -98,3 +98,12 @@ A slice of a tensor is a tensor, by the rules of the tensor library.
 a list has to be a literal without a declared type, held in a local: one
 declared `List<T>`, one that grows, a slice of a list, and a list passed to a
 function do not build. Loops over text and slices of text do.
+
+## Methods of the program
+
+A call of a method that a list or a string already has goes to that one. An
+`impl` that declares one by the same name is refused; give it another name. A
+list has `len`, `length`, `push`, `append`, `pop_last`, `insert_at`,
+`remove_at`, `clear`, `reserve`, `with_capacity`, `truncate`, `append_all`,
+`append_range` and `resize_filled`. A string has `len` and `length`, and a
+number `sqrt` and `abs`.

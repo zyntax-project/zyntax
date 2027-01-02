@@ -3,16 +3,19 @@
 
 use super::{at, is_parsed};
 use crate::CompilerResult;
+use crate::builtin_class::BuiltinRegistry;
 use rustc_hash::FxHashSet;
 use zyntax_typed_ast::typed_ast::{TypedDeclaration, TypedVariantFields};
-use zyntax_typed_ast::{InternedString, Span, TypedProgram};
+use zyntax_typed_ast::{InternedString, NullabilityKind, PrimitiveType, Span, Type, TypedProgram};
 
 /// Refuse a name `program` gives to two things where only one can have it,
-/// and an impl that leaves out a method of a trait `program` declares. For
+/// a method a built-in type already has, and an impl that leaves out a
+/// method of a trait `program` declares. For
 /// a program no module was added to yet, since one of a module's gives way
 /// to the program's own.
 pub fn check_declarations(program: &TypedProgram) -> CompilerResult<()> {
     refuse_duplicates(program)?;
+    refuse_built_in_methods(program)?;
     for decl in program.declarations.iter().filter(|d| is_parsed(d)) {
         let TypedDeclaration::Impl(block) = &decl.node else {
             continue;
@@ -99,6 +102,72 @@ fn refuse_duplicates(program: &TypedProgram) -> CompilerResult<()> {
         }
     }
     Ok(())
+}
+
+/// A call of a method a built-in type has goes to that one, so another by its
+/// name would never run.
+fn refuse_built_in_methods(program: &TypedProgram) -> CompilerResult<()> {
+    let mut registry = None;
+    for decl in program.declarations.iter().filter(|d| is_parsed(d)) {
+        let TypedDeclaration::Impl(block) = &decl.node else {
+            continue;
+        };
+        let Some((ty, name)) = built_in(program, &block.for_type) else {
+            continue;
+        };
+        let registry = registry.get_or_insert_with(BuiltinRegistry::with_defaults);
+        let Some(class) = registry.class_for(&ty) else {
+            continue;
+        };
+        let taken = block.methods.iter().find(|m| {
+            m.body.is_some()
+                && m.params.iter().any(|p| p.is_self)
+                && m.name
+                    .as_str()
+                    .is_some_and(|n| class.methods().contains(&n))
+        });
+        if let Some(method) = taken {
+            return Err(at(
+                program.source_files.first(),
+                method.span,
+                format!(
+                    "{name} already has a method '{}', so this one needs another name",
+                    method.name.as_str().unwrap_or("?")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The built-in type an impl is for, and its name. A type `program` declares
+/// by the same name is its own.
+fn built_in(program: &TypedProgram, ty: &Type) -> Option<(Type, String)> {
+    let name = match ty {
+        Type::Primitive(PrimitiveType::String) => "String".to_string(),
+        Type::Primitive(p) => format!("{p:?}").to_lowercase(),
+        Type::Unresolved(name) => name.as_str()?.to_string(),
+        Type::Array { .. } => "List".to_string(),
+        _ => return None,
+    };
+    let own = program.declarations.iter().any(|d| match &d.node {
+        TypedDeclaration::Class(c) => c.name.as_str() == Some(name.as_str()),
+        TypedDeclaration::Enum(e) => e.name.as_str() == Some(name.as_str()),
+        _ => false,
+    });
+    if own {
+        return None;
+    }
+    let ty = match name.as_str() {
+        "String" => Type::Primitive(PrimitiveType::String),
+        "List" => Type::Array {
+            element_type: Box::new(Type::Unknown),
+            size: None,
+            nullability: NullabilityKind::NonNull,
+        },
+        _ => ty.clone(),
+    };
+    Some((ty, name))
 }
 
 fn repeated(names: impl Iterator<Item = InternedString>) -> Option<InternedString> {

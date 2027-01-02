@@ -76,6 +76,12 @@ pub trait BuiltinClass {
     /// specialisation lives in `dispatch`, not in `matches`.
     fn matches(&self, ty: &Type) -> bool;
 
+    /// The methods `dispatch` answers ahead of any a program declares, so
+    /// that a program cannot give the type one of its own by these names.
+    fn methods(&self) -> &[&str] {
+        &[]
+    }
+
     /// Emit the HIR for `receiver.<method>(args...)` returning
     /// `result_ty`. Returns the result `HirId`, or `Ok(None)` when
     /// the method is not part of the class's surface (the SSA
@@ -381,6 +387,10 @@ impl BuiltinClass for NumberClass {
         matches!(ty, Type::Primitive(p) if p.is_numeric())
     }
 
+    fn methods(&self) -> &[&str] {
+        &["sqrt", "abs"]
+    }
+
     fn dispatch(
         &self,
         ssa: &mut crate::ssa::SsaBuilder,
@@ -427,6 +437,10 @@ impl BuiltinClass for StringClass {
         matches!(ty, Type::Primitive(PrimitiveType::String))
     }
 
+    fn methods(&self) -> &[&str] {
+        &["len", "length"]
+    }
+
     fn dispatch(
         &self,
         ssa: &mut crate::ssa::SsaBuilder,
@@ -458,6 +472,25 @@ impl BuiltinClass for ListClass {
 
     fn matches(&self, ty: &Type) -> bool {
         matches!(ty, Type::Array { .. })
+    }
+
+    fn methods(&self) -> &[&str] {
+        &[
+            "len",
+            "length",
+            "push",
+            "append",
+            "pop_last",
+            "insert_at",
+            "remove_at",
+            "clear",
+            "reserve",
+            "with_capacity",
+            "truncate",
+            "append_all",
+            "append_range",
+            "resize_filled",
+        ]
     }
 
     fn dispatch(

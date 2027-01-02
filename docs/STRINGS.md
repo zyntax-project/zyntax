@@ -56,6 +56,9 @@ through from its start. A `for` loop reads each character by its position, so
 the cost of a step does not grow with the string either, and a step makes
 nothing.
 
+`String` has the methods `len` and `length`. An `impl String` that declares a
+method by either name is refused.
+
 ## Character literals
 
 A character goes in single quotes and has the escapes of a string literal:
