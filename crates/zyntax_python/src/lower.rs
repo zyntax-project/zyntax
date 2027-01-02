@@ -16065,6 +16065,13 @@ impl<'m> Lowerer<'m> {
                     asked.arguments.args = given.collect();
                     return self.expr_unchecked(&py::Expr::Call(asked));
                 }
+                "round"
+                    if self.ty_of(&args[0]) == Ty::Object
+                        && self.module.defines_method("__round__") =>
+                {
+                    let receiver = self.expr(&args[0])?;
+                    return self.dynamic_method(receiver, "__round__", &args[1..], span);
+                }
                 "round" => {
                     let v = self.expr(&args[0])?;
                     let node = match (v.ty, args.len()) {

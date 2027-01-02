@@ -3412,6 +3412,13 @@ impl Module {
         })
     }
 
+    /// Whether some class has a method called `method`.
+    pub(crate) fn defines_method(&self, method: &str) -> bool {
+        self.classes
+            .iter()
+            .any(|c| c.methods.iter().any(|m| m == method))
+    }
+
     /// Whether class `k` has a method that takes the arguments of its
     /// `method` as one list.
     pub(crate) fn packs_arguments(&self, k: usize, method: &str) -> bool {
@@ -9491,6 +9498,7 @@ pub(crate) fn boxed_entry(name: &str) -> bool {
             | "__le__"
             | "__gt__"
             | "__ge__"
+            | "__round__"
     ) || is_operator_method(name)
         || OPERATORS
             .iter()

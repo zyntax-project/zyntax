@@ -1,0 +1,10 @@
+2
+0
+2 2.5
+MNone M1 ab
+2 2.5 2.5
+3 3 3
+M3 MNone
+MNone M2 1.2
+type str doesn't define __round__ method
+type str doesn't define __round__ method

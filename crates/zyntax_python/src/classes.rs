@@ -2925,8 +2925,25 @@ fn dynamic_call(module: &Module, method: &str, arity: usize, span: Span) -> Type
         )],
         span,
     ));
-    statements.push(attribute_error(x.clone(), method, span));
-    statements.push(ret(x, span));
+    if method == "__round__" {
+        // `round()` of a number, or the error of anything else.
+        let value = if arity == 0 {
+            call("zb_any_round", vec![x], Ty::Object, span)
+        } else {
+            let digits = Val {
+                node: var(intern("a0"), Ty::Object, span),
+                ty: Ty::Object,
+            };
+            let mut lowerer = scratch_with(module, &[]);
+            let digits = lowerer.coerce(digits, Ty::Int);
+            statements.append(&mut lowerer.hoisted);
+            call("zb_any_round_digits", vec![x, digits], Ty::Object, span)
+        };
+        statements.push(ret(value, span));
+    } else {
+        statements.push(attribute_error(x.clone(), method, span));
+        statements.push(ret(x, span));
+    }
     function(
         &callm_name(method, arity),
         params,
