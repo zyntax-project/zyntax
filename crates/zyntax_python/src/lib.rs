@@ -78,6 +78,7 @@ mod typing;
 mod unbound;
 mod unpack;
 mod varargs;
+mod vars;
 mod walk;
 mod walrus;
 mod widen;
@@ -665,6 +666,8 @@ fn parse_program_once(
     let prelude_source = prelude::source(&names, embedded, slices);
     let has_range = names.iter().any(|n| n.contains("range")) && !binds_range;
     let has_iter = names.iter().any(|n| n.contains("iter"));
+    let has_vars = (names.iter()).any(|n| n.contains("vars") || n.contains("__dict__"));
+    let names_attributes = names.iter().any(|n| n.contains("setattr"));
     let has_walrus = names.iter().any(|n| n.contains(":="));
     // The program's source files: the main file first, then each module
     // in the order it was loaded; a span names its file by that index.
@@ -734,6 +737,16 @@ fn parse_program_once(
     }
     let tuples = namedtuple::rewrite(&mut statements, &mut origins, slices);
     enums::rewrite(&mut statements, &mut origins);
+    if has_vars {
+        vars::rewrite(&mut statements, &mut origins, |origin| {
+            origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+        });
+    }
+    if has_vars || names_attributes {
+        vars::declare_named(&mut statements, &origins, |origin| {
+            origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
+        });
+    }
     class_body::rewrite(&mut statements, &origins, |origin| {
         origin.is_none_or(|m| m != PRELUDE && !libraries.contains(m))
     });

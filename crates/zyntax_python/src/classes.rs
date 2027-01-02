@@ -571,7 +571,7 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
         // Any attribute the program's classes have may be the one named.
         for (c, class) in module.classes.iter().enumerate() {
             for (attr, _) in &class.fields {
-                if crate::presence::of_slot(attr).is_some() {
+                if attr.contains('$') {
                     continue;
                 }
                 module.attr_reads.borrow_mut().insert(attr.to_string());
@@ -600,7 +600,7 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     if module.raw_named.get() {
         for class in &module.classes {
             for (attr, _) in &class.fields {
-                if crate::presence::of_slot(attr).is_some() {
+                if attr.contains('$') {
                     continue;
                 }
                 module.raw_writes.borrow_mut().insert(attr.to_string());
@@ -644,6 +644,9 @@ pub(crate) fn generated(module: &Module) -> Vec<TypedFunction> {
     }
     if module.class_texts.get() {
         out.push(class_text_hook(module, span));
+    }
+    if module.field_names.get() {
+        out.push(fields_hook(module, span));
     }
     if module.clones.get() {
         out.push(clone_hook(module, span));
@@ -972,6 +975,12 @@ fn blank_instance(
     for (name, ty) in &class.fields {
         let value = if name == "$class" {
             tag.clone()
+        } else if crate::presence::is_own_slot(name) {
+            node(
+                TypedExpression::Literal(TypedLiteral::Bool(false)),
+                Ty::Bool,
+                span,
+            )
         } else if let Some(attr) = crate::presence::of_slot(name) {
             // What the class has under the name is there from the start.
             node(
@@ -2201,6 +2210,81 @@ fn is_enum(module: &Module, k: usize) -> bool {
     module
         .globals
         .contains_key(format!("{file}__enum_members_{own}").as_str())
+}
+
+/// `__fields__(x)`; see [`crate::vars::FIELDS`].
+fn fields_hook(module: &Module, span: Span) -> TypedFunction {
+    let x = var(intern("x"), Ty::Object, span);
+    let names = || var(intern("names"), Ty::Str, span);
+    let of_program = |k: usize| {
+        let module = module.classes[k].module.as_deref();
+        !module.is_some_and(|m| m == crate::PRELUDE || crate::modules::bundled(m).is_some())
+    };
+    let mut statements = per_class(
+        module,
+        x.clone(),
+        |c| of_program(c) && !is_enum(module, c),
+        |lowerer, c, obj| {
+            let fields = &module.classes[c].fields;
+            let has = |f: &str| fields.iter().any(|(n, _)| *n == f);
+            let of_library = |attr: &str| {
+                let mut at = module.classes[c].base;
+                while let Some(b) = at {
+                    if !of_program(b) && module.field_exact(b, attr).is_some() {
+                        return true;
+                    }
+                    at = module.classes[b].base;
+                }
+                false
+            };
+            let mut out = vec![let_("names", Ty::Str, str_lit("", span), span)];
+            for (attr, _) in fields {
+                let hidden = attr.contains('$') || attr.ends_with(crate::callables::CACHED);
+                if hidden || of_library(attr) {
+                    continue;
+                }
+                let more = binary(
+                    BinaryOp::Add,
+                    names(),
+                    str_lit(&format!("{attr},"), span),
+                    Ty::Str,
+                    span,
+                );
+                let add = stmt(
+                    binary(BinaryOp::Assign, names(), more, Ty::None, span),
+                    span,
+                );
+                let slots = [crate::presence::own_slot(attr), crate::presence::slot(attr)];
+                out.push(match slots.iter().find(|s| has(s)) {
+                    Some(slot) => when(lowerer.bool_field(&obj, slot, span), vec![add], span),
+                    None => add,
+                });
+            }
+            out.push(ret(names(), span));
+            out
+        },
+        span,
+    );
+    statements.push(stmt(
+        call(
+            "zb_fatal",
+            vec![
+                str_lit("TypeError", span),
+                str_lit("vars() argument must have __dict__ attribute", span),
+            ],
+            Ty::None,
+            span,
+        ),
+        span,
+    ));
+    statements.push(ret(str_lit("", span), span));
+    function(
+        crate::vars::FIELDS,
+        vec![param("x", Ty::Object, span)],
+        Ty::Str,
+        statements,
+        span,
+    )
 }
 
 /// `__clone__(x)`; see [`crate::builtin_calls::CLONE`].

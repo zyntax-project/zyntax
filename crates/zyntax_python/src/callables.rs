@@ -363,7 +363,11 @@ fn parse(source: &str) -> Vec<py::Stmt> {
 
 /// `source` parsed with every node at `at` and the names in `fill`
 /// replaced by what they stand for.
-fn parse_at(source: &str, at: TextRange, fill: HashMap<String, py::Expr>) -> Vec<py::Stmt> {
+pub(crate) fn parse_at(
+    source: &str,
+    at: TextRange,
+    fill: HashMap<String, py::Expr>,
+) -> Vec<py::Stmt> {
     let mut stmts = parse(source);
     let fill = Fill(fill);
     for s in stmts.iter_mut() {

@@ -2989,7 +2989,10 @@ impl<'m> Lowerer<'m> {
                 || self.module.shared_attr(c, attr).is_some()
                 || self.module.method_owner(c, attr).is_some()
         };
-        if attr.starts_with("__") || self.module.class_range(k).any(held) {
+        if attr.starts_with("__")
+            || self.module.stores_by_name.get()
+            || self.module.class_range(k).any(held)
+        {
             return None;
         }
         self.program_class(k)
@@ -15316,6 +15319,15 @@ impl<'m> Lowerer<'m> {
                     };
                     return Ok(self.guard(v, span));
                 }
+                crate::vars::FIELDS => {
+                    self.module.field_names.set(true);
+                    let given = vec![self.expr_as(&args[0], Ty::Object)?];
+                    let v = Val {
+                        node: call(name, given, Ty::Str, span),
+                        ty: Ty::Str,
+                    };
+                    return Ok(self.guard(v, span));
+                }
                 name @ (crate::builtin_calls::CLONE | crate::builtin_calls::DEEPEN) => {
                     self.module.clones.set(true);
                     let given = args
@@ -19653,7 +19665,7 @@ impl<'m> Lowerer<'m> {
                 let stored = field_storage(ty);
                 let mut value = self.field_in(value, ty);
                 let mut object = object;
-                if self.slot_of(k as usize, attr) {
+                if self.marks_store(k as usize, attr) {
                     // Making the value may ask whether the attribute is there.
                     let mut pre = Vec::new();
                     object = self.hold(object, &mut pre, span);
@@ -21036,11 +21048,19 @@ impl<'m> Lowerer<'m> {
         fields.any(|(f, _)| crate::presence::of_slot(f) == Some(attr))
     }
 
-    fn slot_field(&self, object: &Node, attr: &str, span: Span) -> Node {
+    /// Whether a store of `attr` on an instance of class `k` is noted.
+    fn marks_store(&self, k: usize, attr: &str) -> bool {
+        let own = crate::presence::own_slot(attr);
+        self.slot_of(k, attr)
+            || self.module.field_names.get()
+                && self.module.classes[k].fields.iter().any(|(f, _)| *f == own)
+    }
+
+    pub(crate) fn bool_field(&self, object: &Node, field: &str, span: Span) -> Node {
         node(
             TypedExpression::Field(TypedFieldAccess {
                 object: Box::new(object.clone()),
-                field: intern(&crate::presence::slot(attr)),
+                field: intern(field),
             }),
             Ty::Bool,
             span,
@@ -21057,7 +21077,7 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Option<Node> {
         self.slot_of(k, attr)
-            .then(|| self.slot_field(object, attr, span))
+            .then(|| self.bool_field(object, &crate::presence::slot(attr), span))
     }
 
     /// The statement that says `object` has the attribute `attr`, or has it
@@ -21070,7 +21090,14 @@ impl<'m> Lowerer<'m> {
         there: bool,
         span: Span,
     ) -> Option<Stmt> {
-        let slot = self.is_stored(object, k, attr, span)?;
+        // Of a class attribute, whether the instance stored its own.
+        let own = crate::presence::own_slot(attr);
+        let mut fields = self.module.classes[k].fields.iter();
+        let slot = match self.is_stored(object, k, attr, span) {
+            Some(slot) => slot,
+            None if fields.any(|(f, _)| *f == own) => self.bool_field(object, &own, span),
+            None => return None,
+        };
         let there = node(
             TypedExpression::Literal(TypedLiteral::Bool(there)),
             Ty::Bool,

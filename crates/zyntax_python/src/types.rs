@@ -1890,6 +1890,11 @@ pub(crate) struct Module {
     pub(crate) generators_raise: std::cell::Cell<bool>,
     /// Whether instances are copied field by field.
     pub(crate) clones: std::cell::Cell<bool>,
+    /// Whether the program stores attributes by names it computes on
+    /// objects other than a method's own, so that one may have any.
+    pub(crate) stores_by_name: std::cell::Cell<bool>,
+    /// Whether the program asks an instance for its attributes' names.
+    pub(crate) field_names: std::cell::Cell<bool>,
     /// Attribute names `hasattr` asks of dynamic receivers.
     pub(crate) attr_probes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) dyn_methods: std::cell::RefCell<std::collections::BTreeSet<(String, usize)>>,
@@ -10972,6 +10977,7 @@ impl Typer<'_> {
             },
             crate::protocol::RAW_SET | crate::builtin_calls::DEEPEN => Ty::None,
             crate::builtin_calls::CLONE => Ty::Object,
+            crate::vars::FIELDS => Ty::Str,
             crate::builtin_calls::LIKE => match args.first() {
                 Some(py::Expr::Call(made)) => self.copied(made),
                 _ => Ty::Object,

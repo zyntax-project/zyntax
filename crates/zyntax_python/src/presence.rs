@@ -7,7 +7,7 @@
 
 use crate::types::{Item, Module, Ty};
 use ruff_python_ast as py;
-use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// What the slot saying whether attribute `a` is there is called after `a`.
@@ -15,6 +15,18 @@ const STORED: &str = "$set";
 
 pub(crate) fn slot(attr: &str) -> String {
     format!("{attr}{STORED}")
+}
+
+/// What ends the slot saying whether an instance stored an attribute its
+/// class has too.
+const OWN: &str = "$own";
+
+pub(crate) fn own_slot(attr: &str) -> String {
+    format!("{attr}{OWN}")
+}
+
+pub(crate) fn is_own_slot(field: &str) -> bool {
+    field.ends_with(OWN)
 }
 
 /// The attribute that `field` is the slot of.
@@ -36,12 +48,20 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
     if !(0..count).any(own) {
         return;
     }
-    let mut deleted = Deleted(Names::default());
+    let mut deleted = Deleted {
+        names: Names::default(),
+        this: None,
+        by_name: false,
+    };
     for s in entry {
         deleted.visit_stmt(s);
     }
     let mut methods: HashMap<(usize, &str), &Item<'_>> = HashMap::default();
     for item in items {
+        let first = item.def.parameters.iter_non_variadic_params().next();
+        deleted.this = first
+            .filter(|_| item.class.is_some())
+            .map(|p| p.parameter.name.to_string());
         for s in &item.def.body {
             deleted.visit_stmt(s);
         }
@@ -50,6 +70,11 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
         }
     }
     let mut slots: Vec<Vec<String>> = vec![Vec::new(); count];
+    // Only a program that lists an instance's attributes asks which it
+    // stored of those its class has.
+    let lists = items.iter().any(|i| i.name == crate::vars::DICT);
+    module.field_names.set(lists);
+    module.stores_by_name.set(deleted.by_name);
     let mut stored: Vec<Option<Names>> = vec![None; count];
     for top in 0..count {
         if !own(top) {
@@ -64,8 +89,11 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
             if inherited || name.contains('$') || name.ends_with(crate::callables::CACHED) {
                 continue;
             }
+            let mut of_class = false;
             let lacks = module.class_range(top).any(|k| {
-                if module.shared_attr(k, name).is_some() {
+                let shared = module.shared_attr(k, name).is_some();
+                of_class |= shared;
+                if shared && !lists {
                     return false;
                 }
                 let stored = stored[k].get_or_insert_with(|| {
@@ -79,7 +107,9 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
                 });
                 !stored.contains(name.as_str())
             });
-            if lacks || deleted.0.contains(name.as_str()) {
+            if lacks && of_class {
+                slots[top].push(own_slot(name));
+            } else if lacks || deleted.names.contains(name.as_str()) {
                 slots[top].push(slot(name));
             }
         }
@@ -96,15 +126,33 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
     crate::types::normalize_layouts(&mut module.classes);
 }
 
-/// The attributes `del` takes off an object.
-struct Deleted(Names);
+/// The attributes `del` takes off an object, and whether any is stored by
+/// a name the program computes on an object that is not `this`.
+struct Deleted {
+    names: Names,
+    this: Option<String>,
+    by_name: bool,
+}
 
 impl<'a> Visitor<'a> for Deleted {
+    fn visit_expr(&mut self, e: &'a py::Expr) {
+        if let py::Expr::Call(c) = e
+            && matches!(&*c.func, py::Expr::Name(n) if n.id.as_str() == "setattr")
+            && let [of, name, _] = &*c.arguments.args
+            && !name.is_string_literal_expr()
+        {
+            let this =
+                matches!(of, py::Expr::Name(n) if Some(n.id.as_str()) == self.this.as_deref());
+            self.by_name |= !this;
+        }
+        walk_expr(self, e);
+    }
+
     fn visit_stmt(&mut self, s: &'a py::Stmt) {
         if let py::Stmt::Delete(d) = s {
             for t in &d.targets {
                 if let py::Expr::Attribute(a) = t {
-                    self.0.insert(a.attr.to_string());
+                    self.names.insert(a.attr.to_string());
                 }
             }
         }

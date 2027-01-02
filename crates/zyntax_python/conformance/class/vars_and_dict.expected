@@ -1,0 +1,8 @@
+Point(x=1, y=[2, 3]) Point(x=4) {'x': 1, 'y': [2, 3]} 1
+True False False ['x', 'y']
+{'x': 1, 'y': [2, 3], 'kind': 'other'} point 3
+{"x": 1, "y": 2} {'x': 7, 'z': 1}
+Point(x=5, y=6)
+3 n False {'depth': 3, 'name': 'n'}
+'Options' object has no attribute 'size'
+1 [2] 2.5 0 no
