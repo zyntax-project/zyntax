@@ -2570,6 +2570,27 @@ fn lower_inst(
                         sig,
                     });
                 }
+                HirCallable::Intrinsic(crate::hir::Intrinsic::IntExit) => {
+                    let ret = result
+                        .and_then(|r| reg_of.get(&r).copied())
+                        .and_then(|r| cf.reg_types.get(r as usize).cloned())
+                        .unwrap_or(HirType::Void);
+                    let fn_ptr_reg = cf.args_pool[args_idx as usize].remove(0);
+                    let params: Vec<HirType> = cf.args_pool[args_idx as usize]
+                        .iter()
+                        .map(|r| cf.reg_types[*r as usize].clone())
+                        .collect();
+                    let sig = cf.sig_pool.len() as u32;
+                    cf.sig_pool.push(NativeSig::of_site(params, ret));
+                    cf.sig_thunks.push(Default::default());
+                    cf.code.push(Op::CallIndirect {
+                        dst,
+                        has_dst,
+                        fn_ptr_reg,
+                        args: args_idx,
+                        sig,
+                    });
+                }
                 HirCallable::Intrinsic(crate::hir::Intrinsic::Malloc) => {
                     // First arg carries the size in bytes.
                     let size_reg = cf

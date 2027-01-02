@@ -1809,14 +1809,9 @@ fn consider_live_in(
         return;
     }
     if let Some(value) = function.values.get(&used) {
-        match &value.kind {
-            crate::hir::HirValueKind::Constant(_)
-            | crate::hir::HirValueKind::Undef
-            | crate::hir::HirValueKind::Global(_) => return,
-            _ => {
-                live_ins.push(used);
-                live_in_types.push(value.ty.clone());
-            }
+        if travels(function, used) {
+            live_ins.push(used);
+            live_in_types.push(value.ty.clone());
         }
     }
     // Unknown HirId — silently drop. The helper compile will fail later
@@ -1902,6 +1897,154 @@ fn layout_supports(inst: &crate::hir::HirInstruction) -> bool {
             | I::VectorStore { .. }
             | I::VectorUnaryOp { .. }
             | I::VectorMinMax { .. }
+    )
+}
+
+/// Whether every instruction of `function` is one a resumed region holds.
+pub(crate) fn region_supported(function: &HirFunction) -> bool {
+    function
+        .blocks
+        .values()
+        .all(|b| b.instructions.iter().all(layout_supports))
+}
+
+/// The values live where each block of a function is entered: those a
+/// region entered there alone would take from outside it. A layout finds
+/// them for one header by walking its region; this finds them for every
+/// block at once.
+pub(crate) struct LiveValues {
+    ids: Vec<HirId>,
+    words: usize,
+    block_at: crate::hir::IdHashMap<HirId, usize>,
+    /// `words` words per block.
+    live_in: Vec<u64>,
+}
+
+impl LiveValues {
+    pub(crate) fn compute(function: &HirFunction) -> Self {
+        let order = blocks_reachable_from_in_rpo(function, function.entry_block);
+        let block_at: crate::hir::IdHashMap<HirId, usize> =
+            order.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+        // What has no block here is a parameter.
+        let mut defined: crate::hir::IdHashMap<HirId, usize> = Default::default();
+        for (i, b) in order.iter().enumerate() {
+            let block = &function.blocks[b];
+            defined.extend(block.phis.iter().map(|p| (p.result, i)));
+            let results = block.instructions.iter().filter_map(|x| x.result_id());
+            defined.extend(results.map(|r| (r, i)));
+        }
+        // A value read only where it is made is live at no entry.
+        let mut at: crate::hir::IdHashMap<HirId, usize> = Default::default();
+        let mut ids: Vec<HirId> = Vec::new();
+        let mut reads: Vec<(usize, usize)> = Vec::new();
+        let mut leaves: Vec<(usize, usize)> = Vec::new();
+        let mut note = |v: HirId, b: usize, to: &mut Vec<(usize, usize)>| {
+            if defined.get(&v) == Some(&b) || !travels(function, v) {
+                return;
+            }
+            let i = *at.entry(v).or_insert_with(|| {
+                ids.push(v);
+                ids.len() - 1
+            });
+            to.push((b, i));
+        };
+        for (i, b) in order.iter().enumerate() {
+            let block = &function.blocks[b];
+            for inst in &block.instructions {
+                inst.for_each_operand(|v| note(v, i, &mut reads));
+            }
+            for v in terminator_uses(&block.terminator) {
+                note(v, i, &mut reads);
+            }
+            for (v, from) in block.phis.iter().flat_map(|p| &p.incoming) {
+                if let Some(&from) = block_at.get(from) {
+                    note(*v, from, &mut leaves);
+                }
+            }
+        }
+        let words = ids.len().div_ceil(64);
+        let mut live_in = vec![0u64; words * order.len()];
+        let mut made = vec![0u64; words * order.len()];
+        for (b, i) in reads.into_iter().chain(leaves) {
+            live_in[b * words + i / 64] |= 1 << (i % 64);
+        }
+        for (i, v) in ids.iter().enumerate() {
+            if let Some(b) = defined.get(v) {
+                made[b * words + i / 64] |= 1 << (i % 64);
+            }
+        }
+        let successors: Vec<smallvec::SmallVec<[usize; 4]>> = order
+            .iter()
+            .map(|b| {
+                successors_of(&function.blocks[b].terminator)
+                    .iter()
+                    .filter_map(|s| block_at.get(s).copied())
+                    .collect()
+            })
+            .collect();
+        let mut changed = words > 0;
+        while changed {
+            changed = false;
+            for b in (0..order.len()).rev() {
+                for &s in &successors[b] {
+                    for w in 0..words {
+                        let new = live_in[s * words + w] & !made[b * words + w];
+                        let old = &mut live_in[b * words + w];
+                        if new & !*old != 0 {
+                            *old |= new;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            ids,
+            words,
+            block_at,
+            live_in,
+        }
+    }
+
+    /// The values live along the edge `from -> to`, what `to`'s phis take
+    /// from it included. `None` where nothing reaches `to`, or where a value
+    /// has no type.
+    pub(crate) fn on_edge(
+        &self,
+        function: &HirFunction,
+        from: HirId,
+        to: HirId,
+    ) -> Option<Vec<HirId>> {
+        let b = *self.block_at.get(&to)?;
+        let mut live: Vec<HirId> = Vec::new();
+        for w in 0..self.words {
+            let mut bits = self.live_in[b * self.words + w];
+            while bits != 0 {
+                live.push(self.ids[w * 64 + bits.trailing_zeros() as usize]);
+                bits &= bits - 1;
+            }
+        }
+        for (v, pred) in function.blocks[&to].phis.iter().flat_map(|p| &p.incoming) {
+            if *pred == from && travels(function, *v) && !live.contains(v) {
+                live.push(*v);
+            }
+        }
+        live.iter()
+            .all(|v| function.values.contains_key(v))
+            .then_some(live)
+    }
+}
+
+/// Whether `value` has to be handed to a region: a constant and a global's
+/// address are made again there.
+fn travels(function: &HirFunction, value: HirId) -> bool {
+    !matches!(
+        function.values.get(&value).map(|v| &v.kind),
+        Some(
+            crate::hir::HirValueKind::Constant(_)
+                | crate::hir::HirValueKind::Undef
+                | crate::hir::HirValueKind::Global(_)
+        )
     )
 }
 

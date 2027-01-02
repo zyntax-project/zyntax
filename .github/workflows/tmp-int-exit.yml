@@ -1,0 +1,51 @@
+name: tmp int exit
+on:
+  push:
+    branches: [tmp-int-exit]
+concurrency: { group: tmp-int-exit, cancel-in-progress: true }
+permissions:
+  contents: read
+env:
+  RUST_MIN_STACK: 134217728
+  CARGO_TERM_COLOR: never
+jobs:
+  suite:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: lint and compiler
+            run: |
+              r=0
+              cargo fmt --all -- --check || r=1
+              cargo clippy --workspace --all-targets -- -D warnings || r=1
+              cargo test -p zyntax_compiler --features llvm-backend --lib --tests --no-fail-fast || r=1
+              exit $r
+          - name: python
+            run: |
+              r=0
+              # What the exits are in, per program of the speed suite.
+              cargo build --release -p zyntax_python --features llvm-backend --bin zypy || exit 1
+              python3 .github/scripts/int_exit_counts.py target/release/zypy
+              cargo test --release -p zyntax_python --features llvm-backend --lib --bins --tests --no-fail-fast || r=1
+              ZYPY_LLVM=1 cargo test --release -p zyntax_python --features llvm-backend --test conformance --no-fail-fast || r=1
+              ZYNTAX_CHECK_HIR_USES=1 cargo test --release -p zyntax_python --features llvm-backend --test conformance --no-fail-fast || r=1
+              exit $r
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 all
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          sudo apt-get install -y libffi-dev zlib1g-dev libzstd-dev
+      - name: Run
+        shell: bash {0}
+        run: ${{ matrix.run }}

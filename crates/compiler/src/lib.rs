@@ -77,6 +77,7 @@ pub mod host_heap; // A host's heap and collector behind the allocation entry po
 pub mod immix_heap; // An Immix-style heap behind the host-heap seam
 pub mod inline;
 pub mod instantiate; // Concrete copies of generic declarations, before lowering
+pub mod int_exit; // Exits from fast int code to another body
 pub mod interned; // The boxes every program shares
 pub mod jump_thread; // Branches on a phi of constants, taken by the predecessors
 mod known_bits;
@@ -2059,6 +2060,7 @@ pub fn run_snapshot_opts_cancellable(
 pub fn mark_optimized(module: &mut HirModule) {
     for func in module.functions.values_mut() {
         func.attributes.optimized = true;
+        func.attributes.int_exits = true;
     }
 }
 
@@ -2208,6 +2210,10 @@ fn run_interp_safe_opts_with(
     stats.alloca_promote.promoted += ap.promoted;
     stats.alloca_promote.kept_on_stack += ap.kept_on_stack;
     stats.alloca_promote.skipped_unsupported += ap.skipped_unsupported;
+
+    int_exit::run_module(module);
+    checkpoint!("int_exit");
+    check_hir_uses(module, "int_exit");
 
     // Ahead of the sweep, whose every pass walks what is left.
     exit_merge::run_module(module);

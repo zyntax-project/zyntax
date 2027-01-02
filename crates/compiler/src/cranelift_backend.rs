@@ -3866,6 +3866,13 @@ impl CraneliftBackend {
             for hir_block_id in &block_order {
                 let cranelift_block = builder.create_block();
                 block_map.insert(*hir_block_id, cranelift_block);
+                if function
+                    .blocks
+                    .get(hir_block_id)
+                    .is_some_and(|b| crate::int_exit::is_way_out(function, b))
+                {
+                    builder.set_cold_block(cranelift_block);
+                }
 
                 // Add block parameters for phi nodes. Each phi's value is
                 // known now, so a use laid out ahead of its block finds it.
@@ -5104,6 +5111,32 @@ impl CraneliftBackend {
                                                 delta,
                                             )?;
                                             ptr
+                                        }
+                                        Intrinsic::IntExit => {
+                                            let Some((&target, rest)) = arg_values.split_first()
+                                            else {
+                                                continue;
+                                            };
+                                            let mut sig = self.module.make_signature();
+                                            sig.params.extend(rest.iter().map(|v| {
+                                                cranelift_codegen::ir::AbiParam::new(
+                                                    builder.func.dfg.value_type(*v),
+                                                )
+                                            }));
+                                            if result.is_some() {
+                                                sig.returns.push(
+                                                    cranelift_codegen::ir::AbiParam::new(
+                                                        types::I64,
+                                                    ),
+                                                );
+                                            }
+                                            let sig = builder.import_signature(sig);
+                                            let call =
+                                                builder.ins().call_indirect(sig, target, rest);
+                                            match builder.inst_results(call).first() {
+                                                Some(&v) => v,
+                                                None => continue,
+                                            }
                                         }
                                         // Destructor dispatch needs a type behind the
                                         // pointer; until then dropping is releasing.

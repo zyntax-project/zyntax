@@ -1251,6 +1251,18 @@ fn parse_program_once(
         Type::Unknown,
         Span::new(0, 0),
     ));
+    // Where fast code goes when an int leaves its word; see the module named.
+    declarations.push(TypedNode::new(
+        TypedDeclaration::Variable(TypedVariable {
+            name: intern(zyntax_compiler::int_exit::HOOK),
+            ty: lower::ir(types::Ty::Int),
+            mutability: Mutability::Mutable,
+            initializer: None,
+            visibility: Visibility::Public,
+        }),
+        Type::Unknown,
+        Span::new(0, 0),
+    ));
     for (name, ty) in &inferred.globals {
         let stored = lower::Lowerer::storage(*ty);
         declarations.push(TypedNode::new(

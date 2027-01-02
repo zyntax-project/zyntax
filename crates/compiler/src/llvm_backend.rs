@@ -5292,6 +5292,42 @@ impl<'ctx> LLVMBackend<'ctx> {
                     )),
                 }
             }
+            HirCallable::Intrinsic(crate::hir::Intrinsic::IntExit) => {
+                let Some((target, rest)) = args.split_first() else {
+                    return Err(CompilerError::CodeGen("an exit to nowhere".to_string()));
+                };
+                let target = self.builder.build_int_to_ptr(
+                    self.get_value(*target)?.into_int_value(),
+                    self.context.ptr_type(AddressSpace::default()),
+                    "exit_to",
+                )?;
+                let values: Vec<BasicValueEnum> = rest
+                    .iter()
+                    .map(|arg| self.get_value(*arg))
+                    .collect::<CompilerResult<Vec<_>>>()?;
+                let params: Vec<BasicMetadataTypeEnum> =
+                    values.iter().map(|v| v.get_type().into()).collect();
+                let values: Vec<BasicMetadataValueEnum> =
+                    values.into_iter().map(|v| v.into()).collect();
+                let fn_type = if expects_value {
+                    self.context.i64_type().fn_type(&params, false)
+                } else {
+                    self.context.void_type().fn_type(&params, false)
+                };
+                let call = self
+                    .builder
+                    .build_indirect_call(fn_type, target, &values, "int_exit")?;
+                match call.try_as_basic_value() {
+                    ValueKind::Basic(value) => {
+                        let want = match result_ty {
+                            Some(ty) => self.translate_type(ty)?,
+                            None => value.get_type(),
+                        };
+                        Ok(self.reinterpret_int_ptr(value, want)?.unwrap_or(value))
+                    }
+                    ValueKind::Instruction(_) => Ok(self.context.i32_type().const_zero().into()),
+                }
+            }
             HirCallable::Intrinsic(intrinsic) => self.compile_intrinsic(*intrinsic, args),
             HirCallable::Symbol(symbol_name) => {
                 // Call external runtime symbol by name (e.g., "$IO$println")
@@ -6235,7 +6271,7 @@ impl<'ctx> LLVMBackend<'ctx> {
                 )))
             }
 
-            ClosureToZrtl | BoxToZrtl | PrimitiveToBox | TypeTagOf => {
+            ClosureToZrtl | BoxToZrtl | PrimitiveToBox | TypeTagOf | IntExit => {
                 Err(CompilerError::CodeGen(format!(
                     "Intrinsic {:?} not yet implemented in LLVM backend",
                     intrinsic

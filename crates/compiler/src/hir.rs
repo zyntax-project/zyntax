@@ -2503,6 +2503,9 @@ pub struct FunctionAttributes {
     /// runtime function.
     #[serde(default)]
     pub returns_nonnull: bool,
+    /// The body has been through [`crate::int_exit`], or is not to go.
+    #[serde(default)]
+    pub int_exits: bool,
     /// On a signature shell standing for a body kept elsewhere, what
     /// that body refers to.
     #[serde(default)]
@@ -2775,6 +2778,11 @@ pub enum Intrinsic {
     /// Get type tag for a type: () -> i32
     /// Computes ZRTL TypeTag from HIR type
     TypeTagOf,
+    /// Leave this body for another that goes on from here:
+    /// `(target, site, live values...)`. Calls `target` with the rest. The
+    /// result is an int, or the address of a result of any other type. See
+    /// [`crate::int_exit`].
+    IntExit,
 }
 
 /// Local variable

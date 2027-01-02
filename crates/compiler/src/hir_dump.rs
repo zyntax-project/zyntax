@@ -371,6 +371,7 @@ fn fmt_intrinsic(i: &Intrinsic) -> &'static str {
         Intrinsic::BoxToZrtl => "box_to_zrtl",
         Intrinsic::PrimitiveToBox => "primitive_to_box",
         Intrinsic::TypeTagOf => "type_tag_of",
+        Intrinsic::IntExit => "int_exit",
     }
 }
 

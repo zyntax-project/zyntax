@@ -187,7 +187,11 @@ pub struct InlineStats {
 /// Sum of all `block.instructions.len()` across a function. Used by
 /// the caller-budget check to predict post-inline size.
 fn count_insts(function: &HirFunction) -> usize {
-    function.blocks.values().map(|b| b.instructions.len()).sum()
+    function
+        .blocks
+        .values()
+        .map(|b| crate::int_exit::priced(function, b))
+        .sum()
 }
 
 /// Whether `function` is small enough that some call to it may be
@@ -623,7 +627,7 @@ fn classify_recursive(callee: &HirFunction, self_id: HirId, callees: &Callees<'_
     let mut total_insts = 0usize;
     let mut has_alloca = false;
     for block in callee.blocks.values() {
-        total_insts += block.instructions.len();
+        total_insts += crate::int_exit::priced(callee, block);
         for inst in &block.instructions {
             match inst {
                 HirInstruction::Call {
@@ -744,7 +748,9 @@ fn is_real_call(inst: &HirInstruction, callees: &Callees<'_>) -> bool {
             is_plain_call_intrinsic(*i)
                 && !matches!(
                     i,
-                    crate::hir::Intrinsic::Malloc | crate::hir::Intrinsic::Free
+                    crate::hir::Intrinsic::Malloc
+                        | crate::hir::Intrinsic::Free
+                        | crate::hir::Intrinsic::IntExit
                 )
         }
         _ => false,
@@ -774,7 +780,7 @@ fn hot_body(
         if cold.contains(id) {
             continue;
         }
-        insts += block.instructions.len();
+        insts += crate::int_exit::priced(callee, block);
         calls |= block.instructions.iter().any(&is_call);
     }
     HotBody { insts, calls }
@@ -920,7 +926,7 @@ fn blocks_leading_to_cold(f: &HirFunction, callees: &Callees<'_>) -> HashSet<Hir
                     ..
                 } if callees.get(fid).is_some_and(|c| c.attributes.cold)
             )
-        })
+        }) || crate::int_exit::is_exit(block)
     };
     // Greatest fixpoint from every block cold: a block stays cold if it
     // calls a cold function itself or all of its successors stay cold.
@@ -1550,6 +1556,7 @@ fn is_plain_call_intrinsic(i: crate::hir::Intrinsic) -> bool {
             | DecRef
             | Panic
             | Abort
+            | IntExit
     )
 }
 
@@ -1680,7 +1687,7 @@ fn classify(
     let mut total_insts = 0usize;
     let mut callee_has_alloca = false;
     for block in callee.blocks.values() {
-        total_insts += block.instructions.len();
+        total_insts += crate::int_exit::priced(callee, block);
         for inst in &block.instructions {
             match inst {
                 HirInstruction::Call {

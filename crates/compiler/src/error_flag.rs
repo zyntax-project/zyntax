@@ -506,6 +506,8 @@ fn effect_of(inst: &HirInstruction, effects: &HashMap<HirId, Effect>) -> Effect 
             HirCallable::Intrinsic(Intrinsic::Yield | Intrinsic::Await | Intrinsic::Drop) => {
                 Effect::Unknown
             }
+            // The body gone to leaves its own mark for the caller.
+            HirCallable::Intrinsic(Intrinsic::IntExit) => Effect::Sets,
             HirCallable::Intrinsic(_) => Effect::Keeps,
             HirCallable::Symbol(name) if is_leaf_symbol(name) => Effect::Keeps,
             _ => Effect::Unknown,
@@ -614,6 +616,31 @@ fn is_null(f: &HirFunction, id: HirId) -> bool {
                 | HirConstant::U32(0)
         ))
     )
+}
+
+/// The branches of `f` on whether the flag is set: the block, where it goes
+/// when it is, and where when it is not.
+pub(crate) fn checks(f: &HirFunction, flag: HirId) -> Vec<(HirId, HirId, HirId)> {
+    let (effects, nonnull) = (HashMap::default(), HashSet::default());
+    let flow = Flow::new(f, flag, &effects, &nonnull);
+    f.blocks
+        .iter()
+        .filter_map(|(&from, block)| match block.terminator {
+            HirTerminator::CondBranch {
+                condition,
+                true_target,
+                false_target,
+            } if true_target != false_target => {
+                let &(_, is_eq) = flow.compares.get(&condition)?;
+                Some(if is_eq {
+                    (from, false_target, true_target)
+                } else {
+                    (from, true_target, false_target)
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// One function's view of the flag.
@@ -906,6 +933,7 @@ fn reverse_postorder(f: &HirFunction) -> Vec<HirId> {
 /// Send each predecessor that reaches a check block with the flag Set
 /// straight to the check's raising arm.
 fn thread(func: &mut HirFunction, flow: &Flow, sol: &Solution) -> usize {
+    close_arms(func, flow, sol);
     // (pred, check block, raising arm)
     let mut plan: Vec<(HirId, HirId, HirId)> = Vec::new();
     for (&c, block) in &func.blocks {
@@ -1025,6 +1053,113 @@ fn thread(func: &mut HirFunction, flow: &Flow, sol: &Solution) -> usize {
         }
     }
     threaded
+}
+
+/// An exit in a check's raising arm reads values the check block defines.
+/// Each such value becomes a phi of the arm, which an edge that skips the
+/// check can give a value of its own.
+fn close_arms(func: &mut HirFunction, flow: &Flow, sol: &Solution) {
+    if !func.attributes.int_exits {
+        return;
+    }
+    let mut open: Vec<(HirId, HirId)> = Vec::new();
+    for (&c, block) in &func.blocks {
+        let HirTerminator::CondBranch {
+            condition,
+            true_target,
+            false_target,
+        } = block.terminator
+        else {
+            continue;
+        };
+        let Some(&(load, is_eq)) = flow.compares.get(&condition) else {
+            continue;
+        };
+        let arm = if is_eq { false_target } else { true_target };
+        if arm != c
+            && true_target != false_target
+            && func.blocks[&arm].predecessors == [c]
+            && block
+                .predecessors
+                .iter()
+                .any(|p| sol.edges.get(&(*p, c)) == Some(&State::Set))
+            && skippable_check(func, c, load)
+            && uses_escape_past(func, c, arm)
+        {
+            open.push((c, arm));
+        }
+    }
+    if open.is_empty() {
+        return;
+    }
+    let dt = DominatorTree::of(func);
+    for (c, arm) in open {
+        let defs = defs_of(func, c);
+        let region: Vec<HirId> = func
+            .blocks
+            .keys()
+            .copied()
+            .filter(|b| dt.rpo_position(*b).is_some() && dt.dominates(arm, *b))
+            .collect();
+        let inside: HashSet<HirId> = region.iter().copied().collect();
+        let mut read: Vec<HirId> = Vec::new();
+        let mut note = |v: HirId| {
+            if defs.contains(&v) && !read.contains(&v) {
+                read.push(v);
+            }
+        };
+        for b in &region {
+            let block = &func.blocks[b];
+            for inst in &block.instructions {
+                inst.for_each_operand(&mut note);
+            }
+            block.terminator.for_each_operand(&mut note);
+        }
+        for block in func.blocks.values() {
+            for phi in &block.phis {
+                phi.incoming
+                    .iter()
+                    .filter(|(_, from)| inside.contains(from))
+                    .for_each(|(v, _)| note(*v));
+            }
+        }
+        let mut renamed: indexmap::IndexMap<HirId, HirId> = indexmap::IndexMap::new();
+        let mut phis = Vec::new();
+        for v in read {
+            let Some(ty) = func.values.get(&v).map(|v| v.ty.clone()) else {
+                continue;
+            };
+            let result = func.create_value(ty.clone(), HirValueKind::Instruction);
+            phis.push(crate::hir::HirPhi {
+                result,
+                ty,
+                incoming: vec![(v, c)],
+            });
+            renamed.insert(v, result);
+        }
+        if renamed.is_empty() {
+            continue;
+        }
+        for b in &region {
+            let block = &mut func.blocks[b];
+            for inst in &mut block.instructions {
+                inst.replace_uses(&renamed);
+            }
+            block.terminator.replace_uses(&renamed);
+        }
+        for block in func.blocks.values_mut() {
+            for phi in &mut block.phis {
+                for (v, from) in &mut phi.incoming {
+                    if inside.contains(from)
+                        && let Some(new) = renamed.get(v)
+                    {
+                        *v = *new;
+                    }
+                }
+            }
+        }
+        func.blocks[&arm].phis.extend(phis);
+    }
 }
 
 /// Merge blocks a raising arm skips on its way to a check: one per

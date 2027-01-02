@@ -2271,6 +2271,8 @@ fn apply_points(
         }
     }
     let count = after.len() + edges.len();
+    // What an exit was handed is no longer this body's to release.
+    after.retain(|(b, _)| !func.blocks.get(b).is_some_and(crate::int_exit::is_exit));
     after.sort_by(|a, b| b.1.cmp(&a.1));
     for (block, idx) in after {
         insert_free_after(func, block, idx, value, release);
@@ -3206,6 +3208,9 @@ fn classify_inst_use(inst: &HirInstruction, target: HirId, facts: &ModuleFacts) 
                 HirCallable::Intrinsic(
                     Intrinsic::Memcpy | Intrinsic::Memmove | Intrinsic::Memset,
                 ) => UseKind::Use,
+                // The body gone to takes over this one's claims, and only
+                // on the way out.
+                HirCallable::Intrinsic(Intrinsic::IntExit) => UseKind::Use,
                 HirCallable::Symbol(name) if symbol_role(name).is_some_and(|r| r.borrows_args) => {
                     UseKind::Use
                 }
