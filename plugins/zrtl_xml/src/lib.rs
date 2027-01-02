@@ -611,7 +611,9 @@ pub extern "C" fn xml_save(doc_handle: u64, path: StringPtr) -> i32 {
     };
     unsafe { string_free(xml_string) };
 
-    match std::fs::write(path_str, content) {
+    // A named pipe can wait for its reader.
+    let path = zrtl::heap::outside_heap(path_str);
+    match zrtl::heap::blocking(|| std::fs::write(&*path, content)) {
         Ok(()) => 0,
         Err(_) => -1,
     }
