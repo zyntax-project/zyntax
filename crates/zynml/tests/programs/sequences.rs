@@ -1256,6 +1256,18 @@ def main() { println("abc".len()) }
 }
 
 #[test]
+fn a_number_given_a_method_it_has() {
+    refuses(
+        r#"
+impl i64 { def abs(self): i64 { return 7 } }
+
+def main() { println((0 - 3).abs()) }
+"#,
+        &["i64 already has a method 'abs'"],
+    );
+}
+
+#[test]
 fn a_loop_over_a_f64() {
     refuses(
         r#"

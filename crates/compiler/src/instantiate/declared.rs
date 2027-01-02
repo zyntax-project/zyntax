@@ -159,13 +159,15 @@ fn built_in(program: &TypedProgram, ty: &Type) -> Option<(Type, String)> {
         return None;
     }
     let ty = match name.as_str() {
-        "String" => Type::Primitive(PrimitiveType::String),
         "List" => Type::Array {
             element_type: Box::new(Type::Unknown),
             size: None,
             nullability: NullabilityKind::NonNull,
         },
-        _ => ty.clone(),
+        written => match PrimitiveType::from_type_name(written) {
+            Some(primitive) => Type::Primitive(primitive),
+            None => ty.clone(),
+        },
     };
     Some((ty, name))
 }
