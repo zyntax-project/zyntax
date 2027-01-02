@@ -108,3 +108,27 @@ def main() {
         ],
     );
 }
+
+#[test]
+fn a_format_anywhere_a_statement_has_one() {
+    prints(
+        r#"
+effect Ask { def ask(x: i64): i64 }
+handler Ten for Ask { def ask(x: i64): i64 { return x * 10 } }
+@effect(Ask)
+def f(a: i64): i64 { return ask(a) }
+
+def pair(s: String): (String, i64) { return (s, s.len()) }
+
+def main() {
+    let (a, n) = pair(f"q{1 + 1}")
+    println(a + f"{n}")
+    with Ten {
+        let s = f"<{f(4)}>"
+        println(s + "!")
+    }
+}
+"#,
+        &["q22", "<40>!"],
+    );
+}

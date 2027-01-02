@@ -282,6 +282,40 @@ fn walk_statement_children(
                 );
             }
         }
+        TypedStatement::LetPattern(let_stmt) => {
+            walk_expression(
+                &mut let_stmt.initializer,
+                expr_rewrites,
+                ctx,
+                builder,
+                iteration,
+                result,
+                fired_set,
+            );
+        }
+        TypedStatement::With(with) => {
+            for arg in with.handlers.iter_mut().flat_map(|h| &mut h.args) {
+                walk_expression(
+                    arg,
+                    expr_rewrites,
+                    ctx,
+                    builder,
+                    iteration,
+                    result,
+                    fired_set,
+                );
+            }
+            walk_block(
+                &mut with.body,
+                expr_rewrites,
+                &[],
+                ctx,
+                builder,
+                iteration,
+                result,
+                fired_set,
+            );
+        }
         TypedStatement::Return(Some(expr)) => {
             walk_expression(
                 expr,
