@@ -1,0 +1,125 @@
+name: tmp zseq
+on:
+  push:
+    branches: [tmp-zseq]
+concurrency: { group: tmp-zseq, cancel-in-progress: true }
+permissions:
+  contents: read
+env:
+  RUST_MIN_STACK: 134217728
+  CARGO_TERM_COLOR: never
+jobs:
+  ws-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-programs, cache-on-failure: true }
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+  typescript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [ws-linux]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-programs, cache-on-failure: true }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: cargo build -p zyntax_ts
+      - run: npm ci --prefix crates/zyntax_ts/conformance --ignore-scripts
+      - run: python3 -m unittest discover -s crates/zyntax_ts/conformance -p test_harness.py
+      - run: python3 crates/zyntax_ts/conformance/run.py --live
+      - run: python3 crates/zyntax_ts/conformance/fetch_upstream.py "$RUNNER_TEMP/typescript-conformance"
+      - run: >-
+          python3 crates/zyntax_ts/conformance/run.py
+          --upstream "$RUNNER_TEMP/typescript-conformance"
+          --upstream-pin crates/zyntax_ts/conformance/upstream.json
+          --regression-baseline crates/zyntax_ts/conformance/upstream-baseline.json
+          --jobs 4 --profile baseline
+          --out "$RUNNER_TEMP/typescript-upstream-results.json"
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    needs: [typescript]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-wasm, cache-on-failure: true }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: echo ZYNTAX_REQUIRE_WASM_ENGINE=1 >> $GITHUB_ENV
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zyntax_compiler --features wasm-jit --lib wasm_backend
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zyntax_compiler --features wasm-jit --no-fail-fast --test wasm_control_flow --test wasm_program --test aggregate_storage --test wasm_simd_verify --test wasm_random_programs --test tier_agreement --test block_value_control_flow --test interpreter_pointers --test interpreter_wasm_tier
+      - if: ${{ !cancelled() }}
+        run: cargo test -p zyntax_cli --features wasm-backend --test wasm_aot
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 170
+    needs: [chrome]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-win, cache-on-failure: true }
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 170
+    needs: [windows]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-mac, cache-on-failure: true }
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+  chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {}
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: wasm32-unknown-unknown, components: clippy }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: zseq-chrome, cache-on-failure: true }
+      - env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/crates/zyntax_wasm/clippy-wasm32
+        run: cargo clippy -p zyntax_wasm --lib --target wasm32-unknown-unknown -- -A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with: { version: v0.15.1 }
+      - working-directory: crates/zyntax_wasm
+        run: ./build.sh web && ./build.sh node
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - working-directory: crates/zyntax_wasm
+        run: node test/node_smoke.mjs
+      - if: ${{ !cancelled() }}
+        run: REPO=$GITHUB_WORKSPACE node tmpprobe/sweep.mjs
+      - if: ${{ !cancelled() }}
+        working-directory: crates/zyntax_wasm
+        env: { WASM_BINDGEN_USE_BROWSER: "1" }
+        run: wasm-pack test --headless --chrome
