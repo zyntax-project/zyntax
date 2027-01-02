@@ -152,6 +152,23 @@ def main() {
 }
 
 #[test]
+fn arguments_of_128_bits() {
+    prints(
+        r#"
+def g(a: i128, n: i64, b: u128, c: i128): i128 {
+    if n == 0 { return a + c + b as i128 }
+    return g(a * 3, n - 1, b + 1, c - 1)
+}
+def main() {
+    println((g(1000000000000, 30, 5, 7) % 1000000007) as i64)
+    println((g(1, 60, 5, 7) / 1000000000000) as i64)
+}
+"#,
+        &["426122417", "42391158275216203"],
+    );
+}
+
+#[test]
 fn constants_of_128_bits() {
     prints(
         r#"

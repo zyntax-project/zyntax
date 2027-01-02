@@ -865,6 +865,10 @@ fn configured_isa(
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").unwrap();
     flag_builder.set("is_pic", "false").unwrap();
+    // Lets a signature hold a 128-bit integer on x86-64, as LLVM passes one.
+    flag_builder
+        .set("enable_llvm_abi_extensions", "true")
+        .unwrap();
     // A Windows thread's stack is committed a page at a time by touching
     // the guard page below it, so a frame larger than a page has to
     // probe each page in order or it faults past the guard.
