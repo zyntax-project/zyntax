@@ -1108,14 +1108,15 @@ pub fn osr_layout_with(
         return Err(OsrReject::LiveInDoesntFit);
     }
 
-    let loop_ordinal = loop_ordinal_of(function, header).unwrap_or(u64::MAX);
+    let (body_tag, loop_ordinal) = dominators.site_of(function, header);
+    let loop_ordinal = loop_ordinal.unwrap_or(u64::MAX);
     let mut frame = OsrFrame::for_types(&live_in_types);
     let destination = returns_through_destination.then(|| frame.push_pointer());
 
     Ok(OsrLayout {
         header,
         loop_ordinal,
-        body_tag: body_tag(function),
+        body_tag,
         live_ins,
         live_in_types,
         phi_count,
@@ -1135,6 +1136,36 @@ struct RegionDominators {
     order: Vec<HirId>,
     index: crate::hir::IdHashMap<HirId, usize>,
     idom: Vec<usize>,
+    spans: Vec<(u32, u32)>,
+}
+
+/// The span of each node of a dominator tree given as immediate dominators
+/// over a reverse postorder, the root its own: its position in a preorder
+/// of the tree and the end of its subtree there.
+fn tree_spans(idom: &[usize]) -> Vec<(u32, u32)> {
+    let mut size = vec![1u32; idom.len()];
+    for i in (1..idom.len()).rev() {
+        size[idom[i]] += size[i];
+    }
+    let mut next = vec![0u32; idom.len()];
+    let mut spans = vec![(0, 0); idom.len()];
+    for i in 0..idom.len() {
+        let at = if i == 0 {
+            0
+        } else {
+            let at = next[idom[i]];
+            next[idom[i]] += size[i];
+            at
+        };
+        next[i] = at + 1;
+        spans[i] = (at, at + size[i]);
+    }
+    spans
+}
+
+/// Whether the node of span `a` has the node of span `b` in its subtree.
+fn spans_over(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 <= b.0 && b.0 < a.1
 }
 
 /// Each region block's predecessors inside the region, edges into the
@@ -1264,7 +1295,13 @@ impl RegionDominators {
                 }
             }
         }
-        RegionDominators { order, index, idom }
+        let spans = tree_spans(&idom);
+        RegionDominators {
+            order,
+            index,
+            idom,
+            spans,
+        }
     }
 
     /// Whether `a` dominates `b` within the region; false for a block
@@ -1273,16 +1310,7 @@ impl RegionDominators {
         let (Some(&a), Some(&b)) = (self.index.get(&a), self.index.get(&b)) else {
             return false;
         };
-        let mut b = b;
-        loop {
-            if b == a {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = self.idom[b];
-        }
+        spans_over(self.spans[a], self.spans[b])
     }
 }
 
@@ -1877,8 +1905,8 @@ fn layout_supports(inst: &crate::hir::HirInstruction) -> bool {
     )
 }
 
-fn terminator_uses(term: &HirTerminator) -> Vec<HirId> {
-    let mut uses = Vec::new();
+fn terminator_uses(term: &HirTerminator) -> smallvec::SmallVec<[HirId; 2]> {
+    let mut uses = smallvec::SmallVec::new();
     match term {
         HirTerminator::Return { values } => uses.extend(values.iter().copied()),
         HirTerminator::CondBranch { condition, .. } => uses.push(*condition),
@@ -3056,15 +3084,15 @@ pub fn blocks_dominated_by(function: &HirFunction, header: HirId) -> IdSet {
 /// dominated by every block, so an edge from one never reads as a
 /// forward edge into a loop.
 pub struct Dominators {
-    /// Reachable blocks in reverse postorder.
-    order: Vec<HirId>,
-    /// Position in `order` of each reachable block.
+    /// Position of each reachable block in a reverse postorder.
     index: crate::hir::IdHashMap<HirId, usize>,
-    /// Immediate dominator of each block in `order`, by position; the
-    /// entry is its own.
-    idom: Vec<usize>,
+    /// Each block's span in the dominator tree, by that position.
+    spans: Vec<(u32, u32)>,
     /// Every block of the function, for the unreachable ones.
     all: Vec<HirId>,
+    /// The function's [`body_tag`] and loop headers, which every layout of
+    /// its loops names.
+    identity: std::cell::OnceCell<(u16, Vec<HirId>)>,
 }
 
 impl Dominators {
@@ -3072,10 +3100,10 @@ impl Dominators {
         let all: Vec<HirId> = function.blocks.keys().copied().collect();
         let Some(&entry) = all.first() else {
             return Dominators {
-                order: Vec::new(),
                 index: Default::default(),
-                idom: Vec::new(),
+                spans: Vec::new(),
                 all,
+                identity: Default::default(),
             };
         };
         let mut successors: crate::hir::IdHashMap<HirId, Vec<HirId>> = Default::default();
@@ -3150,10 +3178,10 @@ impl Dominators {
             }
         }
         Dominators {
-            order,
             index,
-            idom,
+            spans: tree_spans(&idom),
             all,
+            identity: Default::default(),
         }
     }
 
@@ -3166,16 +3194,17 @@ impl Dominators {
             // Unreachable: dominated by everything.
             return true;
         };
-        let mut b = b;
-        loop {
-            if b == a {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = self.idom[b];
-        }
+        spans_over(self.spans[a], self.spans[b])
+    }
+
+    /// The [`body_tag`] of `function`, whose tree this is, and the
+    /// [`loop_ordinal_of`] `header` in it.
+    fn site_of(&self, function: &HirFunction, header: HirId) -> (u16, Option<u64>) {
+        let (tag, headers) = self
+            .identity
+            .get_or_init(|| (body_tag(function), find_loop_headers(function)));
+        let ordinal = headers.iter().position(|h| *h == header);
+        (*tag, ordinal.map(|i| i as u64))
     }
 
     /// Every block `header` dominates, itself included.
