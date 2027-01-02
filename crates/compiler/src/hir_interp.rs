@@ -49,6 +49,12 @@ use numeric::ireg_i64;
 /// call the interpreter makes.
 type IdMap<V> = std::collections::HashMap<HirId, V, std::hash::BuildHasherDefault<fnv::FnvHasher>>;
 
+const WIDE_INTEGERS: &str = "128-bit integers";
+
+fn is_wide_int(ty: &HirType) -> bool {
+    matches!(ty, HirType::I128 | HirType::U128)
+}
+
 /// What a function uses that the bytecode interpreter cannot execute.
 ///
 /// The interpreter rejects these when it compiles a function to
@@ -62,9 +68,16 @@ pub fn unsupported_constructs(module: &HirModule) -> Vec<(String, &'static str)>
         if func.is_external {
             continue;
         }
-        let mut found: Option<&'static str> = None;
+        let mut found: Option<&'static str> = func
+            .values
+            .values()
+            .any(|v| is_wide_int(&v.ty))
+            .then_some(WIDE_INTEGERS);
         'blocks: for block in func.blocks.values() {
             for inst in &block.instructions {
+                if found.is_some() {
+                    break 'blocks;
+                }
                 found = match inst {
                     HirInstruction::PerformEffect { .. } => Some("algebraic effects"),
                     HirInstruction::FiberNew { .. }
@@ -75,9 +88,6 @@ pub fn unsupported_constructs(module: &HirModule) -> Vec<(String, &'static str)>
                     | HirInstruction::FiberDrop { .. } => Some("fibers"),
                     _ => None,
                 };
-                if found.is_some() {
-                    break 'blocks;
-                }
             }
         }
         if let Some(what) = found {
@@ -1558,6 +1568,12 @@ pub fn compile_function_with(
                 let _ = alloc(r, &ty, &mut reg_of, &mut cf.reg_types, &mut next_reg);
             }
         }
+    }
+    // A register holds 64 bits.
+    if cf.reg_types.iter().any(is_wide_int) {
+        return Err(InterpError::UnsupportedInstruction(
+            WIDE_INTEGERS.to_string(),
+        ));
     }
     cf.n_regs = next_reg as u32;
 

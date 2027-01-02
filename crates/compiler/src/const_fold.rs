@@ -322,13 +322,23 @@ fn fold_binary(
                 if ri == 0 {
                     return None;
                 }
-                li.wrapping_div(ri)
+                // Only this type has values the i128 they are kept in
+                // reads as negative.
+                if *ty == HirType::U128 {
+                    (li as u128 / ri as u128) as i128
+                } else {
+                    li.wrapping_div(ri)
+                }
             }
             Rem => {
                 if ri == 0 {
                     return None;
                 }
-                li.wrapping_rem(ri)
+                if *ty == HirType::U128 {
+                    (li as u128 % ri as u128) as i128
+                } else {
+                    li.wrapping_rem(ri)
+                }
             }
             And => li & ri,
             Or => li | ri,
@@ -917,6 +927,20 @@ mod tests {
             HirValueKind::Constant(HirConstant::I64(30)) => {}
             other => panic!("expected I64(30), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn divides_the_widest_unsigned_integer_unsigned() {
+        let (top, three) = (HirConstant::U128(u128::MAX - 6), HirConstant::U128(3));
+        let fold = |op| fold_binary(op, &top, &three, &HirType::U128);
+        assert!(matches!(
+            fold(BinaryOp::Div),
+            Some(HirConstant::U128(q)) if q == (u128::MAX - 6) / 3
+        ));
+        assert!(matches!(
+            fold(BinaryOp::Rem),
+            Some(HirConstant::U128(r)) if r == (u128::MAX - 6) % 3
+        ));
     }
 
     #[test]

@@ -59,3 +59,95 @@ def main() {
         &["240", "2", "-4", "2"],
     );
 }
+
+#[test]
+fn integers_of_128_bits() {
+    prints(
+        r#"
+def main() {
+    let a: i128 = 9223372036854775807
+    let b = a * a
+    println(b > a)
+    println((b / a) as i64)
+    println(((b + a) / a) as u64)
+}
+"#,
+        &["true", "9223372036854775807", "9223372036854775808"],
+    );
+}
+
+#[test]
+fn integers_of_128_bits_through_a_function() {
+    prints(
+        r#"
+def f(a: i128, b: i128): i128 { return a * b + 1 }
+def main() {
+    println(f(4000000000, -4000000000) as i64)
+    println((f(4000000000000, 4000000000000) / 1000000000000) as i64)
+}
+"#,
+        &["2446744073709551617", "16000000000000"],
+    );
+}
+
+#[test]
+fn more_integers_of_128_bits() {
+    prints(
+        r#"
+def main() {
+    let a: i128 = 5
+    let b = a * a
+    println(b as i64)
+    println(b > a)
+    let c: i128 = 9223372036854775807
+    let d = c + c
+    println((d / c) as i64)
+    println((d >> 1) as i64)
+    println((c * c) > c)
+}
+"#,
+        &["25", "true", "2", "9223372036854775807", "true"],
+    );
+}
+
+#[test]
+fn constants_of_128_bits() {
+    prints(
+        r#"
+def main() {
+    let mut a: i128 = 1
+    for i in 0..100 { a = a * 2 }
+    let b: i128 = 1000000007
+    println((a % b) as i64)
+    println((a >> 98) as i64)
+    println(a > 5)
+    println((0 - a) < -5)
+    let u: u128 = 7
+    let w = (0 as u128) - u
+    println((w / 3 >> 100) as i64)
+    println((w % 10) as i64)
+}
+"#,
+        &["976371285", "4", "true", "true", "89478485", "9"],
+    );
+}
+
+#[test]
+fn many_divisions_of_128_bits() {
+    prints(
+        r#"
+def step(x: i128, i: i64): i128 { return x * 6364136223846793005 + 1442695040888963407 + i as i128 }
+def main() {
+    let mut x: i128 = 1
+    let mut t: i64 = 0
+    for i in 0..300000 {
+        x = step(x, i)
+        t = t + (x % 1000003) as i64
+    }
+    println(t)
+    println((x / 1000000000000000000) as i64)
+}
+"#,
+        &["-374946794", "-138427925286286668"],
+    );
+}

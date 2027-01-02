@@ -936,6 +936,9 @@ fn jit_builder(
     for (name, ptr) in crate::string_intrinsics::string_runtime_symbols() {
         builder.symbol(name, ptr);
     }
+    for (name, ptr) in crate::wide_div::wide_div_runtime_symbols() {
+        builder.symbol(name, ptr);
+    }
     // Ahead of the process's own symbols: what an embedder supplied
     // after this module was set up.
     builder.symbol_lookup_fn(Box::new(crate::late_symbols::lookup));
@@ -4062,6 +4065,8 @@ impl CraneliftBackend {
                         HirConstant::U32(v) => builder.ins().iconst(types::I32, *v as i64),
                         HirConstant::I64(v) => builder.ins().iconst(types::I64, *v),
                         HirConstant::U64(v) => builder.ins().iconst(types::I64, *v as i64),
+                        HirConstant::I128(v) => Self::wide_constant(&mut builder, *v as u128),
+                        HirConstant::U128(v) => Self::wide_constant(&mut builder, *v),
                         HirConstant::Bool(v) => {
                             builder.ins().iconst(types::I8, if *v { 1 } else { 0 })
                         }
@@ -4482,6 +4487,15 @@ impl CraneliftBackend {
                                 BinaryOp::Div => {
                                     if ty.is_float() {
                                         crate::power2_div::emit(&mut builder, lhs, rhs)
+                                    } else if matches!(ty, HirType::I128 | HirType::U128) {
+                                        let how = ty.is_signed() as i64 * crate::wide_div::SIGNED;
+                                        Self::divide_wide(
+                                            &mut self.module,
+                                            &mut builder,
+                                            lhs,
+                                            rhs,
+                                            how,
+                                        )?
                                     } else if ty.is_signed() {
                                         builder.ins().sdiv(lhs, rhs)
                                     } else {
@@ -4489,7 +4503,16 @@ impl CraneliftBackend {
                                     }
                                 }
                                 BinaryOp::Rem => {
-                                    if ty.is_signed() {
+                                    if matches!(ty, HirType::I128 | HirType::U128) {
+                                        let how = ty.is_signed() as i64 * crate::wide_div::SIGNED;
+                                        Self::divide_wide(
+                                            &mut self.module,
+                                            &mut builder,
+                                            lhs,
+                                            rhs,
+                                            how | crate::wide_div::REMAINDER,
+                                        )?
+                                    } else if ty.is_signed() {
                                         builder.ins().srem(lhs, rhs)
                                     } else {
                                         builder.ins().urem(lhs, rhs)
@@ -9416,6 +9439,13 @@ impl CraneliftBackend {
         )
     }
 
+    /// A 128-bit constant, from its halves.
+    fn wide_constant(builder: &mut FunctionBuilder, bits: u128) -> Value {
+        let low = builder.ins().iconst(types::I64, bits as i64);
+        let high = builder.ins().iconst(types::I64, (bits >> 64) as i64);
+        builder.ins().iconcat(low, high)
+    }
+
     /// The bits of a float as an integer, or of an integer as a float, of
     /// the same width. Every other pair of types shares its registers.
     fn reinterpret(builder: &mut FunctionBuilder, target: types::Type, val: Value) -> Value {
@@ -9662,6 +9692,45 @@ impl CraneliftBackend {
                 ))
             }
         }
+    }
+
+    /// Divide 128-bit integers, as `how` of [`crate::wide_div`] says. A
+    /// zero divisor traps, as at the narrower widths.
+    fn divide_wide(
+        module: &mut JITModule,
+        builder: &mut FunctionBuilder,
+        lhs: Value,
+        rhs: Value,
+        how: i64,
+    ) -> CompilerResult<Value> {
+        let pointer = module.target_config().pointer_type();
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(pointer));
+        sig.params
+            .extend(std::iter::repeat_n(AbiParam::new(types::I64), 5));
+        let divide = module
+            .declare_function(crate::wide_div::WIDE_DIVIDE, Linkage::Import, &sig)
+            .map_err(|e| CompilerError::Backend(format!("the 128-bit division: {e}")))?;
+        let divide = module.declare_func_in_func(divide, builder.func);
+
+        let (left_low, left_high) = builder.ins().isplit(lhs);
+        let (right_low, right_high) = builder.ins().isplit(rhs);
+        let bits = builder.ins().bor(right_low, right_high);
+        builder.ins().trapz(
+            bits,
+            cranelift_codegen::ir::TrapCode::INTEGER_DIVISION_BY_ZERO,
+        );
+        let slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let out = builder.ins().stack_addr(pointer, slot, 0);
+        let how = builder.ins().iconst(types::I64, how);
+        builder.ins().call(
+            divide,
+            &[out, left_low, left_high, right_low, right_high, how],
+        );
+        let low = builder.ins().stack_load(pointer, types::I64, slot, 0);
+        let high = builder.ins().stack_load(pointer, types::I64, slot, 8);
+        Ok(builder.ins().iconcat(low, high))
     }
 
     /// Call libm fmod function for float remainder operation.
