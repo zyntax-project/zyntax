@@ -19,11 +19,15 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     /// How many variables the program was given.
     static MADE: Cell<usize> = const { Cell::new(0) };
+    /// The names some function declares `global` or `nonlocal`, which a call
+    /// may bind anew.
+    static REBOUND: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
 }
 
 /// Rewrite every walrus of `body`.
 pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>>) -> Result<()> {
     MADE.with(|m| m.set(0));
+    REBOUND.with(|r| *r.borrow_mut() = rebound(body));
     let error: RefCell<Option<Error>> = RefCell::new(None);
     crate::walk::expand_module(body, origins, &mut |s| match statement(s) {
         Ok(stmts) => stmts,
@@ -35,6 +39,39 @@ pub(crate) fn rewrite(body: &mut Vec<py::Stmt>, origins: &mut Vec<Option<String>
     match error.into_inner() {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+fn rebound(body: &[py::Stmt]) -> HashSet<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+    struct V(HashSet<String>);
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, s: &'a py::Stmt) {
+            match s {
+                py::Stmt::Global(g) => self.0.extend(g.names.iter().map(|n| n.to_string())),
+                py::Stmt::Nonlocal(n) => self.0.extend(n.names.iter().map(|n| n.to_string())),
+                s => walk_stmt(self, s),
+            }
+        }
+    }
+    let mut v = V(HashSet::default());
+    v.visit_body(body);
+    v.0
+}
+
+fn has_call(e: &py::Expr) -> bool {
+    ruff_python_ast::helpers::any_over_expr(e, |e| e.is_call_expr() || e.is_await_expr())
+}
+
+/// Whether evaluating `later` leaves what `e` gives as it is.
+fn steady(e: &py::Expr, later: &[&py::Expr]) -> bool {
+    match e {
+        py::Expr::Name(n) => {
+            let n = n.id.as_str();
+            !later.iter().any(|l| bound_in(l).contains(n))
+                && !(REBOUND.with(|r| r.borrow().contains(n)) && later.iter().any(|l| has_call(l)))
+        }
+        e => e.is_literal_expr(),
     }
 }
 
@@ -114,18 +151,18 @@ fn keep(e: &mut py::Expr, out: &mut Vec<py::Stmt>) -> String {
 
 /// Hoist the walruses of `parts`, which run in this order.
 fn in_order(parts: Vec<&mut py::Expr>, out: &mut Vec<py::Stmt>) -> Result<()> {
-    let binds: Vec<HashSet<String>> = parts.iter().map(|p| bound_in(p)).collect();
-    let Some(last) = binds.iter().rposition(|b| !b.is_empty()) else {
+    let Some(last) = parts.iter().rposition(|p| has_walrus(p)) else {
         return Ok(());
     };
+    let stays: Vec<bool> = (0..=last)
+        .map(|i| {
+            let later: Vec<&py::Expr> = parts[i + 1..=last].iter().map(|p| &**p).collect();
+            steady(parts[i], &later)
+        })
+        .collect();
     for (i, part) in parts.into_iter().enumerate().take(last + 1) {
         take(part, out)?;
-        if i == last || part.is_literal_expr() {
-            continue;
-        }
-        let later = |n: &str| binds[i + 1..].iter().any(|b| b.contains(n));
-        let steady = matches!(part, py::Expr::Name(n) if !later(n.id.as_str()));
-        if steady {
+        if i == last || stays[i] {
             continue;
         }
         match part {
@@ -171,6 +208,13 @@ fn take(e: &mut py::Expr, out: &mut Vec<py::Stmt>) -> Result<()> {
         py::Expr::Attribute(a) => take(&mut a.value, out),
         py::Expr::Starred(s) => take(&mut s.value, out),
         py::Expr::Subscript(s) => in_order(vec![&mut s.value, &mut s.slice], out),
+        py::Expr::Slice(s) => in_order(
+            [&mut s.lower, &mut s.upper, &mut s.step]
+                .into_iter()
+                .filter_map(|bound| bound.as_deref_mut())
+                .collect(),
+            out,
+        ),
         py::Expr::Tuple(t) => in_order(t.elts.iter_mut().collect(), out),
         py::Expr::List(t) => in_order(t.elts.iter_mut().collect(), out),
         py::Expr::Set(t) => in_order(t.elts.iter_mut().collect(), out),
@@ -453,6 +497,12 @@ impl Names {
 struct Renamed(HashMap<String, String>);
 
 impl Transformer for Renamed {
+    fn visit_parameter(&self, p: &mut py::Parameter) {
+        if let Some(to) = self.0.get(p.name.as_str()) {
+            p.name = py::Identifier::new(to.as_str(), p.name.range);
+        }
+    }
+
     fn visit_expr(&self, e: &mut py::Expr) {
         if let py::Expr::Name(n) = e
             && let Some(to) = self.0.get(n.id.as_str())
@@ -467,6 +517,56 @@ impl Transformer for Renamed {
 fn hoisted(e: &mut py::Expr) -> Result<Vec<py::Stmt>> {
     let mut out = Vec::new();
     take(e, &mut out)?;
+    Ok(out)
+}
+
+/// `target op= value`, whose target is read before the value is made.
+fn in_place(mut a: py::StmtAugAssign) -> Result<Vec<py::Stmt>> {
+    let mut out = Vec::new();
+    if !has_walrus(&a.value) {
+        return Ok(vec![py::Stmt::AugAssign(a)]);
+    }
+    let value = (*a.value).clone();
+    let moves = |e: &py::Expr| !steady(e, &[&value]);
+    let read = match &mut *a.target {
+        t @ py::Expr::Name(_) => moves(t),
+        py::Expr::Attribute(t) => {
+            if moves(&t.value) {
+                keep(&mut t.value, &mut out);
+            }
+            has_call(&value)
+        }
+        py::Expr::Subscript(t) => {
+            if t.slice.is_slice_expr() {
+                return refuse(&*a.value);
+            }
+            for part in [&mut t.value, &mut t.slice] {
+                if moves(part) {
+                    keep(part, &mut out);
+                }
+            }
+            has_call(&value)
+        }
+        _ => false,
+    };
+    if !read {
+        take(&mut a.value, &mut out)?;
+        out.push(py::Stmt::AugAssign(a));
+        return Ok(out);
+    }
+    let target = (*a.target).clone();
+    match &mut *a.target {
+        py::Expr::Name(n) => n.ctx = py::ExprContext::Load,
+        py::Expr::Attribute(t) => t.ctx = py::ExprContext::Load,
+        py::Expr::Subscript(t) => t.ctx = py::ExprContext::Load,
+        _ => {}
+    }
+    keep(&mut a.target, &mut out);
+    take(&mut a.value, &mut out)?;
+    let given = (*a.target).clone();
+    set_ctx(&mut a.target, py::ExprContext::Store);
+    out.push(py::Stmt::AugAssign(a));
+    out.push(assign(target, given));
     Ok(out)
 }
 
@@ -556,9 +656,23 @@ fn statement(s: py::Stmt) -> Result<Vec<py::Stmt>> {
             before.push(py::Stmt::Assign(a));
             Ok(before)
         }
-        py::Stmt::AugAssign(mut a) => {
-            let mut before = hoisted(&mut a.value)?;
-            before.push(py::Stmt::AugAssign(a));
+        py::Stmt::AugAssign(a) => in_place(a),
+        py::Stmt::Assert(mut a) => {
+            let mut before = hoisted(&mut a.test)?;
+            before.push(py::Stmt::Assert(a));
+            Ok(before)
+        }
+        py::Stmt::For(mut f) => {
+            let mut before = hoisted(&mut f.iter)?;
+            before.push(py::Stmt::For(f));
+            Ok(before)
+        }
+        py::Stmt::Raise(mut r) => {
+            let mut before = match &mut r.exc {
+                Some(e) => hoisted(e)?,
+                None => Vec::new(),
+            };
+            before.push(py::Stmt::Raise(r));
             Ok(before)
         }
         py::Stmt::Expr(mut e) => {
