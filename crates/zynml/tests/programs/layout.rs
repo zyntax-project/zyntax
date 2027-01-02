@@ -3,6 +3,29 @@
 use crate::prints;
 
 #[test]
+fn structs_of_narrow_structs_in_a_list() {
+    prints(
+        r#"
+struct I { a: u8, b: i16 }
+struct O { i: I, c: i8, d: I }
+def main() {
+    let mut o = O { i: I { a: 1, b: -2 }, c: -3, d: I { a: 250, b: 32767 } }
+    o.i.b = -300
+    println(o.i.a)
+    println(o.i.b)
+    println(o.c)
+    println(o.d.a)
+    println(o.d.b)
+    let os: List<O> = [o, o]
+    println(os[1].d.b)
+    println(os[1].i.b)
+}
+"#,
+        &["1", "-300", "-3", "250", "32767", "32767", "-300"],
+    );
+}
+
+#[test]
 fn narrow_fields_of_the_elements_of_a_list() {
     prints(
         r#"
@@ -107,6 +130,24 @@ def main() {
 }
 "#,
         &["25", "true", "2", "9223372036854775807", "true"],
+    );
+}
+
+#[test]
+fn an_unsigned_integer_of_128_bits() {
+    prints(
+        r#"
+def f(a: u128, b: u128): u128 { return a / b }
+def g(a: u128, b: u128): u128 { return a % b }
+def main() {
+    let mut x: u128 = 1
+    for i in 0..127 { x = x * 2 }
+    println(x > 0)
+    println((f(x, 1000000000000000000) >> 60) as i64)
+    println(g(x, 1000000007) as i64)
+}
+"#,
+        &["true", "147", "639816142"],
     );
 }
 

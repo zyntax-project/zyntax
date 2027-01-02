@@ -430,6 +430,53 @@ def main() { println(f(1.5) as f64) }
 }
 
 #[test]
+fn strings_in_a_struct() {
+    prints(
+        r#"
+struct S { name: String, n: i64 }
+async def greet(s: S): String { return f"{s.name}-{s.n}" }
+async def main() {
+    let s = S { name: "ab", n: 3 }
+    let t = await greet(s)
+    println(t)
+    println(s.name)
+    let u = await greet(S { name: t, n: -1 })
+    println(u)
+}
+"#,
+        &["ab-3", "ab", "ab-3--1"],
+    );
+}
+
+#[test]
+fn a_return_before_the_end() {
+    prints(
+        r#"
+struct P { x: i64, y: i64 }
+async def one(): i64 { return 1 }
+async def f(n: i64): P {
+    if n < 0 { return P { x: -1, y: n } }
+    let p = P { x: n, y: n * n }
+    for i in 0..10 {
+        let k = await one()
+        if i * k == n { return P { x: i, y: p.y + 1 } }
+    }
+    return p
+}
+async def main() {
+    let a = await f(-4)
+    let b = await f(3)
+    let c = await f(20)
+    println(a.x * 100 + a.y)
+    println(b.x * 100 + b.y)
+    println(c.x * 100 + c.y)
+}
+"#,
+        &["-104", "310", "2400"],
+    );
+}
+
+#[test]
 fn a_struct_lives_over_an_effect() {
     prints(
         r#"

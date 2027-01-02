@@ -105,6 +105,55 @@ def main() {
 }
 
 #[test]
+fn yielded_by_a_fiber() {
+    prints(
+        r#"
+fiber def lists(n: i64): List<i64> {
+    for i in 0..n {
+        let xs: List<i64> = [i]
+        xs.push(i * 2)
+        yield xs
+    }
+}
+def main() {
+    let f = lists(3)
+    let mut total: i64 = 0
+    while let Some(xs) = f.next() {
+        xs.push(1)
+        total = total + xs.len() * 100 + xs[1]
+    }
+    println(total)
+}
+"#,
+        &["906"],
+    );
+}
+
+#[test]
+fn in_a_result() {
+    prints(
+        r#"
+def parse(n: i64): Result<List<i64>, i64> {
+    if n > 0 { return Ok([n, n + 1]) }
+    return Err(n - 1)
+}
+def main() {
+    match parse(3) {
+        case Ok(xs) { xs.push(9)
+            println(xs.len() * 10 + xs[1]) }
+        case Err(e) { println(e) }
+    }
+    match parse(-3) {
+        case Ok(xs) { println(xs.len()) }
+        case Err(e) { println(e) }
+    }
+}
+"#,
+        &["34", "-4"],
+    );
+}
+
+#[test]
 fn out_of_a_generic_method() {
     prints(
         r#"

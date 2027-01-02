@@ -11275,11 +11275,11 @@ impl SsaBuilder {
 
     /// Zero the element slot at `slot`, one word at a time. A list's
     /// buffer is read to its capacity by the collector, so a slot the
-    /// list no longer holds must name nothing. An element narrower
-    /// than a word cannot hold a pointer and is left as it is.
+    /// list no longer holds must name nothing. An element narrower or
+    /// less aligned than a pointer cannot hold one and is left as it is.
     fn list_clear_slot(&mut self, block: HirId, slot: HirId, elem: &HirType) {
         let size = hir_ty_size(elem);
-        if size < 8 {
+        if size < 8 || crate::value_layout::align_of_hir_ty(elem) < crate::target_pointer_size() {
             return;
         }
         let zero = self.i64_const(0);
