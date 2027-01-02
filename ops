@@ -1,1 +1,1 @@
-{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":5,"timestamp":1798832853,"nonce":"olvtZQlySH23vQJ4zkR61PmwNO8=","added":["bug","area:python"],"removed":null}]}
+{"author":{"id":"b409816c5cd5ab140d1d52eb33aace35de44952bb794b19806fd57f6ecb1ace9"},"ops":[{"type":3,"timestamp":1798850479,"nonce":"viebIjabeyFfqv5gx/fdKMp7ojo=","message":"Fixed on main by 6a4ffc1c and 918c9057; Rust CI run 53211871473 passes on all three platforms.","files":null}]}
