@@ -75,93 +75,47 @@ pub fn run_static_initializers() {
 
 #[cfg(target_os = "linux")]
 mod elf {
-    use std::os::unix::fs::FileExt;
-
-    /// The section the link moved LLVM's initialiser pointers to
-    /// (`zrtl_native::build::DEFERRED_INITIALIZERS_SECTION`).
-    const SECTION: &[u8] = b".zyntax_llvm_init";
-
-    /// Call each pointer of this executable's deferred-initialiser
-    /// section, found through the section headers of the executable
-    /// file, which the loader does not map. Nothing when the section is
-    /// absent, as in an executable linked without that step.
-    pub(super) unsafe fn run_deferred_initializers() {
-        let Some((addr, size, vaddr_of_phdr)) = locate() else {
-            return;
-        };
-        // SAFETY: getauxval has no preconditions.
-        let phdr = unsafe { libc::getauxval(libc::AT_PHDR) } as usize;
-        let bias = phdr.wrapping_sub(vaddr_of_phdr);
-        let first = addr.wrapping_add(bias) as *const usize;
-        for i in 0..size / std::mem::size_of::<usize>() {
-            // SAFETY: the loader relocated each pointer of the section to
-            // an initialiser of this executable that it did not run.
-            unsafe {
-                let init: extern "C" fn() = std::mem::transmute(*first.add(i));
-                init();
-            }
-        }
+    /// Where the link put the work it left to the runtime. The linker
+    /// script of that step (`zrtl_native::build`) defines the symbols; an
+    /// address is zero in an executable linked without it.
+    #[repr(C)]
+    struct DeferredWork {
+        initializers: usize,
+        initializers_end: usize,
     }
 
-    /// The section's address and size, and the address the program
-    /// headers are linked at, read from the executable file.
-    fn locate() -> Option<(usize, usize, usize)> {
-        let file = std::fs::File::open("/proc/self/exe").ok()?;
-        let read = |at: u64, len: usize| -> Option<Vec<u8>> {
-            let mut buf = vec![0; len];
-            file.read_exact_at(&mut buf, at).ok()?;
-            Some(buf)
-        };
-        let header = read(0, 64)?;
-        // ELFCLASS64, ELFDATA2LSB: the only images linked to defer.
-        if header.get(..6)? != b"\x7fELF\x02\x01" {
-            return None;
+    std::arch::global_asm!(
+        ".pushsection .data.rel.ro.zyntax_deferred_work,\"aw\",@progbits",
+        ".balign 8",
+        ".weak __zyntax_llvm_init_start",
+        ".hidden __zyntax_llvm_init_start",
+        ".weak __zyntax_llvm_init_end",
+        ".hidden __zyntax_llvm_init_end",
+        ".globl __zyntax_deferred_work",
+        ".hidden __zyntax_deferred_work",
+        "__zyntax_deferred_work:",
+        ".quad __zyntax_llvm_init_start",
+        ".quad __zyntax_llvm_init_end",
+        ".popsection",
+    );
+
+    unsafe extern "C" {
+        static __zyntax_deferred_work: DeferredWork;
+    }
+
+    /// Call each of LLVM's initialisers that the link left out of the
+    /// loader's list. Nothing when it left none.
+    pub(super) unsafe fn run_deferred_initializers() {
+        // SAFETY: defined above, and constant once the loader is done.
+        let work = unsafe { &__zyntax_deferred_work };
+        let first = work.initializers as *const extern "C" fn();
+        let count = (work.initializers_end - work.initializers) / std::mem::size_of::<usize>();
+        for i in 0..count {
+            // SAFETY: the loader relocated each pointer between the two
+            // symbols to an initialiser of this executable that it did
+            // not run.
+            unsafe { (*first.add(i))() };
         }
-        let u16_at =
-            |b: &[u8], at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
-        let u32_at =
-            |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
-        let u64_at =
-            |b: &[u8], at: usize| Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?));
-        let phoff = u64_at(&header, 0x20)?;
-        let shoff = u64_at(&header, 0x28)?;
-        let phentsize = u16_at(&header, 0x36)? as usize;
-        let phnum = u16_at(&header, 0x38)? as usize;
-        let shentsize = u16_at(&header, 0x3a)? as usize;
-        let shnum = u16_at(&header, 0x3c)? as usize;
-        let shstrndx = u16_at(&header, 0x3e)? as usize;
-        let programs = read(phoff, phentsize * phnum)?;
-        const PT_LOAD: u32 = 1;
-        const PT_PHDR: u32 = 6;
-        let program = |i: usize| i * phentsize;
-        let phdr_vaddr = (0..phnum)
-            .find(|&i| u32_at(&programs, program(i)) == Some(PT_PHDR))
-            .and_then(|i| u64_at(&programs, program(i) + 0x10))
-            .or_else(|| {
-                (0..phnum)
-                    .find(|&i| {
-                        u32_at(&programs, program(i)) == Some(PT_LOAD)
-                            && u64_at(&programs, program(i) + 0x08) == Some(0)
-                    })
-                    .and_then(|i| Some(u64_at(&programs, program(i) + 0x10)? + phoff))
-            })?;
-        let sections = read(shoff, shentsize * shnum)?;
-        let section = |i: usize| i * shentsize;
-        let names_at = u64_at(&sections, section(shstrndx) + 0x18)?;
-        let names_len = u64_at(&sections, section(shstrndx) + 0x20)? as usize;
-        let names = read(names_at, names_len)?;
-        (0..shnum).find_map(|i| {
-            let name = u32_at(&sections, section(i))? as usize;
-            let end = name + names.get(name..)?.iter().position(|&c| c == 0)?;
-            if names.get(name..end)? != SECTION {
-                return None;
-            }
-            Some((
-                u64_at(&sections, section(i) + 0x10)? as usize,
-                u64_at(&sections, section(i) + 0x20)? as usize,
-                phdr_vaddr as usize,
-            ))
-        })
     }
 }
 
