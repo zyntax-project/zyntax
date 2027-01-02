@@ -797,7 +797,7 @@ type_param_comma = { "," ~ param:type_param }
 // type parameter (`T`, `U: Display`). The const branch is tried first so
 // the `const` keyword routes to a compile-time value param; ordinary
 // params still reduce to a bare interned name.
-type_param = { param:const_type_param | param:bounded_type_param | param:plain_type_param }
+type_param = { param:const_type_param | param:named_type_param }
   -> param
 
 const_type_param = { "const" ~ name:identifier ~ ":" ~ ty:type_expr }
@@ -806,14 +806,21 @@ const_type_param = { "const" ~ name:identifier ~ ":" ~ ty:type_expr }
       ty: ty,
   }
 
-bounded_type_param = { name:identifier ~ ":" ~ bounds:type_bounds }
+named_type_param = { name:identifier ~ bounds:type_param_bounds? }
   -> TypeParam {
       name: intern(name),
       bounds: bounds,
   }
 
-plain_type_param = { name:identifier }
-  -> intern(name)
+type_param_bounds = { ":" ~ bounds:type_bounds }
+  -> bounds
+
+// The same with a bound that has to be there, as a where clause writes it.
+bounded_type_param = { name:identifier ~ ":" ~ bounds:type_bounds }
+  -> TypeParam {
+      name: intern(name),
+      bounds: bounds,
+  }
 
 // What a type parameter has to be: traits it implements, or a function type.
 type_bounds = { first:type_bound ~ rest:type_bound_plus* }

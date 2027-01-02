@@ -420,10 +420,9 @@ impl<'g> GrammarInterpreter<'g> {
     ) -> Result<ParsedValue, String> {
         match action {
             ActionIR::PassThrough { binding } => {
-                // Simply return the bound value
+                // Nothing reads the binding after its rule's action.
                 state
-                    .get_binding(binding)
-                    .cloned()
+                    .take_binding(binding)
                     .ok_or_else(|| format!("binding '{}' not found", binding))
             }
 
@@ -2252,7 +2251,7 @@ impl<'g> GrammarInterpreter<'g> {
         })
     }
 
-    /// A type parameter with bounds: its name and the list of them.
+    /// A type parameter: its name alone, or that and the list of its bounds.
     fn construct_type_param<'a>(
         &self,
         fields: &[(String, ExprIR)],
@@ -2263,6 +2262,13 @@ impl<'g> GrammarInterpreter<'g> {
             .get_field("bounds", fields)
             .ok_or_else(|| "missing field: bounds".to_string())?;
         let bounds = match self.eval_expr(bounds, state)? {
+            ParsedValue::Optional(Some(bounds)) => *bounds,
+            bounds => bounds,
+        };
+        let bounds = match bounds {
+            ParsedValue::None | ParsedValue::Optional(None) => {
+                return Ok(ParsedValue::Interned(name));
+            }
             ParsedValue::List(bounds) => bounds,
             single => vec![single],
         };

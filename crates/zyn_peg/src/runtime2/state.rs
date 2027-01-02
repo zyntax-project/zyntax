@@ -100,18 +100,30 @@ pub struct ParserState<'a> {
     type_registry: &'a mut TypeRegistry,
     /// Packrat memoization cache
     memo: MemoCache,
-    /// Stack of local bindings for actions
-    bindings: HashMap<String, ParsedValue>,
-    /// What each change to `bindings` replaced, so an alternative that
-    /// fails can be undone by rolling back to a mark instead of
-    /// restoring a copy of the whole map.
-    binding_undo: Vec<(String, Option<ParsedValue>)>,
+    /// The bindings of every rule being matched, innermost last. A rule
+    /// has few, so a name is found by looking through them.
+    bindings: Vec<(String, ParsedValue)>,
+    /// Where those of the current rule begin.
+    binding_scope: usize,
+    /// How to take back each change to the two above, so an alternative
+    /// that fails can be undone by rolling back to a mark.
+    binding_undo: Vec<BindingUndo>,
     /// Furthest position reached (for error reporting)
     furthest_pos: usize,
     /// Expected items at furthest position
     furthest_expected: Vec<String>,
     /// Where a newline ends a statement, found on first use.
     statement_breaks: Option<Vec<(usize, usize)>>,
+}
+
+/// How to take back a change to the bindings.
+enum BindingUndo {
+    /// Drop the last one.
+    Added,
+    /// Put this value back at this place.
+    Replaced(usize, ParsedValue),
+    /// Go back to the scope that begins here.
+    Scope(usize),
 }
 
 /// Whether `literal` ends in a word, so that a word character after it would
@@ -245,7 +257,8 @@ impl<'a> ParserState<'a> {
             builder,
             type_registry,
             memo: MemoCache::new(),
-            bindings: HashMap::new(),
+            bindings: Vec::new(),
+            binding_scope: 0,
             binding_undo: Vec::new(),
             furthest_pos: 0,
             furthest_expected: Vec::new(),
@@ -528,24 +541,51 @@ impl<'a> ParserState<'a> {
     // Binding Management
     // =========================================================================
 
+    /// The place of a binding of the current rule.
+    fn binding_at(&self, name: &str) -> Option<usize> {
+        let own = &self.bindings[self.binding_scope..];
+        let at = own.iter().position(|(bound, _)| bound == name)?;
+        Some(self.binding_scope + at)
+    }
+
     /// Set a binding
     pub fn set_binding(&mut self, name: &str, value: ParsedValue) {
-        let previous = self.bindings.insert(name.to_string(), value);
-        self.binding_undo.push((name.to_string(), previous));
+        let undo = match self.binding_at(name) {
+            Some(at) => {
+                let previous = std::mem::replace(&mut self.bindings[at].1, value);
+                BindingUndo::Replaced(at, previous)
+            }
+            None => {
+                self.bindings.push((name.to_string(), value));
+                BindingUndo::Added
+            }
+        };
+        self.binding_undo.push(undo);
     }
 
     /// Get a binding
     pub fn get_binding(&self, name: &str) -> Option<&ParsedValue> {
-        self.bindings.get(name)
+        self.binding_at(name).map(|at| &self.bindings[at].1)
+    }
+
+    /// Move a binding's value out, for the last thing a rule does with it.
+    pub fn take_binding(&mut self, name: &str) -> Option<ParsedValue> {
+        let at = self.binding_at(name)?;
+        Some(std::mem::replace(
+            &mut self.bindings[at].1,
+            ParsedValue::None,
+        ))
     }
 
     /// Clear all bindings (between rule invocations)
     ///
-    /// Records what it removed, so a mark taken before the clear still
-    /// rolls back to the bindings that were in place then.
+    /// Those in place stay where they are, out of sight, so a mark taken
+    /// before the clear still rolls back to them.
     pub fn clear_bindings(&mut self) {
-        for (name, value) in self.bindings.drain() {
-            self.binding_undo.push((name, Some(value)));
+        if self.binding_scope < self.bindings.len() {
+            self.binding_undo
+                .push(BindingUndo::Scope(self.binding_scope));
+            self.binding_scope = self.bindings.len();
         }
     }
 
@@ -554,9 +594,8 @@ impl<'a> ParserState<'a> {
     ///
     /// Returns a position in the undo log rather than a copy of the
     /// bindings. A PEG takes one of these per alternative tried and per
-    /// repetition step, and copying the map made that cost the size of
-    /// everything bound so far rather than the size of what the
-    /// alternative changed.
+    /// repetition step, so its cost is that of what the alternative
+    /// changed and not of everything bound so far.
     pub fn save_bindings(&self) -> usize {
         self.binding_undo.len()
     }
@@ -568,18 +607,17 @@ impl<'a> ParserState<'a> {
     /// when the mark was taken. Restoring twice from one mark is
     /// harmless: the second call finds nothing left to undo.
     pub fn restore_bindings(&mut self, mark: usize) {
-        while self.binding_undo.len() > mark {
-            let (name, previous) = match self.binding_undo.pop() {
-                Some(entry) => entry,
-                None => break,
-            };
-            match previous {
-                Some(value) => {
-                    self.bindings.insert(name, value);
+        for undo in self
+            .binding_undo
+            .drain(mark.min(self.binding_undo.len())..)
+            .rev()
+        {
+            match undo {
+                BindingUndo::Added => {
+                    self.bindings.pop();
                 }
-                None => {
-                    self.bindings.remove(&name);
-                }
+                BindingUndo::Replaced(at, previous) => self.bindings[at].1 = previous,
+                BindingUndo::Scope(scope) => self.binding_scope = scope,
             }
         }
     }
@@ -749,5 +787,32 @@ mod tests {
             state.get_binding("name"),
             Some(ParsedValue::Text(s)) if s == "foo"
         ));
+    }
+
+    #[test]
+    fn a_rolled_back_binding_is_what_it_was() {
+        let mut builder = TypedASTBuilder::new();
+        let mut registry = TypeRegistry::new();
+        let mut state = ParserState::new("test", &mut builder, &mut registry);
+        let text = |s: &str| ParsedValue::Text(s.to_string());
+        let read = |state: &ParserState<'_>, name: &str| match state.get_binding(name) {
+            Some(ParsedValue::Text(s)) => Some(s.clone()),
+            _ => None,
+        };
+
+        state.set_binding("a", text("outer"));
+        let rule = state.save_bindings();
+        state.clear_bindings();
+        assert_eq!(read(&state, "a"), None);
+        state.set_binding("a", text("one"));
+        let alternative = state.save_bindings();
+        state.set_binding("a", text("two"));
+        state.set_binding("b", text("three"));
+        state.restore_bindings(alternative);
+        assert_eq!(read(&state, "a").as_deref(), Some("one"));
+        assert_eq!(read(&state, "b"), None);
+        state.restore_bindings(rule);
+        state.restore_bindings(rule);
+        assert_eq!(read(&state, "a").as_deref(), Some("outer"));
     }
 }
