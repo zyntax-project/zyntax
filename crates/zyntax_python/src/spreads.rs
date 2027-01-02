@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap as HashMap;
 use std::cell::Cell;
 
 /// The function every merge calls.
-const MERGE: &str = "dict$merge";
+pub(crate) const MERGE: &str = "dict$merge";
 
 const HELPER: &str = "def merge(a, b):\n    r = dict(a)\n    r.update(b)\n    return r\n";
 

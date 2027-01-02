@@ -21918,19 +21918,35 @@ impl<'m> Lowerer<'m> {
             .filter_map(|&i| Some((i, gathers(slots[i]?, call)?)))
             .collect();
         if !gathered.is_empty() {
-            let mut parts: Vec<&py::Expr> = Vec::new();
+            // Python runs every positional argument first, and a `*xs` may
+            // be written after a keyword. Where `*rest` gathers any, the
+            // parameters ahead of it are all given by position.
+            let rest = gathered
+                .iter()
+                .map(|(i, _)| *i)
+                .find(|&i| slots[i].is_some_and(|e| !gathers_named(e)));
+            let place = |slot: usize, e: &py::Expr| {
+                let named = rest.is_some_and(|rest| slot > rest);
+                (named, e.range().start().to_u32())
+            };
+            let mut parts: Vec<((bool, u32), &py::Expr)> = Vec::new();
             for &i in &order {
                 match gathered.iter().find(|(at, _)| *at == i) {
-                    Some((_, held)) => parts.extend(held),
-                    None => parts.extend(slots[i].filter(|e| e.range() != call)),
+                    Some((_, held)) => parts.extend(held.iter().map(|e| (place(i, e), *e))),
+                    None => parts.extend(
+                        slots[i]
+                            .filter(|e| e.range() != call)
+                            .map(|e| (place(i, e), e)),
+                    ),
                 }
             }
-            let runs: Vec<u32> = parts
+            if !parts
                 .iter()
-                .filter(|e| !runs_nothing(e))
-                .map(|e| e.range().start().to_u32())
-                .collect();
-            if !runs.is_sorted() {
+                .filter(|(_, e)| !runs_nothing(e))
+                .is_sorted_by_key(|(at, _)| *at)
+            {
+                parts.sort_by_key(|(at, _)| *at);
+                let parts = parts.into_iter().map(|(_, e)| e).collect();
                 return self.arguments_held(name, sig, slots, parts, call);
             }
         }
@@ -21969,16 +21985,15 @@ impl<'m> Lowerer<'m> {
     }
 
     /// [`Self::arguments`] where one parameter gathers what is written
-    /// between the others': `parts` are all the arguments.
+    /// between the others': `parts` are all the arguments, as they run.
     fn arguments_held(
         &mut self,
         name: &str,
         sig: &Sig,
         slots: Vec<Option<&py::Expr>>,
-        mut parts: Vec<&py::Expr>,
+        parts: Vec<&py::Expr>,
         call: ruff_text_size::TextRange,
     ) -> Result<Vec<Node>> {
-        parts.sort_by_key(|e| e.range().start());
         let mut held: HashMap<ruff_text_size::TextRange, py::Expr> = HashMap::default();
         for e in parts {
             if !runs_nothing(e) {
@@ -22199,6 +22214,18 @@ fn gathers(e: &py::Expr, call: ruff_text_size::TextRange) -> Option<Vec<&py::Exp
     let mut out = Vec::new();
     into(e, call, &mut out);
     (!out.is_empty()).then_some(out)
+}
+
+/// Whether the gathered `e` is what `**rest` takes, a dict or a merge of
+/// some.
+fn gathers_named(e: &py::Expr) -> bool {
+    match e {
+        py::Expr::Dict(_) => true,
+        py::Expr::Call(c) => {
+            types::is_name(&c.func, "dict") || types::is_name(&c.func, crate::spreads::MERGE)
+        }
+        _ => false,
+    }
 }
 
 /// Where the argument `e` of the call at `call` is written. What a `*rest`
