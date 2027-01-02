@@ -390,7 +390,7 @@ A host binding (`fiber_bind_handler`, section 8.2) inserts a frame at the bottom
 
 ### 6.2 The transform
 
-`apply_krio_async_lowering` (`crates/zyntax_embed/src/krio_lowering.rs`) takes every function with `is_async`. It passes every returned value through `krio_async_ready` (`abi_emit::encode_results`), computes their liveness (`AnalysisRunner`) and the module's suspending set (`krio_adapter::HirSuspendingFns`: async functions, functions with effects or a `PerformEffect`, and their transitive callers), then for each function:
+`apply_krio_async_lowering` (`crates/zyntax_embed/src/krio_lowering.rs`) takes every function with `is_async`. It first gives each struct, tuple, enum, array, vector and 128-bit integer that is a parameter, a result or live across a suspension storage on the heap, and keeps its address in the slot (`krio_adapter::aggregates`); a list is its header's address already. It passes every returned value through `krio_async_ready` (`abi_emit::encode_results`), computes their liveness (`AnalysisRunner`) and the module's suspending set (`krio_adapter::HirSuspendingFns`: async functions, functions with effects or a `PerformEffect`, and their transitive callers), then for each function:
 
 1. `orchestrator::lower_async_function` (`crates/passes/krio_adapter/src/orchestrator.rs`) runs `krio_async::transform_to_state_machine_with_options` over a `HirCoroCfg` view of the function. `HirAsyncHooks::classify` (`krio_adapter/src/lib.rs`) reports both `Call(Intrinsic::Await)` and `PerformEffect` as suspension sites, so awaits and performs share one numbering and one dispatcher. Then it:
    - saves each value live across a suspension into a slot before the suspension and reloads it at the resume block (`emit::emit_save_load`);
