@@ -198,8 +198,8 @@ pub fn emit_deferred_initializers(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The section a Linux link moves LLVM's initialiser pointers to, which
-/// the runtime reads back.
+/// The section a Linux link moves LLVM's initialiser pointers to. The
+/// runtime finds them by the symbols at its two ends.
 pub const DEFERRED_INITIALIZERS_SECTION: &str = ".zyntax_llvm_init";
 
 /// The linker arguments that move LLVM's initialiser pointers out of
@@ -216,7 +216,7 @@ pub fn deferred_initializer_link_args(target_os: &str, dir: &Path) -> io::Result
     std::fs::write(
         &path,
         format!(
-            "SECTIONS {{\n  {DEFERRED_INITIALIZERS_SECTION} : {{\n    KEEP(*libllvm_sys-*.rlib:*({sections}))\n    KEEP(*libLLVM*.a:*({sections}))\n  }}\n}}\nINSERT BEFORE .init_array;\n"
+            "SECTIONS {{\n  {DEFERRED_INITIALIZERS_SECTION} : {{\n    __zyntax_llvm_init_start = .;\n    KEEP(*libllvm_sys-*.rlib:*({sections}))\n    KEEP(*libLLVM*.a:*({sections}))\n    __zyntax_llvm_init_end = .;\n  }}\n}}\nINSERT BEFORE .init_array;\n"
         ),
     )?;
     Ok(vec![
@@ -337,6 +337,81 @@ mod tests {
         for os in ["macos", "windows", "freebsd"] {
             assert!(deferred_initializer_link_args(os, &dir).unwrap().is_empty());
         }
+    }
+
+    /// Run `command`, which must succeed, and return what it printed.
+    #[cfg(target_os = "linux")]
+    fn succeed(command: &mut std::process::Command) -> String {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Link `main`, C text, with `llvm`, C text in an archive named as
+    /// LLVM's is, under `args`, and return what the program prints.
+    #[cfg(target_os = "linux")]
+    fn run_beside_llvm(dir: &Path, args: &[String], llvm: &str, main: &str) -> String {
+        use std::process::Command;
+        for (name, text) in [("llvm", llvm), ("main", main)] {
+            let source = dir.join(format!("{name}.c"));
+            std::fs::write(&source, text).unwrap();
+            succeed(
+                Command::new("cc")
+                    .args(["-c", "-fPIE"])
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(dir.join(format!("{name}.o"))),
+            );
+        }
+        let archive = dir.join("libllvm_sys-test.rlib");
+        let _ = std::fs::remove_file(&archive);
+        succeed(
+            Command::new("ar")
+                .arg("rcs")
+                .arg(&archive)
+                .arg(dir.join("llvm.o")),
+        );
+        let binary = dir.join("program");
+        succeed(
+            Command::new("cc")
+                .arg("-pie")
+                .args(args)
+                .arg(dir.join("main.o"))
+                .arg(&archive)
+                .arg("-o")
+                .arg(&binary),
+        );
+        succeed(&mut Command::new(&binary))
+    }
+
+    /// The initialiser of an archive named as LLVM's waits between the
+    /// two symbols; without the script, the symbols are null and it ran.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_names_the_initializers_it_leaves() {
+        let dir = scratch("named_initializers");
+        let args = deferred_initializer_link_args("linux", &dir).unwrap();
+        let llvm = "int ran;\n\
+                    __attribute__((constructor)) static void start(void) { ran++; }\n";
+        let main = "#include <stdio.h>\n\
+                    typedef void (*init)(void);\n\
+                    __attribute__((weak, visibility(\"hidden\")))\n\
+                    extern init __zyntax_llvm_init_start[], __zyntax_llvm_init_end[];\n\
+                    extern int ran;\n\
+                    int main(void) {\n\
+                      int before = ran;\n\
+                      init *volatile at = __zyntax_llvm_init_start;\n\
+                      init *volatile end = __zyntax_llvm_init_end;\n\
+                      while (at != end) (*at++)();\n\
+                      printf(\"%d %d\", before, ran);\n\
+                      return 0;\n\
+                    }\n";
+        assert_eq!(run_beside_llvm(&dir, &args, llvm, main), "0 1");
+        assert_eq!(run_beside_llvm(&dir, &[], llvm, main), "1 1");
     }
 
     #[test]

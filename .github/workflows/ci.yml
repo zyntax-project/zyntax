@@ -217,6 +217,15 @@ jobs:
           test "$(target/dist/zylua run hot.lua 2> trace.log)" = 165580141
           grep 'llvm install .* ms' trace.log
 
+      # LLVM's deferred start-up work is found in the image itself. LLVM
+      # refuses an option whose initialiser has not run.
+      - name: Run it where /proc is not mounted
+        run: |
+          test "$(sudo env ZYLUA_LLVM=1 ZYNTAX_OSR_TRACE=1 ZYNTAX_LLVM_ARGS=-inline-threshold=225 \
+            unshare -m sh -c 'mount -t tmpfs none /proc && exec target/dist/zylua run hot.lua' \
+            2> trace.log)" = 165580141
+          grep 'llvm install .* ms' trace.log
+
   macos-launch:
     name: macOS launch of the language executables
     runs-on: macos-latest
