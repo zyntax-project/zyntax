@@ -32,6 +32,7 @@ jobs:
               cargo build --release -p zyntax_python --features llvm-backend --bin zypy || exit 1
               python3 .github/scripts/int_exit_counts.py target/release/zypy
               python3 .github/scripts/int_growth/run.py target/release/zypy
+              python3 .github/scripts/int_exit_dump.py target/release/zypy out scimark_sor scimark_lu ai chaos spectral-norm crypto_pyaes scimark_fft
               cargo test --release -p zyntax_python --features llvm-backend --lib --bins --tests --no-fail-fast || r=1
               ZYPY_LLVM=1 cargo test --release -p zyntax_python --features llvm-backend --test conformance --no-fail-fast || r=1
               ZYNTAX_CHECK_HIR_USES=1 cargo test --release -p zyntax_python --features llvm-backend --test conformance --no-fail-fast || r=1
@@ -50,3 +51,6 @@ jobs:
       - name: Run
         shell: bash {0}
         run: ${{ matrix.run }}
+      - if: always() && matrix.name == 'python'
+        uses: actions/upload-artifact@v4
+        with: { name: bodies, path: out, retention-days: 3 }
