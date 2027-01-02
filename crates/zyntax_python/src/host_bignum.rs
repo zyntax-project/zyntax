@@ -7,12 +7,17 @@
 //! The row loops leave each slot as its own low limb plus the carry of
 //! the slot below only, so no slot waits for a chain of them. A slot that
 //! such a carry takes out of range shows in the slots' OR, and [`settle`]
-//! then ripples the row.
+//! then ripples the row. Where [`RIPPLES`] is set, the rows that multiply
+//! carry from slot to slot instead.
 
 const BITS: u32 = 60;
 const BASE: i64 = 1 << BITS;
 const MASK: i64 = BASE - 1;
 const WIDE_MASK: u128 = MASK as u128;
+/// Whether a row that multiplies carries from slot to slot as it goes.
+/// The compiler puts the other form into vectors, and baseline x86-64
+/// loses more moving the products there than the chain of carries costs.
+const RIPPLES: bool = cfg!(target_arch = "x86_64");
 /// Operands this long, both, multiply by Karatsuba.
 const KARATSUBA: usize = 32;
 
@@ -62,15 +67,16 @@ pub fn add(a: &[i64], b: &[i64], out: &mut [i64]) {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let (low, high) = a.split_at(b.len());
     let (out_low, out_high) = out.split_at_mut(b.len());
-    let (mut below, mut all) = (0, 0);
+    // Unsigned, since not every vector unit shifts signed 64-bit lanes.
+    let (mut below, mut all) = (0u64, 0u64);
     for ((slot, &x), &y) in out_low.iter_mut().zip(low).zip(b) {
-        let wide = x + y;
-        let v = (wide & MASK) + (below >> BITS);
-        *slot = v;
+        let wide = (x + y) as u64;
+        let v = (wide & MASK as u64) + (below >> BITS);
+        *slot = v as i64;
         all |= v;
         below = wide;
     }
-    let mut carry = below >> BITS;
+    let mut carry = (below >> BITS) as i64;
     if all >> BITS != 0 {
         carry += settle(out_low);
     }
@@ -139,64 +145,83 @@ fn wide_mul(x: i64, y: i64) -> (i64, i64) {
     ((t as u64 >> (64 - BITS)) as i64, (t >> 64) as i64)
 }
 
-/// `a * y`, for `y` one limb, into `out`, one limb longer than `a`.
-fn mul_limb(a: &[i64], y: i64, out: &mut [i64]) {
-    let (row, top) = out.split_at_mut(a.len());
-    let (mut high, mut below, mut all) = (0, 0, 0);
+/// `v`, computed before it is added to anything. A carry added last makes
+/// the chain from slot to slot one addition shorter than the order the
+/// compiler prefers.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn alone(mut v: i64) -> i64 {
+    // SAFETY: the text is a comment, so nothing runs.
+    unsafe {
+        std::arch::asm!("/* {} */", inout(reg) v, options(pure, nomem, nostack, preserves_flags));
+    }
+    v
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn alone(v: i64) -> i64 {
+    v
+}
+
+/// Writes each slot of `row` as `step` of what it holds, the low limb of
+/// `a * y` there and the high limb of the slot below; the high limb and
+/// the carry, which may be negative, that are left above the row.
+#[inline(always)]
+fn multiplied(
+    row: &mut [i64],
+    a: &[i64],
+    y: i64,
+    step: impl Fn(i64, i64, i64) -> i64,
+) -> (i64, i64) {
+    let mut high = 0;
+    if RIPPLES {
+        let mut carry = 0;
+        for (slot, &x) in row.iter_mut().zip(a) {
+            let (lo, hi) = wide_mul(x, y);
+            let wide = alone(step(*slot, lo, high)) + carry;
+            *slot = wide & MASK;
+            carry = wide >> BITS;
+            high = hi;
+        }
+        return (high, carry);
+    }
+    let (mut below, mut all) = (0, 0);
     for (slot, &x) in row.iter_mut().zip(a) {
         let (lo, hi) = wide_mul(x, y);
-        let wide = lo + high;
+        let wide = step(*slot, lo, high);
         let v = (wide & MASK) + (below >> BITS);
         *slot = v;
         all |= v;
         high = hi;
         below = wide;
     }
-    let mut carry = high + (below >> BITS);
+    let mut carry = below >> BITS;
     if all >> BITS != 0 {
         carry += settle(row);
     }
-    top[0] = carry;
+    (high, carry)
+}
+
+/// `a * y`, for `y` one limb, into `out`, one limb longer than `a`.
+fn mul_limb(a: &[i64], y: i64, out: &mut [i64]) {
+    let (row, top) = out.split_at_mut(a.len());
+    let (high, carry) = multiplied(row, a, y, |_, lo, high| lo + high);
+    top[0] = high + carry;
 }
 
 /// Adds `a * y`, for `y` one limb, to `row`, as long as `a`; the carry
 /// out.
 fn add_mul_limb(row: &mut [i64], a: &[i64], y: i64) -> i64 {
-    let (mut high, mut below, mut all) = (0, 0, 0);
-    for (slot, &x) in row.iter_mut().zip(a) {
-        let (lo, hi) = wide_mul(x, y);
-        let wide = *slot + lo + high;
-        let v = (wide & MASK) + (below >> BITS);
-        *slot = v;
-        all |= v;
-        high = hi;
-        below = wide;
-    }
-    let mut carry = high + (below >> BITS);
-    if all >> BITS != 0 {
-        carry += settle(row);
-    }
-    carry
+    let (high, carry) = multiplied(row, a, y, |slot, lo, high| slot + lo + high);
+    high + carry
 }
 
 /// Subtracts `a * y`, for `y` one limb, from `row`, as long as `a`; the
 /// borrow out, not positive.
 fn sub_mul_limb(row: &mut [i64], a: &[i64], y: i64) -> i64 {
-    let (mut high, mut below, mut all) = (0, 0, 0);
-    for (slot, &x) in row.iter_mut().zip(a) {
-        let (lo, hi) = wide_mul(x, y);
-        let wide = *slot - lo - high;
-        let v = (wide & MASK) + (below >> BITS);
-        *slot = v;
-        all |= v;
-        high = hi;
-        below = wide;
-    }
-    let mut borrow = (below >> BITS) - high;
-    if all >> BITS != 0 {
-        borrow += settle(row);
-    }
-    borrow
+    let (high, borrow) = multiplied(row, a, y, |slot, lo, high| slot - lo - high);
+    borrow - high
 }
 
 /// The product by rows into `out`, which holds both operands' limbs:
