@@ -45,8 +45,16 @@ def count(s: String, wanted: char): i64 {
 }
 ```
 
+`s.into_iter()` gives the same characters through an iterator, which has
+`map`, `filter`, `zip` and the rest. `collect()` makes a `List<char>` of what
+it gives and `collect_string()` a string:
+
+```zynml
+let vowels = s.into_iter().filter(def(c): is_vowel(c)).collect_string()
+```
+
 `s[a..b]` is a new string with the characters from `a` up to `b`. [Lists,
-loops and slices](SEQUENCES.md) has the forms a slice can take and the rules of
+loops, iterators and slices](SEQUENCES.md) has the forms a slice can take and the rules of
 a loop.
 
 `s[i]` makes no new string, and its cost does not grow with the string. ASCII
@@ -54,7 +62,7 @@ text is read at the position. A string of 64 bytes or more with other
 characters in it has an index of its characters. A shorter one is counted
 through from its start. A `for` loop reads each character by its position, so
 the cost of a step does not grow with the string either, and a step makes
-nothing.
+nothing. An iterator does the same, and is one allocation.
 
 `String` has the methods `len` and `length`. An `impl String` that declares a
 method by either name is refused.

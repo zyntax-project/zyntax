@@ -1,4 +1,4 @@
-# Lists, loops and slices in ZynML
+# Lists, loops, iterators and slices in ZynML
 
 ```zynml
 def main() {
@@ -33,7 +33,7 @@ A position below zero does not count from the end. The last element is
 | a `String` | each character, a `char` |
 | a `Fiber<T>` | each value it yields, a `T` |
 | a type with `next(self): Option<T>`, such as one with `impl Iterator` | each `T`, until `next` gives `None` |
-| a type with `into_iter(self)` that gives one of the above two | what that gives |
+| a type with `into_iter(self)` that gives one of the above two, such as one with `impl IntoIterator` | what that gives |
 
 A loop over anything else is a compile error that names the type. ZynML has no
 map type to loop over.
@@ -61,6 +61,117 @@ the position reaches the length:
 - When the list gets shorter, the loop ends where the list now ends.
 
 It never reads outside the list.
+
+## Iterators
+
+An iterator gives one value at a time. `next()` gives `Some(value)`, and then
+`None` once there are no more. The prelude declares two traits for this:
+
+| Trait | Says | Who has it |
+| --- | --- | --- |
+| `Iterator` | `next(self): Option<Item>` | what a list or a string gives, a `Fiber<T>`, each adapter below |
+| `IntoIterator` | `into_iter(self): IntoIter` | a `List<T>`, a `String`, and every `Iterator`, which gives itself |
+
+`Item` is the type of the values: `T` for a `List<T>` and a `Fiber<T>`, `char`
+for a `String`.
+
+```zynml
+import prelude
+
+def main() {
+    let s = "héllo"
+    println(s.into_iter().filter(def(c): c != 'l').collect_string())  // héo
+    println([1, 2, 3].into_iter().map(def(x): x * x).sum())           // 14
+}
+```
+
+A list and a string are not iterators themselves. An iterator has a position,
+and each `into_iter()` makes a new one, so two loops over one string do not
+disturb each other. This is why the methods below are called on what
+`into_iter()` gives.
+
+An iterator holds the list or the string it reads, not a copy. A list that
+changes is seen as a loop sees it. An iterator over a list or a string that
+has given `None` gives `None` from then on, also when the list grows. `for`
+reads a list, a string and a range without making an iterator, and visits the
+same values in the same order.
+
+### Methods of every iterator
+
+These give an iterator and read nothing until it is asked for a value:
+
+| Method | Gives |
+| --- | --- |
+| `map(f)` | `f(x)` for each `x` |
+| `filter(pred)` | each `x` for which `pred(x)` holds |
+| `take(n)`, `skip(n)` | the first `n` values, those after the first `n` |
+| `enumerate()` | `(0, x)`, `(1, y)` and so on |
+| `zip(other)` | pairs, until one of the two has no more |
+| `chain(other)` | its own values, then those of `other` |
+| `flat_map(f)` | the values of each `f(x)` |
+
+`other`, and what `flat_map` is given by `f`, can be anything with
+`IntoIterator`. The two parts of a pair `p` are `p[0]` and `p[1]`, or
+`let (a, b) = p`.
+
+These read the values:
+
+| Method | Gives |
+| --- | --- |
+| `collect()` | a `List` of them |
+| `collect_string()` | the text that characters make |
+| `fold(init, f)` | `f(f(init, x), y)` and so on |
+| `count()`, `sum()` | how many there are; what they add up to, 0 for none |
+| `min()`, `max()`, `first()`, `last()` | one of them, or `None` |
+| `find(pred)`, `position(pred)` | the first for which `pred` holds, its position, or `None` |
+| `any(pred)`, `all(pred)` | whether `pred` holds for one, for each |
+| `for_each(f)` | nothing; calls `f` with each |
+
+`sum` needs numbers, `min` and `max` need values that `<` compares, and
+`collect_string` needs characters. Anything else is a compile error.
+
+`fold`, `find`, `any`, `all`, `count`, `first`, `last` and `for_each` are
+functions too, which take anything with `IntoIterator` first: `count("abc")`.
+
+### A function that takes anything to go over
+
+```zynml
+def tail<I: IntoIterator>(xs: I): List<I::Item> {
+    return xs.into_iter().skip(1).collect()
+}
+
+def total<I: IntoIterator<Item=i64>>(xs: I): i64 {
+    return xs.into_iter().sum()
+}
+```
+
+`I: IntoIterator` asks that `I` has the trait, `I::Item` is the type of its
+values, and `IntoIterator<Item=i64>` asks for one type of value. An argument
+that does not fit is a compile error:
+
+```
+type i64 does not implement 'IntoIterator', which 'total' asks of its type parameter 'I'
+```
+
+### An iterator of the program
+
+```zynml
+@reference
+struct Countdown { left: i64 }
+
+impl Iterator for Countdown {
+    type Item = i64
+    def next(self): Option<i64> {
+        if self.left == 0 { return None }
+        self.left = self.left - 1
+        return Some(self.left + 1)
+    }
+}
+```
+
+`Countdown { left: 3 }` goes into a loop, has every method above, and is
+accepted wherever `IntoIterator` is asked for. It has to be a `@reference`
+struct, for the reason given under the table of loops.
 
 ## Slices
 
@@ -94,11 +205,11 @@ A slice of a tensor is a tensor, by the rules of the tensor library.
 
 ## Ahead of time and in the browser
 
-`zyntax compile` and the browser build take programs without the prelude. Both
-loop over ranges, lists, arrays and text, check positions, and take slices of
-lists and text. A loop over a `Fiber`, or over a type by its `next` or
-`into_iter`, does not build there. Neither refuses a position in a number, or a
-slice of one.
+`zyntax compile` and the browser build take programs without the prelude, so
+neither has iterators or checks the bounds of type parameters. Both loop over
+ranges, lists, arrays and text, check positions, and take slices of lists and
+text. A loop over a `Fiber`, or over a type by its `next` or `into_iter`, does
+not build there. Neither refuses a position in a number, or a slice of one.
 
 With `zyntax compile --backend llvm` a list has to be a literal without a
 declared type, held in a local: one declared `List<T>`, one that grows, a slice

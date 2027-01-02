@@ -9,6 +9,7 @@ mod effects;
 mod elements;
 mod fibers;
 mod files;
+mod iterators;
 mod layout;
 mod lines;
 mod list_positions;

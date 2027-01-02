@@ -174,17 +174,31 @@ trait Drop {
 // Iterator Trait
 // ============================================================================
 
-// Iterator trait - enables for loops
+// Iterator trait - gives one value after another, then None from then on.
+// It moves on each time it is asked, so a struct that implements it and
+// keeps its position in a field has to be a `@reference` struct.
 trait Iterator {
     type Item
     def next(self): Option<Item>
 }
 
-// IntoIterator trait - types that can be converted to iterators
+// IntoIterator trait - what a loop can go over. A list and a String make a
+// new iterator each time; an iterator is its own.
 trait IntoIterator {
     type Item
     type IntoIter: Iterator<Item>
     def into_iter(self): IntoIter
+}
+
+impl<I, T> IntoIterator for I
+    where I: Iterator<Item=T>
+{
+    type Item = T
+    type IntoIter = I
+
+    def into_iter(self): I {
+        self
+    }
 }
 
 // ============================================================================
@@ -318,26 +332,29 @@ impl<T: Display> Display for FiberError<T> {
     }
 }
 
-// ListIterator - iterator over a list
+// ListIterator - the elements of a list, in order. It holds the list itself
+// and reads its length on each step, as a loop over the list does. Once past
+// the end it stays there, also when the list grows.
+@reference
 struct ListIterator<T> {
-    list_data: i64,   // Pointer to list data
-    list_len: i64,    // Total length
-    index: i64        // Current index
+    items: List<T>,
+    at: i64         // Position of the next element, -1 after the last
 }
 
 impl<T> Iterator for ListIterator<T> {
     type Item = T
 
     def next(self): Option<T> {
-        if self.index >= self.list_len {
-            Option::None
-        } else {
-            // This will need proper pointer arithmetic and load in the actual implementation
-            // For now, this is the interface that the compiler will recognize
-            let value = extern list_get_at(self.list_data, self.index)
-            self.index = self.index + 1
-            Option::Some(value)
+        if self.at < 0 {
+            return None
         }
+        if self.at >= self.items.len() {
+            self.at = -1
+            return None
+        }
+        let item = self.items[self.at]
+        self.at = self.at + 1
+        return Some(item)
     }
 }
 
@@ -346,11 +363,37 @@ impl<T> IntoIterator for List<T> {
     type IntoIter = ListIterator<T>
 
     def into_iter(self): ListIterator<T> {
-        ListIterator {
-            list_data: self.data,
-            list_len: self.len,
-            index: 0
+        ListIterator { items: self, at: 0 }
+    }
+}
+
+// StringIterator - the characters of a text, in order.
+@reference
+struct StringIterator {
+    text: String,
+    count: i64,     // How many characters the text has
+    at: i64         // Position of the next character
+}
+
+impl Iterator for StringIterator {
+    type Item = char
+
+    def next(self): Option<char> {
+        if self.at >= self.count {
+            return None
         }
+        let c: char = self.text[self.at]
+        self.at = self.at + 1
+        return Some(c)
+    }
+}
+
+impl IntoIterator for String {
+    type Item = char
+    type IntoIter = StringIterator
+
+    def into_iter(self): StringIterator {
+        StringIterator { text: self, count: self.len(), at: 0 }
     }
 }
 
@@ -569,189 +612,205 @@ impl<T, E> Result<T, E> {
 }
 
 // ============================================================================
-// Iterator Combinators (Full Implementation with Complex Trait Bounds)
+// Iterator Adapters
 // ============================================================================
+//
+// What `map`, `filter` and the rest give. Each holds the iterator it reads
+// and asks it for a value only when it is asked for one itself.
 
-// MapIterator - transforms elements using a function
-struct MapIterator<I, F, T, U> {
+// MapIterator - what a function makes of each value
+@reference
+struct MapIterator<I, F> {
     iter: I,
     mapper: F
 }
 
-impl<I, F, T, U> Iterator for MapIterator<I, F, T, U>
+impl<I, F, T, U> Iterator for MapIterator<I, F>
     where I: Iterator<Item=T>,
           F: (T) => U
 {
     type Item = U
 
-    def next(self): ?U {
+    def next(self): Option<U> {
+        let mapper = self.mapper
         match self.iter.next() {
-            case Some(item) { Some(self.mapper(item)) }
-            case None() { None }
+            case Some(item) { return Some(mapper(item)) }
+            case None() { return None }
         }
     }
 }
 
-// FilterIterator - filters elements based on predicate
-struct FilterIterator<I, P, T> {
+// FilterIterator - the values a test holds for
+@reference
+struct FilterIterator<I, P> {
     iter: I,
     predicate: P
 }
 
-impl<I, P, T> Iterator for FilterIterator<I, P, T>
+impl<I, P, T> Iterator for FilterIterator<I, P>
     where I: Iterator<Item=T>,
           P: (T) => bool
 {
     type Item = T
 
-    def next(self): ?T {
+    def next(self): Option<T> {
+        let predicate = self.predicate
         while true {
             match self.iter.next() {
                 case Some(item) {
-                    if self.predicate(item) {
+                    if predicate(item) {
                         return Some(item)
                     }
                 }
                 case None() { return None }
             }
         }
+        return None
     }
 }
 
-// TakeIterator - takes first n elements
-struct TakeIterator<I, T> {
+// TakeIterator - the first values, as many as asked for
+@reference
+struct TakeIterator<I> {
     iter: I,
     remaining: i64
 }
 
-impl<I, T> Iterator for TakeIterator<I, T>
+impl<I, T> Iterator for TakeIterator<I>
     where I: Iterator<Item=T>
 {
     type Item = T
 
-    def next(self): ?T {
+    def next(self): Option<T> {
         if self.remaining <= 0 {
-            None
-        } else {
-            self.remaining = self.remaining - 1
-            self.iter.next()
+            return None
         }
+        self.remaining = self.remaining - 1
+        return self.iter.next()
     }
 }
 
-// SkipIterator - skips first n elements
-struct SkipIterator<I, T> {
+// SkipIterator - the values after the first ones
+@reference
+struct SkipIterator<I> {
     iter: I,
     remaining: i64
 }
 
-impl<I, T> Iterator for SkipIterator<I, T>
+impl<I, T> Iterator for SkipIterator<I>
     where I: Iterator<Item=T>
 {
     type Item = T
 
-    def next(self): ?T {
+    def next(self): Option<T> {
         while self.remaining > 0 {
             self.remaining = self.remaining - 1
-            self.iter.next()
+            match self.iter.next() {
+                case Some(_) { }
+                case None() {
+                    self.remaining = 0
+                    return None
+                }
+            }
         }
-        self.iter.next()
+        return self.iter.next()
     }
 }
 
-// EnumerateIterator - pairs each element with its index
-struct EnumerateIterator<I, T> {
+// EnumerateIterator - each value with its position
+@reference
+struct EnumerateIterator<I> {
     iter: I,
     index: i64
 }
 
-impl<I, T> Iterator for EnumerateIterator<I, T>
+impl<I, T> Iterator for EnumerateIterator<I>
     where I: Iterator<Item=T>
 {
     type Item = (i64, T)
 
-    def next(self): ?(i64, T) {
+    def next(self): Option<(i64, T)> {
         match self.iter.next() {
             case Some(item) {
-                let idx = self.index
-                self.index = self.index + 1
-                Some((idx, item))
+                let index = self.index
+                self.index = index + 1
+                return Some((index, item))
             }
-            case None() { None }
+            case None() { return None }
         }
     }
 }
 
-// ZipIterator - combines two iterators element-wise
-struct ZipIterator<I1, I2, T1, T2> {
-    iter1: I1,
-    iter2: I2
+// ZipIterator - the values of two iterators in pairs, until one has no more
+@reference
+struct ZipIterator<A, B> {
+    first: A,
+    second: B
 }
 
-impl<I1, I2, T1, T2> Iterator for ZipIterator<I1, I2, T1, T2>
-    where I1: Iterator<Item=T1>,
-          I2: Iterator<Item=T2>
+impl<A, B, T, U> Iterator for ZipIterator<A, B>
+    where A: Iterator<Item=T>,
+          B: Iterator<Item=U>
 {
-    type Item = (T1, T2)
+    type Item = (T, U)
 
-    def next(self): ?(T1, T2) {
-        match self.iter1.next() {
-            case Some(item1) {
-                match self.iter2.next() {
-                    case Some(item2) { Some((item1, item2)) }
-                    case None() { None }
+    def next(self): Option<(T, U)> {
+        match self.first.next() {
+            case Some(one) {
+                match self.second.next() {
+                    case Some(other) { return Some((one, other)) }
+                    case None() { return None }
                 }
             }
-            case None() { None }
+            case None() { return None }
         }
     }
 }
 
-// ChainIterator - chains two iterators sequentially
-struct ChainIterator<I1, I2, T> {
-    iter1: I1,
-    iter2: I2,
-    first_exhausted: bool
+// ChainIterator - the values of one iterator, then those of another
+@reference
+struct ChainIterator<A, B> {
+    first: A,
+    second: B,
+    first_done: bool
 }
 
-impl<I1, I2, T> Iterator for ChainIterator<I1, I2, T>
-    where I1: Iterator<Item=T>,
-          I2: Iterator<Item=T>
+impl<A, B, T> Iterator for ChainIterator<A, B>
+    where A: Iterator<Item=T>,
+          B: Iterator<Item=T>
 {
     type Item = T
 
-    def next(self): ?T {
-        if !self.first_exhausted {
-            match self.iter1.next() {
-                case Some(item) { Some(item) }
-                case None() {
-                    self.first_exhausted = true
-                    self.iter2.next()
-                }
+    def next(self): Option<T> {
+        if !self.first_done {
+            match self.first.next() {
+                case Some(item) { return Some(item) }
+                case None() { self.first_done = true }
             }
-        } else {
-            self.iter2.next()
         }
+        return self.second.next()
     }
 }
 
-// FlatMapIterator - maps and flattens
-struct FlatMapIterator<I, F, Inner, T, U> {
+// FlatMapIterator - the values of what a function makes of each value
+@reference
+struct FlatMapIterator<I, F, Inner> {
     iter: I,
     mapper: F,
-    current: ?Inner
+    current: Option<Inner>
 }
 
-impl<I, F, Inner, T, U> Iterator for FlatMapIterator<I, F, Inner, T, U>
+impl<I, F, Inner, S, T, U> Iterator for FlatMapIterator<I, F, Inner>
     where I: Iterator<Item=T>,
-          F: (T) => Inner,
+          F: (T) => S,
+          S: IntoIterator<Item=U, IntoIter=Inner>,
           Inner: Iterator<Item=U>
 {
     type Item = U
 
-    def next(self): ?U {
+    def next(self): Option<U> {
+        let mapper = self.mapper
         while true {
-            // Try to get from current inner iterator
             match self.current {
                 case Some(inner) {
                     match inner.next() {
@@ -760,132 +819,103 @@ impl<I, F, Inner, T, U> Iterator for FlatMapIterator<I, F, Inner, T, U>
                     }
                 }
                 case None() {
-                    // Get next inner iterator from outer
                     match self.iter.next() {
-                        case Some(item) { self.current = Some(self.mapper(item)) }
+                        case Some(item) { self.current = Some(mapper(item).into_iter()) }
                         case None() { return None }
                     }
                 }
             }
         }
+        return None
     }
 }
 
 // ============================================================================
-// Iterator Combinator Methods (via Extension Trait)
+// Methods of Every Iterator
 // ============================================================================
 
-// Extension methods for all iterators
 trait IteratorExt<T> {
-    // Transform each element
-    def map<U>(self, f: (T) => U): MapIterator<Self, (T) => U, T, U>
+    // These give an iterator, and read nothing themselves.
+    def map<U>(self, f: (T) => U): MapIterator<Self, (T) => U>
+    def filter(self, pred: (T) => bool): FilterIterator<Self, (T) => bool>
+    def take(self, n: i64): TakeIterator<Self>
+    def skip(self, n: i64): SkipIterator<Self>
+    def enumerate(self): EnumerateIterator<Self>
+    def zip<S: IntoIterator>(self, other: S): ZipIterator<Self, S::IntoIter>
+    def chain<S: IntoIterator<Item=T>>(self, other: S): ChainIterator<Self, S::IntoIter>
+    def flat_map<S: IntoIterator>(self, f: (T) => S): FlatMapIterator<Self, (T) => S, S::IntoIter>
 
-    // Filter elements
-    def filter(self, pred: (T) => bool): FilterIterator<Self, (T) => bool, T>
-
-    // Take first n elements
-    def take(self, n: i64): TakeIterator<Self, T>
-
-    // Skip first n elements
-    def skip(self, n: i64): SkipIterator<Self, T>
-
-    // Enumerate with indices
-    def enumerate(self): EnumerateIterator<Self, T>
-
-    // Zip with another iterator
-    def zip<U, I2: Iterator<Item=U>>(self, other: I2): ZipIterator<Self, I2, T, U>
-
-    // Chain with another iterator
-    def chain<I2: Iterator<Item=T>>(self, other: I2): ChainIterator<Self, I2, T>
-
-    // Map and flatten
-    def flat_map<U, Inner: Iterator<Item=U>>(self, f: (T) => Inner): FlatMapIterator<Self, (T) => Inner, Inner, T, U>
-
-    // Fold/reduce to single value
+    // These read values until they know their answer.
     def fold<A>(self, init: A, f: (A, T) => A): A
-
-    // Collect into a List
     def collect(self): List<T>
-
-    // Find first matching element
-    def find(self, pred: (T) => bool): ?T
-
-    // Check if any element matches
+    def find(self, pred: (T) => bool): Option<T>
+    def position(self, pred: (T) => bool): Option<i64>
     def any(self, pred: (T) => bool): bool
-
-    // Check if all elements match
     def all(self, pred: (T) => bool): bool
-
-    // Count elements
     def count(self): i64
-
-    // Get first element
-    def first(self): ?T
-
-    // Get last element
-    def last(self): ?T
-
-    // For each - apply function for side effects
+    def first(self): Option<T>
+    def last(self): Option<T>
     def for_each(self, f: (T) => void)
 }
 
-// Blanket implementation for all Iterator types
 impl<I, T> IteratorExt<T> for I
     where I: Iterator<Item=T>
 {
-    def map<U>(self, f: (T) => U): MapIterator<I, (T) => U, T, U> {
+    def map<U>(self, f: (T) => U): MapIterator<I, (T) => U> {
         MapIterator { iter: self, mapper: f }
     }
 
-    def filter(self, pred: (T) => bool): FilterIterator<I, (T) => bool, T> {
+    def filter(self, pred: (T) => bool): FilterIterator<I, (T) => bool> {
         FilterIterator { iter: self, predicate: pred }
     }
 
-    def take(self, n: i64): TakeIterator<I, T> {
+    def take(self, n: i64): TakeIterator<I> {
         TakeIterator { iter: self, remaining: n }
     }
 
-    def skip(self, n: i64): SkipIterator<I, T> {
+    def skip(self, n: i64): SkipIterator<I> {
         SkipIterator { iter: self, remaining: n }
     }
 
-    def enumerate(self): EnumerateIterator<I, T> {
+    def enumerate(self): EnumerateIterator<I> {
         EnumerateIterator { iter: self, index: 0 }
     }
 
-    def zip<U, I2: Iterator<Item=U>>(self, other: I2): ZipIterator<I, I2, T, U> {
-        ZipIterator { iter1: self, iter2: other }
+    def zip<S: IntoIterator>(self, other: S): ZipIterator<I, S::IntoIter> {
+        ZipIterator { first: self, second: other.into_iter() }
     }
 
-    def chain<I2: Iterator<Item=T>>(self, other: I2): ChainIterator<I, I2, T> {
-        ChainIterator { iter1: self, iter2: other, first_exhausted: false }
+    def chain<S: IntoIterator<Item=T>>(self, other: S): ChainIterator<I, S::IntoIter> {
+        ChainIterator { first: self, second: other.into_iter(), first_done: false }
     }
 
-    def flat_map<U, Inner: Iterator<Item=U>>(self, f: (T) => Inner): FlatMapIterator<I, (T) => Inner, Inner, T, U> {
+    def flat_map<S: IntoIterator>(self, f: (T) => S): FlatMapIterator<I, (T) => S, S::IntoIter> {
         FlatMapIterator { iter: self, mapper: f, current: None }
     }
 
     def fold<A>(self, init: A, f: (A, T) => A): A {
-        mut acc = init
+        let mut acc: A = init
         while true {
             match self.next() {
                 case Some(item) { acc = f(acc, item) }
                 case None() { return acc }
             }
         }
+        return acc
     }
 
     def collect(self): List<T> {
-        mut result = List::new()
+        let result: List<T> = []
         while true {
             match self.next() {
                 case Some(item) { result.push(item) }
                 case None() { return result }
             }
         }
+        return result
     }
 
-    def find(self, pred: (T) => bool): ?T {
+    def find(self, pred: (T) => bool): Option<T> {
         while true {
             match self.next() {
                 case Some(item) {
@@ -896,6 +926,23 @@ impl<I, T> IteratorExt<T> for I
                 case None() { return None }
             }
         }
+        return None
+    }
+
+    def position(self, pred: (T) => bool): Option<i64> {
+        let mut at: i64 = 0
+        while true {
+            match self.next() {
+                case Some(item) {
+                    if pred(item) {
+                        return Some(at)
+                    }
+                    at = at + 1
+                }
+                case None() { return None }
+            }
+        }
+        return None
     }
 
     def any(self, pred: (T) => bool): bool {
@@ -909,6 +956,7 @@ impl<I, T> IteratorExt<T> for I
                 case None() { return false }
             }
         }
+        return false
     }
 
     def all(self, pred: (T) => bool): bool {
@@ -922,30 +970,33 @@ impl<I, T> IteratorExt<T> for I
                 case None() { return true }
             }
         }
+        return true
     }
 
     def count(self): i64 {
-        mut n = 0
+        let mut n: i64 = 0
         while true {
             match self.next() {
                 case Some(_) { n = n + 1 }
                 case None() { return n }
             }
         }
+        return n
     }
 
-    def first(self): ?T {
-        self.next()
+    def first(self): Option<T> {
+        return self.next()
     }
 
-    def last(self): ?T {
-        mut last_item: ?T = None
+    def last(self): Option<T> {
+        let mut found: Option<T> = None
         while true {
             match self.next() {
-                case Some(item) { last_item = Some(item) }
-                case None() { return last_item }
+                case Some(item) { found = Some(item) }
+                case None() { return found }
             }
         }
+        return found
     }
 
     def for_each(self, f: (T) => void) {
@@ -958,48 +1009,152 @@ impl<I, T> IteratorExt<T> for I
     }
 }
 
+// The sum of numbers; 0 when there are none.
+trait IteratorSum<T> {
+    def sum(self): T
+}
+
+impl<I, T> IteratorSum<T> for I
+    where I: Iterator<Item=T>,
+          T: Add + Sub
+{
+    def sum(self): T {
+        let mut total: T = 0
+        while true {
+            match self.next() {
+                case Some(item) { total = total + item }
+                case None() { return total }
+            }
+        }
+        return total
+    }
+}
+
+// The first of the smallest values and the first of the largest.
+trait IteratorOrd<T> {
+    def min(self): Option<T>
+    def max(self): Option<T>
+}
+
+impl<I, T> IteratorOrd<T> for I
+    where I: Iterator<Item=T>,
+          T: Ord
+{
+    def min(self): Option<T> {
+        match self.next() {
+            case Some(item) {
+                let mut best: T = item
+                while true {
+                    match self.next() {
+                        case Some(other) {
+                            if other < best {
+                                best = other
+                            }
+                        }
+                        case None() { return Some(best) }
+                    }
+                }
+            }
+            case None() { return None }
+        }
+        return None
+    }
+
+    def max(self): Option<T> {
+        match self.next() {
+            case Some(item) {
+                let mut best: T = item
+                while true {
+                    match self.next() {
+                        case Some(other) {
+                            if other > best {
+                                best = other
+                            }
+                        }
+                        case None() { return Some(best) }
+                    }
+                }
+            }
+            case None() { return None }
+        }
+        return None
+    }
+}
+
+// The text that characters make.
+trait IteratorText {
+    def collect_string(self): String
+}
+
+impl<I> IteratorText for I
+    where I: Iterator<Item=char>
+{
+    // Joins pieces of like length, so that a long text is not copied once
+    // for each of its characters.
+    def collect_string(self): String {
+        let mut pieces: List<String> = []
+        let mut piece = ""
+        let mut held: i64 = 0
+        for c in self {
+            piece = piece + c
+            held = held + 1
+            if held == 64 {
+                pieces.push(piece)
+                piece = ""
+                held = 0
+            }
+        }
+        pieces.push(piece)
+        while pieces.len() > 1 {
+            let joined: List<String> = []
+            let mut at: i64 = 0
+            while at + 1 < pieces.len() {
+                joined.push(pieces[at] + pieces[at + 1])
+                at = at + 2
+            }
+            if at < pieces.len() {
+                joined.push(pieces[at])
+            }
+            pieces = joined
+        }
+        return pieces[0]
+    }
+}
+
 // ============================================================================
-// Standalone Iterator Functions (for convenience)
+// The Same as Functions
 // ============================================================================
-// These provide a functional-style API that works with any iterable
+// For anything a loop can go over.
 
-// Fold/reduce a collection to a single value
-def fold<T, A>(items: List<T>, init: A, f: (A, T) => A): A {
-    items.into_iter().fold(init, f)
+def fold<S: IntoIterator<Item=T>, T, A>(items: S, init: A, f: (A, T) => A): A {
+    return items.into_iter().fold(init, f)
 }
 
-// Find first matching element
-def find<T>(items: List<T>, pred: (T) => bool): ?T {
-    items.into_iter().find(pred)
+def find<S: IntoIterator<Item=T>, T>(items: S, pred: (T) => bool): Option<T> {
+    return items.into_iter().find(pred)
 }
 
-// Check if any element matches
-def any<T>(items: List<T>, pred: (T) => bool): bool {
-    items.into_iter().any(pred)
+def any<S: IntoIterator<Item=T>, T>(items: S, pred: (T) => bool): bool {
+    return items.into_iter().any(pred)
 }
 
-// Check if all elements match
-def all<T>(items: List<T>, pred: (T) => bool): bool {
-    items.into_iter().all(pred)
+def all<S: IntoIterator<Item=T>, T>(items: S, pred: (T) => bool): bool {
+    return items.into_iter().all(pred)
 }
 
-// Count elements in a list
-def count<T>(items: List<T>): i64 {
-    items.into_iter().count()
+def count<S: IntoIterator>(items: S): i64 {
+    return items.into_iter().count()
 }
 
-// Get first element
-def first<T>(items: List<T>): ?T {
-    items.into_iter().first()
+def first<S: IntoIterator<Item=T>, T>(items: S): Option<T> {
+    return items.into_iter().first()
 }
 
-// Get last element
-def last<T>(items: List<T>): ?T {
-    items.into_iter().last()
+def last<S: IntoIterator<Item=T>, T>(items: S): Option<T> {
+    return items.into_iter().last()
 }
 
-// For each - apply function to each element (side effects only)
-def for_each<T>(items: List<T>, f: (T) => void) {
+def for_each<S: IntoIterator<Item=T>, T>(items: S, f: (T) => void) {
     items.into_iter().for_each(f)
 }
 
