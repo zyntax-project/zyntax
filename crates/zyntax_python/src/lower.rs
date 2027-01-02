@@ -5643,6 +5643,10 @@ impl<'m> Lowerer<'m> {
                     // No path reads the name once it is deleted, or it would
                     // have a flag and the statement be written out.
                     if target.is_name_expr() {
+                        // Python closes a generator nothing holds any more.
+                        if let Ty::Gen(_) = self.ty_of(target) {
+                            return unsupported("del of a generator", target);
+                        }
                         continue;
                     }
                     let py::Expr::Subscript(sub) = target else {
@@ -5842,21 +5846,6 @@ impl<'m> Lowerer<'m> {
                 let names: Vec<String> = declared.iter().map(|d| d.name.clone()).collect();
                 for d in &declared {
                     let attr = self.class_attr_of(k, &d.name, true, span)?;
-                    // An instance starts with what the class has when it is
-                    // made, and would miss a later write.
-                    let held = self
-                        .module
-                        .class_range(k)
-                        .any(|c| self.module.field(c, &d.name).is_some());
-                    if attr.rewritten && held {
-                        return unsupported(
-                            format!(
-                                "class attribute `{}` written both through the class and an instance",
-                                d.name
-                            ),
-                            d.value,
-                        );
-                    }
                     if attr.constant.is_some() {
                         continue;
                     }
@@ -18904,6 +18893,16 @@ impl<'m> Lowerer<'m> {
                     self.hoisted.extend(pre);
                     self.check_stored(&object.node, k as usize, attr, span);
                 }
+                let own = self.falls_back(k as usize, attr).then(|| {
+                    let mut pre = Vec::new();
+                    let held = Val {
+                        node: object.node.clone(),
+                        ty: object.ty,
+                    };
+                    object = self.hold(held, &mut pre, span);
+                    self.hoisted.extend(pre);
+                    object.node.clone()
+                });
                 let stored = field_storage(ty);
                 let field = node(
                     TypedExpression::Field(TypedFieldAccess {
@@ -18913,8 +18912,14 @@ impl<'m> Lowerer<'m> {
                     stored,
                     span,
                 );
-                let node = self.field_out(field, ty, span);
-                Ok(Val { node, ty })
+                let value = Val {
+                    node: self.field_out(field, ty, span),
+                    ty,
+                };
+                Ok(match own {
+                    Some(object) => self.own_or_shared(value, &object, k as usize, attr, span),
+                    None => value,
+                })
             }
             Ty::Object => {
                 self.module.attr_reads.borrow_mut().insert(attr.to_string());
@@ -21056,9 +21061,7 @@ impl<'m> Lowerer<'m> {
     /// Whether a store of `attr` on an instance of class `k` is noted.
     fn marks_store(&self, k: usize, attr: &str) -> bool {
         let own = crate::presence::own_slot(attr);
-        self.slot_of(k, attr)
-            || self.module.field_names.get()
-                && self.module.classes[k].fields.iter().any(|(f, _)| *f == own)
+        self.slot_of(k, attr) || self.module.classes[k].fields.iter().any(|(f, _)| *f == own)
     }
 
     pub(crate) fn bool_field(&self, object: &Node, field: &str, span: Span) -> Node {
@@ -21161,6 +21164,45 @@ impl<'m> Lowerer<'m> {
             Type::Unknown,
             span,
         ));
+    }
+
+    /// Whether an instance of class `k` reads `attr` from its class until it
+    /// stores its own: the program stores it both ways.
+    pub(crate) fn falls_back(&self, k: usize, attr: &str) -> bool {
+        let own = crate::presence::own_slot(attr);
+        let shared = self.module.shared_attr(k, attr);
+        shared.is_some_and(|a| a.rewritten)
+            && self.module.classes[k].fields.iter().any(|(f, _)| *f == own)
+    }
+
+    /// `value`, the field `attr` of `object`, when the instance stored one,
+    /// and what class `k` has under the name when it did not.
+    pub(crate) fn own_or_shared(
+        &mut self,
+        value: Val,
+        object: &Node,
+        k: usize,
+        attr: &str,
+        span: Span,
+    ) -> Val {
+        let Some(shared) = self.module.shared_attr(k, attr).cloned() else {
+            return value;
+        };
+        let ty = value.ty;
+        let shared = self.class_attr_read(&shared, span);
+        let shared = self.coerce(shared, ty);
+        let own = self.bool_field(object, &crate::presence::own_slot(attr), span);
+        let mut out = Vec::new();
+        let node = self.conditional_value(
+            own,
+            (Vec::new(), value.node),
+            (Vec::new(), shared),
+            ty,
+            span,
+            &mut out,
+        );
+        self.hoisted.extend(out);
+        Val { node, ty }
     }
 
     /// The class whose layout every class of `members` shares up to and

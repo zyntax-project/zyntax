@@ -281,7 +281,7 @@ fn take(e: &mut py::Expr, out: &mut Vec<py::Stmt>) -> Result<()> {
         }
         py::Expr::DictComp(c) => {
             let held = fresh("held");
-            let mut part = |e: &mut py::Expr| std::mem::replace(e, name_load("None", range));
+            let part = |e: &mut py::Expr| std::mem::replace(e, name_load("None", range));
             let Some(key) = &mut c.key else {
                 return refuse(&range);
             };

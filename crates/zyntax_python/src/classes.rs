@@ -2662,10 +2662,17 @@ fn getattr(module: &Module, attr: &str, span: Span) -> TypedFunction {
             let value = match module.field_exact(c, attr) {
                 Some((_, ty)) => {
                     lowerer.check_stored(&obj, c, attr, span);
-                    Val {
-                        node: lowerer.field_out(field(obj, attr, ty, span), ty, span),
+                    let value = Val {
+                        node: lowerer.field_out(field(obj.clone(), attr, ty, span), ty, span),
                         ty,
+                    };
+                    if lowerer.falls_back(c, attr) {
+                        let value = lowerer.own_or_shared(value, &obj, c, attr, span);
+                        let mut out = std::mem::take(&mut lowerer.hoisted);
+                        out.push(ret(lowerer.coerce(value, Ty::Object), span));
+                        return out;
                     }
+                    value
                 }
                 None => match lowerer.attribute(
                     Val {

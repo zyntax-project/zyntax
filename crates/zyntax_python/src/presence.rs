@@ -70,8 +70,8 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
         }
     }
     let mut slots: Vec<Vec<String>> = vec![Vec::new(); count];
-    // Only a program that lists an instance's attributes asks which it
-    // stored of those its class has.
+    // Which an instance stored of those its class has is asked by a program
+    // that lists its attributes, or that also stores through the class.
     let lists = items.iter().any(|i| i.name == crate::vars::DICT);
     module.field_names.set(lists);
     module.stores_by_name.set(deleted.by_name);
@@ -91,9 +91,9 @@ pub(crate) fn add_slots(module: &mut Module, items: &[Item<'_>], entry: &[py::St
             }
             let mut of_class = false;
             let lacks = module.class_range(top).any(|k| {
-                let shared = module.shared_attr(k, name).is_some();
-                of_class |= shared;
-                if shared && !lists {
+                let shared = module.shared_attr(k, name);
+                of_class |= shared.is_some();
+                if shared.is_some_and(|a| !lists && !a.rewritten) {
                     return false;
                 }
                 let stored = stored[k].get_or_insert_with(|| {
