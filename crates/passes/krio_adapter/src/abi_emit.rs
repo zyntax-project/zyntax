@@ -1855,18 +1855,12 @@ pub fn upgrade_resume_struct_at_perform_sites(
                 site.perform_result_temp
             } else {
                 // Cast non-i64 returns to i64 for the poll ABI.
-                let cast_id = mint_value(
+                to_word(
                     &mut function.values,
-                    HirType::I64,
-                    HirValueKind::Instruction,
-                );
-                new_insts.push(HirInstruction::Cast {
-                    op: pick_param_to_i64_cast(&site.return_ty),
-                    result: cast_id,
-                    ty: HirType::I64,
-                    operand: site.perform_result_temp,
-                });
-                cast_id
+                    &mut new_insts,
+                    site.perform_result_temp,
+                    &site.return_ty,
+                )
             };
             let code = mint_value(
                 &mut function.values,
@@ -2234,14 +2228,8 @@ pub fn encode_results(function: &mut HirFunction) {
         let ty = values
             .get(result)
             .map_or(HirType::I64, |value| value.ty.clone());
-        let word = mint_value(values, HirType::I64, HirValueKind::Instruction);
+        let word = to_word(values, &mut block.instructions, *result, &ty);
         let code = mint_value(values, HirType::I64, HirValueKind::Instruction);
-        block.instructions.push(HirInstruction::Cast {
-            op: pick_to_i64_cast(&ty),
-            result: word,
-            ty: HirType::I64,
-            operand: *result,
-        });
         block
             .instructions
             .push(runtime_call(ASYNC_READY, word, code));
@@ -2263,12 +2251,29 @@ fn pick_to_i64_cast(from_ty: &HirType) -> CastOp {
     }
 }
 
-/// Pick the right cast op to convert `to_ty` (a parameter type) FROM
-/// its source into i64 for storing into the state-machine's
-/// 8-byte slot. The runtime stores params in 8-byte slots so we
-/// always extend up to i64.
-fn pick_param_to_i64_cast(from_ty: &HirType) -> CastOp {
-    pick_to_i64_cast(from_ty)
+/// Widen `operand`, a `ty`, to the word a slot or a ready value is. A
+/// 32-bit float keeps its bits in the low half.
+fn to_word(
+    values: &mut zyntax_compiler::hir::IdMap<HirId, HirValue>,
+    out: &mut Vec<HirInstruction>,
+    operand: HirId,
+    ty: &HirType,
+) -> HirId {
+    let mut cast = |op, operand, ty: HirType| {
+        let result = mint_value(values, ty.clone(), HirValueKind::Instruction);
+        out.push(HirInstruction::Cast {
+            op,
+            result,
+            ty,
+            operand,
+        });
+        result
+    };
+    if matches!(ty, HirType::F32) {
+        let bits = cast(CastOp::Bitcast, operand, HirType::U32);
+        return cast(CastOp::ZExt, bits, HirType::I64);
+    }
+    cast(pick_to_i64_cast(ty), operand, HirType::I64)
 }
 
 /// Generate a Promise-returning entry function that wraps a krio'd
@@ -2435,14 +2440,7 @@ pub fn generate_promise_entry(
     for (i, p) in original_signature.params.iter().enumerate() {
         let slot = param_slots[i].1;
         let param_ty = p.ty.clone();
-        let cast_id = mint_value(&mut entry.values, HirType::I64, HirValueKind::Instruction);
-        let cast_op = pick_param_to_i64_cast(&param_ty);
-        instructions.push(HirInstruction::Cast {
-            op: cast_op,
-            result: cast_id,
-            ty: HirType::I64,
-            operand: p.id,
-        });
+        let cast_id = to_word(&mut entry.values, &mut instructions, p.id, &param_ty);
         let slot_offset_id = mint_const_i64(&mut entry.values, slot as i64 * 8);
         let field_ptr_id = mint_value(
             &mut entry.values,
@@ -2719,14 +2717,7 @@ pub fn generate_sync_entry(
     );
     for (i, p) in original_signature.params.iter().enumerate() {
         let slot = param_slots[i].1;
-        let cast_id = mint_value(&mut entry.values, HirType::I64, HirValueKind::Instruction);
-        let cast_op = pick_param_to_i64_cast(&p.ty);
-        entry_instructions.push(HirInstruction::Cast {
-            op: cast_op,
-            result: cast_id,
-            ty: HirType::I64,
-            operand: p.id,
-        });
+        let cast_id = to_word(&mut entry.values, &mut entry_instructions, p.id, &p.ty);
         let slot_offset_id = mint_const_i64(&mut entry.values, slot as i64 * 8);
         let field_ptr_id = mint_value(
             &mut entry.values,
@@ -2858,20 +2849,28 @@ pub fn generate_sync_entry(
             // simple and only handle i64 returns. Fall back to bitcast
             // for other primitives. Phase J can extend.
             let cast_op = pick_i64_to_ret_cast(ret_ty);
+            let mut instructions = vec![read_value, release_call];
+            let mut word = value_id;
+            if matches!(ret_ty, HirType::F32) {
+                word = mint_value(&mut entry.values, HirType::U32, HirValueKind::Instruction);
+                instructions.push(HirInstruction::Cast {
+                    op: CastOp::Trunc,
+                    result: word,
+                    ty: HirType::U32,
+                    operand: value_id,
+                });
+            }
+            instructions.push(HirInstruction::Cast {
+                op: cast_op,
+                result: cast_id,
+                ty: ret_ty.clone(),
+                operand: word,
+            });
             let return_block = HirBlock {
                 id: return_block_id,
                 label: Some(InternedString::new_global("sync_entry_return")),
                 phis: vec![],
-                instructions: vec![
-                    read_value,
-                    release_call,
-                    HirInstruction::Cast {
-                        op: cast_op,
-                        result: cast_id,
-                        ty: ret_ty.clone(),
-                        operand: value_id,
-                    },
-                ],
+                instructions,
                 terminator: HirTerminator::Return {
                     values: vec![cast_id],
                 },

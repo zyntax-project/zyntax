@@ -235,6 +235,19 @@ pub fn value_to_i64(v: &ZyntaxValue) -> Option<i64> {
     }
 }
 
+/// What a state machine's slot holds for `v`, a `ty`: a float by its bits,
+/// as compiled code stores it.
+fn slot_bits(v: &ZyntaxValue, ty: &HirType) -> Option<i64> {
+    match ty {
+        HirType::F32 => match v {
+            ZyntaxValue::F32(x) => Some(x.to_bits() as i64),
+            _ => value_to_f64(v).map(|x| (x as f32).to_bits() as i64),
+        },
+        HirType::F64 => value_to_f64(v).map(|x| x.to_bits() as i64),
+        _ => value_to_i64(v),
+    }
+}
+
 /// Coerce a `ZyntaxValue` to `f64` for the interpreter's f64-funneled
 /// float bus.
 pub fn value_to_f64(v: &ZyntaxValue) -> Option<f64> {
@@ -6198,15 +6211,17 @@ impl HirInterpreter {
                             });
                         }
                     };
-                    let val_i64 = value_to_i64(&regs[*val_reg as usize]).ok_or_else(|| {
-                        InterpError::TypeMismatch {
-                            expected: "integer (AsyncSaveSlot value)".to_string(),
-                            got: format!("{:?}", regs[*val_reg as usize]),
-                        }
-                    })?;
+                    let value = &regs[*val_reg as usize];
+                    let bits =
+                        slot_bits(value, &cf.reg_types[*val_reg as usize]).ok_or_else(|| {
+                            InterpError::TypeMismatch {
+                                expected: "one word (AsyncSaveSlot value)".to_string(),
+                                got: format!("{value:?}"),
+                            }
+                        })?;
                     unsafe {
                         let dst_ptr = frame_ptr.add((*slot as usize) * 8) as *mut i64;
-                        *dst_ptr = val_i64;
+                        *dst_ptr = bits;
                     }
                     pc += 1;
                 }
